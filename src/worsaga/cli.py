@@ -2803,28 +2803,55 @@ def _redact_streams(argv: list[str] | None = None) -> tuple[tuple, tuple]:
 
 
 def _crash_report(exc: BaseException) -> str:
-    """Return *exc*'s traceback as redacted text, without ever raising.
+    """Return *exc*'s traceback as redacted text. Cannot raise, at all.
 
-    Called from the one place that has no second chance: if this
-    function failed, the exception it failed on would chain to the
-    original one and the interpreter would print *that* — token and all —
-    to a stderr that has already been unwrapped. So a formatter that
-    cannot format (a custom exception with a broken ``__str__`` is the
-    only realistic way there) loses its detail rather than its redaction.
+    "Cannot raise" is the whole specification, and it has to mean
+    ``BaseException`` rather than ``Exception``. This runs while the
+    original — token-bearing — exception is still being handled, so
+    *anything* escaping here comes out carrying that exception as its
+    ``__context__``, and the interpreter prints the pair to a stderr this
+    module has already unwrapped. A Ctrl-C landing between two frames of
+    the formatter is enough. That is precisely the hole this function
+    exists to close, so it must not have a narrow version of itself
+    inside it.
+
+    Detail is what gets sacrificed instead. A formatter that cannot
+    format (a broken ``__str__`` on a custom exception is the plausible
+    way there) yields the exception's class name and nothing else, and a
+    report that cannot be redacted is withheld rather than printed.
 
     The text is redacted here as well as by the stream it is written to.
     That is not distrust of the wrapper; it is that this string exists as
     a value before it is written, and a crash report is the one piece of
-    output that must be safe to hand anywhere, including a fallback
-    stream if writing to the wrapper ever fails.
+    output that must be safe to hand anywhere.
     """
     try:
         text = "".join(
             traceback.format_exception(type(exc), exc, exc.__traceback__)
         )
-    except Exception:  # pragma: no cover - needs a broken __str__
+    except BaseException:
         text = f"{type(exc).__name__}: (traceback could not be formatted)\n"
-    return redact_text(text)
+    try:
+        return redact_text(text)
+    except BaseException:  # pragma: no cover - redact_text does not raise
+        return "(crash report withheld: it could not be redacted)\n"
+
+
+def _redacted_exit_message(code: object) -> str:
+    """Render a non-integer ``SystemExit`` code as redacted text.
+
+    Substituting this for the code preserves the exit semantics exactly:
+    the interpreter prints a code that is neither ``None`` nor an integer
+    with ``str()`` and then exits 1, whatever type it was, so a string
+    saying the same thing ends the process the same way.
+
+    Cannot raise, for the reason :func:`_crash_report` cannot — whatever
+    escaped would be printed by the interpreter, unwrapped.
+    """
+    try:
+        return redact_text(str(code))
+    except BaseException:  # pragma: no cover - needs a broken __str__
+        return "(exit message withheld: it could not be redacted)"
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -2845,27 +2872,47 @@ def main(argv: list[str] | None = None) -> None:
     inside the guarded region keeps the fix local to the command it
     belongs to.
 
-    ``SystemExit`` and ``KeyboardInterrupt`` are re-raised untouched.
-    Every ``sys.exit`` in this module is a deliberate ending with its
-    message already printed, and Ctrl-C is the user's own answer, not a
-    fault: ``_main`` already turns an interrupt inside a command into this
-    codebase's 130, and one raised anywhere else stays a
+    ``KeyboardInterrupt`` is re-raised untouched. Ctrl-C is the user's own
+    answer, not a fault: ``_main`` already turns an interrupt inside a
+    command into this codebase's 130, and one raised anywhere else stays a
     ``KeyboardInterrupt`` all the way out so the interpreter's own
-    interrupt handling still sets the exit status. Neither gains a
-    traceback it did not have before.
+    interrupt handling still sets the exit status. It gains no traceback
+    it did not have before.
+
+    ``SystemExit`` is re-raised too, but not quite untouched, because it
+    is the one ending whose text this module does *not* print. The
+    interpreter prints a ``SystemExit`` code that is neither ``None`` nor
+    an integer, and it does so after the ``finally`` has restored the
+    unwrapped stderr — so ``sys.exit("...")`` carrying a token would go
+    out raw. Nothing in this module ends that way today (every
+    ``sys.exit`` here is integer-coded, and argparse's are too), but
+    "the boundary redacts" is the property, not "every exit site
+    remembered to", so a text-carrying code is rendered and redacted on
+    its way past. ``None`` and integer codes carry no text, exit
+    silently, and are re-raised exactly as they came.
     """
     _reconfigure_streams()
     original_streams, wrappers = _redact_streams(argv)
     try:
         _main(argv)
-    except (SystemExit, KeyboardInterrupt):
+    except SystemExit as exc:
+        code = exc.code
+        if code is None or isinstance(code, int):
+            raise
+        raise SystemExit(_redacted_exit_message(code)) from None
+    except KeyboardInterrupt:
         raise
     except BaseException as exc:
         # Written to the wrapper rather than to sys.stderr so it lands on
         # the redacting stream even if the command replaced sys.stderr.
         try:
             wrappers[1].write(_crash_report(exc))
-        except (OSError, ValueError):  # pragma: no cover - closed stderr
+        except BaseException:
+            # BaseException, and nothing further attempted. The report is
+            # already redacted, so a stream that will not take it will not
+            # take a fallback either — and letting this escape would hand
+            # the original exception back to the interpreter as context,
+            # which is the whole thing being prevented.
             pass
         # Non-zero, and the same code an uncaught exception exited with
         # before. ``from None`` keeps the original off the interpreter's
@@ -2876,16 +2923,23 @@ def main(argv: list[str] | None = None) -> None:
         # below, on KeyboardInterrupt, and after the crash report above.
         # Draining first: the wrappers hold back a tail that could be half
         # a secret, and output the command produced must not be lost to
-        # that. Restoring after: a wrapper left installed would outlive
-        # the command in any host that calls main() more than once (the
-        # test suite does).
-        for wrapper in wrappers:
-            try:
-                wrapper.flush()
-            except (OSError, ValueError):
-                pass
-        sys.stdout, sys.stderr = original_streams
-        remove_log_redaction()
+        # that.
+        try:
+            for wrapper in wrappers:
+                try:
+                    wrapper.flush()
+                except (OSError, ValueError):
+                    pass
+        finally:
+            # Unconditional, and that is the point. A drain that failed in
+            # any other way used to skip this and leave both wrappers
+            # installed for good: the next main() then wrapped the wrapper,
+            # and the nesting accumulated for the life of the process. A
+            # wrapper must never outlive the command that installed it in
+            # a host that calls main() more than once — the test suite is
+            # one, and so is any embedding agent.
+            sys.stdout, sys.stderr = original_streams
+            remove_log_redaction()
 
 
 def _main(argv: list[str] | None = None) -> None:

@@ -1071,6 +1071,177 @@ def test_ctrl_c_keeps_its_own_ending(capsys, monkeypatch):
     assert "Traceback" not in capsys.readouterr().err
 
 
+# ── The other endings ─────────────────────────────────────────────
+#
+# A SystemExit is the one ending whose text this module does not print:
+# the interpreter prints a non-integer code itself, after the streams are
+# back. So ``sys.exit("...")`` — idiomatic Python, and not how any exit in
+# this CLI is written today — walked its message straight past the
+# boundary. The property is "the boundary redacts", not "every exit site
+# remembered to".
+
+
+@pytest.mark.parametrize(
+    "code",
+    [f"fatal: /server.php?wstoken={SENTINEL}", [f"wstoken={SENTINEL}"]],
+    ids=["string", "some-other-object"],
+)
+def test_an_exit_code_carrying_text_is_redacted(code, monkeypatch):
+    from worsaga import cli
+
+    monkeypatch.setenv("WORSAGA_TOKEN", SENTINEL)
+
+    def _exit(argv):
+        raise SystemExit(code)
+
+    monkeypatch.setattr(cli, "_main", _exit)
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--demo", "courses"])
+
+    printed = excinfo.value.code
+    # A string in place of the original: the interpreter renders a
+    # non-integer code with str() and exits 1 either way, so the status is
+    # what it always was and only the text changed.
+    assert isinstance(printed, str)
+    assert SENTINEL not in printed
+    assert REDACTED in printed
+
+
+@pytest.mark.parametrize("code", [None, 0, 1, 2, 130])
+def test_an_exit_code_carrying_no_text_is_re_raised_unchanged(
+    code, monkeypatch,
+):
+    """None exits 0 silently, an int exits with itself, silently.
+
+    Guarding the fix above against the obvious regression: argparse ends
+    every failure this way — it prints through the wrapper and then exits
+    with a bare integer — and so does ``--help``.
+    """
+    from worsaga import cli
+
+    raised = SystemExit(code)
+
+    def _exit(argv):
+        raise raised
+
+    monkeypatch.setattr(cli, "_main", _exit)
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--demo", "courses"])
+    assert excinfo.value is raised
+    assert excinfo.value.code == code
+
+
+def test_help_still_exits_zero(capsys):
+    from worsaga import cli
+
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--help"])
+    assert excinfo.value.code == 0
+    captured = capsys.readouterr()
+    assert "usage: worsaga" in captured.out
+    assert REDACTED not in captured.out
+
+
+def test_a_formatter_failure_does_not_resurrect_the_original(
+    capsys, monkeypatch,
+):
+    """Anything escaping the report brings the original back as context.
+
+    The report is built while the token-bearing exception is still being
+    handled. An exception raised in there — a Ctrl-C between two frames
+    of the formatter is enough — propagates with that exception attached
+    as ``__context__``, and the interpreter prints the pair to the stderr
+    the ``finally`` has just unwrapped. Which is the hole, reopened from
+    inside the fix for it. So the fallbacks catch ``BaseException``.
+    """
+    from worsaga import cli
+
+    class _BrokenTraceback:
+        @staticmethod
+        def format_exception(*args, **kwargs):
+            raise KeyboardInterrupt
+
+    monkeypatch.setenv("WORSAGA_TOKEN", SENTINEL)
+    monkeypatch.setattr(cli, "traceback", _BrokenTraceback)
+    monkeypatch.setattr(cli, "cmd_courses", _crashing_command(
+        f"upstream failure for /pluginfile.php?token={SENTINEL}",
+    ))
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--demo", "courses"])
+
+    assert excinfo.value.code == 1
+    captured = capsys.readouterr()
+    assert SENTINEL not in captured.err
+    assert "UnexpectedFailure" in captured.err
+    assert "could not be formatted" in captured.err
+
+
+def test_a_write_failure_during_the_report_still_exits_non_zero(
+    capsys, monkeypatch,
+):
+    """Same class, one layer out: the report cannot be handed over."""
+    from worsaga import cli
+
+    def _explode(exc):
+        raise KeyboardInterrupt
+
+    monkeypatch.setenv("WORSAGA_TOKEN", SENTINEL)
+    monkeypatch.setattr(cli, "_crash_report", _explode)
+    monkeypatch.setattr(cli, "cmd_courses", _crashing_command(
+        f"upstream failure for /pluginfile.php?token={SENTINEL}",
+    ))
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--demo", "courses"])
+
+    assert excinfo.value.code == 1
+    assert SENTINEL not in capsys.readouterr().err
+
+
+def test_a_failed_drain_still_restores_the_streams(capsys):
+    """Cleanup is unconditional, or the process stops redacting for good.
+
+    The drain is allowed to fail — a stdout that cannot be written is a
+    real failure and the exception surfaces. What must not depend on it
+    is putting the original streams back and taking the log filter off:
+    a wrapper left installed outlives the command, and the *next* main()
+    wraps the wrapper, nesting for the life of the process.
+    """
+    from worsaga import cli
+    from worsaga.redact import RedactingStream
+
+    armed = []
+
+    class _FlakyStream(RedactingStream):
+        def flush(self):
+            if armed:
+                armed.clear()
+                raise RuntimeError("drain failed")
+            super().flush()
+
+    def _arm(args):
+        print("what the command produced")
+        armed.append(True)
+
+    before = (sys.stdout, sys.stderr)
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(cli, "RedactingStream", _FlakyStream)
+        patched.setattr(cli, "cmd_courses", _arm)
+        with pytest.raises(RuntimeError):
+            cli.main(["--demo", "courses"])
+
+    assert (sys.stdout, sys.stderr) == before
+    assert not isinstance(sys.stdout, RedactingStream)
+    assert not isinstance(sys.stderr, RedactingStream)
+    assert not any(
+        isinstance(existing, redact.RedactingLogFilter)
+        for existing in logging.getLogger().filters
+    )
+    capsys.readouterr()
+
+    cli.main(["--demo", "courses"])
+    assert "ECON101" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize(
     "argv",
     [
@@ -1285,6 +1456,69 @@ def test_a_real_process_redacts_an_unexpected_traceback(tmp_path):
     assert "Traceback" in proc.stderr
     assert "UnexpectedFailure" in proc.stderr
     assert REDACTED in proc.stderr
+
+
+#: Ends the command the way ``sys.exit("message")`` does — the form whose
+#: text only the interpreter ever prints, and only after main() has put
+#: the unwrapped stderr back.
+_EXIT_DRIVER = '''\
+import os
+import sys
+
+from worsaga import cli
+
+
+def _bail(args):
+    sys.exit(
+        "fatal: could not reach https://moodle.example.edu"
+        "/webservice/rest/server.php?wstoken=" + os.environ["WORSAGA_TOKEN"]
+    )
+
+
+cli.cmd_courses = _bail
+cli.main(["--demo", "courses"])
+'''
+
+#: The same shape with an integer code, which the interpreter exits on
+#: without printing anything at all.
+_SILENT_EXIT_DRIVER = '''\
+import sys
+
+from worsaga import cli
+
+
+def _bail(args):
+    sys.exit(7)
+
+
+cli.cmd_courses = _bail
+cli.main(["--demo", "courses"])
+'''
+
+
+def test_a_real_process_redacts_a_text_carrying_exit_code(tmp_path):
+    """Only a real interpreter prints a SystemExit code, so only it shows this."""
+    driver = tmp_path / "exit_driver.py"
+    driver.write_text(_EXIT_DRIVER)
+    proc = _run_child([str(driver)], tmp_path, WORSAGA_TOKEN=SENTINEL)
+
+    # Exactly what an unredacted run did: the message on stderr, status 1.
+    assert proc.returncode == 1
+    assert SENTINEL not in proc.stderr
+    assert SENTINEL not in proc.stdout
+    assert "fatal: could not reach" in proc.stderr
+    assert REDACTED in proc.stderr
+
+
+def test_a_real_process_exits_silently_on_an_integer_code(tmp_path):
+    """The other half: an int code still exits with itself, saying nothing."""
+    driver = tmp_path / "silent_exit_driver.py"
+    driver.write_text(_SILENT_EXIT_DRIVER)
+    proc = _run_child([str(driver)], tmp_path, WORSAGA_TOKEN=SENTINEL)
+
+    assert proc.returncode == 7
+    assert proc.stderr == ""
+    assert proc.stdout == ""
 
 
 def test_a_real_process_redacts_a_token_shaped_argument(tmp_path):
