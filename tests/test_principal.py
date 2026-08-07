@@ -1,7 +1,8 @@
-"""Tests for binding local stores to the authenticated Moodle account.
+"""Tests for keying local stores by the Moodle account that filled them.
 
-Covers the shared reconciliation rules and their three call sites: the
-sync cache, the full-text index, and the auto-sync record.
+Covers the scope vocabulary, the shared reconciliation rules, and their
+three call sites: the sync cache, the full-text index, and the auto-sync
+record.
 """
 
 import json
@@ -16,11 +17,19 @@ from worsaga.autosync import install_autosync
 from worsaga.cache import CacheStore
 from worsaga.demo import DEMO_USERID, DemoMoodleClient
 from worsaga.principal import (
+    SCOPE_SEPARATOR,
     PrincipalMismatchError,
     assert_principal,
     bind_principal,
+    canonical_origin,
+    is_scoped_key,
     known_principal,
     principal_meta_key,
+    resolve_read_scope,
+    scope_key,
+    scope_origin,
+    scope_principal,
+    scopes_for_origin,
 )
 from worsaga.sync import get_recent_changes, run_sync
 from worsaga.textindex import (
@@ -31,6 +40,8 @@ from worsaga.textindex import (
 
 SITE = "https://moodle.example.edu"
 OTHER_SITE = "https://moodle.other.example"
+DEMO_SITE = DemoMoodleClient().base_url
+DEMO_SCOPE = scope_key(DEMO_SITE, DEMO_USERID)
 
 #: Captured before any test patches it, so one test can put the real
 #: implementation back and exercise it.
@@ -71,6 +82,84 @@ class _NeverVerifiesClient(DemoMoodleClient):
     """Nothing was ever fetched, so no identity was ever established."""
 
     verified_userid = None
+
+
+#: Text an older Worsaga stored in a grade row, used by the migration
+#: tests to prove the scrub reached rows before they were re-keyed.
+LEGACY_FEEDBACK = "Marked before any of this existed."
+
+
+def seed_legacy_cache(path, *, site=SITE, principal=None, markers=()):
+    """Write a cache exactly as a Worsaga before per-account keying left it.
+
+    Bare site keys in all four tables, the account stamp (when there was
+    one) under the bare site key too, and a grade row still carrying
+    feedback text. Raw SQLite on purpose: opening a
+    :class:`~worsaga.cache.CacheStore` would migrate it on the way in and
+    leave nothing to test.
+    """
+    import sqlite3
+
+    from worsaga.cache import _SCHEMA
+
+    conn = sqlite3.connect(path, isolation_level=None)
+    try:
+        conn.executescript(_SCHEMA)
+        conn.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
+            ("schema_version", "1"),
+        )
+        if principal is not None:
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                (principal_meta_key(site), str(principal)),
+            )
+        for key, value in markers:
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                (key, value),
+            )
+        conn.execute(
+            "INSERT INTO items (site, category, item_key, fingerprint,"
+            " payload, first_seen_at, last_seen_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (site, "grades", "101:9", "a" * 64,
+             json.dumps({"course_id": 101, "item_id": 9,
+                         "feedback": LEGACY_FEEDBACK}),
+             100, 100, 100),
+        )
+        conn.execute(
+            "INSERT INTO changes (site, category, item_key, kind, detail,"
+            " detected_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (site, "grades", "101:9", "grade_updated",
+             json.dumps({"kind": "grade_updated", "title": "Problem Set 1"}),
+             100),
+        )
+        conn.execute(
+            "INSERT INTO category_syncs (site, category, last_synced_at,"
+            " scope) VALUES (?, ?, ?, ?)",
+            (site, "grades", 100, json.dumps([101])),
+        )
+        conn.execute(
+            "INSERT INTO sync_runs (site, started_at, finished_at, summary)"
+            " VALUES (?, ?, ?, ?)", (site, 90, 100, "{}"),
+        )
+    finally:
+        conn.close()
+
+
+def raw_site_keys(path, table="items"):
+    """Return the distinct key values *table* holds, read outside the store."""
+    import sqlite3
+
+    conn = sqlite3.connect(path)
+    try:
+        return {
+            row[0] for row in
+            conn.execute(f"SELECT DISTINCT site FROM {table}").fetchall()
+        }
+    finally:
+        conn.close()
 
 
 class TestKnownPrincipal:
@@ -155,45 +244,126 @@ class TestReconciliationRules:
             )
 
 
+class TestScopeKeys:
+    """The vocabulary every store keys by."""
+
+    def test_a_scope_names_an_origin_and_an_account(self):
+        key = scope_key(SITE, 41)
+        assert scope_origin(key) == SITE
+        assert scope_principal(key) == 41
+        assert is_scoped_key(key)
+
+    def test_a_bare_site_names_no_account(self):
+        assert scope_principal(SITE) is None
+        assert not is_scoped_key(SITE)
+
+    @pytest.mark.parametrize("spelling", [
+        "https://Moodle.Example.EDU",
+        "https://moodle.example.edu/",
+        "https://moodle.example.edu:443",
+        "HTTPS://MOODLE.EXAMPLE.EDU/",
+        "https://moodle.example.edu#fragment",
+    ])
+    def test_one_moodle_spelled_several_ways_is_one_namespace(self, spelling):
+        assert scope_key(spelling, 41) == scope_key(SITE, 41)
+
+    def test_a_subpath_installation_is_its_own_namespace(self):
+        """Two Moodles on one host are two Moodles, not one."""
+        assert canonical_origin("https://x.edu/moodle") != canonical_origin(
+            "https://x.edu/other"
+        )
+        assert canonical_origin("https://x.edu/moodle") == "https://x.edu/moodle"
+
+    def test_credentials_in_the_url_never_reach_the_key(self):
+        assert "secret" not in scope_key("https://me:secret@x.edu", 41)
+
+    @pytest.mark.parametrize("value", ["", "   ", "not a url", "x.edu"])
+    def test_canonicalising_anything_at_all_is_total(self, value):
+        # Bare labels are what tests and hand-built keys use; the only
+        # hard requirement is that the separator cannot appear in them.
+        assert SCOPE_SEPARATOR not in canonical_origin(value)
+
+    def test_a_non_ascii_digit_is_not_a_principal(self):
+        """``int()`` would convert it to a number the key does not spell."""
+        assert scope_principal(f"{SITE}{SCOPE_SEPARATOR}٣") is None
+
+    def test_reads_use_a_verified_principal_exactly(self):
+        keys = [scope_key(SITE, 41), scope_key(SITE, 77)]
+        assert resolve_read_scope(keys, SITE, 77) == scope_key(SITE, 77)
+
+    def test_an_account_with_nothing_stored_reads_its_own_emptiness(self):
+        keys = [scope_key(SITE, 41)]
+        assert resolve_read_scope(keys, SITE, 99) == scope_key(SITE, 99)
+
+    def test_one_account_on_a_site_needs_no_identity(self):
+        keys = [scope_key(SITE, 41), scope_key(OTHER_SITE, 77)]
+        assert resolve_read_scope(keys, SITE, None) == scope_key(SITE, 41)
+
+    def test_two_accounts_and_no_identity_is_not_a_guess(self):
+        keys = [scope_key(SITE, 41), scope_key(SITE, 77)]
+        assert resolve_read_scope(keys, SITE, None) is None
+
+    def test_legacy_keys_are_never_a_candidate(self):
+        assert scopes_for_origin([SITE, scope_key(SITE, 41)], SITE) == [
+            scope_key(SITE, 41),
+        ]
+        assert resolve_read_scope([SITE], SITE, None) is None
+
+
 class TestCacheBinding:
-    def test_stamp_is_site_keyed(self, tmp_path):
+    def test_stamp_is_scope_keyed(self, tmp_path):
         path = tmp_path / "cache.db"
         with CacheStore(path) as store:
-            store.bind_principal(SITE, 41)
-            store.bind_principal(OTHER_SITE, 77)
+            store.bind_principal(scope_key(SITE, 41), 41)
+            store.bind_principal(scope_key(OTHER_SITE, 77), 77)
             store.commit()
         with CacheStore(path) as store:
-            assert store.get_principal(SITE) == 41
-            assert store.get_principal(OTHER_SITE) == 77
+            assert store.get_principal(scope_key(SITE, 41)) == 41
+            assert store.get_principal(scope_key(OTHER_SITE, 77)) == 77
 
     def test_same_principal_round_trip(self, tmp_path):
         path = tmp_path / "cache.db"
         with CacheStore(path) as store:
-            store.bind_principal(SITE, 41)
+            store.bind_principal(scope_key(SITE, 41), 41)
             store.commit()
         with CacheStore(path) as store:
-            store.bind_principal(SITE, 41)
-            assert store.get_principal(SITE) == 41
+            store.bind_principal(scope_key(SITE, 41), 41)
+            assert store.get_principal(scope_key(SITE, 41)) == 41
 
-    def test_cross_principal_write_is_refused(self, tmp_path):
+    def test_two_accounts_on_one_site_both_bind(self, tmp_path):
+        """What used to be a refusal. They are different keys now."""
         path = tmp_path / "cache.db"
         with CacheStore(path) as store:
-            store.bind_principal(SITE, 41)
+            assert store.bind_principal(scope_key(SITE, 41), 41) is True
+            assert store.bind_principal(scope_key(SITE, 77), 77) is True
             store.commit()
         with CacheStore(path) as store:
+            assert store.get_principal(scope_key(SITE, 41)) == 41
+            assert store.get_principal(scope_key(SITE, 77)) == 77
+
+    def test_a_tampered_stamp_is_still_refused(self, tmp_path):
+        """Only reachable by editing the file; nothing here can write it."""
+        path = tmp_path / "cache.db"
+        with CacheStore(path) as store:
+            store.begin_immediate()
+            store._conn.execute(
+                "INSERT INTO meta (key, value) VALUES (?, ?)",
+                (principal_meta_key(scope_key(SITE, 41)), "77"),
+            )
+            store.commit()
             with pytest.raises(PrincipalMismatchError) as exc:
-                store.bind_principal(SITE, 77)
+                store.bind_principal(scope_key(SITE, 41), 41)
         assert str(path) in str(exc.value)
         assert "WORSAGA_CACHE_PATH" in str(exc.value)
 
     def test_stamp_lives_in_the_meta_table(self, tmp_path):
         path = tmp_path / "cache.db"
         with CacheStore(path) as store:
-            store.bind_principal(SITE, 41)
+            store.bind_principal(scope_key(SITE, 41), 41)
             store.commit()
             row = store._conn.execute(
                 "SELECT value FROM meta WHERE key = ?",
-                (principal_meta_key(SITE),),
+                (principal_meta_key(scope_key(SITE, 41)),),
             ).fetchone()
         assert row[0] == "41"
 
@@ -207,7 +377,7 @@ class TestSyncGuard:
         client = DemoMoodleClient()
         run_sync(client, cache_path=cache_path)
         with CacheStore(cache_path) as store:
-            assert store.get_principal(client.base_url) == DEMO_USERID
+            assert store.get_principal(DEMO_SCOPE) == DEMO_USERID
 
     def test_second_sync_by_the_same_account_succeeds(self, tmp_path):
         cache_path = self._cache(tmp_path)
@@ -216,89 +386,122 @@ class TestSyncGuard:
         result = run_sync(client, cache_path=cache_path)
         assert result["site"] == client.base_url
 
-    def test_second_account_is_refused_with_both_ids(self, tmp_path):
-        cache_path = self._cache(tmp_path)
-        client = DemoMoodleClient()
-        run_sync(client, cache_path=cache_path)
+    def test_a_second_account_syncs_alongside_the_first(self, tmp_path):
+        """The interim limitation, gone.
 
-        class _Impostor(DemoMoodleClient):
-            userid = 999
-            verified_userid = 999
-
-        with pytest.raises(PrincipalMismatchError) as exc:
-            run_sync(_Impostor(), cache_path=cache_path)
-        message = str(exc.value)
-        assert str(DEMO_USERID) in message and "999" in message
-
-    def test_refusal_writes_nothing(self, tmp_path):
-        cache_path = self._cache(tmp_path)
-        client = DemoMoodleClient()
-        first = run_sync(client, cache_path=cache_path)
-
-        class _Impostor(DemoMoodleClient):
-            userid = 999
-            verified_userid = 999
-
-        with pytest.raises(PrincipalMismatchError):
-            run_sync(_Impostor(), cache_path=cache_path)
-        with CacheStore(cache_path) as store:
-            assert store.get_principal(client.base_url) == DEMO_USERID
-            assert store.last_sync_at(client.base_url) is not None
-        # The refused run recorded no second sync run.
-        assert first["site"] == client.base_url
-
-    def test_legacy_cache_is_adopted_once_with_a_notice(
-        self, tmp_path, caplog,
-    ):
-        cache_path = self._cache(tmp_path)
-        client = DemoMoodleClient()
-        # Simulate a cache written before account binding: real rows, no
-        # stamp.
-        run_sync(client, cache_path=cache_path)
-        with CacheStore(cache_path) as store:
-            store.begin_immediate()
-            store._conn.execute(
-                "DELETE FROM meta WHERE key = ?",
-                (principal_meta_key(client.base_url),),
-            )
-            store.commit()
-
-        with caplog.at_level(logging.WARNING, logger="worsaga.principal"):
-            run_sync(client, cache_path=cache_path)
-        notices = [
-            record for record in caplog.records
-            if "now bound to Moodle user id" in record.getMessage()
-        ]
-        assert len(notices) == 1
-        assert str(DEMO_USERID) in notices[0].getMessage()
-
-        caplog.clear()
-        with caplog.at_level(logging.WARNING, logger="worsaga.principal"):
-            run_sync(client, cache_path=cache_path)
-        assert caplog.records == []
-
-    def test_identity_verified_late_is_still_checked(self, tmp_path):
-        """The regression this ordering exists for.
-
-        The client's identity is unknown when the run starts and known by
-        the time it writes. Capturing the principal early saw ``None``
-        and skipped the guard, so one account's data landed in another
-        account's store; captured at write time the mismatch is caught.
+        Under site-only keying this raised and told the user to delete the
+        cache. Both accounts now hold their own rows in one file.
         """
         cache_path = self._cache(tmp_path)
-        # A cache belonging to somebody else.
+        run_sync(DemoMoodleClient(), cache_path=cache_path)
+
+        class _Other(DemoMoodleClient):
+            userid = 999
+            verified_userid = 999
+
+        result = run_sync(_Other(), cache_path=cache_path)
+
+        assert result["outcome"] == "success"
+        other_scope = scope_key(DEMO_SITE, 999)
         with CacheStore(cache_path) as store:
-            store.bind_principal(DemoMoodleClient().base_url, 999)
+            assert store.get_principal(DEMO_SCOPE) == DEMO_USERID
+            assert store.get_principal(other_scope) == 999
+            assert store.last_sync_at(DEMO_SCOPE) is not None
+            assert store.last_sync_at(other_scope) is not None
+
+    def test_the_second_account_neither_sees_nor_destroys_the_first(
+        self, tmp_path,
+    ):
+        cache_path = self._cache(tmp_path)
+        run_sync(DemoMoodleClient(), cache_path=cache_path)
+        with CacheStore(cache_path) as store:
+            first_items = store.get_items(DEMO_SCOPE, "grades")
+            first_synced = store.last_sync_at(DEMO_SCOPE)
+        assert first_items
+
+        class _Other(DemoMoodleClient):
+            userid = 999
+            verified_userid = 999
+
+        run_sync(_Other(), cache_path=cache_path, now=first_synced + 500)
+
+        with CacheStore(cache_path) as store:
+            # Untouched, down to the row contents and the timestamp.
+            assert store.get_items(DEMO_SCOPE, "grades") == first_items
+            assert store.last_sync_at(DEMO_SCOPE) == first_synced
+            # And the reads B makes are B's own.
+            assert store.get_items(scope_key(DEMO_SITE, 999), "grades")
+
+        # A read naming B gets B's history and never A's rows.
+        b_changes = get_recent_changes(
+            DEMO_SITE, cache_path=cache_path, since_days=3650, principal=999,
+        )
+        assert isinstance(b_changes, list)
+
+    def test_a_second_account_baselines_rather_than_reporting_everything(
+        self, tmp_path,
+    ):
+        """B must not diff against A's rows and call every grade new."""
+        cache_path = self._cache(tmp_path)
+        run_sync(DemoMoodleClient(), cache_path=cache_path)
+
+        class _Other(DemoMoodleClient):
+            userid = 999
+            verified_userid = 999
+
+        result = run_sync(_Other(), cache_path=cache_path)
+        assert result["changes"] == []
+        assert all(
+            stats["baseline"] for stats in result["categories"].values()
+            if stats["synced"]
+        )
+
+    def test_purging_one_account_leaves_the_other_intact(self, tmp_path):
+        cache_path = self._cache(tmp_path)
+        run_sync(DemoMoodleClient(), cache_path=cache_path)
+
+        class _Other(DemoMoodleClient):
+            userid = 999
+            verified_userid = 999
+
+        run_sync(_Other(), cache_path=cache_path)
+        other_scope = scope_key(DEMO_SITE, 999)
+
+        with CacheStore(cache_path) as store:
+            kept = store.get_items(other_scope, "grades")
+            removed = store.purge_scope(DEMO_SCOPE)
+
+        assert removed > 0
+        with CacheStore(cache_path) as store:
+            assert store.get_items(DEMO_SCOPE, "grades") == {}
+            assert store.get_principal(DEMO_SCOPE) is None
+            assert store.get_items(other_scope, "grades") == kept
+            assert store.get_principal(other_scope) == 999
+
+    def test_identity_verified_late_still_decides_the_key(self, tmp_path):
+        """The regression the write-time read exists for.
+
+        The client's identity is unknown when the run starts and known by
+        the time it writes. Read early it is ``None``, and this run's rows
+        would land under no account at all — or, before per-account
+        keying, in somebody else's. Read at write time it names the scope.
+        """
+        cache_path = self._cache(tmp_path)
+        # Somebody else's rows are already in the file.
+        with CacheStore(cache_path) as store:
+            store.bind_principal(scope_key(DEMO_SITE, 999), 999)
             store.commit()
 
         client = _LateVerifyingClient()
         assert client.verified_userid is None
-        with pytest.raises(PrincipalMismatchError) as exc:
-            run_sync(client, cache_path=cache_path)
-        assert "999" in str(exc.value) and str(DEMO_USERID) in str(exc.value)
+        result = run_sync(client, cache_path=cache_path)
+
+        assert result["outcome"] == "success"
         with CacheStore(cache_path) as store:
-            assert store.get_principal(client.base_url) == 999
-            assert store.last_sync_at(client.base_url) is None
+            assert store.get_principal(DEMO_SCOPE) == DEMO_USERID
+            assert store.last_sync_at(DEMO_SCOPE) is not None
+            # Nothing was written under the other account's key.
+            assert store.last_sync_at(scope_key(DEMO_SITE, 999)) is None
 
     def test_identity_verified_late_stamps_a_fresh_store(self, tmp_path):
         cache_path = self._cache(tmp_path)
@@ -306,17 +509,16 @@ class TestSyncGuard:
         result = run_sync(client, cache_path=cache_path)
         assert result["categories"]["grades"]["synced"] is True
         with CacheStore(cache_path) as store:
-            assert store.get_principal(client.base_url) == DEMO_USERID
+            assert store.get_principal(DEMO_SCOPE) == DEMO_USERID
 
     def test_unverified_run_writes_nothing_into_a_bound_cache(
         self, tmp_path, caplog,
     ):
         """A total outage must not crash, and must not write either."""
         cache_path = self._cache(tmp_path)
-        client = DemoMoodleClient()
-        run_sync(client, cache_path=cache_path)
+        run_sync(DemoMoodleClient(), cache_path=cache_path)
         with CacheStore(cache_path) as store:
-            before = store.last_sync_at(client.base_url)
+            before = store.last_sync_at(DEMO_SCOPE)
 
         with caplog.at_level(logging.WARNING, logger="worsaga.sync"):
             result = run_sync(_NeverVerifiesClient(), cache_path=cache_path)
@@ -334,72 +536,156 @@ class TestSyncGuard:
         )
         with CacheStore(cache_path) as store:
             # No new run row, and the stamp is untouched.
-            assert store.last_sync_at(client.base_url) == before
-            assert store.get_principal(client.base_url) == DEMO_USERID
+            assert store.last_sync_at(DEMO_SCOPE) == before
+            assert store.get_principal(DEMO_SCOPE) == DEMO_USERID
 
-    def test_unverified_run_may_still_write_an_unbound_cache(self, tmp_path):
-        # Nothing to mix with, so recording the failed run is harmless.
+    def test_unverified_run_writes_nothing_into_an_empty_cache_either(
+        self, tmp_path,
+    ):
+        """The rule tightened with the keying, and this is where it shows.
+
+        An unstamped cache used to be adopted by whoever turned up, so a
+        run that verified nothing could still fill it. There is no
+        unattributed namespace to fill any more: no account, no key, no
+        rows — however empty the file is.
+        """
         cache_path = self._cache(tmp_path)
         result = run_sync(_NeverVerifiesClient(), cache_path=cache_path)
-        assert result["categories"]["grades"]["synced"] is True
+        assert result["outcome"] == "failed"
+        assert all(
+            not stats["synced"] for stats in result["categories"].values()
+        )
         with CacheStore(cache_path) as store:
-            assert store.get_principal(DemoMoodleClient().base_url) is None
+            assert store.known_scopes() == set()
 
-    def test_offline_change_reads_are_unguarded(self, tmp_path):
+    def test_offline_change_reads_find_the_only_account(self, tmp_path):
         cache_path = self._cache(tmp_path)
         client = DemoMoodleClient()
         run_sync(client, cache_path=cache_path)
-        # No client, no identity — reading recorded changes still works.
+        # No client, no identity — one account on this site, so reading
+        # recorded changes still works exactly as it did.
         changes = get_recent_changes(
             client.base_url, cache_path=cache_path, since_days=3650,
         )
         assert isinstance(changes, list)
 
+    def test_offline_change_reads_refuse_to_guess_between_two_accounts(
+        self, tmp_path, caplog,
+    ):
+        cache_path = self._cache(tmp_path)
+        run_sync(DemoMoodleClient(), cache_path=cache_path)
+
+        class _Other(DemoMoodleClient):
+            userid = 999
+            verified_userid = 999
+
+        run_sync(_Other(), cache_path=cache_path)
+
+        with caplog.at_level(logging.WARNING, logger="worsaga.sync"):
+            changes = get_recent_changes(
+                DEMO_SITE, cache_path=cache_path, since_days=3650,
+            )
+        assert changes == []
+        assert any(
+            "more than one Moodle account" in record.getMessage()
+            for record in caplog.records
+        )
+
+    def test_an_empty_cache_is_not_reported_as_ambiguous(
+        self, tmp_path, caplog,
+    ):
+        """A first run must not look like a problem."""
+        with caplog.at_level(logging.WARNING, logger="worsaga.sync"):
+            assert get_recent_changes(
+                SITE, cache_path=self._cache(tmp_path),
+            ) == []
+        assert caplog.records == []
+
     def test_bind_reports_whether_writing_may_proceed(self, tmp_path):
         path = tmp_path / "cache.db"
+        scope = scope_key(SITE, 41)
         with CacheStore(path) as store:
-            # Unstamped store, no identity: nothing to mix with.
-            assert store.bind_principal(SITE, None) is True
-            assert store.bind_principal(SITE, 41) is True
+            # No identity: nothing may be written, empty store or not.
+            assert store.bind_principal(scope, None) is False
+            assert store.bind_principal(scope, 41) is True
             store.commit()
         with CacheStore(path) as store:
-            assert store.bind_principal(SITE, 41) is True
-            # Stamped store, no identity: unattributable, so no writing.
-            assert store.bind_principal(SITE, None) is False
+            assert store.bind_principal(scope, 41) is True
+            assert store.bind_principal(scope, None) is False
 
 
 class TestIndexGuard:
     def test_build_stamps_the_index(self, tmp_path):
         index_path = tmp_path / "search.db"
+        build_text_index(
+            DemoMoodleClient(), index_path=index_path, max_files=2,
+        )
+        with TextIndexStore(index_path) as store:
+            assert store.get_principal(DEMO_SCOPE) == DEMO_USERID
+
+    def test_second_account_indexes_alongside_the_first(self, tmp_path):
+        index_path = tmp_path / "search.db"
+        build_text_index(
+            DemoMoodleClient(), index_path=index_path, max_files=2,
+        )
+        with TextIndexStore(index_path) as store:
+            first = store.stats(DEMO_SCOPE)["documents"]
+        assert first > 0
+
+        class _Other(DemoMoodleClient):
+            userid = 999
+            verified_userid = 999
+
+        result = build_text_index(
+            _Other(), index_path=index_path, max_files=2,
+        )
+        assert result["files_indexed"] > 0
+        with TextIndexStore(index_path) as store:
+            # Each account's coverage counts only its own documents.
+            assert store.stats(DEMO_SCOPE)["documents"] == first
+            assert store.stats(scope_key(DEMO_SITE, 999))["documents"] > 0
+
+    def test_search_sees_only_the_named_accounts_documents(self, tmp_path):
+        index_path = tmp_path / "search.db"
         client = DemoMoodleClient()
         build_text_index(client, index_path=index_path, max_files=2)
-        with TextIndexStore(index_path) as store:
-            assert store.get_principal(client.base_url) == DEMO_USERID
 
-    def test_second_account_cannot_add_to_the_index(self, tmp_path):
+        mine = search_text_index(
+            client.base_url, "the", index_path=index_path,
+            principal=DEMO_USERID,
+        )
+        theirs = search_text_index(
+            client.base_url, "the", index_path=index_path, principal=999,
+        )
+        assert mine["hits"]
+        # Not an error any more — an honest empty index for that account.
+        assert theirs["hits"] == []
+        assert theirs["index"]["documents"] == 0
+
+    def test_purging_one_account_leaves_the_others_documents(self, tmp_path):
         index_path = tmp_path / "search.db"
         build_text_index(
             DemoMoodleClient(), index_path=index_path, max_files=2,
         )
 
-        class _Impostor(DemoMoodleClient):
+        class _Other(DemoMoodleClient):
             userid = 999
             verified_userid = 999
 
-        with pytest.raises(PrincipalMismatchError) as exc:
-            build_text_index(_Impostor(), index_path=index_path, max_files=2)
-        assert "WORSAGA_INDEX_PATH" in str(exc.value)
+        build_text_index(_Other(), index_path=index_path, max_files=2)
+        other_scope = scope_key(DEMO_SITE, 999)
+        with TextIndexStore(index_path) as store:
+            kept = store.stats(other_scope)["documents"]
+            assert store.purge_scope(DEMO_SCOPE) > 0
+        with TextIndexStore(index_path) as store:
+            assert store.stats(DEMO_SCOPE)["documents"] == 0
+            assert store.stats(other_scope)["documents"] == kept
+        # And the purged account's pages are gone with its documents.
+        assert search_text_index(
+            DEMO_SITE, "the", index_path=index_path, principal=DEMO_USERID,
+        )["hits"] == []
 
-    def test_search_with_a_verified_identity_is_checked(self, tmp_path):
-        index_path = tmp_path / "search.db"
-        client = DemoMoodleClient()
-        build_text_index(client, index_path=index_path, max_files=2)
-        with pytest.raises(PrincipalMismatchError):
-            search_text_index(
-                client.base_url, "the", index_path=index_path, principal=999,
-            )
-
-    def test_offline_search_is_unguarded(self, tmp_path):
+    def test_offline_search_finds_the_only_account(self, tmp_path):
         index_path = tmp_path / "search.db"
         client = DemoMoodleClient()
         build_text_index(client, index_path=index_path, max_files=2)
@@ -407,15 +693,41 @@ class TestIndexGuard:
             client.base_url, "the", index_path=index_path,
         )
         assert result["site"] == client.base_url
+        assert result["hits"]
+
+    def test_offline_search_refuses_to_guess_between_two_accounts(
+        self, tmp_path, caplog,
+    ):
+        index_path = tmp_path / "search.db"
+        build_text_index(
+            DemoMoodleClient(), index_path=index_path, max_files=2,
+        )
+
+        class _Other(DemoMoodleClient):
+            userid = 999
+            verified_userid = 999
+
+        build_text_index(_Other(), index_path=index_path, max_files=2)
+
+        with caplog.at_level(logging.WARNING, logger="worsaga.textindex"):
+            result = search_text_index(
+                DEMO_SITE, "the", index_path=index_path,
+            )
+        assert result["hits"] == []
+        assert any(
+            "more than one Moodle account" in record.getMessage()
+            for record in caplog.records
+        )
 
     def test_unverified_build_writes_nothing_into_a_bound_index(
         self, tmp_path, caplog,
     ):
         index_path = tmp_path / "search.db"
-        client = DemoMoodleClient()
-        build_text_index(client, index_path=index_path, max_files=2)
+        build_text_index(
+            DemoMoodleClient(), index_path=index_path, max_files=2,
+        )
         with TextIndexStore(index_path) as store:
-            before = store.stats(client.base_url)["documents"]
+            before = store.stats(DEMO_SCOPE)["documents"]
 
         with caplog.at_level(logging.WARNING, logger="worsaga.textindex"):
             result = build_text_index(
@@ -423,7 +735,7 @@ class TestIndexGuard:
             )
         assert result["files_indexed"] == 0
         assert any(
-            "could not be attributed" in warning
+            "every indexed document is filed under" in warning
             for warning in result["warnings"]
         )
         assert any(
@@ -431,17 +743,20 @@ class TestIndexGuard:
             for rec in caplog.records
         )
         with TextIndexStore(index_path) as store:
-            assert store.stats(client.base_url)["documents"] == before
-            assert store.get_principal(client.base_url) == DEMO_USERID
+            assert store.stats(DEMO_SCOPE)["documents"] == before
+            assert store.get_principal(DEMO_SCOPE) == DEMO_USERID
 
-    def test_identity_verified_late_is_still_checked(self, tmp_path):
+    def test_identity_verified_late_still_decides_the_key(self, tmp_path):
         index_path = tmp_path / "search.db"
         with TextIndexStore(index_path) as store:
-            store.bind_principal(DemoMoodleClient().base_url, 999)
-        with pytest.raises(PrincipalMismatchError):
-            build_text_index(
-                _LateVerifyingClient(), index_path=index_path, max_files=2,
-            )
+            store.bind_principal(scope_key(DEMO_SITE, 999), 999)
+        result = build_text_index(
+            _LateVerifyingClient(), index_path=index_path, max_files=2,
+        )
+        assert result["files_indexed"] > 0
+        with TextIndexStore(index_path) as store:
+            assert store.stats(DEMO_SCOPE)["documents"] > 0
+            assert store.stats(scope_key(DEMO_SITE, 999))["documents"] == 0
 
     def test_search_does_not_adopt_an_unstamped_index(self, tmp_path):
         index_path = tmp_path / "search.db"
@@ -449,7 +764,382 @@ class TestIndexGuard:
             pass
         search_text_index(SITE, "anything", index_path=index_path, principal=41)
         with TextIndexStore(index_path) as store:
-            assert store.get_principal(SITE) is None
+            assert store.get_principal(scope_key(SITE, 41)) is None
+
+
+class TestLegacyNamespaceMigration:
+    """Rows an older Worsaga keyed by site alone, on first open.
+
+    Two outcomes and no third: adopted into the account the store itself
+    recorded as their owner, or quarantined. Never handed to whoever
+    happens to log in next.
+    """
+
+    def test_a_stamped_cache_is_adopted_into_that_accounts_scope(
+        self, tmp_path,
+    ):
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, principal=41)
+
+        with CacheStore(path) as store:
+            assert store.known_scopes() == {scope_key(SITE, 41)}
+            assert store.get_items(scope_key(SITE, 41), "grades")
+            assert store.last_sync_at(scope_key(SITE, 41)) == 100
+            assert store.get_principal(scope_key(SITE, 41)) == 41
+            assert store.quarantined_scopes() == []
+
+    def test_every_table_moves_together(self, tmp_path):
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, principal=41)
+        with CacheStore(path):
+            pass
+        expected = {scope_key(SITE, 41)}
+        for table in ("items", "changes", "category_syncs", "sync_runs"):
+            assert raw_site_keys(path, table) == expected, table
+
+    def test_the_upgrade_is_seamless_for_the_account_that_owns_it(
+        self, tmp_path,
+    ):
+        """No re-sync, no re-baseline, no change storm: the rows are theirs."""
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, principal=41)
+        with CacheStore(path) as store:
+            state = store.get_category_state(scope_key(SITE, 41), "grades")
+        assert state == {"last_synced_at": 100, "coverage": [101]}
+        # And an offline read finds them without being told who is asking.
+        assert get_recent_changes(SITE, cache_path=path, since_ts=0)
+
+    def test_an_unstamped_cache_is_quarantined_not_adopted(self, tmp_path):
+        """The mistake this whole change exists to prevent."""
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, principal=None)
+
+        with CacheStore(path) as store:
+            assert store.quarantined_scopes() == [SITE]
+            # Invisible to the account that opened it...
+            assert store.read_scope(SITE, 41) == scope_key(SITE, 41)
+            assert store.get_items(scope_key(SITE, 41), "grades") == {}
+            # ...and to anybody else, and to a read with no identity.
+            assert store.get_items(scope_key(SITE, 77), "grades") == {}
+            assert store.read_scope(SITE, None) is None
+        assert get_recent_changes(SITE, cache_path=path, since_days=3650) == []
+
+    def test_quarantined_rows_survive_until_they_are_purged(self, tmp_path):
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, principal=None)
+        # Two more opens, and a sync by somebody who turns up afterwards.
+        with CacheStore(path):
+            pass
+        run_sync(_Principal(41), cache_path=path)
+        assert SITE in raw_site_keys(path)
+
+        with CacheStore(path) as store:
+            assert store.purge_scope(SITE) > 0
+        assert SITE not in raw_site_keys(path)
+
+    def test_quarantine_is_reported_in_one_short_line(self, tmp_path, caplog):
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, principal=None)
+        with caplog.at_level(logging.WARNING, logger="worsaga.principal"):
+            with CacheStore(path):
+                pass
+        assert len(caplog.records) == 1
+        message = caplog.records[0].getMessage()
+        assert "\n" not in message
+        assert "quarantin" in message.lower()
+
+    def test_a_clean_upgrade_says_nothing(self, tmp_path, caplog):
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, principal=41)
+        with caplog.at_level(logging.WARNING, logger="worsaga.principal"):
+            with CacheStore(path):
+                pass
+        assert caplog.records == []
+
+    def test_the_migration_is_idempotent(self, tmp_path):
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, principal=41)
+        with CacheStore(path):
+            pass
+        settled = path.read_bytes()
+
+        with CacheStore(path):
+            pass
+        # A second open is a no-op down to the bytes: nothing re-keyed,
+        # nothing re-scrubbed, no rebuild.
+        assert path.read_bytes() == settled
+        assert raw_site_keys(path) == {scope_key(SITE, 41)}
+
+    def test_a_row_written_after_the_migration_is_left_alone(self, tmp_path):
+        """The marker is what stops a later open re-judging fresh rows."""
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, principal=41)
+        with CacheStore(path):
+            pass
+        with CacheStore(path) as store:
+            store.begin_immediate()
+            store.upsert_item(
+                scope_key(SITE, 77), "grades", "1:1", "fp", {}, now=1,
+            )
+            store.commit()
+        with CacheStore(path) as store:
+            assert store.get_items(scope_key(SITE, 77), "grades")
+
+    def test_two_moodles_migrate_independently(self, tmp_path):
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, site=SITE, principal=41)
+        seed_legacy_cache(path, site=OTHER_SITE, principal=None)
+
+        with CacheStore(path) as store:
+            assert store.get_items(scope_key(SITE, 41), "grades")
+            assert store.quarantined_scopes() == [OTHER_SITE]
+            assert store.quarantined_scopes(SITE) == []
+
+
+class TestScrubThenNamespaceOrdering:
+    """The two migrations run in one open, and the order is load-bearing.
+
+    The scrub has to see every row under the key it was written with. If
+    the re-keying went first, a row it could not attribute would already
+    be quarantined — and a quarantined scope is one nothing ever syncs
+    into, so the scrub's own "the next sync overwrites it" reasoning would
+    have nothing behind it.
+    """
+
+    def _markers(self, path):
+        import sqlite3
+
+        from worsaga.cache import (
+            FEEDBACK_RECLAIM_META_KEY,
+            FEEDBACK_SCRUB_META_KEY,
+            SCOPE_MIGRATION_META_KEY,
+        )
+
+        conn = sqlite3.connect(path)
+        try:
+            rows = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+        finally:
+            conn.close()
+        return (
+            rows.get(FEEDBACK_SCRUB_META_KEY),
+            rows.get(FEEDBACK_RECLAIM_META_KEY),
+            rows.get(SCOPE_MIGRATION_META_KEY),
+        )
+
+    def test_a_v1_marked_store_does_both_in_one_open(self, tmp_path):
+        from worsaga.cache import (
+            FEEDBACK_RECLAIM_META_KEY,
+            FEEDBACK_SCRUB_META_KEY,
+        )
+
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(
+            path, principal=41,
+            markers=[
+                (FEEDBACK_SCRUB_META_KEY, "1"),
+                (FEEDBACK_RECLAIM_META_KEY, "1"),
+            ],
+        )
+        assert LEGACY_FEEDBACK.encode() in path.read_bytes()
+
+        with CacheStore(path) as store:
+            rows = store.get_items(scope_key(SITE, 41), "grades")
+
+        # Scrubbed to revision 2 *and* re-keyed, in one open.
+        assert self._markers(path) == ("2", "2", "1")
+        assert rows and "feedback" not in rows["101:9"]["payload"]
+        assert LEGACY_FEEDBACK.encode() not in path.read_bytes()
+        assert raw_site_keys(path) == {scope_key(SITE, 41)}
+
+    def test_the_scrub_runs_first_and_sees_the_legacy_keys(
+        self, tmp_path, monkeypatch,
+    ):
+        """Order asserted twice over: by call sequence, and by evidence.
+
+        The call sequence alone would not prove much — the scrub finds
+        rows by category, so it would still 'work' second. What settles it
+        is *which keys were in the table when it looked*: the bare site
+        key means it ran before anything moved.
+        """
+        from worsaga.cache import CacheStore as _Store
+
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, principal=41)
+
+        order = []
+        real_scrub = _Store._scrub_feedback_from_items
+        real_namespace = _Store._namespace_rows_locked
+
+        def _scrub(self):
+            order.append((
+                "scrub",
+                {row[0] for row in self._conn.execute(
+                    "SELECT DISTINCT site FROM items"
+                ).fetchall()},
+            ))
+            return real_scrub(self)
+
+        def _namespace(self):
+            order.append((
+                "namespace",
+                {row[0] for row in self._conn.execute(
+                    "SELECT DISTINCT site FROM items"
+                ).fetchall()},
+            ))
+            return real_namespace(self)
+
+        monkeypatch.setattr(_Store, "_scrub_feedback_from_items", _scrub)
+        monkeypatch.setattr(_Store, "_namespace_rows_locked", _namespace)
+        with CacheStore(path):
+            pass
+
+        assert [phase for phase, _ in order] == ["scrub", "namespace"]
+        # The scrub looked at rows still under the bare site key.
+        assert order[0][1] == {SITE}
+        # The re-keying then found the scrubbed rows there, and moved them.
+        assert order[1][1] == {SITE}
+        assert raw_site_keys(path) == {scope_key(SITE, 41)}
+
+    def test_a_malformed_legacy_row_is_deleted_rather_than_quarantined(
+        self, tmp_path,
+    ):
+        """The two items 11f and 11c meet here.
+
+        An unreadable grade row belonging to a stamped account must be
+        *deleted* by the scrub, not carried into that account's namespace
+        still holding its bytes — and certainly not stranded in a
+        quarantined one where no sync will ever come to replace it.
+        """
+        import sqlite3
+
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, principal=41)
+        conn = sqlite3.connect(path, isolation_level=None)
+        try:
+            conn.execute(
+                "INSERT INTO items (site, category, item_key, fingerprint,"
+                " payload, first_seen_at, last_seen_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (SITE, "grades", "101:broken", "b" * 64,
+                 '{not json: "' + LEGACY_FEEDBACK + " twice", 100, 100, 100),
+            )
+        finally:
+            conn.close()
+
+        with CacheStore(path):
+            pass
+
+        conn = sqlite3.connect(path)
+        try:
+            keys = {
+                row[0] for row in
+                conn.execute("SELECT item_key FROM items").fetchall()
+            }
+        finally:
+            conn.close()
+        assert keys == {"101:9"}
+        assert LEGACY_FEEDBACK.encode() not in path.read_bytes()
+
+
+class TestIndexNamespaceMigration:
+    """The search index runs the same migration on its one table."""
+
+    def _seed(self, path, *, site=SITE, principal=None):
+        import sqlite3
+
+        from worsaga.textindex import _SCHEMA
+
+        conn = sqlite3.connect(path, isolation_level=None)
+        try:
+            conn.executescript(_SCHEMA)
+            conn.executescript(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS pages USING fts5("
+                " text, doc_id UNINDEXED, page UNINDEXED,"
+                " tokenize = 'porter unicode61');"
+            )
+            if principal is not None:
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                    (principal_meta_key(site), str(principal)),
+                )
+            conn.execute(
+                "INSERT INTO documents (site, doc_key, course_id,"
+                " course_shortname, file_name, fingerprint, page_count,"
+                " indexed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (site, "101:one", 101, "ECON101", "week1.pdf", "fp", 1, 100),
+            )
+            doc_id = conn.execute(
+                "SELECT id FROM documents WHERE site = ?", (site,),
+            ).fetchone()[0]
+            conn.execute(
+                "INSERT INTO pages (text, doc_id, page) VALUES (?, ?, ?)",
+                ("elasticity of demand", doc_id, 1),
+            )
+        finally:
+            conn.close()
+
+    def test_a_stamped_index_is_adopted(self, tmp_path):
+        path = tmp_path / "search.db"
+        self._seed(path, principal=41)
+        with TextIndexStore(path) as store:
+            assert store.stats(scope_key(SITE, 41))["documents"] == 1
+            assert store.quarantined_scopes() == []
+        result = search_text_index(
+            SITE, "elasticity", index_path=path, principal=41,
+        )
+        assert result["hits"]
+
+    def test_an_unstamped_index_is_quarantined(self, tmp_path):
+        path = tmp_path / "search.db"
+        self._seed(path, principal=None)
+        with TextIndexStore(path) as store:
+            assert store.quarantined_scopes() == [SITE]
+            assert store.stats(scope_key(SITE, 41))["documents"] == 0
+        for principal in (41, 77, None):
+            assert search_text_index(
+                SITE, "elasticity", index_path=path, principal=principal,
+            )["hits"] == []
+
+    def test_quarantined_documents_survive_until_purged(self, tmp_path):
+        path = tmp_path / "search.db"
+        self._seed(path, principal=None)
+        with TextIndexStore(path):
+            pass
+        with TextIndexStore(path) as store:
+            assert store.quarantined_scopes() == [SITE]
+            assert store.purge_scope(SITE) == 1
+        with TextIndexStore(path) as store:
+            assert store.quarantined_scopes() == []
+            assert store.known_scopes() == set()
+
+    def test_the_index_migration_is_idempotent(self, tmp_path, monkeypatch):
+        """Asserted on the migration, not on the file's bytes.
+
+        Opening a ``TextIndexStore`` at all rewrites the file — the FTS5
+        ``secure-delete`` option is re-applied on every open, by design and
+        since before this change — so bytes cannot distinguish "migrated
+        again" from "opened again". What must not happen twice is the
+        migration, and that is what this watches.
+        """
+        from worsaga.textindex import TextIndexStore as _Store
+
+        path = tmp_path / "search.db"
+        self._seed(path, principal=41)
+
+        runs = []
+        real = _Store._namespace_documents_locked
+        monkeypatch.setattr(
+            _Store, "_namespace_documents_locked",
+            lambda self: (runs.append(1), real(self))[1],
+        )
+        with TextIndexStore(path):
+            pass
+        assert len(runs) == 1
+
+        with TextIndexStore(path):
+            pass
+        assert len(runs) == 1
+        assert raw_site_keys(path, "documents") == {scope_key(SITE, 41)}
 
 
 class TestAutosyncRecordGuard:

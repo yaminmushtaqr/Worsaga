@@ -48,6 +48,7 @@ import platformdirs
 from worsaga.principal import (
     PrincipalMismatchError,
     bind_principal,
+    canonical_origin,
     known_principal,
 )
 from worsaga.secureio import child_env, write_private_file
@@ -779,10 +780,17 @@ def _attach_last_sync(result: dict[str, Any]) -> None:
         client = _local_client()
         if client is None:
             return
-        ts = read_last_sync_at(client.base_url)
+        # The timestamp is per account (every cached row is), so it is
+        # read with whatever identity this process has already verified —
+        # none, offline, which the cache resolves from what it holds. The
+        # circuit-breaker record is per origin, because an unattended run
+        # consults it before it has an identity at all.
+        ts = read_last_sync_at(
+            client.base_url, principal=known_principal(client),
+        )
         if ts is not None:
             result["last_sync_at"] = ts
-        state = read_site_state(client.base_url)
+        state = read_site_state(canonical_origin(client.base_url))
         if state:
             result["sync_state"] = state
     except Exception:

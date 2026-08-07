@@ -1,4 +1,4 @@
-"""One sync at a time per site: an interprocess lock beside the cache.
+"""One sync at a time per origin: an interprocess lock beside the cache.
 
 ``worsaga watch`` runs a sync every few minutes. ``worsaga auto-sync``
 registers another one with the platform scheduler. A user runs ``worsaga
@@ -18,9 +18,19 @@ structured ``skipped`` result.
 Mechanics, deliberately minimal:
 
 - The lock is an ``O_EXCL`` file beside the cache, named for the site so
-  two accounts (or two ``WORSAGA_CACHE_PATH`` values) never block each
+  two Moodles (or two ``WORSAGA_CACHE_PATH`` values) never block each
   other. Creation is the acquisition — no separate check-then-create race,
   and ``O_EXCL`` is the sole arbiter of who owns it.
+- The key is deliberately the **origin**, not the per-account scope every
+  other local store is keyed by (:mod:`worsaga.principal`). Two reasons,
+  and they point the same way. It must be knowable *before* the first
+  request, and an account is not: identity is verified by the first fetch,
+  which is the thing this lock is taken to prevent duplicating. And what
+  it protects is somebody else's server, not one account's data from
+  another's — two accounts syncing one Moodle at once is exactly the
+  double load the lock exists to stop, whoever they belong to. So they
+  take turns. The lock file holds no course data and no identity beyond
+  the origin, so sharing one leaks nothing between them.
 - It holds the owning process id, the time it was taken, and a random
   **ownership token**. Nothing deletes a lock file whose token is not its
   own: a process that was displaced (its lock judged stale and recovered

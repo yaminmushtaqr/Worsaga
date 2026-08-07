@@ -11,6 +11,7 @@ from worsaga.cache import (
     read_last_sync_at,
     sanitize_payload,
 )
+from worsaga.principal import scope_key
 from worsaga.redact import REDACTED
 
 
@@ -29,6 +30,7 @@ class TestDefaultCachePath:
 
 class TestReadLastSyncAt:
     SITE = "https://moodle.example.com"
+    SCOPE = scope_key(SITE, 41)
 
     def test_missing_cache_returns_none_and_creates_nothing(self, tmp_path):
         path = tmp_path / "brand-new" / "cache.db"
@@ -39,15 +41,51 @@ class TestReadLastSyncAt:
     def test_reads_existing_value_per_site(self, tmp_path):
         path = tmp_path / "cache.db"
         with CacheStore(path) as store:
-            store.record_sync_run(self.SITE, 100, 200, {})
-            store.record_sync_run(self.SITE, 300, 400, {})
+            store.record_sync_run(self.SCOPE, 100, 200, {})
+            store.record_sync_run(self.SCOPE, 300, 400, {})
         assert read_last_sync_at(self.SITE, path) == 400
         assert read_last_sync_at("https://other.example.com", path) is None
+
+    def test_reads_the_named_accounts_value(self, tmp_path):
+        """Two accounts on one Moodle keep two independent timestamps."""
+        path = tmp_path / "cache.db"
+        with CacheStore(path) as store:
+            store.record_sync_run(self.SCOPE, 100, 200, {})
+            store.record_sync_run(scope_key(self.SITE, 77), 300, 400, {})
+        assert read_last_sync_at(self.SITE, path, principal=41) == 200
+        assert read_last_sync_at(self.SITE, path, principal=77) == 400
+        # An account with nothing cached gets nothing, not the other's.
+        assert read_last_sync_at(self.SITE, path, principal=99) is None
+        # And with no identity at all, two candidates is not a guess.
+        assert read_last_sync_at(self.SITE, path) is None
+
+    def test_an_unmigrated_cache_is_read_under_its_old_key(self, tmp_path):
+        """This reader is read-only, so it cannot migrate what it finds.
+
+        Rows an older Worsaga wrote are still under the bare site key and
+        have not been judged yet — pending, not quarantined — so the bare
+        key is read directly until the migration has had its say.
+        """
+        import sqlite3
+
+        from worsaga.cache import _SCHEMA
+
+        path = tmp_path / "cache.db"
+        conn = sqlite3.connect(path, isolation_level=None)
+        try:
+            conn.executescript(_SCHEMA)
+            conn.execute(
+                "INSERT INTO sync_runs (site, started_at, finished_at, summary)"
+                " VALUES (?, ?, ?, ?)", (self.SITE, 100, 200, "{}"),
+            )
+        finally:
+            conn.close()
+        assert read_last_sync_at(self.SITE, path) == 200
 
     def test_read_only_never_modifies_the_file(self, tmp_path):
         path = tmp_path / "cache.db"
         with CacheStore(path) as store:
-            store.record_sync_run(self.SITE, 100, 200, {})
+            store.record_sync_run(self.SCOPE, 100, 200, {})
         before = path.read_bytes()
         read_last_sync_at(self.SITE, path)
         assert path.read_bytes() == before
@@ -66,7 +104,7 @@ class TestReadLastSyncAt:
     def test_special_characters_in_path(self, tmp_path, name):
         path = tmp_path / name
         with CacheStore(path) as store:
-            store.record_sync_run(self.SITE, 100, 200, {})
+            store.record_sync_run(self.SCOPE, 100, 200, {})
         before = sorted(p.name for p in tmp_path.iterdir())
 
         assert read_last_sync_at(self.SITE, path) == 200
@@ -226,12 +264,12 @@ class TestCacheStore:
     def test_category_state_roundtrip(self, tmp_path):
         with self._store(tmp_path) as store:
             assert store.get_category_state("site", "grades") is None
-            store.set_category_state("site", "grades", now=100, scope=[2, 1])
+            store.set_category_state("site", "grades", now=100, coverage=[2, 1])
             state = store.get_category_state("site", "grades")
-            assert state == {"last_synced_at": 100, "scope": [1, 2]}
-            store.set_category_state("site", "grades", now=200, scope=None)
+            assert state == {"last_synced_at": 100, "coverage": [1, 2]}
+            store.set_category_state("site", "grades", now=200, coverage=None)
             state = store.get_category_state("site", "grades")
-            assert state == {"last_synced_at": 200, "scope": None}
+            assert state == {"last_synced_at": 200, "coverage": None}
             assert store.get_category_state("other", "grades") is None
 
     def test_symlinked_cache_path_is_refused(self, tmp_path):

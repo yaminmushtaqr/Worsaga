@@ -401,12 +401,15 @@ class TestInputCaps:
     def test_changes_limit_is_bounded(self):
         seen = {}
 
-        def _capture(site, *, since_days=7, category=None, limit=0):
+        def _capture(
+            site, *, since_days=7, category=None, limit=0, principal=None,
+        ):
             seen.update(since_days=since_days, limit=limit)
             return []
 
         class _Client:
             base_url = "https://moodle.example.edu"
+            verified_userid = None
 
         with patch.object(mcp_server, "_get_recent_changes", _capture), \
                 patch.object(mcp_server, "_get_client", return_value=_Client()):

@@ -1,68 +1,228 @@
-"""Bind Worsaga's local stores to the Moodle account that filled them.
+"""Key Worsaga's local stores by the Moodle account that filled them.
 
-The sync cache, the full-text index, and the auto-sync record all live at
-one fixed per-user path and are keyed by site. That is fine until two
-Moodle accounts share one OS account — a student who graduates and
-re-enrols, a shared lab login, a personal and a staff token for the same
-site. Without a binding, the second account's sync silently diffs against
-the first account's baseline, and its search hits come back from the
-first account's documents.
+The sync cache, the full-text index, and the sync history all live at one
+fixed per-user path. Keyed by site alone, that is fine until two Moodle
+accounts share one OS account — a student who graduates and re-enrols, a
+shared lab login, a personal and a staff token for the same site. Without
+a per-account key, the second account's sync silently diffs against the
+first account's baseline, and its search hits come back from the first
+account's documents.
 
-So every store records the *verified* principal (the user id the Moodle
-site itself reports, see :attr:`worsaga.client.MoodleClient.userid`)
-alongside its site key, and:
+So every row is keyed by a **scope**: the pair of a canonical origin and
+the *verified* principal (the user id the Moodle site itself reports, see
+:attr:`worsaga.client.MoodleClient.userid`), written as one string by
+:func:`scope_key`. Two accounts on one Moodle then hold two independent
+sets of rows in the same file, neither able to see or overwrite the
+other's, and switching accounts no longer means rebuilding or purging
+anything.
 
-- an unstamped store is adopted by the first authenticated caller that
-  touches it, with a one-line notice when it already held data;
-- a store stamped with a different principal for the same site refuses
-  the operation and names both ids and the file to remove;
-- a run that verified no identity at all — nothing was fetched, so there
-  is nothing to attribute — writes nothing into a store that already
-  belongs to an account, and says so once. An *unstamped* store may still
-  record such a run: there is nothing there to mix it with.
+Three rules follow from that, and they are the whole model:
+
+- **Nothing is written outside a principal's scope.** A run that verified
+  no identity at all — nothing was fetched, so there is nothing to
+  attribute — writes nothing anywhere, not even into an empty store.
+  There is no unattributed namespace to put it in.
+- **Legacy rows are quarantined, never adopted by whoever logs in next.**
+  A store written before this keying holds rows under the bare site key.
+  The one-time migration (in each store) adopts those into a principal's
+  scope *only* where the store's own recorded stamp says whose they are,
+  which is the ordinary single-account upgrade. Anything left is
+  quarantined: ignored by every query, and removed only by purging it.
+- **A read needs a scope too.** With a verified principal the scope is
+  exact. Without one, an offline read uses the single scope the store
+  holds for that origin — the single-account case, which is unchanged —
+  and reports nothing when there are several, because guessing which
+  account is asking is precisely what this module exists to stop.
 
 The principal is read at the moment of writing, never earlier; see
 :func:`known_principal` for why that ordering is the load-bearing part.
 
-**Scope, honestly stated.** This is an interim guard, not isolation. It
-stops the accidental mix-up above; it does not defend one OS user against
-another, and it does not survive someone deleting the stamp. Full
-per-account namespacing of the store paths is the 0.9.0 work; adopting an
-unstamped store on first touch (rather than quarantining it) is the
-deliberate interim behaviour, because the alternative would strand the
-existing local data of every user upgrading into this release.
+**Scope, honestly stated.** This is isolation between *accounts*, not
+between OS users. Two Moodle accounts under one OS login no longer see
+each other's cached data through Worsaga, but the file is still one file
+that the OS user owns and can read with any SQLite client. The OS user
+boundary remains the real line, and this module does not pretend
+otherwise.
 
-**Offline reads are deliberately unguarded.** Reading recorded changes or
-searching the local text index makes no network request, so there is no
-verified identity to check against — asking for one would either make
-those paths contact Moodle (breaking their no-network contract) or invite
-a check against an unverified, caller-supplied id, which guarantees
-nothing. When a principal *has* already been verified in the same
-process, read paths do apply the check. Otherwise the OS user boundary is
-the real line, and this module does not pretend otherwise.
+**The offline multi-account read is the known gap.** ``worsaga changes``
+and ``worsaga search-text`` promise to make no network request, so in a
+fresh process they have no verified identity. With one account on an
+origin that costs nothing. With two, neither can be attributed, so both
+report nothing rather than showing one account's data to the other; a
+command that authenticates (``worsaga sync``) is what resolves it, and in
+a warmed-up process — the MCP server after a sync — the identity is
+already known and the read is exact.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import Any
+import re
+from typing import Any, Iterable
+from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
-#: Metadata key prefix for the stamp. Site-qualified, so one store file
+#: Metadata key prefix for the stamp. Scope-qualified, so one store file
 #: can legitimately hold demo data (a fixed demo principal) next to a
 #: real site's data, and so a mismatch is only ever reported for the
-#: same site.
+#: same scope.
 PRINCIPAL_META_PREFIX = "principal_userid:"
+
+#: What joins the two halves of a scope key. ``#`` cannot survive
+#: :func:`canonical_origin` (a URL fragment is dropped, and a bare label
+#: is cut at the first one), so the separator can never occur in the
+#: origin half and the split is unambiguous from the right.
+SCOPE_SEPARATOR = "#u"
+
+#: The principal half, matched in full. ``str.isdigit`` was the
+#: alternative and it accepts non-ASCII digits, which ``int()`` then
+#: converts to a *different* number than the key spells.
+_PRINCIPAL_RE = re.compile(r"[0-9]+")
+
+#: Ports that carry no information, so two spellings of one origin do not
+#: become two namespaces.
+_DEFAULT_PORTS = {"http": "80", "https": "443"}
 
 
 class PrincipalMismatchError(RuntimeError):
     """Raised when a local store belongs to a different Moodle account."""
 
 
-def principal_meta_key(site: str) -> str:
-    """Return the metadata key holding the stamp for *site*."""
-    return f"{PRINCIPAL_META_PREFIX}{site}"
+def canonical_origin(site: str) -> str:
+    """Return the canonical spelling of *site* used as half of a scope key.
+
+    Scheme and host are lowercased, a default port is dropped, and any
+    query, fragment, or trailing slash goes — so ``https://Moodle.X.EDU``,
+    ``https://moodle.x.edu:443`` and ``https://moodle.x.edu/`` are one
+    namespace rather than three. Userinfo is dropped with the rest of the
+    authority: a credential must never end up in a storage key.
+
+    The **path is kept**. Moodle is very often installed under one
+    (``https://x.edu/moodle``), and two installations on one host are two
+    different Moodles with two different gradebooks; collapsing them to a
+    bare origin would merge them.
+
+    Total by construction: a value that is not a URL at all — a bare
+    label, which is what tests and hand-built keys use — is returned
+    stripped, minus anything from the first ``#``, because the scope
+    separator must not be able to appear in this half.
+    """
+    text = str(site or "").strip()
+    if not text:
+        return ""
+    parts = urlsplit(text)
+    if not parts.scheme or not parts.netloc:
+        return text.split("#", 1)[0].rstrip("/")
+    scheme = parts.scheme.lower()
+    try:
+        host = (parts.hostname or "").lower()
+        port = parts.port
+    except ValueError:
+        # A malformed authority (a non-numeric port). Nothing can be
+        # canonicalised safely, so keep what was given, minus the parts
+        # that would break the key.
+        return text.split("#", 1)[0].rstrip("/")
+    if ":" in host:  # IPv6 literals lose their brackets to .hostname
+        host = f"[{host}]"
+    authority = host
+    if port is not None and str(port) != _DEFAULT_PORTS.get(scheme, ""):
+        authority = f"{host}:{port}"
+    return f"{scheme}://{authority}{parts.path.rstrip('/')}"
+
+
+def scope_key(site: str, principal: int) -> str:
+    """Return the storage key for *principal*'s rows on *site*.
+
+    One string rather than two columns on purpose: every store already
+    keys its rows by a single site column, so the whole of Worsaga's
+    per-account isolation is "write a different value into the column
+    that was already there", with no schema change to migrate and no
+    query that can forget to filter on the second half.
+    """
+    return f"{canonical_origin(site)}{SCOPE_SEPARATOR}{int(principal)}"
+
+
+def scope_principal(key: str) -> int | None:
+    """Return the principal a scope key names, or None if it names none.
+
+    ``None`` is what a legacy (site-only) key answers, which is the same
+    thing as "these rows are not attributable to an account".
+    """
+    _, separator, tail = str(key or "").rpartition(SCOPE_SEPARATOR)
+    if not separator or not _PRINCIPAL_RE.fullmatch(tail):
+        return None
+    return int(tail)
+
+
+def scope_origin(key: str) -> str:
+    """Return the origin half of *key* (canonicalised if it is a bare site)."""
+    head, separator, tail = str(key or "").rpartition(SCOPE_SEPARATOR)
+    if separator and _PRINCIPAL_RE.fullmatch(tail):
+        return head
+    return canonical_origin(key)
+
+
+def is_scoped_key(key: str) -> bool:
+    """Whether *key* names an (origin, principal) scope rather than a site."""
+    return scope_principal(key) is not None
+
+
+def scopes_for_origin(keys: Iterable[str], site: str) -> list[str]:
+    """Return the scope keys among *keys* that belong to *site*, sorted."""
+    origin = canonical_origin(site)
+    return sorted({
+        str(key) for key in keys
+        if is_scoped_key(str(key)) and scope_origin(str(key)) == origin
+    })
+
+
+def resolve_read_scope(
+    keys: Iterable[str], site: str, principal: int | None,
+) -> str | None:
+    """Return the scope an offline read of *site* should look in.
+
+    A verified *principal* answers it exactly, and does so even when that
+    scope holds nothing — an account with no cached data must see an empty
+    result, never somebody else's.
+
+    Without one, the store's own contents decide: exactly one scope for
+    this origin is unambiguous and is used, which is every single-account
+    installation and therefore the overwhelming majority. Zero or several
+    return ``None``, and the caller reports nothing. Picking one of
+    several would mean handing one account's history to another on the
+    strength of a guess.
+    """
+    if principal is not None:
+        return scope_key(site, principal)
+    candidates = scopes_for_origin(keys, site)
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def report_quarantine(
+    *, groups: int, store_label: str, store_path: str,
+) -> None:
+    """Say, in one line, that some legacy rows could not be attributed.
+
+    Deliberately one line and only when there is something to say. This
+    fires on the first open after an upgrade, in front of whatever the
+    user actually ran, and a paragraph about storage internals there
+    would be noise they learn to scroll past.
+    """
+    if groups <= 0:
+        return
+    logger.warning(
+        "Quarantined %d group(s) of older rows in the local %s at %s: they "
+        "predate per-account storage and name no Moodle account, so no "
+        "account may read them. They are ignored by every query and stay "
+        "until they are purged.",
+        groups, store_label, store_path,
+    )
+
+
+def principal_meta_key(scope: str) -> str:
+    """Return the metadata key holding the stamp for *scope*."""
+    return f"{PRINCIPAL_META_PREFIX}{scope}"
 
 
 def known_principal(client: Any) -> int | None:
@@ -109,8 +269,16 @@ def bind_principal(
 
     Raises :class:`PrincipalMismatchError` when *stored* names a
     different account for *site*. When the store is unstamped it is
-    adopted; if it already held data for this site, one notice says so,
+    adopted; if it already held data for this key, one notice says so,
     once — the next touch finds the stamp and stays quiet.
+
+    *site* is whatever the caller keys by. The sync cache and the search
+    index pass a **scope key** (:func:`scope_key`), so the mismatch branch
+    there is a consistency check on a stamp that should always agree with
+    the key holding it, and the adoption notice never fires because a
+    fresh scope is by definition empty. The auto-sync record, which is a
+    single per-machine registration rather than a keyed store, still
+    passes a bare site and still uses both branches.
     """
     if principal is None:
         return None
@@ -184,9 +352,18 @@ def _mismatch_message(
 
 __all__ = [
     "PRINCIPAL_META_PREFIX",
+    "SCOPE_SEPARATOR",
     "PrincipalMismatchError",
     "assert_principal",
     "bind_principal",
+    "canonical_origin",
+    "is_scoped_key",
     "known_principal",
     "principal_meta_key",
+    "report_quarantine",
+    "resolve_read_scope",
+    "scope_key",
+    "scope_origin",
+    "scope_principal",
+    "scopes_for_origin",
 ]

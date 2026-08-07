@@ -3,8 +3,11 @@
 The cache lives in the platform-native user data directory
 (``platformdirs.user_data_dir("worsaga")/cache.db``) and stores only
 normalized metadata snapshots and detected change events. Rows are keyed
-by site (the Moodle base URL), so demo-mode data never mixes with real
-course data.
+by **scope** — the canonical origin *and* the verified Moodle account
+that collected them, as one string (see :func:`worsaga.principal.
+scope_key`) — so demo-mode data never mixes with real course data, and
+two accounts on one Moodle keep two independent sets of rows in one file
+without either being able to read or overwrite the other's.
 
 Token hygiene is a hard invariant at this storage boundary: payloads are
 sanitized before every write —
@@ -19,24 +22,35 @@ sanitized before every write —
   ``%253D``;
 - tuples and sets are converted to sanitized lists.
 
-Opening a store also runs any one-time migration the database has not
-had yet. There is one: :meth:`CacheStore._scrub_stored_feedback` removes
-instructor feedback text from grade rows and from recorded grade change
-events written before the sync stopped storing it. A privacy default
-that only applies to data collected *after* the upgrade would leave the
-text sitting in the cache of everybody who already had one, and the
-change history is replayed by ``worsaga changes`` indefinitely.
+Opening a store also runs the one-time migrations the database has not
+had yet, **in this order, and the order is load-bearing**:
+
+1. :meth:`CacheStore._scrub_stored_feedback` removes instructor feedback
+   text from grade rows and from recorded grade change events written
+   before the sync stopped storing it. A privacy default that only
+   applies to data collected *after* the upgrade would leave the text
+   sitting in the cache of everybody who already had one, and the change
+   history is replayed by ``worsaga changes`` indefinitely.
+2. :meth:`CacheStore._namespace_legacy_rows` moves rows keyed by site
+   alone into the scope of the account the store records as their owner,
+   and quarantines the rest.
+
+The scrub runs first so that it still sees every row where it was
+written, under the key it was written with. Reversing the two would
+carry unscrubbed text into a new namespace, or — worse — strand it in a
+quarantined one that the scrub's own "the next sync overwrites it"
+reasoning can never reach, because nothing ever syncs into a quarantined
+scope.
 
 On POSIX the cache file is created owner-only (0600) *before* SQLite
 opens it, so the database and its rollback journal are private from the
 first byte, matching the credential file treatment. Set
 ``WORSAGA_CACHE_PATH`` to relocate the cache (used by tests).
 
-Rows for a site are also bound to the Moodle account that collected
-them: :meth:`CacheStore.bind_principal` stamps the verified user id and
-refuses a write from a different account for the same site. Reads that
-make no network request (``get_recent_changes``, ``read_last_sync_at``)
-are deliberately unguarded — see :mod:`worsaga.principal` for why.
+Reads that make no network request (``get_recent_changes``,
+``read_last_sync_at``) have no verified identity to key on, so they
+resolve a scope from what the store holds — see :mod:`worsaga.principal`
+for that rule and its one honest gap.
 """
 
 from __future__ import annotations
@@ -61,7 +75,13 @@ from worsaga.principal import (
     bind_principal as _bind_principal,
 )
 from worsaga.principal import (
+    canonical_origin,
+    is_scoped_key,
     principal_meta_key,
+    report_quarantine,
+    resolve_read_scope,
+    scope_key,
+    scopes_for_origin,
 )
 from worsaga.redact import redact_text
 from worsaga.secureio import ensure_private_file
@@ -88,9 +108,29 @@ FEEDBACK_RECLAIM_META_KEY = "grades_feedback_reclaimed"
 #: Worsaga has been here and nothing is touched, and anything that is not
 #: an integer at all is treated as never-run — the scrub is idempotent,
 #: so rerunning it on a corrupt marker costs one pass and no risk.
-FEEDBACK_SCRUB_VERSION = 1
+#:
+#: **2** because revision 1 skipped rows it could not decode or re-encode
+#: while still recording itself as finished. For a row belonging to a
+#: course the user has left, "the next sync overwrites it" is never true:
+#: nothing syncs it again, so its feedback stayed live forever. Revision 2
+#: deletes such a row instead. An unreadable row is inert — no query can
+#: return it, no diff can use it — so deleting it costs nothing the
+#: application had, and it is the only way to make the text actually go.
+FEEDBACK_SCRUB_VERSION = 2
 
-#: What to tell a user whose cache belongs to another account.
+#: Marker for the per-account keying migration, and its revision. Kept
+#: apart from the scrub's markers because the two answer different
+#: questions and a store can legitimately have had one and not the other.
+SCOPE_MIGRATION_META_KEY = "store_scope_namespaced"
+SCOPE_MIGRATION_VERSION = 1
+
+#: Tables whose ``site`` column holds a scope key, in the order the
+#: migration and the purge walk them.
+_SCOPED_TABLES = ("items", "changes", "category_syncs", "sync_runs")
+
+#: What to tell a user whose cache row stamp disagrees with the scope
+#: holding it — a hand-edited or restored file, since nothing Worsaga
+#: writes can produce it.
 _CACHE_REMEDY = (
     "Delete that file and run 'worsaga sync' again to rebuild it for this "
     "account, or set WORSAGA_CACHE_PATH to a separate path per account."
@@ -100,6 +140,10 @@ _CACHE_REMEDY = (
 # lowercased name *contains* "token" is dropped as well.
 _BANNED_KEYS = {"file_url", "fileurl", "sesskey"}
 
+# The column is still called ``site`` because renaming it would mean
+# rebuilding four tables in every existing cache to gain nothing but a
+# better word. It holds a **scope key** (origin + principal), and every
+# query filters on it, which is what keeps two accounts apart.
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
@@ -200,14 +244,29 @@ def sanitize_payload(value: Any) -> Any:
     return value
 
 
-def read_last_sync_at(site: str, path: str | Path | None = None) -> int | None:
+def read_last_sync_at(
+    site: str,
+    path: str | Path | None = None,
+    *,
+    principal: int | None = None,
+) -> int | None:
     """Read the most recent sync finish time for *site*, read-only.
 
     Unlike opening a :class:`CacheStore` (which creates the directory,
-    the database file, and the schema as a side effect), this opens the
-    existing database with SQLite's ``mode=ro`` and returns ``None``
-    when the cache does not exist yet — status-style callers must never
-    create state.
+    the database file, the schema, and runs the migrations as a side
+    effect), this opens the existing database with SQLite's ``mode=ro``
+    and returns ``None`` when the cache does not exist yet — status-style
+    callers must never create state, and this one must not migrate
+    either.
+
+    Being read-only is what makes the fallback below necessary. A cache
+    an older Worsaga wrote still has its rows under the bare site key and
+    will not be namespaced until something opens it for writing. Those
+    rows are *pending*, not quarantined — quarantine is a verdict the
+    migration reaches, and it has not run yet — so while the marker is
+    absent the bare key is read directly. Once the migration has run,
+    only scopes are consulted and anything it left behind stays invisible
+    here too.
     """
     cache_path = Path(path) if path else default_cache_path()
     if not cache_path.is_file():
@@ -225,14 +284,39 @@ def read_last_sync_at(site: str, path: str | Path | None = None) -> int | None:
     except sqlite3.Error:
         return None
     try:
+        keys = [
+            str(row[0]) for row in
+            conn.execute("SELECT DISTINCT site FROM sync_runs").fetchall()
+        ]
+        scope = resolve_read_scope(keys, site, principal)
+        if scope is None and _migration_is_pending(conn):
+            scope = site if site in keys else None
+        if scope is None:
+            return None
         row = conn.execute(
-            "SELECT MAX(finished_at) FROM sync_runs WHERE site = ?", (site,)
+            "SELECT MAX(finished_at) FROM sync_runs WHERE site = ?", (scope,)
         ).fetchone()
     except sqlite3.Error:
         return None
     finally:
         conn.close()
     return int(row[0]) if row and row[0] is not None else None
+
+
+def _migration_is_pending(conn: sqlite3.Connection) -> bool:
+    """Whether this database has not yet had the per-account keying pass."""
+    try:
+        row = conn.execute(
+            "SELECT value FROM meta WHERE key = ?", (SCOPE_MIGRATION_META_KEY,),
+        ).fetchone()
+    except sqlite3.Error:
+        return False
+    if row is None:
+        return True
+    try:
+        return int(str(row[0]).strip()) < SCOPE_MIGRATION_VERSION
+    except (TypeError, ValueError):
+        return True
 
 
 class CacheStore:
@@ -243,14 +327,15 @@ class CacheStore:
     serializes concurrent sync transactions so two processes can never
     diff against the same stale state and record duplicate events.
 
-    **Account binding is enforced one layer up.** :meth:`bind_principal`
-    is the check, but it is the orchestration layer (``run_sync``, and
-    the CLI and MCP surfaces above it) that calls it before writing.
-    Reaching for :meth:`upsert_item` or :meth:`record_change` directly
-    from library code bypasses the guard entirely. That is a deliberate
-    interim shape — threading a principal through every mutation would
-    be churn against the per-account store namespacing planned for
-    0.9.0, which removes the need for the check at this level.
+    **Every method takes a scope key, not a site.** Build one with
+    :func:`worsaga.principal.scope_key` from a *verified* principal; the
+    store treats it as opaque and simply filters on it, which is what
+    keeps two accounts on one Moodle from seeing each other's rows. A
+    caller that passes a bare site writes into the quarantined legacy
+    namespace, where nothing will ever read it back — so the orchestration
+    layer (``run_sync``) owns the rule that no row is written without a
+    verified identity, and :meth:`bind_principal` is where that rule is
+    checked.
     """
 
     def __init__(self, path: str | Path | None = None):
@@ -277,6 +362,15 @@ class CacheStore:
             ("schema_version", str(SCHEMA_VERSION)),
         )
         self._scrub_stored_feedback()
+        # Strictly second, and the order is the point. The scrub finds
+        # rows by category and payload shape, wherever they are keyed, so
+        # it would still "work" after the move — but a row it could not
+        # attribute would already be sitting in a quarantined namespace,
+        # and a quarantined namespace is one nothing ever syncs into
+        # again. The scrub's own justification for leaving anything
+        # behind rests on a later sync arriving; running it first is what
+        # keeps that true.
+        self._namespace_legacy_rows()
 
     def __enter__(self) -> CacheStore:
         return self
@@ -402,7 +496,7 @@ class CacheStore:
         transaction that itself finds no phase-one marker *and* no
         feedback-bearing row may claim that.
         """
-        items = events = 0
+        items = events = dropped = 0
         try:
             self._conn.execute("BEGIN IMMEDIATE")
             scrubbed = self._meta_version(FEEDBACK_SCRUB_META_KEY)
@@ -413,10 +507,14 @@ class CacheStore:
                 return
             first = scrubbed is None
             if scrubbed != FEEDBACK_SCRUB_VERSION:
-                items = self._scrub_feedback_from_items()
-                events = self._scrub_feedback_from_changes()
+                items, item_drops = self._scrub_feedback_from_items()
+                events, event_drops = self._scrub_feedback_from_changes()
+                dropped = item_drops + event_drops
                 self._set_meta(FEEDBACK_SCRUB_META_KEY, FEEDBACK_SCRUB_VERSION)
-                if first and not (items or events):
+                # Deletions count as work here as much as rewrites do:
+                # both free pages, and free pages are exactly what phase
+                # two exists to overwrite.
+                if first and not (items or events or dropped):
                     # This transaction found an unscrubbed cache with
                     # nothing to scrub, so there is no free space holding
                     # anything: phase two is finished before it starts, and
@@ -436,10 +534,11 @@ class CacheStore:
             logger.debug("deferred the stored-feedback scrub: %s", exc)
             self._rollback_quietly()
             return
-        if items or events:
+        if items or events or dropped:
             logger.debug(
                 "removed stored feedback text from %d grade rows and %d "
-                "change events in %s", items, events, self.path,
+                "change events in %s, and deleted %d unreadable row(s)",
+                items, events, self.path, dropped,
             )
         if reclaimed is None or reclaimed < FEEDBACK_SCRUB_VERSION:
             self._reclaim_scrubbed_space()
@@ -478,7 +577,9 @@ class CacheStore:
         try:
             return json.loads(stored)
         except (TypeError, ValueError, RecursionError) as exc:
-            logger.debug("skipped an unreadable row during migration: %s", exc)
+            logger.debug(
+                "deleting an unreadable row during migration: %s", exc,
+            )
             return None
 
     def _encode_row(self, value: Any) -> str | None:
@@ -486,18 +587,31 @@ class CacheStore:
         try:
             return json.dumps(value, sort_keys=True, default=str)
         except (TypeError, ValueError, RecursionError) as exc:
-            logger.debug("skipped a row that would not re-encode: %s", exc)
+            logger.debug(
+                "deleting a row that would not re-encode: %s", exc,
+            )
             return None
 
-    def _scrub_feedback_from_items(self) -> int:
-        """Scrub cached grade payloads; returns how many were rewritten.
+    def _scrub_feedback_from_items(self) -> tuple[int, int]:
+        """Scrub cached grade payloads; returns ``(rewritten, deleted)``.
 
         Only the ``grades`` category, only rows that actually carry a
         ``feedback`` key, and only the payload and the fingerprint: the
         timestamps are left alone because nothing about the item changed
-        in Moodle. A row that will not parse is skipped rather than
-        deleted — an unreadable row is already inert, and the next sync
-        overwrites it.
+        in Moodle.
+
+        **A row that cannot be read or rewritten is deleted.** Revision 1
+        skipped it, on the reasoning that an unreadable row is already
+        inert and the next sync overwrites it. The first half is true; the
+        second is not, and it is not true precisely where it matters. A
+        grade row for a course the user has left is never fetched again,
+        so no later sync ever comes to overwrite it, and its bytes — an
+        instructor's words, in a payload that merely fails to *parse* —
+        sit in the file indefinitely. Deleting it takes nothing away from
+        the application: no query can return a row it cannot decode, and
+        no diff can compare one. A payload that decodes to something that
+        is not a dict, or a scrubbed payload that will not re-encode, is
+        the same case for the same reason.
 
         The fingerprint is rewritten to the current shape only when the
         stored payload can be *proved* to be the one its fingerprint was
@@ -519,15 +633,26 @@ class CacheStore:
             "SELECT site, item_key, fingerprint, payload FROM items"
             " WHERE category = 'grades'"
         ).fetchall()
-        rewritten = 0
+        rewritten = deleted = 0
         for site, item_key, fingerprint, stored in rows:
             payload = self._decode_row(stored)
-            if not isinstance(payload, dict) or "feedback" not in payload:
+            if not isinstance(payload, dict):
+                # Unreadable, or readable but not a record: nothing here
+                # can be scrubbed, and nothing can use it either.
+                self._delete_item(site, item_key)
+                deleted += 1
+                continue
+            if "feedback" not in payload:
                 continue
             faithful = fingerprint == legacy_grade_fingerprint(payload)
             scrubbed = scrub_feedback(payload)
             text = self._encode_row(scrubbed)
             if text is None:
+                # The words are in there and cannot be written back out
+                # without them. Removing the row is the only way to
+                # remove the text.
+                self._delete_item(site, item_key)
+                deleted += 1
                 continue
             self._conn.execute(
                 "UPDATE items SET payload = ?, fingerprint = ?"
@@ -540,24 +665,43 @@ class CacheStore:
                 ),
             )
             rewritten += 1
-        return rewritten
+        return rewritten, deleted
 
-    def _scrub_feedback_from_changes(self) -> int:
-        """Scrub recorded grade events; returns how many were rewritten.
+    def _delete_item(self, site: str, item_key: str) -> None:
+        self._conn.execute(
+            "DELETE FROM items"
+            " WHERE site = ? AND category = 'grades' AND item_key = ?",
+            (site, item_key),
+        )
+
+    def _scrub_feedback_from_changes(self) -> tuple[int, int]:
+        """Scrub recorded grade events; returns ``(rewritten, deleted)``.
 
         The feedback field lives inside the ``before``/``after`` diff
         views, and is replaced there by the same presence flag and hash a
         current event carries — so a replayed old event has the shape an
         agent reads today, minus the words.
+
+        A detail that will not decode, or that decodes to something other
+        than an event, or that will not re-encode once scrubbed, is
+        deleted for the reason :meth:`_scrub_feedback_from_items` gives:
+        the replay cannot show it, so nothing is lost but the words. Rows
+        outside the grade categories are not examined at all — they never
+        carried feedback, and deleting an unreadable one would be a
+        change this migration has no business making.
         """
         rows = self._conn.execute(
             "SELECT id, detail FROM changes"
             " WHERE category = 'grades' OR kind = 'grade_updated'"
         ).fetchall()
-        rewritten = 0
+        rewritten = deleted = 0
         for row_id, stored in rows:
             detail = self._decode_row(stored)
             if not isinstance(detail, dict):
+                self._conn.execute(
+                    "DELETE FROM changes WHERE id = ?", (row_id,),
+                )
+                deleted += 1
                 continue
             scrubbed = dict(detail)
             touched = False
@@ -570,19 +714,182 @@ class CacheStore:
                 continue
             text = self._encode_row(scrubbed)
             if text is None:
+                self._conn.execute(
+                    "DELETE FROM changes WHERE id = ?", (row_id,),
+                )
+                deleted += 1
                 continue
             self._conn.execute(
                 "UPDATE changes SET detail = ? WHERE id = ?", (text, row_id),
             )
             rewritten += 1
-        return rewritten
+        return rewritten, deleted
+
+    def _namespace_legacy_rows(self) -> None:
+        """Move site-keyed rows into their account's scope, once.
+
+        Runs after the feedback scrub (see the module docstring for why
+        that order is not negotiable) and does one thing: for every bare
+        site key still in the tables, ask the store who it recorded as
+        that site's account, and rewrite the key to that account's scope.
+
+        The stamp is the whole of the evidence, and it is good evidence:
+        it was written by the account-binding guard from a *verified*
+        principal, at the moment those rows were being written, and the
+        guard refused every write that disagreed with it. So a store with
+        a stamp is a store whose rows provably belong to one account —
+        which is the ordinary single-account upgrade, and it is what makes
+        that upgrade seamless: nothing is lost, nothing is re-synced,
+        nothing is reported.
+
+        Rows with no stamp cannot be attributed to anybody. They are left
+        exactly where they are, under a key no query builds any more, and
+        are therefore invisible to every account from here on. The
+        alternative — handing them to whoever logs in next — is the
+        specific mistake this whole change exists to stop: the second
+        account would diff against the first account's baseline and read
+        the first account's history as its own.
+
+        Like the scrub, nothing here may stop a cache from opening. A
+        failure rolls back, is logged at debug level, and leaves the
+        marker unset so the next open tries again.
+        """
+        try:
+            done = self._meta_version(SCOPE_MIGRATION_META_KEY)
+        except sqlite3.Error as exc:  # pragma: no cover - unreadable meta
+            logger.debug("could not read the cache keying marker: %s", exc)
+            return
+        if done is not None and done >= SCOPE_MIGRATION_VERSION:
+            return
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            # Re-read under the write lock: another process may have run
+            # the whole migration between the check above and this line.
+            done = self._meta_version(SCOPE_MIGRATION_META_KEY)
+            if done is not None and done >= SCOPE_MIGRATION_VERSION:
+                self._conn.execute("COMMIT")
+                return
+            adopted, quarantined = self._namespace_rows_locked()
+            self._set_meta(SCOPE_MIGRATION_META_KEY, SCOPE_MIGRATION_VERSION)
+            self._conn.execute("COMMIT")
+        except Exception as exc:
+            logger.debug("deferred the cache keying migration: %s", exc)
+            self._rollback_quietly()
+            return
+        if adopted:
+            logger.debug(
+                "keyed %d site(s) of cached rows to their account in %s",
+                adopted, self.path,
+            )
+        report_quarantine(
+            groups=quarantined,
+            store_label="sync cache",
+            store_path=str(self.path),
+        )
+
+    def _namespace_rows_locked(self) -> tuple[int, int]:
+        """Rewrite every attributable legacy key. Returns the two counts."""
+        adopted = quarantined = 0
+        for legacy in sorted(self.known_scopes()):
+            if is_scoped_key(legacy):
+                continue
+            principal = self.get_principal(legacy)
+            if principal is None:
+                quarantined += 1
+                continue
+            self._move_scope(legacy, scope_key(legacy, principal), principal)
+            adopted += 1
+        return adopted, quarantined
+
+    def _move_scope(self, legacy: str, scope: str, principal: int) -> None:
+        """Rewrite one legacy key to *scope*, stamp included.
+
+        ``UPDATE OR REPLACE`` because two spellings of one origin
+        (``https://x.edu`` and ``https://x.edu/``, say) canonicalise
+        together, so the second one migrated can collide with the first on
+        a primary key. Both are the same account's rows for the same
+        Moodle, differing only in how the URL was typed, so either may
+        win; none of these tables owns child rows, which is what makes
+        replacing safe here and not in the search index.
+        """
+        for table in _SCOPED_TABLES:
+            self._conn.execute(
+                f"UPDATE OR REPLACE {table} SET site = ? WHERE site = ?",
+                (scope, legacy),
+            )
+        self._conn.execute(
+            "DELETE FROM meta WHERE key = ?", (principal_meta_key(legacy),),
+        )
+        self._set_meta(principal_meta_key(scope), principal)
+
+    # ── Scopes ────────────────────────────────────────────────────
+
+    def known_scopes(self) -> set[str]:
+        """Return every key any table in this cache still holds rows under."""
+        rows = self._conn.execute(
+            " UNION ".join(
+                f"SELECT site FROM {table}" for table in _SCOPED_TABLES
+            )
+        ).fetchall()
+        return {str(row[0]) for row in rows}
+
+    def scopes_for(self, site: str) -> list[str]:
+        """Return the accounts' scopes this cache holds for *site*."""
+        return scopes_for_origin(self.known_scopes(), site)
+
+    def read_scope(self, site: str, principal: int | None = None) -> str | None:
+        """Return the scope an offline read of *site* should look in.
+
+        See :func:`worsaga.principal.resolve_read_scope` for the rule.
+        """
+        return resolve_read_scope(self.known_scopes(), site, principal)
+
+    def quarantined_scopes(self, site: str | None = None) -> list[str]:
+        """Return the legacy keys the migration could not attribute.
+
+        Restricted to *site* when given. These are readable by nothing and
+        removable by :meth:`purge_scope`; they are listed rather than
+        silently dropped because deleting somebody's data to tidy up a
+        migration is not a decision a migration gets to make.
+        """
+        origin = None if site is None else canonical_origin(site)
+        return sorted(
+            key for key in self.known_scopes()
+            if not is_scoped_key(key)
+            and (origin is None or canonical_origin(key) == origin)
+        )
+
+    def purge_scope(self, scope: str) -> int:
+        """Delete every row and the stamp under *scope*; returns the count.
+
+        This is the "log out of this account" operation, and it is exactly
+        as narrow as that: rows under any other scope — another account on
+        the same Moodle, the same account on another one — are untouched,
+        because they are keyed differently and this deletes by key.
+        """
+        removed = 0
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            for table in _SCOPED_TABLES:
+                cursor = self._conn.execute(
+                    f"DELETE FROM {table} WHERE site = ?", (scope,),
+                )
+                removed += max(0, cursor.rowcount)
+            self._conn.execute(
+                "DELETE FROM meta WHERE key = ?", (principal_meta_key(scope),),
+            )
+            self._conn.execute("COMMIT")
+        except BaseException:
+            self._rollback_quietly()
+            raise
+        return removed
 
     # ── Account binding ───────────────────────────────────────────
 
-    def get_principal(self, site: str) -> int | None:
-        """Return the Moodle user id this cache's *site* rows belong to."""
+    def get_principal(self, scope: str) -> int | None:
+        """Return the Moodle user id this cache's *scope* rows belong to."""
         row = self._conn.execute(
-            "SELECT value FROM meta WHERE key = ?", (principal_meta_key(site),),
+            "SELECT value FROM meta WHERE key = ?", (principal_meta_key(scope),),
         ).fetchone()
         if row is None:
             return None
@@ -591,53 +898,59 @@ class CacheStore:
         except (TypeError, ValueError):
             return None
 
-    def holds_site_data(self, site: str) -> bool:
-        """Return True if any earlier sync recorded something for *site*."""
+    def holds_site_data(self, scope: str) -> bool:
+        """Return True if any earlier sync recorded something under *scope*."""
         row = self._conn.execute(
             "SELECT 1 FROM category_syncs WHERE site = ?"
             " UNION ALL SELECT 1 FROM items WHERE site = ? LIMIT 1",
-            (site, site),
+            (scope, scope),
         ).fetchone()
         return row is not None
 
-    def bind_principal(self, site: str, principal: int | None) -> bool:
-        """Bind this cache's *site* rows to the authenticated account.
+    def bind_principal(self, scope: str, principal: int | None) -> bool:
+        """Stamp *scope* with the authenticated account. May this run write?
 
-        Called by the sync write path before it writes anything, so a
-        cross-account run is refused with the cache untouched. See
-        :mod:`worsaga.principal` for the adoption and refusal rules.
+        Called by the sync write path before it writes anything. Returns
+        ``False`` — write nothing — when this run verified no identity at
+        all, and that is now unconditional: there is no unattributed
+        namespace to put such rows in, so an empty cache is no more
+        writable than a full one. (Before per-account keying an unstamped
+        cache was adopted by whoever turned up; that adoption is what the
+        migration now does deliberately, from recorded evidence, instead
+        of implicitly, from whoever ran next.)
 
-        Returns whether the caller may go on to write. ``False`` means
-        this run verified no identity while the cache already belongs to
-        one, so its rows cannot be attributed to anybody; a mismatch
-        raises instead.
+        A stamp that disagrees with the scope holding it raises
+        :class:`~worsaga.principal.PrincipalMismatchError`. Nothing
+        Worsaga writes can produce that — the scope is built from the same
+        principal that gets stamped — so it means the file was edited or
+        restored, and refusing is the only safe reading.
         """
-        stored = self.get_principal(site)
+        if principal is None:
+            return False
         stamp = _bind_principal(
-            stored=stored,
+            stored=self.get_principal(scope),
             principal=principal,
-            site=site,
+            site=scope,
             store_label="sync cache",
             store_path=str(self.path),
             remedy=_CACHE_REMEDY,
-            holds_data=self.holds_site_data(site),
         )
         if stamp is not None:
             self._conn.execute(
                 "INSERT INTO meta (key, value) VALUES (?, ?)"
                 " ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-                (principal_meta_key(site), str(stamp)),
+                (principal_meta_key(scope), str(stamp)),
             )
-        return principal is not None or stored is None
+        return True
 
     # ── Items ─────────────────────────────────────────────────────
 
-    def get_items(self, site: str, category: str) -> dict[str, dict[str, Any]]:
+    def get_items(self, scope: str, category: str) -> dict[str, dict[str, Any]]:
         """Return cached items as ``{item_key: {fingerprint, payload}}``."""
         rows = self._conn.execute(
             "SELECT item_key, fingerprint, payload FROM items "
             "WHERE site = ? AND category = ?",
-            (site, category),
+            (scope, category),
         ).fetchall()
         return {
             key: {"fingerprint": fingerprint, "payload": json.loads(payload)}
@@ -646,7 +959,7 @@ class CacheStore:
 
     def upsert_item(
         self,
-        site: str,
+        scope: str,
         category: str,
         item_key: str,
         fingerprint: str,
@@ -667,56 +980,62 @@ class CacheStore:
             "   THEN items.updated_at ELSE excluded.updated_at END,"
             " fingerprint = excluded.fingerprint,"
             " payload = excluded.payload",
-            (site, category, item_key, fingerprint, text, now, now, now),
+            (scope, category, item_key, fingerprint, text, now, now, now),
         )
 
     # ── Category sync state (baselines) ───────────────────────────
 
     def get_category_state(
-        self, site: str, category: str,
+        self, scope: str, category: str,
     ) -> dict[str, Any] | None:
         """Return sync state for a category, or None if never synced.
 
         The row's existence — not the presence of items — is what marks
         a category as baselined, so a legitimately empty first sync
         still finishes baselining.
+
+        ``coverage`` is the set of course ids the last successful run of
+        this category could actually read. It used to be called ``scope``,
+        which now means the store key this row is filed under, and the two
+        are unrelated: one is which courses were reachable, the other is
+        whose cache this is.
         """
         row = self._conn.execute(
             "SELECT last_synced_at, scope FROM category_syncs"
             " WHERE site = ? AND category = ?",
-            (site, category),
+            (scope, category),
         ).fetchone()
         if row is None:
             return None
-        last_synced_at, scope_text = row
-        scope = json.loads(scope_text) if scope_text else None
-        return {"last_synced_at": int(last_synced_at), "scope": scope}
+        last_synced_at, coverage_text = row
+        coverage = json.loads(coverage_text) if coverage_text else None
+        return {"last_synced_at": int(last_synced_at), "coverage": coverage}
 
     def set_category_state(
         self,
-        site: str,
+        scope: str,
         category: str,
         *,
         now: int | None = None,
-        scope: list[Any] | None = None,
+        coverage: list[Any] | None = None,
     ) -> None:
-        """Record a successful category sync (and its coverage scope)."""
+        """Record a successful category sync (and which courses it covered)."""
         now = int(time.time()) if now is None else int(now)
-        scope_text = None if scope is None else json.dumps(sorted(scope))
+        coverage_text = None if coverage is None else json.dumps(sorted(coverage))
         self._conn.execute(
             "INSERT INTO category_syncs (site, category, last_synced_at, scope)"
             " VALUES (?, ?, ?, ?)"
             " ON CONFLICT (site, category) DO UPDATE SET"
             " last_synced_at = excluded.last_synced_at,"
             " scope = excluded.scope",
-            (site, category, now, scope_text),
+            (scope, category, now, coverage_text),
         )
 
     # ── Changes ───────────────────────────────────────────────────
 
     def record_change(
         self,
-        site: str,
+        scope: str,
         category: str,
         item_key: str,
         change: dict[str, Any],
@@ -729,12 +1048,12 @@ class CacheStore:
         self._conn.execute(
             "INSERT INTO changes (site, category, item_key, kind, detail,"
             " detected_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (site, category, item_key, str(change.get("kind", "")), detail, now),
+            (scope, category, item_key, str(change.get("kind", "")), detail, now),
         )
 
     def get_changes(
         self,
-        site: str,
+        scope: str,
         *,
         since_ts: int | None = None,
         category: str | None = None,
@@ -742,7 +1061,7 @@ class CacheStore:
     ) -> list[dict[str, Any]]:
         """Return recorded change events, newest first."""
         query = "SELECT category, item_key, detail FROM changes WHERE site = ?"
-        params: list[Any] = [site]
+        params: list[Any] = [scope]
         if since_ts is not None:
             query += " AND detected_at >= ?"
             params.append(int(since_ts))
@@ -764,7 +1083,7 @@ class CacheStore:
 
     def record_sync_run(
         self,
-        site: str,
+        scope: str,
         started_at: int,
         finished_at: int,
         summary: dict[str, Any],
@@ -773,15 +1092,15 @@ class CacheStore:
             "INSERT INTO sync_runs (site, started_at, finished_at, summary)"
             " VALUES (?, ?, ?, ?)",
             (
-                site,
+                scope,
                 int(started_at),
                 int(finished_at),
                 json.dumps(sanitize_payload(summary), sort_keys=True, default=str),
             ),
         )
 
-    def last_sync_at(self, site: str) -> int | None:
+    def last_sync_at(self, scope: str) -> int | None:
         row = self._conn.execute(
-            "SELECT MAX(finished_at) FROM sync_runs WHERE site = ?", (site,)
+            "SELECT MAX(finished_at) FROM sync_runs WHERE site = ?", (scope,)
         ).fetchone()
         return int(row[0]) if row and row[0] is not None else None

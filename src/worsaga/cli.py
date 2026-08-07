@@ -2098,6 +2098,10 @@ def cmd_changes(args: argparse.Namespace) -> None:
         client.base_url,
         since_ts=since_ts,
         category=args.category,
+        # Only an identity this process already verified; asking for one
+        # would turn 'changes' into a networked command. Offline that is
+        # None, and the cache resolves the account from what it holds.
+        principal=known_principal(client),
     )
     if _emit_data(args, changes):
         return

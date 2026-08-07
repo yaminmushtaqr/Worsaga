@@ -18,6 +18,7 @@ import pytest
 
 from worsaga import notices
 from worsaga.cache import CacheStore
+from worsaga.principal import scope_key
 from worsaga.sync import (
     SYNC_CATEGORIES,
     UNATTENDED_SYNC_CATEGORIES,
@@ -34,6 +35,12 @@ FUTURE = NOW + 5 * 86400
 RECENT = NOW - 2 * 86400
 
 SITE = "https://moodle.example.edu"
+USERID = 7
+
+#: Every cached row is keyed by the account that collected it, so a
+#: test reading the store directly names that account's scope. A bare
+#: SITE is the quarantined legacy key and matches nothing.
+SCOPE = scope_key(SITE, USERID)
 
 
 class _FakeClient:
@@ -261,14 +268,14 @@ class TestUnselectedIsNotUnsynced:
         client = _FakeClient()
         _sync(client, cache_path)
         with CacheStore(cache_path) as cache:
-            before = cache.get_items(SITE, "forums")
-            state_before = cache.get_category_state(SITE, "forums")
+            before = cache.get_items(SCOPE, "forums")
+            state_before = cache.get_category_state(SCOPE, "forums")
 
         _sync(client, cache_path, categories="grades")
 
         with CacheStore(cache_path) as cache:
-            after = cache.get_items(SITE, "forums")
-            state_after = cache.get_category_state(SITE, "forums")
+            after = cache.get_items(SCOPE, "forums")
+            state_after = cache.get_category_state(SCOPE, "forums")
         assert set(after) == set(before)
         assert state_after["last_synced_at"] == state_before["last_synced_at"]
 
@@ -292,7 +299,7 @@ class TestUnselectedIsNotUnsynced:
 
 def _cached_grades(cache_path):
     with CacheStore(cache_path) as cache:
-        return cache.get_items(SITE, "grades")
+        return cache.get_items(SCOPE, "grades")
 
 
 class TestFeedbackMinimisation:
@@ -388,7 +395,7 @@ class TestFingerprintMigration:
             course_id=101, course_shortname="ECON101",
         )
         with CacheStore(cache_path) as cache:
-            cache.bind_principal(SITE, 7)
+            cache.bind_principal(SCOPE, USERID)
             for record in records:
                 legacy_fields = (
                     "grade_display", "percentage", "status", "feedback",
@@ -399,12 +406,12 @@ class TestFingerprintMigration:
                 ).hexdigest()
                 key = f"{record['course_id']}:{record['item_id']}"
                 cache.upsert_item(
-                    SITE, "grades", key,
+                    SCOPE, "grades", key,
                     digest if fingerprint is None else fingerprint,
                     record, now=NOW - 3600,
                 )
             cache.set_category_state(
-                SITE, "grades", now=NOW - 3600, scope=[101],
+                SCOPE, "grades", now=NOW - 3600, coverage=[101],
             )
             cache.commit()
 
@@ -443,7 +450,7 @@ class TestFingerprintMigration:
         """Only grades changed shape; the others must not be re-tagged."""
         _sync(_FakeClient(), cache_path)
         with CacheStore(cache_path) as cache:
-            rows = cache.get_items(SITE, "deadlines")
+            rows = cache.get_items(SCOPE, "deadlines")
         assert rows
         for row in rows.values():
             assert not row["fingerprint"].startswith("v")
@@ -719,7 +726,7 @@ class TestStoredFeedbackScrub:
         self._write_old_shape(cache_path, client)
 
         with CacheStore(cache_path) as cache:
-            rows = cache.get_items(SITE, "grades")
+            rows = cache.get_items(SCOPE, "grades")
 
         assert rows
         for row in rows.values():
@@ -734,7 +741,7 @@ class TestStoredFeedbackScrub:
         self._write_old_shape(cache_path, _FakeClient(feedback=self.OLD_TEXT))
 
         with CacheStore(cache_path) as cache:
-            events = cache.get_changes(SITE, since_ts=0)
+            events = cache.get_changes(SCOPE, since_ts=0)
 
         rendered = json.dumps(events)
         assert self.EVENT_BEFORE not in rendered
@@ -893,17 +900,24 @@ class TestStoredFeedbackScrub:
         payloads = [row["payload"] for row in _cached_grades(cache_path).values()]
         assert any(row.get("feedback") == "Steady work." for row in payloads)
 
-    def test_a_malformed_row_does_not_stop_the_upgrade(self, cache_path):
-        """A row that will not parse is skipped, not fatal and not deleted.
+    def test_a_malformed_row_is_deleted_not_left_behind(self, cache_path):
+        """Revision 2's whole point: the unreadable row goes.
 
-        Read back with raw SQL: an unreadable payload is beyond
-        ``get_items`` too, and what this asserts is that opening the store
-        survived it and scrubbed everything around it.
+        Revision 1 skipped it and still recorded itself as finished, on
+        the reasoning that the next sync would overwrite it. For a grade
+        row whose course the user has left there is no next sync, so the
+        instructor's words stayed in the file for good — and a payload
+        that fails to *parse* is still a payload full of text. Deleting it
+        costs nothing: no query can return a row it cannot decode.
         """
         self._write_old_shape(
             cache_path, _FakeClient(feedback=self.OLD_TEXT),
-            extra_rows=[("grades", "101:broken", "a" * 64, "{not json at all")],
+            extra_rows=[(
+                "grades", "101:broken", "a" * 64,
+                '{not json: "' + self.OLD_TEXT + '"',
+            )],
         )
+        assert self.OLD_TEXT.encode() in cache_path.read_bytes()
 
         with CacheStore(cache_path):
             pass
@@ -912,9 +926,111 @@ class TestStoredFeedbackScrub:
             (key, (fingerprint, payload))
             for key, fingerprint, payload in self._raw_rows(cache_path)
         )
+        # Everything around it was scrubbed in place, as before.
         assert self.OLD_TEXT not in rows["101:9"][1]
         assert rows["101:9"][0].startswith("v2:")
-        assert rows["101:broken"] == ("a" * 64, "{not json at all")
+        # And the row that could not be scrubbed is gone, words with it.
+        assert "101:broken" not in rows
+        assert self.OLD_TEXT.encode() not in cache_path.read_bytes()
+
+    def test_a_well_formed_row_is_scrubbed_in_place_never_deleted(
+        self, cache_path,
+    ):
+        """Deletion is for rows that cannot be read, and only those.
+
+        The counterweight to the test above: a readable row keeps its
+        identity, its timestamps, and its place in the diff — it just
+        loses the words.
+        """
+        self._write_old_shape(cache_path, _FakeClient(feedback=self.OLD_TEXT))
+        before = {key for key, _, _ in self._raw_rows(cache_path)}
+
+        with CacheStore(cache_path):
+            pass
+
+        assert {key for key, _, _ in self._raw_rows(cache_path)} == before
+        with CacheStore(cache_path) as cache:
+            rows = cache.get_items(SCOPE, "grades")
+        assert rows
+        assert all("feedback" not in row["payload"] for row in rows.values())
+
+    def test_a_malformed_change_detail_is_deleted_too(self, cache_path):
+        """The change history replays for as long as the cache lives.
+
+        An event whose detail will not decode can never be replayed, so
+        it is inert in exactly the way the item row is — and it carries
+        the same before/after feedback text.
+        """
+        import sqlite3
+
+        self._write_old_shape(cache_path, _FakeClient(feedback=self.OLD_TEXT))
+        conn = sqlite3.connect(cache_path, isolation_level=None)
+        try:
+            conn.execute(
+                "INSERT INTO changes (site, category, item_key, kind, detail,"
+                " detected_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (SITE, "grades", "101:broken", "grade_updated",
+                 '{"after": {"feedback": "' + self.EVENT_AFTER,
+                 NOW - 3600),
+            )
+        finally:
+            conn.close()
+        assert self.EVENT_AFTER.encode() in cache_path.read_bytes()
+
+        with CacheStore(cache_path):
+            pass
+
+        conn = sqlite3.connect(cache_path)
+        try:
+            keys = [
+                row[0] for row in
+                conn.execute("SELECT item_key FROM changes").fetchall()
+            ]
+        finally:
+            conn.close()
+        assert "101:broken" not in keys
+        assert "101:9" in keys
+        assert self.EVENT_AFTER.encode() not in cache_path.read_bytes()
+
+    def test_a_v1_marked_cache_reruns_the_scrub_exactly_once(self, cache_path):
+        """The bump is what carries revision 2 to caches revision 1 touched.
+
+        Those caches recorded themselves as scrubbed while still holding
+        the rows revision 1 skipped, so nothing short of a rerun reaches
+        them — and the rerun must happen once, not on every open forever.
+        """
+        from worsaga.cache import (
+            FEEDBACK_RECLAIM_META_KEY,
+            FEEDBACK_SCRUB_META_KEY,
+        )
+
+        self._write_old_shape(
+            cache_path, _FakeClient(feedback=self.OLD_TEXT),
+            extra_rows=[(
+                "grades", "101:broken", "a" * 64,
+                '{not json: "' + self.OLD_TEXT + '"',
+            )],
+            markers=[
+                (FEEDBACK_SCRUB_META_KEY, "1"),
+                (FEEDBACK_RECLAIM_META_KEY, "1"),
+            ],
+        )
+
+        with CacheStore(cache_path):
+            pass
+
+        assert self._markers(cache_path) == ("2", "2")
+        assert "101:broken" not in {
+            key for key, _, _ in self._raw_rows(cache_path)
+        }
+        assert self.OLD_TEXT.encode() not in cache_path.read_bytes()
+
+        # Once. A second open finds both markers current and rewrites
+        # nothing at all, which the file's own bytes are the proof of.
+        settled = cache_path.read_bytes()
+        with CacheStore(cache_path):
+            pass
+        assert cache_path.read_bytes() == settled
 
     def _markers(self, cache_path):
         import sqlite3
@@ -942,7 +1058,7 @@ class TestStoredFeedbackScrub:
         """
         with CacheStore(cache_path):
             pass
-        assert self._markers(cache_path) == ("1", "1")
+        assert self._markers(cache_path) == ("2", "2")
 
     def test_deletes_are_secure_on_every_build(self, cache_path):
         """The zeroing must not hang on the platform's compile flags.
@@ -960,7 +1076,7 @@ class TestStoredFeedbackScrub:
         self._write_old_shape(cache_path, _FakeClient(feedback=self.OLD_TEXT))
         with CacheStore(cache_path):
             pass
-        assert self._markers(cache_path) == ("1", "1")
+        assert self._markers(cache_path) == ("2", "2")
 
     @pytest.mark.parametrize(
         "marker", ["yes", "", "1.0", "v1", "true"],
@@ -986,7 +1102,7 @@ class TestStoredFeedbackScrub:
             pass
 
         assert self.OLD_TEXT.encode() not in cache_path.read_bytes()
-        assert self._markers(cache_path) == ("1", "1")
+        assert self._markers(cache_path) == ("2", "2")
 
     def test_a_marker_from_a_newer_worsaga_is_left_alone(self, cache_path):
         """A build that knows more has been here; do not undo its work."""
@@ -1018,7 +1134,7 @@ class TestStoredFeedbackScrub:
         with CacheStore(cache_path):
             pass
 
-        assert self._markers(cache_path) == ("1", "1")
+        assert self._markers(cache_path) == ("2", "2")
         assert self.OLD_TEXT.encode() not in cache_path.read_bytes()
 
     def test_a_failed_rebuild_is_retried_on_the_next_open(
@@ -1053,19 +1169,19 @@ class TestStoredFeedbackScrub:
             lambda *a, **kw: _RefusesToVacuum(real_connect(*a, **kw)),
         )
         with CacheStore(cache_path) as store:
-            rows = store.get_items(SITE, "grades")
+            rows = store.get_items(SCOPE, "grades")
         monkeypatch.undo()
 
         # Phase one landed: the rows no longer carry the text.
         assert all("feedback" not in row["payload"] for row in rows.values())
-        assert self._markers(cache_path) == ("1", None)
+        assert self._markers(cache_path) == ("2", None)
         # Phase two did not: the words are still in the file's free space.
         assert self.SPILLED.encode() in cache_path.read_bytes()
 
         # The next open retries the rebuild alone, and finishes the job.
         with CacheStore(cache_path):
             pass
-        assert self._markers(cache_path) == ("1", "1")
+        assert self._markers(cache_path) == ("2", "2")
         assert self.SPILLED.encode() not in cache_path.read_bytes()
 
     def test_a_second_opener_does_not_declare_the_rebuild_done(
@@ -1108,7 +1224,7 @@ class TestStoredFeedbackScrub:
         with CacheStore(cache_path):
             pass
         monkeypatch.undo()
-        assert self._markers(cache_path) == ("1", None)
+        assert self._markers(cache_path) == ("2", None)
 
         # Opener B: sees an already-scrubbed cache with nothing to do, and
         # must not mistake that for a cache that never needed reclaiming.
@@ -1120,13 +1236,13 @@ class TestStoredFeedbackScrub:
         with CacheStore(cache_path):
             pass
         monkeypatch.undo()
-        assert self._markers(cache_path) == ("1", None)
+        assert self._markers(cache_path) == ("2", None)
         assert self.SPILLED.encode() in cache_path.read_bytes()
 
         # A third open, with a working rebuild, finishes the job.
         with CacheStore(cache_path):
             pass
-        assert self._markers(cache_path) == ("1", "1")
+        assert self._markers(cache_path) == ("2", "2")
         assert self.SPILLED.encode() not in cache_path.read_bytes()
 
     def test_a_pathological_row_neither_crashes_nor_holds_a_transaction(
@@ -1134,8 +1250,9 @@ class TestStoredFeedbackScrub:
     ):
         """Deeply nested JSON raises RecursionError, not a parse error.
 
-        The row is skipped; the open completes; nothing is left holding a
-        write transaction on the cache.
+        It is caught for the row rather than for the migration: the row is
+        deleted, the open completes, everything else is scrubbed, and
+        nothing is left holding a write transaction on the cache.
         """
         nested = '{"a":' * 4000 + '{"feedback": "deep"}' + "}" * 4000
         self._write_old_shape(
@@ -1150,7 +1267,7 @@ class TestStoredFeedbackScrub:
             (key, payload) for key, _, payload in self._raw_rows(cache_path)
         )
         assert self.OLD_TEXT not in rows["101:9"]
-        assert rows["101:deep"] == nested
+        assert "101:deep" not in rows
 
     def test_an_unexpected_failure_rolls_back_and_defers(
         self, cache_path, monkeypatch,
@@ -1172,7 +1289,7 @@ class TestStoredFeedbackScrub:
         assert self._markers(cache_path) == (None, None)
         with CacheStore(cache_path):
             pass
-        assert self._markers(cache_path) == ("1", "1")
+        assert self._markers(cache_path) == ("2", "2")
         assert self.OLD_TEXT.encode() not in cache_path.read_bytes()
 
     @pytest.mark.parametrize(
@@ -1199,7 +1316,7 @@ class TestStoredFeedbackScrub:
         self._write_old_shape(cache_path, client)
 
         with CacheStore(cache_path) as cache:
-            rows = cache.get_items(SITE, "grades")
+            rows = cache.get_items(SCOPE, "grades")
         assert rows["101:9"]["fingerprint"].startswith("v2:")
 
         client.feedback = "Rewritten after moderation."
@@ -1229,7 +1346,7 @@ class TestStoredFeedbackScrub:
         )
 
         with CacheStore(cache_path) as cache:
-            rows = cache.get_items(SITE, "grades")
+            rows = cache.get_items(SCOPE, "grades")
 
         assert "feedback" not in rows["101:9"]["payload"]
         assert rows["101:9"]["fingerprint"] == before["101:9"]
@@ -1254,7 +1371,7 @@ class TestStoredFeedbackScrub:
         """The exception is for edited text only, not for everything."""
         self._write_old_shape(cache_path, _FakeClient(feedback=self.OLD_TEXT))
         with CacheStore(cache_path) as cache:
-            rows = cache.get_items(SITE, "grades")
+            rows = cache.get_items(SCOPE, "grades")
         assert rows["101:9"]["fingerprint"].startswith("v2:")
 
     def test_other_categories_are_never_touched(self, cache_path):

@@ -26,11 +26,15 @@ created owner-only (0600) before SQLite opens it, so the index and its
 journal are private from the first byte. Set ``WORSAGA_INDEX_PATH`` to
 relocate the index (used by tests).
 
-Indexed documents are bound to the Moodle account that fetched them:
-building refuses to add to an index another account filled for the same
-site, and searching applies the same check whenever the process has
-already verified an identity. A purely offline search does not — see
-:mod:`worsaga.principal` for that boundary.
+Indexed documents are keyed by the Moodle account that fetched them, not
+by site alone: a document row's ``site`` column holds a **scope** (see
+:func:`worsaga.principal.scope_key`), so two accounts on one Moodle each
+search their own documents out of one index file. Opening the store runs
+the one-time migration that moves site-keyed rows an older Worsaga wrote
+into the scope of the account it recorded as their owner; documents it
+cannot attribute are quarantined, matched by no search and counted in no
+stats. See :mod:`worsaga.principal` for the rules and the one gap in
+them.
 """
 
 from __future__ import annotations
@@ -56,8 +60,14 @@ from worsaga.extraction import (
 from worsaga.materials import extract_materials, get_section_materials
 from worsaga.principal import (
     assert_principal,
+    canonical_origin,
+    is_scoped_key,
     known_principal,
     principal_meta_key,
+    report_quarantine,
+    resolve_read_scope,
+    scope_key,
+    scopes_for_origin,
 )
 from worsaga.principal import (
     bind_principal as _bind_principal,
@@ -72,11 +82,17 @@ logger = logging.getLogger(__name__)
 _APP_NAME = "worsaga"
 SCHEMA_VERSION = 1
 
-#: What to tell a user whose index belongs to another account.
+#: What to tell a user whose stored stamp disagrees with the scope
+#: holding it — a hand-edited or restored file, since nothing Worsaga
+#: writes can produce that.
 _INDEX_REMEDY = (
     "Delete that file and run 'worsaga index' again to rebuild it for this "
     "account, or set WORSAGA_INDEX_PATH to a separate path per account."
 )
+
+#: Marker for the per-account keying migration, and its revision.
+SCOPE_MIGRATION_META_KEY = "store_scope_namespaced"
+SCOPE_MIGRATION_VERSION = 1
 
 #: Default cap on files fetched per build run. Unchanged files are
 #: skipped without a fetch, so repeated runs make incremental progress
@@ -176,11 +192,11 @@ class TextIndexStore:
     transaction so a crash mid-write can never leave a document row
     pointing at half-written pages.
 
-    **Account binding is enforced one layer up.** :meth:`bind_principal`
-    and :meth:`check_principal` are the checks, but ``build_text_index``
-    and ``search_text_index`` are what call them. Calling
-    :meth:`upsert_document` directly from library code bypasses the
-    guard. Deliberate interim shape — see the same note on
+    **Every method takes a scope key, not a site**, built from a verified
+    principal by :func:`worsaga.principal.scope_key`. The store filters on
+    it and nothing else, which is what keeps two accounts' documents
+    apart; ``build_text_index`` owns the rule that no document is written
+    without a verified identity. See the same note on
     :class:`worsaga.cache.CacheStore`.
     """
 
@@ -230,6 +246,7 @@ class TextIndexStore:
             "INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
             ("schema_version", str(SCHEMA_VERSION)),
         )
+        self._namespace_legacy_documents()
 
     def __enter__(self) -> TextIndexStore:
         return self
@@ -242,12 +259,172 @@ class TextIndexStore:
             self._conn.execute("ROLLBACK")
         self._conn.close()
 
+    # ── Keying ────────────────────────────────────────────────────
+
+    def _namespace_legacy_documents(self) -> None:
+        """Move site-keyed documents into their account's scope, once.
+
+        The same migration the sync cache runs, on the one table that
+        needs it, and for the same reason: the recorded stamp is proof of
+        whose documents these are, so a single-account index upgrades
+        without re-fetching a byte, and an index with no stamp names
+        nobody and must not be handed to whoever searches next.
+
+        Failure is not fatal to opening the index — the marker stays
+        unset and the next open retries — but it is *not* silent for
+        searching: until the migration lands, the documents stay under
+        keys no search builds, so an index that keeps failing to migrate
+        looks empty rather than looking like somebody else's.
+        """
+        try:
+            done = self._meta_version(SCOPE_MIGRATION_META_KEY)
+        except sqlite3.Error as exc:  # pragma: no cover - unreadable meta
+            logger.debug("could not read the index keying marker: %s", exc)
+            return
+        if done is not None and done >= SCOPE_MIGRATION_VERSION:
+            return
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            done = self._meta_version(SCOPE_MIGRATION_META_KEY)
+            if done is not None and done >= SCOPE_MIGRATION_VERSION:
+                self._conn.execute("COMMIT")
+                return
+            adopted, quarantined = self._namespace_documents_locked()
+            self._set_meta(SCOPE_MIGRATION_META_KEY, SCOPE_MIGRATION_VERSION)
+            self._conn.execute("COMMIT")
+        except Exception as exc:
+            logger.debug("deferred the index keying migration: %s", exc)
+            try:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+            except sqlite3.Error:  # pragma: no cover - nothing left to do
+                pass
+            return
+        if adopted:
+            logger.debug(
+                "keyed %d site(s) of indexed documents to their account in %s",
+                adopted, self.path,
+            )
+        report_quarantine(
+            groups=quarantined,
+            store_label="search index",
+            store_path=str(self.path),
+        )
+
+    def _namespace_documents_locked(self) -> tuple[int, int]:
+        adopted = quarantined = 0
+        for legacy in sorted(self.known_scopes()):
+            if is_scoped_key(legacy):
+                continue
+            principal = self.get_principal(legacy)
+            if principal is None:
+                quarantined += 1
+                continue
+            scope = scope_key(legacy, principal)
+            # Delete before updating, rather than ``UPDATE OR REPLACE``.
+            # A document owns its pages through ``doc_id``, and REPLACE
+            # would drop the row while leaving its pages behind as
+            # unreachable text — the opposite of what a privacy-motivated
+            # migration should do. Only reachable when two spellings of
+            # one origin canonicalise together; the row already in the
+            # scope wins, and the duplicate goes with its pages.
+            for (doc_id,) in self._conn.execute(
+                "SELECT legacy.id FROM documents legacy"
+                " JOIN documents kept ON kept.site = ?"
+                " AND kept.doc_key = legacy.doc_key"
+                " WHERE legacy.site = ?",
+                (scope, legacy),
+            ).fetchall():
+                self._conn.execute(
+                    "DELETE FROM pages WHERE doc_id = ?", (doc_id,),
+                )
+                self._conn.execute(
+                    "DELETE FROM documents WHERE id = ?", (doc_id,),
+                )
+            self._conn.execute(
+                "UPDATE documents SET site = ? WHERE site = ?", (scope, legacy),
+            )
+            self._conn.execute(
+                "DELETE FROM meta WHERE key = ?", (principal_meta_key(legacy),),
+            )
+            self._set_meta(principal_meta_key(scope), principal)
+            adopted += 1
+        return adopted, quarantined
+
+    def _meta_version(self, key: str) -> int | None:
+        """Return *key* as an integer, or None if absent or not one."""
+        row = self._conn.execute(
+            "SELECT value FROM meta WHERE key = ?", (key,),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            return int(str(row[0]).strip())
+        except (TypeError, ValueError):
+            return None
+
+    def _set_meta(self, key: str, value: Any) -> None:
+        self._conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?, ?)"
+            " ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            (key, str(value)),
+        )
+
+    def known_scopes(self) -> set[str]:
+        """Return every key this index still holds documents under."""
+        rows = self._conn.execute(
+            "SELECT DISTINCT site FROM documents"
+        ).fetchall()
+        return {str(row[0]) for row in rows}
+
+    def scopes_for(self, site: str) -> list[str]:
+        """Return the accounts' scopes this index holds for *site*."""
+        return scopes_for_origin(self.known_scopes(), site)
+
+    def read_scope(self, site: str, principal: int | None = None) -> str | None:
+        """Return the scope an offline search of *site* should look in."""
+        return resolve_read_scope(self.known_scopes(), site, principal)
+
+    def quarantined_scopes(self, site: str | None = None) -> list[str]:
+        """Return the legacy keys the migration could not attribute."""
+        origin = None if site is None else canonical_origin(site)
+        return sorted(
+            key for key in self.known_scopes()
+            if not is_scoped_key(key)
+            and (origin is None or canonical_origin(key) == origin)
+        )
+
+    def purge_scope(self, scope: str) -> int:
+        """Delete every document, page, and stamp under *scope*.
+
+        Returns how many documents went. Pages are deleted through their
+        document, so nothing is left behind holding text.
+        """
+        rows = self._conn.execute(
+            "SELECT id FROM documents WHERE site = ?", (scope,),
+        ).fetchall()
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            for (doc_id,) in rows:
+                self._conn.execute(
+                    "DELETE FROM pages WHERE doc_id = ?", (doc_id,),
+                )
+            self._conn.execute("DELETE FROM documents WHERE site = ?", (scope,))
+            self._conn.execute(
+                "DELETE FROM meta WHERE key = ?", (principal_meta_key(scope),),
+            )
+            self._conn.execute("COMMIT")
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+        return len(rows)
+
     # ── Account binding ───────────────────────────────────────────
 
-    def get_principal(self, site: str) -> int | None:
-        """Return the Moodle user id this index's *site* documents came from."""
+    def get_principal(self, scope: str) -> int | None:
+        """Return the Moodle user id this index's *scope* documents came from."""
         row = self._conn.execute(
-            "SELECT value FROM meta WHERE key = ?", (principal_meta_key(site),),
+            "SELECT value FROM meta WHERE key = ?", (principal_meta_key(scope),),
         ).fetchone()
         if row is None:
             return None
@@ -256,47 +433,53 @@ class TextIndexStore:
         except (TypeError, ValueError):
             return None
 
-    def holds_site_data(self, site: str) -> bool:
-        """Return True if any document for *site* is already indexed."""
+    def holds_site_data(self, scope: str) -> bool:
+        """Return True if any document under *scope* is already indexed."""
         row = self._conn.execute(
-            "SELECT 1 FROM documents WHERE site = ? LIMIT 1", (site,),
+            "SELECT 1 FROM documents WHERE site = ? LIMIT 1", (scope,),
         ).fetchone()
         return row is not None
 
-    def bind_principal(self, site: str, principal: int | None) -> bool:
-        """Bind this index's *site* documents to the authenticated account.
+    def bind_principal(self, scope: str, principal: int | None) -> bool:
+        """Stamp *scope* with the authenticated account. May this run write?
 
-        Returns whether the caller may go on to write; ``False`` means
-        this run verified no identity while the index already belongs to
-        one. A mismatch raises instead.
+        ``False`` — index nothing — when this run verified no identity.
+        There is no unattributed namespace, so that holds for an empty
+        index as much as for a full one. A stamp disagreeing with the
+        scope holding it raises; see
+        :meth:`worsaga.cache.CacheStore.bind_principal`.
         """
-        stored = self.get_principal(site)
+        if principal is None:
+            return False
         stamp = _bind_principal(
-            stored=stored,
+            stored=self.get_principal(scope),
             principal=principal,
-            site=site,
+            site=scope,
             store_label="search index",
             store_path=str(self.path),
             remedy=_INDEX_REMEDY,
-            holds_data=self.holds_site_data(site),
         )
         if stamp is not None:
             self._conn.execute(
                 "INSERT INTO meta (key, value) VALUES (?, ?)"
                 " ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-                (principal_meta_key(site), str(stamp)),
+                (principal_meta_key(scope), str(stamp)),
             )
-        return principal is not None or stored is None
+        return True
 
-    def check_principal(self, site: str, principal: int | None) -> None:
-        """Refuse a read of *site* documents belonging to another account.
+    def check_principal(self, scope: str | None, principal: int | None) -> None:
+        """Refuse a read whose stamp disagrees with the scope holding it.
 
-        Check-only: an unstamped index is not adopted by a read.
+        Belt over the keying's braces: the scope is derived from the same
+        principal being checked, so this can only fire on a file somebody
+        edited or restored. Cheap enough to keep for that case.
         """
+        if scope is None:
+            return
         assert_principal(
-            stored=self.get_principal(site),
+            stored=self.get_principal(scope),
             principal=principal,
-            site=site,
+            site=scope,
             store_label="search index",
             store_path=str(self.path),
             remedy=_INDEX_REMEDY,
@@ -304,17 +487,17 @@ class TextIndexStore:
 
     # ── Documents ─────────────────────────────────────────────────
 
-    def get_fingerprint(self, site: str, doc_key: str) -> str | None:
+    def get_fingerprint(self, scope: str, doc_key: str) -> str | None:
         """Return the stored fingerprint for a document, or None."""
         row = self._conn.execute(
             "SELECT fingerprint FROM documents WHERE site = ? AND doc_key = ?",
-            (site, doc_key),
+            (scope, doc_key),
         ).fetchone()
         return row[0] if row else None
 
     def upsert_document(
         self,
-        site: str,
+        scope: str,
         doc_key: str,
         fingerprint: str,
         meta: dict[str, Any],
@@ -360,7 +543,7 @@ class TextIndexStore:
                 " page_count = excluded.page_count,"
                 " indexed_at = excluded.indexed_at",
                 (
-                    site, doc_key, int(meta.get("course_id", 0)),
+                    scope, doc_key, int(meta.get("course_id", 0)),
                     clean["course_shortname"], clean["section_name"],
                     clean["module_name"], clean["file_name"],
                     clean["file_type"], clean["view_url"],
@@ -369,7 +552,7 @@ class TextIndexStore:
             )
             doc_id = self._conn.execute(
                 "SELECT id FROM documents WHERE site = ? AND doc_key = ?",
-                (site, doc_key),
+                (scope, doc_key),
             ).fetchone()[0]
             self._conn.execute("DELETE FROM pages WHERE doc_id = ?", (doc_id,))
             self._conn.executemany(
@@ -382,7 +565,7 @@ class TextIndexStore:
             raise
 
     def delete_missing(
-        self, site: str, course_id: int, keep_keys: set[str],
+        self, scope: str, course_id: int, keep_keys: set[str],
     ) -> int:
         """Delete a course's documents whose key is not in *keep_keys*.
 
@@ -393,7 +576,7 @@ class TextIndexStore:
         rows = self._conn.execute(
             "SELECT id, doc_key FROM documents"
             " WHERE site = ? AND course_id = ?",
-            (site, int(course_id)),
+            (scope, int(course_id)),
         ).fetchall()
         stale = [(doc_id,) for doc_id, doc_key in rows
                  if doc_key not in keep_keys]
@@ -417,7 +600,7 @@ class TextIndexStore:
 
     def search(
         self,
-        site: str,
+        scope: str | None,
         query: str,
         *,
         course_id: int | None = None,
@@ -429,9 +612,13 @@ class TextIndexStore:
         Each hit carries course/section/file context, the 1-based
         ``page``, a bracket-highlighted ``snippet``, and a relevance
         ``score`` (higher is better).
+
+        A ``None`` *scope* means the caller could not work out whose
+        documents to search, and the answer is no hits — never every
+        account's hits, which is what leaving the filter off would do.
         """
         match = fts_match_expression(query)
-        if not match:
+        if not match or scope is None:
             return []
         sql = (
             "SELECT d.course_id, d.course_shortname, d.section_name,"
@@ -441,7 +628,7 @@ class TextIndexStore:
             " FROM pages JOIN documents d ON d.id = pages.doc_id"
             " WHERE pages MATCH ? AND d.site = ?"
         )
-        params: list[Any] = [match, site]
+        params: list[Any] = [match, scope]
         if course_id is not None:
             sql += " AND d.course_id = ?"
             params.append(int(course_id))
@@ -474,13 +661,19 @@ class TextIndexStore:
 
     # ── Stats ─────────────────────────────────────────────────────
 
-    def stats(self, site: str) -> dict[str, Any]:
-        """Return index coverage for *site* (documents, pages, courses)."""
+    def stats(self, scope: str | None) -> dict[str, Any]:
+        """Return index coverage under *scope* (documents, pages, courses).
+
+        Counts only this account's documents, so "nothing indexed yet" is
+        an honest answer for an account that has not indexed anything even
+        when the file is full of somebody else's. A ``None`` scope counts
+        nothing, for the reason :meth:`search` gives.
+        """
         docs, pages, courses, last = self._conn.execute(
             "SELECT COUNT(*), COALESCE(SUM(page_count), 0),"
             " COUNT(DISTINCT course_id), MAX(indexed_at)"
             " FROM documents WHERE site = ?",
-            (site,),
+            (scope,),
         ).fetchone()
         return {
             "documents": int(docs),
@@ -543,17 +736,21 @@ def build_text_index(
         # Before the first document is written, and read here rather than
         # earlier: the course list above is an authenticated call that
         # injects the user id, so reaching this point with data means the
-        # identity is verified. An index another account filled for this
-        # site is refused, not appended to.
-        if not store.bind_principal(site, known_principal(client)):
+        # identity is verified. Everything below is written under this
+        # account's scope, and there is no scope to write under without
+        # one.
+        principal = known_principal(client)
+        scope = None if principal is None else scope_key(site, principal)
+        if scope is None or not store.bind_principal(scope, principal):
             logger.warning(
-                "The account behind this run was never verified, and the "
-                "search index at %s already belongs to another account; "
-                "nothing was indexed.", store.path,
+                "The account behind this run was never verified, so the "
+                "documents it fetched could not be attributed to anybody; "
+                "nothing was indexed into %s.", store.path,
             )
             warnings.append(
-                "nothing was indexed: this run could not be attributed to "
-                "the account the index belongs to"
+                "nothing was indexed: this run verified no Moodle account, "
+                "and every indexed document is filed under the account that "
+                "fetched it"
             )
             courses = []
         for course in courses:
@@ -592,7 +789,7 @@ def build_text_index(
                     continue
                 doc_key = f"{cid}:{material.get('dedupe_key', '')}"
                 fingerprint = material_fingerprint(material)
-                if store.get_fingerprint(site, doc_key) == fingerprint:
+                if store.get_fingerprint(scope, doc_key) == fingerprint:
                     unchanged += 1
                     continue
                 if indexed + failed >= max_files:
@@ -625,7 +822,7 @@ def build_text_index(
                 for warning in result.get("warnings", []):
                     warnings.append(f"{shortname or cid}: {file_name}: {warning}")
                 store.upsert_document(
-                    site, doc_key, fingerprint,
+                    scope, doc_key, fingerprint,
                     {
                         "course_id": cid,
                         "course_shortname": shortname,
@@ -647,11 +844,11 @@ def build_text_index(
                 # budget stopped mid-course), so anything indexed that
                 # is no longer listed was deleted or renamed on Moodle.
                 # Week-scoped builds see only a slice and never delete.
-                removed += store.delete_missing(site, cid, observed_keys)
+                removed += store.delete_missing(scope, cid, observed_keys)
             if budget_exhausted:
                 break
 
-        stats = store.stats(site)
+        stats = store.stats(scope)
         resolved_path = str(store.path)
 
     if budget_exhausted:
@@ -695,20 +892,32 @@ def search_text_index(
     indexed yet" and prompt for a ``worsaga index`` run.
 
     *principal* is the verified user id when the calling process already
-    knows one (see :func:`worsaga.principal.known_principal`); the search
-    then refuses an index bound to a different account. Callers that
-    cannot supply one without a network request must pass ``None`` — this
-    function's contract is that it never contacts Moodle.
+    knows one (see :func:`worsaga.principal.known_principal`), and it
+    names the scope searched exactly. Callers that cannot supply one
+    without a network request must pass ``None`` — this function's
+    contract is that it never contacts Moodle — and the scope is then
+    resolved from the index itself: the single account's documents it
+    holds for this site, or nothing when it holds several sets and cannot
+    tell which is asking. Nothing is ever searched across accounts.
     """
     with TextIndexStore(index_path) as store:
-        store.check_principal(site, principal)
+        scope = store.read_scope(site, principal)
+        store.check_principal(scope, principal)
+        if scope is None and len(store.scopes_for(site)) > 1:
+            logger.warning(
+                "The search index at %s holds documents for more than one "
+                "Moodle account on %s and this search verified none of them, "
+                "so it searched nothing rather than guess. Run 'worsaga "
+                "index' (which authenticates) to search as that account.",
+                store.path, site,
+            )
         hits = store.search(
-            site, query,
+            scope, query,
             course_id=course_id,
             course_shortname=course_shortname,
             limit=limit,
         )
-        stats = store.stats(site)
+        stats = store.stats(scope)
         resolved_path = str(store.path)
     return sanitize_payload({
         "site": site,

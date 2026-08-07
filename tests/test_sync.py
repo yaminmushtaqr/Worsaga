@@ -8,6 +8,7 @@ import pytest
 
 from worsaga.client import MoodleWriteAttemptError
 from worsaga.demo import DemoMoodleClient
+from worsaga.principal import scope_key
 from worsaga.sync import (
     SYNC_CATEGORIES,
     collect_snapshots,
@@ -20,10 +21,25 @@ FUTURE = NOW + 5 * 86400
 RECENT = NOW - 2 * 86400
 
 
+SITE = "https://moodle.example.com"
+USERID = 7
+
+#: What every row this client's runs write is keyed by. Tests that read
+#: the cache directly have to use it, because a bare site key names the
+#: quarantined legacy namespace and matches nothing a sync wrote.
+SCOPE = scope_key(SITE, USERID)
+
+
 class _FakeClient:
     """Mutable fake Moodle client covering every synced category."""
 
-    base_url = "https://moodle.example.com"
+    base_url = SITE
+    #: A real client that returns course data has necessarily verified
+    #: its identity — every authenticated read injects the user id — so a
+    #: fake that returns data and claims no identity is a client shape
+    #: that cannot exist. ``_NoIdentityClient`` below is the one that
+    #: legitimately has none.
+    verified_userid = USERID
 
     def __init__(self):
         self.courses = [
@@ -407,14 +423,14 @@ class TestSincePrecision:
 
         with CacheStore(cache_path) as store:
             store.record_change(
-                "site", "grades", "k1",
+                SCOPE, "grades", "k1",
                 {"kind": "grade_updated", "title": "old"}, now=100,
             )
             store.record_change(
-                "site", "grades", "k2",
+                SCOPE, "grades", "k2",
                 {"kind": "grade_updated", "title": "new"}, now=200,
             )
-        changes = get_recent_changes("site", cache_path=cache_path, since_ts=150)
+        changes = get_recent_changes(SITE, cache_path=cache_path, since_ts=150)
         assert [c["title"] for c in changes] == ["new"]
 
 

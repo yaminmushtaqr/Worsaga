@@ -45,6 +45,19 @@ per-class (:data:`CIRCUIT_REMEDIES`, rendered by :func:`circuit_message`)
 rather than one string: telling somebody to fix credentials that were
 never rejected is worse than saying nothing.
 
+**Keyed by origin, not by account.** Everything else Worsaga stores
+locally is keyed per (origin, account) — see :mod:`worsaga.principal` —
+and this is the one deliberate exception, for the same reason the sync
+lock is: an unattended run consults the circuit *before* it makes a
+request, so before any identity has been verified. It costs nothing in
+practice. There is one scheduler registration per machine, bound to one
+account, so the unattended runs this governs are single-account by
+construction; and a foreground run ignores the circuit entirely, which is
+what makes a manual sync the way back. A key written by an older Worsaga
+under an uncanonicalised URL is simply never read again — a forgotten
+failure count, which this module already treats as the recoverable
+direction.
+
 The state lives in one small owner-only JSON file in
 :func:`worsaga.config.default_state_dir` (``WORSAGA_STATE_DIR`` relocates
 it). Losing or corrupting it costs a forgotten failure count and nothing

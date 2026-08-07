@@ -995,49 +995,117 @@ class TestCourseNotFoundMcp:
         assert "principal_mismatch" in mcp_server.ERROR_CODES
 
 
-class TestPrincipalMismatchMcp:
-    """A store belonging to another Moodle account is a structured error,
-    not an unhandled tool exception."""
+class TestSecondAccountMcp:
+    """Another account's data in the same store files is not an obstacle.
 
-    def _bound_to_someone_else(self, tmp_path, monkeypatch):
-        """Point the stores at files stamped for a different account."""
+    It used to be: the stores were keyed by site, so a store stamped for
+    somebody else refused every tool that touched it and told the user to
+    delete the file. Now the rows are keyed per account, so this account
+    simply works — and sees none of the other one's.
+    """
+
+    def _with_another_accounts_data(self, tmp_path, monkeypatch):
+        """Fill the store files with a *different* account's rows."""
         from worsaga.cache import CacheStore
+        from worsaga.principal import scope_key
         from worsaga.textindex import TextIndexStore
 
         client = _demo()
-        cache_path = tmp_path / "other-cache.db"
-        index_path = tmp_path / "other-search.db"
+        other = scope_key(client.base_url, 999)
+        cache_path = tmp_path / "shared-cache.db"
+        index_path = tmp_path / "shared-search.db"
         monkeypatch.setenv("WORSAGA_CACHE_PATH", str(cache_path))
         monkeypatch.setenv("WORSAGA_INDEX_PATH", str(index_path))
         with CacheStore(cache_path) as store:
-            store.bind_principal(client.base_url, 999)
+            store.bind_principal(other, 999)
+            store.record_change(
+                other, "grades", "1:1",
+                {"kind": "grade_updated", "title": "Not yours"}, now=1,
+            )
             store.commit()
         with TextIndexStore(index_path) as store:
-            store.bind_principal(client.base_url, 999)
-        return client
+            store.bind_principal(other, 999)
+            store.upsert_document(
+                other, "1:doc", "fp",
+                {"course_id": 1, "file_name": "theirs.pdf"},
+                [(1, "elasticity of demand, privately")],
+            )
+        return client, other
 
-    def test_sync_now_returns_the_structured_error(self, tmp_path, monkeypatch):
-        client = self._bound_to_someone_else(tmp_path, monkeypatch)
+    def test_sync_now_succeeds_alongside_another_account(
+        self, tmp_path, monkeypatch,
+    ):
+        client, _ = self._with_another_accounts_data(tmp_path, monkeypatch)
         with patch.object(mcp_server, "_get_client", return_value=client):
             result = mcp_server.sync_now()
-        assert result["error_code"] == "principal_mismatch"
-        assert "999" in result["error"]
+        assert "error_code" not in result
+        assert result["outcome"] == "success"
 
-    def test_build_search_index_returns_the_structured_error(
+    def test_build_search_index_succeeds_alongside_another_account(
         self, tmp_path, monkeypatch,
     ):
-        client = self._bound_to_someone_else(tmp_path, monkeypatch)
+        client, _ = self._with_another_accounts_data(tmp_path, monkeypatch)
         with patch.object(mcp_server, "_get_client", return_value=client):
-            result = mcp_server.build_search_index()
-        assert result["error_code"] == "principal_mismatch"
-        assert "999" in result["error"]
+            result = mcp_server.build_search_index(max_files=2)
+        assert "error_code" not in result
+        assert result["files_indexed"] > 0
 
-    def test_search_text_returns_the_structured_error(
+    def test_search_text_never_returns_the_other_accounts_pages(
         self, tmp_path, monkeypatch,
     ):
-        client = self._bound_to_someone_else(tmp_path, monkeypatch)
+        client, _ = self._with_another_accounts_data(tmp_path, monkeypatch)
         with patch.object(mcp_server, "_get_client", return_value=client):
-            result = mcp_server.search_text("elasticity")
+            result = mcp_server.search_text("privately")
+        assert "error_code" not in result
+        assert result["hits"] == []
+        # Their document is not even counted as coverage for this account.
+        assert result["index"]["documents"] == 0
+
+    def test_get_changes_never_replays_the_other_accounts_history(
+        self, tmp_path, monkeypatch,
+    ):
+        client, _ = self._with_another_accounts_data(tmp_path, monkeypatch)
+        with patch.object(mcp_server, "_get_client", return_value=client):
+            events = mcp_server.get_changes(since_days=365)
+        assert all(event.get("title") != "Not yours" for event in events)
+
+    def test_the_other_accounts_rows_survive_this_accounts_work(
+        self, tmp_path, monkeypatch,
+    ):
+        from worsaga.cache import CacheStore
+
+        client, other = self._with_another_accounts_data(tmp_path, monkeypatch)
+        with patch.object(mcp_server, "_get_client", return_value=client):
+            mcp_server.sync_now()
+        with CacheStore(tmp_path / "shared-cache.db") as store:
+            kept = store.get_changes(other, since_ts=0)
+        assert [event["title"] for event in kept] == ["Not yours"]
+
+    def test_a_tampered_stamp_is_still_a_structured_error(
+        self, tmp_path, monkeypatch,
+    ):
+        """The mismatch path is not gone, just unreachable by accident.
+
+        Nothing Worsaga writes can put one account's id on another
+        account's scope — the scope is built from the id being stamped —
+        so this is a file somebody edited or restored, and the tool must
+        still say so rather than raise through the MCP boundary.
+        """
+        from worsaga.cache import CacheStore
+        from worsaga.principal import principal_meta_key, scope_key
+
+        client, _ = self._with_another_accounts_data(tmp_path, monkeypatch)
+        mine = scope_key(client.base_url, client.verified_userid)
+        with CacheStore(tmp_path / "shared-cache.db") as store:
+            store.begin_immediate()
+            store._conn.execute(
+                "INSERT INTO meta (key, value) VALUES (?, ?)"
+                " ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                (principal_meta_key(mine), "999"),
+            )
+            store.commit()
+        with patch.object(mcp_server, "_get_client", return_value=client):
+            result = mcp_server.sync_now()
         assert result["error_code"] == "principal_mismatch"
         assert "999" in result["error"]
 

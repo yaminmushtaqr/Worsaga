@@ -8,6 +8,7 @@ import pytest
 from worsaga.cli import main
 from worsaga.client import MoodleWriteAttemptError
 from worsaga.demo import DemoMoodleClient
+from worsaga.principal import scope_key
 from worsaga.textindex import (
     TextIndexStore,
     build_text_index,
@@ -19,12 +20,20 @@ from worsaga.textindex import (
 from worsaga.redact import REDACTED
 
 SITE = "https://moodle.example.com"
+USERID = 7
+
+#: Every indexed document is keyed by the account that fetched it, so a
+#: test reading the store directly has to name that account's scope.
+SCOPE = scope_key(SITE, USERID)
 
 
 class _MutableClient:
     """Minimal offline client whose course files can change between builds."""
 
     base_url = SITE
+    #: A client that returns a course list has verified its identity by
+    #: definition (the call injects the user id), so this fake says so.
+    verified_userid = USERID
 
     def __init__(self):
         self.files = {

@@ -1575,6 +1575,11 @@ def get_changes(
             limit=_bounded(
                 limit, default=MAX_CHANGES, minimum=1, maximum=MAX_CHANGES,
             ),
+            # Only an identity this server already verified — after a
+            # sync_now() in the same session, say — so the no-network
+            # contract holds. Without one the cache resolves the account
+            # from what it holds.
+            principal=known_principal(_get_client()),
         )
     except ValueError as exc:
         return [{"error": str(exc)}]

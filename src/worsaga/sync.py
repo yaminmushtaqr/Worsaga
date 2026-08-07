@@ -7,10 +7,14 @@ grade updates, and forum updates.
 
 Correctness rules:
 
-- The first successful sync of a category for a site establishes a
+- The first successful sync of a category for an account establishes a
   baseline and emits no change events. Baseline state is recorded
-  explicitly per (site, category) — an empty category still finishes
-  baselining.
+  explicitly per (scope, category) — an empty category still finishes
+  baselining. The *scope* is the Moodle origin together with the verified
+  account, so a second account on the same Moodle baselines separately
+  rather than diffing against the first account's rows; nothing is
+  written for a run that verified no account at all, because there is no
+  scope to write it under. See :mod:`worsaga.principal`.
 - A failed category fetch is reported as a warning and the category is
   skipped (``synced: false``) — an errored fetch is never mistaken for
   an empty (or changed) Moodle. Deadline and forum fetches are strict
@@ -36,9 +40,14 @@ Correctness rules:
   state, and their change history left exactly as they were — no
   tombstones, no "disappeared" events, no reset baseline. Re-enabling one
   later resumes the diff from where it stopped.
-- One sync per site at a time, enforced across processes by
+- One sync per *origin* at a time, enforced across processes by
   :mod:`worsaga.synclock`, so a ``watch`` loop and a scheduled run cannot
-  fetch every course twice at once.
+  fetch every course twice at once. Deliberately per origin and not per
+  account, unlike everything else here: the lock has to be taken before
+  the first request, which is before any identity has been verified, and
+  it exists to keep two processes off one Moodle rather than to keep two
+  accounts' data apart. Two accounts on one site therefore take turns —
+  the conservative direction, and the one the server would choose.
 - Unattended runs consult the circuit breaker in :mod:`worsaga.syncstate`
   first: once a sync has had its credentials rejected they stop before
   touching the network until a foreground sync succeeds.
@@ -94,7 +103,7 @@ from worsaga.grademeta import (
 from worsaga.grades import collect_grades
 from worsaga.materials import extract_materials, strip_file_urls
 from worsaga.models import change_record
-from worsaga.principal import known_principal
+from worsaga.principal import canonical_origin, known_principal, scope_key
 from worsaga.synclock import SyncLock
 from worsaga.syncstate import (
     circuit_message,
@@ -843,6 +852,12 @@ def run_sync(
     """
     started_at = int(time.time()) if now is None else int(now)
     site = client.base_url
+    # The lock and the circuit breaker are both consulted before the first
+    # request, so neither can be keyed by an account nobody has verified
+    # yet. Both are keyed by the canonical origin instead — see the module
+    # docstring for the lock, and :mod:`worsaga.syncstate` for why an
+    # unattended run is single-account by construction anyway.
+    origin = canonical_origin(site)
     # Resolved before anything else: an unusable selection is a
     # configuration error, and one that has to surface before a run makes
     # requests it may not have been allowed to make.
@@ -853,7 +868,7 @@ def run_sync(
     is_demo = bool(getattr(client, "is_demo", False))
 
     if unattended and not is_demo:
-        blocked = circuit_state(site)
+        blocked = circuit_state(origin)
         if blocked is not None:
             logger.warning(
                 "Skipping the unattended sync of %s: %s",
@@ -872,7 +887,9 @@ def run_sync(
                 },
             )
 
-    lock = None if is_demo else SyncLock(site, _resolved_cache_path(cache_path))
+    lock = None if is_demo else SyncLock(
+        origin, _resolved_cache_path(cache_path),
+    )
     if lock is not None and not lock.acquire():
         logger.info("Sync of %s skipped: %s", site, lock.busy_message())
         result = _no_run_result(
@@ -884,13 +901,14 @@ def run_sync(
             categories=selected,
             extra={"skipped_reason": "sync_in_progress"},
         )
-        record_outcome(site, "skipped", now=started_at)
+        record_outcome(origin, "skipped", now=started_at)
         return result
 
     try:
         return _run_sync_locked(
             client,
             site=site,
+            origin=origin,
             started_at=started_at,
             cache_path=cache_path,
             lookahead_days=lookahead_days,
@@ -913,6 +931,7 @@ def _run_sync_locked(
     client: MoodleClient,
     *,
     site: str,
+    origin: str,
     started_at: int,
     cache_path: str | Path | None,
     lookahead_days: int,
@@ -937,7 +956,7 @@ def _run_sync_locked(
             result["failure_class"] = worst_failure_class(failures)
         if not is_demo:
             record_outcome(
-                site, outcome,
+                origin, outcome,
                 failure_class=result.get("failure_class"),
                 now=started_at,
             )
@@ -954,22 +973,24 @@ def _run_sync_locked(
         # First statement in the transaction, and the principal is read
         # here rather than before the fan-out: every authenticated read
         # injects the user id, so a collection that produced anything has
-        # already verified the client. A cache belonging to a different
-        # account raises here, and the rollback on close leaves it as it
-        # was.
-        if not cache.bind_principal(site, known_principal(client)):
+        # already verified the client. That principal *is* the key this
+        # run writes under — no principal, no key, nothing written, and
+        # that holds for an empty cache as much as for a full one.
+        principal = known_principal(client)
+        scope = None if principal is None else scope_key(site, principal)
+        if scope is None or not cache.bind_principal(scope, principal):
             logger.warning(
                 "Nothing could be fetched from %s this run, so the account "
-                "behind it was never verified. The local sync cache at %s "
-                "already belongs to another account, so no rows and no run "
-                "record were written. Check the connection and credentials "
-                "and sync again.",
+                "behind it was never verified. Every cached row is filed "
+                "under the account that collected it, so no rows and no run "
+                "record were written to %s. Check the connection and "
+                "credentials and sync again.",
                 site, cache.path,
             )
             warnings.append(
                 "nothing was written to the local cache: no Moodle call "
-                "succeeded, so this run could not be attributed to the "
-                "account the cache belongs to"
+                "succeeded, so this run could not be attributed to any "
+                "account"
             )
             # Every category is unsynced here, so this returns "failed" —
             # which is the point: a principal-suppressed run used to be
@@ -1006,11 +1027,15 @@ def _run_sync_locked(
                 continue
 
             spec = _CATEGORIES[name]
-            prior_state = cache.get_category_state(site, name)
+            prior_state = cache.get_category_state(scope, name)
             baseline = prior_state is None
-            prior_scope = None if prior_state is None else prior_state["scope"]
-            prior_scope_set = None if prior_scope is None else set(prior_scope)
-            prior = cache.get_items(site, name)
+            prior_coverage = (
+                None if prior_state is None else prior_state["coverage"]
+            )
+            prior_coverage_set = (
+                None if prior_coverage is None else set(prior_coverage)
+            )
+            prior = cache.get_items(scope, name)
             new_count = updated_count = adopted_count = migrated_count = 0
 
             for raw_payload in snapshot:
@@ -1023,12 +1048,12 @@ def _run_sync_locked(
 
                 change: dict[str, Any] | None = None
                 if old is None and not baseline:
-                    in_prior_scope = (
-                        prior_scope_set is None
+                    in_prior_coverage = (
+                        prior_coverage_set is None
                         or spec.scope_fn is None
-                        or spec.scope_fn(payload) in prior_scope_set
+                        or spec.scope_fn(payload) in prior_coverage_set
                     )
-                    if in_prior_scope:
+                    if in_prior_coverage:
                         new_count += 1
                         if spec.new_item_is_change(payload):
                             change = _build_change(
@@ -1084,14 +1109,16 @@ def _run_sync_locked(
 
                 if change is not None:
                     changes.append({**change, "category": name, "item_key": item_key})
-                    cache.record_change(site, name, item_key, change, now=started_at)
+                    cache.record_change(
+                        scope, name, item_key, change, now=started_at,
+                    )
 
                 cache.upsert_item(
-                    site, name, item_key, fingerprint, payload, now=started_at,
+                    scope, name, item_key, fingerprint, payload, now=started_at,
                 )
 
             cache.set_category_state(
-                site, name, now=started_at, scope=scopes.get(name),
+                scope, name, now=started_at, coverage=scopes.get(name),
             )
             categories[name] = {
                 "synced": True,
@@ -1112,7 +1139,7 @@ def _run_sync_locked(
         # either, so recording it would tell every status surface the data
         # is fresh at the exact moment it stopped being fresh.
         if outcome != "failed":
-            cache.record_sync_run(site, started_at, finished_at, {
+            cache.record_sync_run(scope, started_at, finished_at, {
                 "categories": categories,
                 "selected_categories": list(selected),
                 "changes": len(changes),
@@ -1181,17 +1208,26 @@ def get_recent_changes(
     since_ts: int | None = None,
     category: str | None = None,
     limit: int = 500,
+    principal: int | None = None,
 ) -> list[dict[str, Any]]:
     """Return change events recorded by previous syncs, newest first.
 
     ``since_ts`` (a Unix timestamp) takes precedence over ``since_days``
     so callers with sub-day windows are not rounded up to whole days.
 
+    Events belong to the account that recorded them. *principal* — a user
+    id this process has **already** verified, never a fetched or
+    configured one — names that account exactly. Without it the account is
+    resolved from the cache: the single one it holds for this site, which
+    is the ordinary case and behaves exactly as before, or nothing at all
+    when it holds several and this call cannot say which is asking. See
+    :mod:`worsaga.principal`.
+
     Reads the local cache and makes no request. Opening the cache can
     still *write* to it: the first open of a database an older Worsaga
-    wrote runs the one-time feedback scrub (see
-    :meth:`worsaga.cache.CacheStore._scrub_stored_feedback`), which
-    removes text rather than collecting any.
+    wrote runs the one-time migrations (see
+    :class:`worsaga.cache.CacheStore`), which remove text and re-key rows
+    rather than collecting anything.
     """
     if category is not None and category not in SYNC_CATEGORIES:
         raise ValueError(
@@ -1201,18 +1237,45 @@ def get_recent_changes(
     if since_ts is None:
         since_ts = int(time.time()) - max(0, since_days) * 86400
     with CacheStore(cache_path) as cache:
+        scope = cache.read_scope(site, principal)
+        if scope is None:
+            _warn_if_ambiguous(cache, site)
+            return []
         events = cache.get_changes(
-            site, since_ts=int(since_ts), category=category, limit=limit,
+            scope, since_ts=int(since_ts), category=category, limit=limit,
         )
     return [_without_feedback_text(event) for event in events]
 
 
+def _warn_if_ambiguous(cache: CacheStore, site: str) -> None:
+    """Say why an offline read found nothing, when the reason is ambiguity.
+
+    Only when there genuinely is more than one account's history in the
+    cache for this site. An empty cache is not ambiguous, and saying
+    anything about it would turn a normal first run into a warning.
+    """
+    if len(cache.scopes_for(site)) > 1:
+        logger.warning(
+            "The local cache holds changes for more than one Moodle account "
+            "on %s and this read verified none of them, so it reported "
+            "nothing rather than guess whose history to show. Run 'worsaga "
+            "sync' (which authenticates) to see this account's.", site,
+        )
+
+
 def last_sync_at(
-    site: str, *, cache_path: str | Path | None = None,
+    site: str,
+    *,
+    cache_path: str | Path | None = None,
+    principal: int | None = None,
 ) -> int | None:
-    """Return the finish time of the most recent sync for *site*, if any."""
+    """Return the finish time of *principal*'s most recent sync of *site*.
+
+    Resolves the account the same way :func:`get_recent_changes` does.
+    """
     with CacheStore(cache_path) as cache:
-        return cache.last_sync_at(site)
+        scope = cache.read_scope(site, principal)
+        return None if scope is None else cache.last_sync_at(scope)
 
 
 __all__ = [
