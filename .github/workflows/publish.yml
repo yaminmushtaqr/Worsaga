@@ -12,6 +12,10 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      # The audit's record of the bytes it cleared. Kept out of the
+      # workspace so it can never be swept into dist/ or into a build.
+      DIGESTS: ${{ runner.temp }}/dist-digests.txt
     steps:
       # Actions are pinned to full commit SHAs (the tag in the comment is
       # informational): tags are mutable and could be repointed at malicious
@@ -45,8 +49,11 @@ jobs:
           rm -rf dist
           python -m build
 
+      # --manifest writes the sha256 of every file in dist/, and only on a
+      # passing audit, so the manifest existing at all is already a claim
+      # that these exact bytes were cleared.
       - name: Public release audit (tracked files + the built artifacts)
-        run: bash scripts/audit_public_release.sh --dist-only
+        run: bash scripts/audit_public_release.sh --dist-only --manifest "$DIGESTS"
 
       - name: Check package metadata
         run: python -m twine check dist/*
@@ -60,9 +67,13 @@ jobs:
       # server out of the wheel, in a virtual environment that has nothing
       # else in it, because the dependency that can be right in the
       # repository and wrong in the artifact is the mcp extra itself.
+      # PYTHONPATH is cleared for the same reason the script checks where
+      # it imported from: a value pointing at src/ would test the checkout
+      # from inside the smoke environment and pass.
       - name: Smoke-test the built wheel with the mcp extra
         shell: bash
         run: |
+          unset PYTHONPATH
           wheel="$(ls dist/*.whl)"
           python -m venv smoke-env
           smoke-env/bin/python -m pip install --upgrade pip
@@ -70,11 +81,26 @@ jobs:
           smoke-env/bin/worsaga --version
           WORSAGA_DEMO=1 smoke-env/bin/python scripts/mcp_smoke.py
 
-      # Last look at the bytes before they leave the job, so the log
-      # records which files were published and the audit's own digest
-      # listing above can be compared against it.
-      - name: Record artifact digests (sha256)
-        run: sha256sum dist/*
+      # The last thing before the bytes leave the job. Every step since
+      # the audit ran code from the tree -- an editable install and the
+      # whole test suite -- so the audit's guarantee is only worth what a
+      # comparison makes it worth. Printing digests into a log that
+      # nothing diffs is not that comparison.
+      - name: Verify the artifacts still match the audited digests
+        shell: bash
+        run: |
+          sha256sum -c "$DIGESTS"
+          # -c only checks the files the manifest lists. A file that
+          # appeared in dist/ afterwards would be uploaded by the step
+          # below and published by the job after that, so the membership
+          # is compared too.
+          audited="$(wc -l < "$DIGESTS")"
+          present="$(find dist -mindepth 1 | wc -l)"
+          if [ "$audited" -ne "$present" ]; then
+            echo "dist/ holds $present entries; $audited were audited" >&2
+            find dist -mindepth 1 >&2
+            exit 1
+          fi
 
       - name: Store release distributions
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -83,8 +109,22 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  # Publishing only happens from a version-verified tag push;
-  # workflow_dispatch runs the build job above as a dry run.
+      # Carried as its own artifact rather than inside dist/, which must
+      # hold nothing but the two distributions.
+      - name: Store the audited digests
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-digests
+          path: ${{ runner.temp }}/dist-digests.txt
+          if-no-files-found: error
+
+  # Publishing is gated on the ref being a tag, not on how the run was
+  # started. A tag push publishes, and so does a manual dispatch that
+  # selects a tag -- deliberately: dispatching against the tag is how a
+  # release gets out when a tag push produces no run at all. Either way
+  # the ref is a tag, so the version check above has run against it. A
+  # dispatch against a branch runs the build job as a dry run and stops
+  # here.
   publish:
     if: github.ref_type == 'tag'
     needs: build
@@ -94,12 +134,35 @@ jobs:
       url: https://pypi.org/p/worsaga
     permissions:
       id-token: write
+    env:
+      DIGESTS: ${{ runner.temp }}/dist-digests.txt
     steps:
       - name: Retrieve release distributions
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: release-distributions
           path: dist/
+
+      - name: Retrieve the audited digests
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-digests
+          path: ${{ runner.temp }}
+
+      # Checked again here because this is a different runner: the upload
+      # and download round trip is the last place the bytes could change,
+      # and this is the job that actually publishes them.
+      - name: Verify the artifacts match the audited digests
+        shell: bash
+        run: |
+          sha256sum -c "$DIGESTS"
+          audited="$(wc -l < "$DIGESTS")"
+          present="$(find dist -mindepth 1 | wc -l)"
+          if [ "$audited" -ne "$present" ]; then
+            echo "dist/ holds $present entries; $audited were audited" >&2
+            find dist -mindepth 1 >&2
+            exit 1
+          fi
 
       - name: Publish package
         uses: pypa/gh-action-pypi-publish@ba38be9e461d3875417946c167d0b5f3d385a247 # v1.14.1

@@ -28,8 +28,19 @@ read, so a published file can be matched back to the run that cleared it.
 rather than replacing it, so an earlier version's wheel or sdist survives
 there, gets audited alongside the new one, and is uploaded by any command
 that expands `dist/*`. The audit refuses a `dist/` holding anything other
-than exactly one sdist and exactly one wheel, and refuses an archive it
-cannot extract rather than scanning the empty directory that would leave.
+than exactly one sdist, exactly one wheel and nothing else — a stray
+archive in a third format, a directory and a hidden file all fail it, since
+an entry the audit does not recognise is an entry it never opened and the
+upload takes it anyway — and it refuses an archive it cannot extract rather
+than scanning the empty directory that would leave.
+
+Add `--manifest PATH` if something downstream should check the artifacts
+against what was audited. It writes the sha256 of every file in `dist/` in
+`sha256sum`'s own format, and only on a passing audit, so `sha256sum -c
+PATH` immediately before an upload compares the bytes that were cleared
+against the bytes about to be published. Point it outside the checkout
+(`--manifest "${TMPDIR:-/tmp}/dist-digests.txt"`) so the `git status
+--short` above stays clean.
 
 Then run the MCP server out of the wheel itself, in a virtual environment
 that has nothing else in it (`smoke-env/Scripts/` on Windows):
@@ -55,6 +66,15 @@ python -m zipfile --list dist/worsaga-*.whl
 Confirm the source distribution and wheel do not include credentials, local
 planning files, private deployment notes, or institution-specific data. The
 audit script also unpacks and scans both built artifacts.
+
+Files carrying a NUL byte — the tracked screenshot, and any compiled member
+of an artifact — are scanned too, but only for the leak-shaped patterns: a
+long hex run, a key header, a token assignment, a real hostname, a local
+machine path. The two patterns that look for ordinary English words about
+licensing and distribution are not applied to them, because a blob can
+carry such a word innocently and a false positive here is a release that
+cannot ship. The audit names every file it read that way, so the narrower
+treatment is visible in its output.
 
 ## Repository hygiene
 
@@ -93,8 +113,22 @@ git push origin vX.Y.Z
 ```
 
 The workflow builds the distributions once, then audits them, checks their
-metadata, runs the tests, smoke-tests the wheel's MCP server, records their
-sha256 digests, and publishes those same files.
+metadata, runs the tests, smoke-tests the wheel's MCP server, and publishes
+those same files.
+
+The audit writes a digest manifest, which is verified twice: at the end of
+the build job, immediately before the upload, and again in the publish job
+after the download, on the other runner. Both checks compare membership as
+well as digests, so a file that appeared in `dist/` after the audit fails
+there instead of being published. The steps in between — the editable
+install and the test suite — run code from the tree, which is why a printed
+digest that nothing compares is not enough.
+
+A `workflow_dispatch` run against a tag publishes, exactly as a tag push
+does; the publish job is gated on the ref being a tag, not on how the run
+started. That is the way to get a release out when a tag push produces no
+run. Dispatching against a branch runs the build job as a dry run and
+stops.
 
 ## Manual fallback
 
