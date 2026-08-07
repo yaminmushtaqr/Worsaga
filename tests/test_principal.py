@@ -309,6 +309,38 @@ class TestScopeKeys:
         ]
         assert resolve_read_scope([SITE], SITE, None) is None
 
+    @pytest.mark.parametrize("spelling", [
+        "https://moodle.example.edu.",          # fully qualified
+        "https://moodle.example.edu./",
+    ])
+    def test_a_terminal_dot_is_the_same_host(self, spelling):
+        assert scope_key(spelling, 41) == scope_key(SITE, 41)
+
+    @pytest.mark.parametrize("spelling", [
+        "https://[2001:0db8:0000:0000:0000:0000:0000:0001]",
+        "https://[2001:DB8::1]",
+        "https://[2001:db8:0:0:0:0:0:1]/",
+    ])
+    def test_ipv6_spellings_are_one_namespace(self, spelling):
+        assert scope_key(spelling, 41) == scope_key("https://[2001:db8::1]", 41)
+
+    def test_a_malformed_ipv6_literal_still_yields_a_key(self):
+        """Canonicalising must never raise, whatever it is handed."""
+        assert scope_key("https://[not:an:address:::]", 41)
+
+    def test_unicode_and_punycode_hosts_stay_separate(self):
+        """Documented, deliberate, and safe in the direction it fails.
+
+        Splitting one Moodle into two namespaces orphans data behind a key
+        nothing reads; it can never merge two accounts. Normalising here
+        would mean taking on ``idna``'s own equivalences inside a function
+        that must not raise, which is not a trade worth making for a
+        spelling almost nobody changes.
+        """
+        assert canonical_origin("https://münster.edu") != canonical_origin(
+            "https://xn--mnster-3ya.edu"
+        )
+
 
 class TestCacheBinding:
     def test_stamp_is_scope_keyed(self, tmp_path):
@@ -848,6 +880,67 @@ class TestLegacyNamespaceMigration:
         assert "\n" not in message
         assert "quarantin" in message.lower()
 
+    def test_the_whole_of_a_pre_0_8_2_store_is_quarantined_at_once(
+        self, tmp_path, caplog,
+    ):
+        """Not an edge case: the ordinary upgrade from before account stamps.
+
+        Adoption keys off the stamp 0.8.2 introduced, so a store written by
+        anything earlier has rows and nothing naming an owner — and every
+        row in it goes dark on the first open. Quarantining is still right,
+        because those rows genuinely are unattributable and adopting them
+        is the thing this must never do. What the person needs is the
+        command that gets their data back.
+        """
+        path = tmp_path / "cache.db"
+        # Several Moodles' worth of history, none of it stamped: exactly
+        # what a cache from before account binding looks like.
+        seed_legacy_cache(path, site=SITE, principal=None)
+        seed_legacy_cache(path, site=OTHER_SITE, principal=None)
+
+        with caplog.at_level(logging.WARNING, logger="worsaga.principal"):
+            with CacheStore(path):
+                pass
+
+        assert len(caplog.records) == 1
+        message = caplog.records[0].getMessage()
+        assert "worsaga sync" in message
+        assert "Nothing was deleted" in message
+        with CacheStore(path) as store:
+            assert store.quarantined_scopes() == sorted([SITE, OTHER_SITE])
+        assert get_recent_changes(SITE, cache_path=path, since_ts=0) == []
+
+    def test_the_index_names_its_own_rebuild_command(self, tmp_path, caplog):
+        """'worsaga sync' would not help somebody whose search went empty."""
+        import sqlite3
+
+        from worsaga.textindex import _SCHEMA
+
+        path = tmp_path / "search.db"
+        conn = sqlite3.connect(path, isolation_level=None)
+        try:
+            conn.executescript(_SCHEMA)
+            conn.executescript(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS pages USING fts5("
+                " text, doc_id UNINDEXED, page UNINDEXED,"
+                " tokenize = 'porter unicode61');"
+            )
+            conn.execute(
+                "INSERT INTO documents (site, doc_key, course_id,"
+                " course_shortname, file_name, fingerprint, page_count,"
+                " indexed_at) VALUES (?, '1:a', 1, 'ECON101', 'a.pdf',"
+                " 'fp', 1, 100)", (SITE,),
+            )
+        finally:
+            conn.close()
+
+        with caplog.at_level(logging.WARNING, logger="worsaga.principal"):
+            with TextIndexStore(path):
+                pass
+
+        assert len(caplog.records) == 1
+        assert "worsaga index" in caplog.records[0].getMessage()
+
     def test_a_clean_upgrade_says_nothing(self, tmp_path, caplog):
         path = tmp_path / "cache.db"
         seed_legacy_cache(path, principal=41)
@@ -894,6 +987,123 @@ class TestLegacyNamespaceMigration:
             assert store.get_items(scope_key(SITE, 41), "grades")
             assert store.quarantined_scopes() == [OTHER_SITE]
             assert store.quarantined_scopes(SITE) == []
+
+
+class _VerifiesButFetchesNothing(DemoMoodleClient):
+    """Identity confirmed, every fetch down.
+
+    ``site_info`` answered, so the account is verified and the store gets
+    stamped; the course list then failed, so the run writes no rows at
+    all. A real shape — a token that works against a site having an
+    outage — and the one that leaves a scope with a stamp and nothing
+    else.
+    """
+
+    def __init__(self, userid):
+        super().__init__()
+        self._userid = userid
+
+    @property
+    def verified_userid(self):
+        return self._userid
+
+    def get_courses(self):
+        raise OSError("network down")
+
+
+class TestStampedButEmptyScopes:
+    """An account that wrote nothing is still an account in this store.
+
+    Counted only by its rows it does not exist, and a store holding two
+    accounts then looks like a store holding one — so an unattributed read
+    finds a single "unambiguous" candidate and returns the *other*
+    account's private rows. The cross-account read the keying exists to
+    prevent, arriving through the resolver rather than around it.
+    """
+
+    def test_a_stamp_alone_makes_an_account_a_candidate(self, tmp_path):
+        path = tmp_path / "cache.db"
+        with CacheStore(path) as store:
+            store.bind_principal(scope_key(SITE, 41), 41)   # stamped, no rows
+            store.bind_principal(scope_key(SITE, 77), 77)
+            store.record_change(
+                scope_key(SITE, 77), "grades", "1:1",
+                {"kind": "grade_updated", "title": "B private"}, now=100,
+            )
+            store.commit()
+        with CacheStore(path) as store:
+            assert store.scopes_for(SITE) == [
+                scope_key(SITE, 41), scope_key(SITE, 77),
+            ]
+            assert store.read_scope(SITE, None) is None
+
+    def test_an_unattributed_read_refuses_rather_than_resolving(self, tmp_path):
+        path = tmp_path / "cache.db"
+        with CacheStore(path) as store:
+            store.bind_principal(scope_key(SITE, 41), 41)
+            store.bind_principal(scope_key(SITE, 77), 77)
+            store.record_change(
+                scope_key(SITE, 77), "grades", "1:1",
+                {"kind": "grade_updated", "title": "B private"}, now=100,
+            )
+            store.commit()
+        events = get_recent_changes(SITE, cache_path=path, since_ts=0)
+        assert events == []
+
+    def test_the_index_counts_a_stamped_but_empty_account_too(self, tmp_path):
+        path = tmp_path / "search.db"
+        with TextIndexStore(path) as store:
+            store.bind_principal(scope_key(SITE, 41), 41)   # stamped, no docs
+            store.bind_principal(scope_key(SITE, 77), 77)
+            store.upsert_document(
+                scope_key(SITE, 77), "1:doc", "fp",
+                {"course_id": 1, "file_name": "theirs.pdf"},
+                [(1, "elasticity of demand, privately")],
+            )
+        with TextIndexStore(path) as store:
+            assert store.read_scope(SITE, None) is None
+        result = search_text_index(SITE, "privately", index_path=path)
+        assert result["hits"] == []
+
+    def test_a_failed_sync_stamps_and_then_hides_the_other_account(
+        self, tmp_path,
+    ):
+        """The whole thing through the sync surface, not the store API.
+
+        Account A's run verifies its identity and then fails every fetch,
+        which is what an outage looks like. Account B syncs normally. A
+        fresh offline read afterwards has no identity and two accounts to
+        choose between, so it must report nothing.
+        """
+        cache_path = tmp_path / "cache.db"
+        run_sync(DemoMoodleClient(), cache_path=cache_path)
+
+        failed = run_sync(
+            _VerifiesButFetchesNothing(999), cache_path=cache_path,
+        )
+        assert failed["outcome"] == "failed"
+
+        with CacheStore(cache_path) as store:
+            # A wrote no rows, but it is stamped and therefore known.
+            assert store.get_principal(scope_key(DEMO_SITE, 999)) == 999
+            assert store.get_items(scope_key(DEMO_SITE, 999), "grades") == {}
+            assert len(store.scopes_for(DEMO_SITE)) == 2
+
+        assert get_recent_changes(
+            DEMO_SITE, cache_path=cache_path, since_ts=0,
+        ) == []
+        # Naming an account still reads exactly that account.
+        assert get_recent_changes(
+            DEMO_SITE, cache_path=cache_path, since_ts=0,
+            principal=DEMO_USERID,
+        ) is not None
+
+    def test_one_stamped_account_still_resolves_on_its_own(self, tmp_path):
+        """The fix must not make the ordinary single-account case ambiguous."""
+        cache_path = tmp_path / "cache.db"
+        run_sync(DemoMoodleClient(), cache_path=cache_path)
+        with CacheStore(cache_path) as store:
+            assert store.read_scope(DEMO_SITE, None) == DEMO_SCOPE
 
 
 class TestMigrationHoldsNothingOpen:
@@ -1090,6 +1300,108 @@ class TestScrubThenNamespaceOrdering:
         # The re-keying then found the scrubbed rows there, and moved them.
         assert order[1][1] == {SITE}
         assert raw_site_keys(path) == {scope_key(SITE, 41)}
+
+    def test_a_deferred_scrub_defers_the_namespacing_too(
+        self, tmp_path, monkeypatch,
+    ):
+        """The ordering is a gate, not just a sequence.
+
+        Running the scrub first buys nothing if the re-keying goes ahead
+        when the scrub could not. Unscrubbed rows would be moved into an
+        adopted namespace and the marker set behind them, so the store
+        would read as migrated while still holding the text.
+        """
+        import sqlite3
+
+        from worsaga.cache import CacheStore as _Store
+
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, principal=41)
+
+        def _busy(self):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(_Store, "_scrub_feedback_from_items", _busy)
+        with CacheStore(path) as store:
+            assert store._conn.in_transaction is False
+        monkeypatch.undo()
+
+        assert raw_site_keys(path) == {SITE}
+        assert self._markers(path) == (None, None, None)
+        # The text is still there, which is exactly why the rows must not
+        # have moved: it is the scrub's job and it has not run yet.
+        assert LEGACY_FEEDBACK.encode() in path.read_bytes()
+
+        # The next open does both, in order, and finishes the job.
+        with CacheStore(path):
+            pass
+        assert raw_site_keys(path) == {scope_key(SITE, 41)}
+        assert self._markers(path) == ("2", "2", "1")
+        assert LEGACY_FEEDBACK.encode() not in path.read_bytes()
+
+    def test_a_failed_rebuild_does_not_hold_up_the_namespacing(
+        self, tmp_path, monkeypatch,
+    ):
+        """Phase two is not part of the gate.
+
+        The rows are scrubbed; only the file was not reclaimed, and that
+        retries on its own. Blocking the re-keying on it would strand the
+        keying migration behind an unrelated full disk.
+        """
+        import sqlite3
+
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, principal=41)
+        real_connect = sqlite3.connect
+
+        class _RefusesToVacuum:
+            def __init__(self, conn):
+                self._conn = conn
+
+            def execute(self, sql, *args):
+                if sql.strip().upper().startswith("VACUUM"):
+                    raise sqlite3.OperationalError("disk is full")
+                return self._conn.execute(sql, *args)
+
+            def __getattr__(self, name):
+                return getattr(self._conn, name)
+
+        monkeypatch.setattr(
+            sqlite3, "connect",
+            lambda *a, **kw: _RefusesToVacuum(real_connect(*a, **kw)),
+        )
+        with CacheStore(path):
+            pass
+        monkeypatch.undo()
+
+        assert raw_site_keys(path) == {scope_key(SITE, 41)}
+        assert self._markers(path) == ("2", None, "1")
+
+    def test_a_newer_schema_is_left_entirely_alone(self, tmp_path):
+        """Forward compatibility, applied to the whole file.
+
+        Everything both migrations do is a rewrite, and every rewrite
+        assumes the rows mean what this build thinks they mean. Against a
+        store a later Worsaga wrote that assumption is the missing piece,
+        so nothing is scrubbed, deleted, or re-keyed.
+        """
+        import sqlite3
+
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, principal=41)
+        conn = sqlite3.connect(path, isolation_level=None)
+        try:
+            conn.execute(
+                "UPDATE meta SET value = '99' WHERE key = 'schema_version'",
+            )
+        finally:
+            conn.close()
+
+        with CacheStore(path):
+            pass
+
+        assert raw_site_keys(path) == {SITE}
+        assert self._markers(path) == (None, None, None)
 
     def test_a_malformed_legacy_row_is_deleted_rather_than_quarantined(
         self, tmp_path,

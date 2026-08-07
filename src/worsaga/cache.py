@@ -80,6 +80,7 @@ from worsaga.principal import (
     principal_meta_key,
     report_quarantine,
     resolve_read_scope,
+    scope_from_meta_key,
     scope_key,
     scopes_for_origin,
 )
@@ -127,6 +128,18 @@ SCOPE_MIGRATION_VERSION = 1
 #: Tables whose ``site`` column holds a scope key, in the order the
 #: migration and the purge walk them.
 _SCOPED_TABLES = ("items", "changes", "category_syncs", "sync_runs")
+
+#: What to tell a user whose rows were quarantined. Naming the command is
+#: the whole message: a pre-0.8.2 store has no account stamp anywhere, so
+#: every row in it is quarantined at once and the person sees an empty
+#: change history with no idea what to do about it.
+_CACHE_REBUILD = "worsaga sync"
+
+#: Returned by :meth:`CacheStore._decode_row` for a column that will not
+#: parse at all — distinct from ``None``, which is what a stored JSON
+#: ``null`` legitimately decodes to. The difference decides whether a row
+#: is deleted, so it cannot be carried by a value JSON can produce.
+_UNREADABLE = object()
 
 #: What to tell a user whose cache row stamp disagrees with the scope
 #: holding it — a hand-edited or restored file, since nothing Worsaga
@@ -361,16 +374,30 @@ class CacheStore:
             "INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
             ("schema_version", str(SCHEMA_VERSION)),
         )
-        self._scrub_stored_feedback()
-        # Strictly second, and the order is the point. The scrub finds
-        # rows by category and payload shape, wherever they are keyed, so
-        # it would still "work" after the move — but a row it could not
-        # attribute would already be sitting in a quarantined namespace,
-        # and a quarantined namespace is one nothing ever syncs into
-        # again. The scrub's own justification for leaving anything
-        # behind rests on a later sync arriving; running it first is what
-        # keeps that true.
-        self._namespace_legacy_rows()
+        if self._schema_is_newer():
+            # A build that knows more has written this file. Reading its
+            # rows is one thing; rewriting them to a shape this code
+            # invented is another, and neither migration below is worth
+            # the risk of mangling a format it cannot read.
+            logger.debug(
+                "left %s alone: it was written by a newer Worsaga", self.path,
+            )
+        elif self._scrub_stored_feedback():
+            # Strictly second, and gated on the first, which is the point.
+            # The scrub finds rows by category and payload shape, wherever
+            # they are keyed, so it would still "work" after the move —
+            # but a row it could not attribute would already be sitting in
+            # a quarantined namespace, and a quarantined namespace is one
+            # nothing ever syncs into again. The scrub's own justification
+            # for leaving anything behind rests on a later sync arriving;
+            # running it first, and only moving rows it has finished with,
+            # is what keeps that true.
+            self._namespace_legacy_rows()
+        else:
+            logger.debug(
+                "deferred the keying migration for %s until the stored-"
+                "feedback scrub lands", self.path,
+            )
 
     def __enter__(self) -> CacheStore:
         return self
@@ -420,8 +447,38 @@ class CacheStore:
             (key, str(value)),
         )
 
-    def _scrub_stored_feedback(self) -> None:
+    def _schema_is_newer(self) -> bool:
+        """Whether this database was written by a newer schema than we know.
+
+        A forward-compatibility guard, not a special case for any one
+        format. Everything the migrations do is a *rewrite* — scrubbing a
+        payload re-encodes it, deleting an unreadable one destroys it, and
+        the keying pass moves rows between keys — and all three assume the
+        rows mean what this build thinks they mean. Against a store a
+        later Worsaga wrote, that assumption is exactly what is missing,
+        so nothing is touched at all. The same reasoning the scrub already
+        applies to its own marker, applied to the whole file.
+
+        An unreadable or absent value is *not* newer: it means an old or
+        hand-edited store, and blocking migrations on it forever would
+        strand the privacy work they exist to do.
+        """
+        try:
+            version = self._meta_version("schema_version")
+        except sqlite3.Error:  # pragma: no cover - unreadable meta
+            return False
+        return version is not None and version > SCHEMA_VERSION
+
+    def _scrub_stored_feedback(self) -> bool:
         """Remove instructor feedback text left in rows written earlier.
+
+        Returns whether the rows in this store are known to be scrubbed to
+        at least :data:`FEEDBACK_SCRUB_VERSION` — which is what the keying
+        migration is gated on, so a scrub that could not run does not let
+        unscrubbed rows be moved into an adopted namespace behind it. A
+        failed *rebuild* (phase two) still counts as scrubbed: the rows
+        were rewritten, only the file was not reclaimed, and that is
+        retried on its own.
 
         The sync stopped persisting feedback text, but that only governs
         what is written from then on. Two places keep the old text
@@ -472,18 +529,19 @@ class CacheStore:
             reclaimed = self._meta_version(FEEDBACK_RECLAIM_META_KEY)
         except sqlite3.Error as exc:  # pragma: no cover - unreadable meta
             logger.debug("could not read the cache migration markers: %s", exc)
-            return
+            return False
         if scrubbed is not None and scrubbed > FEEDBACK_SCRUB_VERSION:
             # Written by a newer Worsaga. It knows things this build does
-            # not; leave its work alone.
-            return
+            # not; leave its work alone — and it has certainly scrubbed at
+            # least as thoroughly as this build would.
+            return True
         if scrubbed == FEEDBACK_SCRUB_VERSION:
             if reclaimed is None or reclaimed < FEEDBACK_SCRUB_VERSION:
                 self._reclaim_scrubbed_space()
-            return
-        self._run_feedback_scrub()
+            return True
+        return self._run_feedback_scrub()
 
-    def _run_feedback_scrub(self) -> None:
+    def _run_feedback_scrub(self) -> bool:
         """Phase one: rewrite the rows, in one transaction with its marker.
 
         The markers are read **again** here, inside the write lock. The
@@ -504,7 +562,7 @@ class CacheStore:
             if scrubbed is not None and scrubbed > FEEDBACK_SCRUB_VERSION:
                 # A newer Worsaga got here while we were looking.
                 self._conn.execute("COMMIT")
-                return
+                return True
             first = scrubbed is None
             if scrubbed != FEEDBACK_SCRUB_VERSION:
                 items, item_drops = self._scrub_feedback_from_items()
@@ -524,7 +582,7 @@ class CacheStore:
                         FEEDBACK_RECLAIM_META_KEY, FEEDBACK_SCRUB_VERSION,
                     )
                     self._conn.execute("COMMIT")
-                    return
+                    return True
             self._conn.execute("COMMIT")
         except Exception as exc:
             # Broad on purpose. A pathological row can raise things SQLite
@@ -533,7 +591,7 @@ class CacheStore:
             # constructor with a transaction still open.
             logger.debug("deferred the stored-feedback scrub: %s", exc)
             self._rollback_quietly()
-            return
+            return False
         if items or events or dropped:
             logger.debug(
                 "removed stored feedback text from %d grade rows and %d "
@@ -542,6 +600,7 @@ class CacheStore:
             )
         if reclaimed is None or reclaimed < FEEDBACK_SCRUB_VERSION:
             self._reclaim_scrubbed_space()
+        return True
 
     def _reclaim_scrubbed_space(self) -> None:
         """Phase two: rebuild the file, then record that it was rebuilt.
@@ -568,11 +627,16 @@ class CacheStore:
             pass
 
     def _decode_row(self, stored: Any) -> Any:
-        """Return one stored JSON column, or None when it cannot be read.
+        """Return one stored JSON column, or :data:`_UNREADABLE`.
 
         ``RecursionError`` is caught alongside the parse errors because
         deeply nested JSON raises it rather than a ``ValueError``, and one
         pathological row must cost that row, not the migration.
+
+        The sentinel rather than ``None`` because the difference decides
+        whether a row is destroyed, and ``None`` is a value JSON can
+        legitimately produce: a column holding ``null`` parses perfectly
+        and must not be mistaken for one that does not parse at all.
         """
         try:
             return json.loads(stored)
@@ -580,7 +644,7 @@ class CacheStore:
             logger.debug(
                 "deleting an unreadable row during migration: %s", exc,
             )
-            return None
+            return _UNREADABLE
 
     def _encode_row(self, value: Any) -> str | None:
         """Return the JSON to store, or None when it will not encode."""
@@ -609,9 +673,18 @@ class CacheStore:
         instructor's words, in a payload that merely fails to *parse* —
         sit in the file indefinitely. Deleting it takes nothing away from
         the application: no query can return a row it cannot decode, and
-        no diff can compare one. A payload that decodes to something that
-        is not a dict, or a scrubbed payload that will not re-encode, is
-        the same case for the same reason.
+        no diff can compare one. A scrubbed payload that will not
+        re-encode is the same case for the same reason: the words are in
+        there and cannot be written back out without them.
+
+        **A payload that decodes cleanly is never deleted, whatever shape
+        it is.** "Unreadable" has to mean unreadable, not unfamiliar. A
+        list, a string, a number, a JSON ``null`` — none of them can carry
+        a ``feedback`` key, so there is nothing here to remove and no
+        privacy argument for removing it, and a shape this build does not
+        recognise is as likely to be a later Worsaga's as it is to be
+        corruption. Destroying somebody's rows to tidy up a format
+        disagreement is not a trade this migration gets to make.
 
         The fingerprint is rewritten to the current shape only when the
         stored payload can be *proved* to be the one its fingerprint was
@@ -636,13 +709,14 @@ class CacheStore:
         rewritten = deleted = 0
         for site, item_key, fingerprint, stored in rows:
             payload = self._decode_row(stored)
-            if not isinstance(payload, dict):
-                # Unreadable, or readable but not a record: nothing here
-                # can be scrubbed, and nothing can use it either.
+            if payload is _UNREADABLE:
                 self._delete_item(site, item_key)
                 deleted += 1
                 continue
-            if "feedback" not in payload:
+            if not isinstance(payload, dict) or "feedback" not in payload:
+                # Readable, and carrying no feedback field — whether that
+                # is an ordinary grade row that never had one or a shape
+                # this build has never seen. Either way, nothing to do.
                 continue
             faithful = fingerprint == legacy_grade_fingerprint(payload)
             scrubbed = scrub_feedback(payload)
@@ -682,13 +756,16 @@ class CacheStore:
         current event carries — so a replayed old event has the shape an
         agent reads today, minus the words.
 
-        A detail that will not decode, or that decodes to something other
-        than an event, or that will not re-encode once scrubbed, is
-        deleted for the reason :meth:`_scrub_feedback_from_items` gives:
-        the replay cannot show it, so nothing is lost but the words. Rows
-        outside the grade categories are not examined at all — they never
-        carried feedback, and deleting an unreadable one would be a
-        change this migration has no business making.
+        A detail that will not decode, or that will not re-encode once
+        scrubbed, is deleted for the reason
+        :meth:`_scrub_feedback_from_items` gives: the replay cannot show
+        it, so nothing is lost but the words. One that decodes to
+        something other than an event is left alone, for the reason that
+        method gives too — it holds no feedback field, so there is nothing
+        to remove and no case for removing it. Rows outside the grade
+        categories are not examined at all: they never carried feedback,
+        and deleting an unreadable one would be a change this migration
+        has no business making.
         """
         rows = self._conn.execute(
             "SELECT id, detail FROM changes"
@@ -697,11 +774,13 @@ class CacheStore:
         rewritten = deleted = 0
         for row_id, stored in rows:
             detail = self._decode_row(stored)
-            if not isinstance(detail, dict):
+            if detail is _UNREADABLE:
                 self._conn.execute(
                     "DELETE FROM changes WHERE id = ?", (row_id,),
                 )
                 deleted += 1
+                continue
+            if not isinstance(detail, dict):
                 continue
             scrubbed = dict(detail)
             touched = False
@@ -785,6 +864,7 @@ class CacheStore:
             groups=quarantined,
             store_label="sync cache",
             store_path=str(self.path),
+            rebuild=_CACHE_REBUILD,
         )
 
     def _namespace_rows_locked(self) -> tuple[int, int]:
@@ -825,13 +905,31 @@ class CacheStore:
     # ── Scopes ────────────────────────────────────────────────────
 
     def known_scopes(self) -> set[str]:
-        """Return every key any table in this cache still holds rows under."""
+        """Return every key this cache holds rows under **or has stamped**.
+
+        The stamps are not decoration here, they are half the answer. An
+        account that authenticated and then wrote nothing — a sync whose
+        every category failed, and every unattended run while a site is
+        down — leaves a stamp and no rows. Counted only by its rows it
+        would not exist, and a cache holding two accounts would look to
+        :meth:`read_scope` like a cache holding one: unambiguous, resolve,
+        and hand the *other* account's history to whoever asked. That is
+        the cross-account read this whole keying exists to stop, arriving
+        through the resolver instead of around it.
+        """
         rows = self._conn.execute(
             " UNION ".join(
                 f"SELECT site FROM {table}" for table in _SCOPED_TABLES
             )
         ).fetchall()
-        return {str(row[0]) for row in rows}
+        scopes = {str(row[0]) for row in rows}
+        # Filtered in Python rather than with LIKE: the prefix contains an
+        # underscore, which LIKE reads as a wildcard, and meta is small.
+        for (key,) in self._conn.execute("SELECT key FROM meta").fetchall():
+            stamped = scope_from_meta_key(str(key))
+            if stamped:
+                scopes.add(stamped)
+        return scopes
 
     def scopes_for(self, site: str) -> list[str]:
         """Return the accounts' scopes this cache holds for *site*."""

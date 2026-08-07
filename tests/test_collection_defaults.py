@@ -627,8 +627,11 @@ class TestStoredFeedbackScrub:
                 (f"principal_userid:{SITE}", "7"),
             )
             for key, value in markers:
+                # OR REPLACE so a test can override a marker the seed
+                # already wrote, ``schema_version`` included.
                 conn.execute(
-                    "INSERT INTO meta (key, value) VALUES (?, ?)", (key, value),
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                    (key, value),
                 )
             for record in records:
                 old_fields = (
@@ -932,6 +935,97 @@ class TestStoredFeedbackScrub:
         # And the row that could not be scrubbed is gone, words with it.
         assert "101:broken" not in rows
         assert self.OLD_TEXT.encode() not in cache_path.read_bytes()
+
+    @pytest.mark.parametrize("payload", [
+        '[{"item_id": 9}]',      # a list
+        '"just a string"',       # a string
+        "42",                    # a number
+        "null",                  # a JSON null, which decodes to None
+    ], ids=["list", "string", "number", "null"])
+    def test_a_readable_row_of_an_unfamiliar_shape_is_kept(
+        self, cache_path, payload,
+    ):
+        """"Unreadable" has to mean unreadable, not unfamiliar.
+
+        None of these can carry a ``feedback`` key, so there is nothing
+        here for the scrub to remove and no privacy argument for removing
+        it — and a shape this build does not recognise is as likely to be
+        a later Worsaga's as it is to be corruption. Deleting them was
+        destroying readable rows to tidy up a format disagreement.
+
+        ``null`` is the one that shows why the decoder needs a sentinel:
+        it parses perfectly and decodes to ``None``, which is also what a
+        failed parse used to return.
+        """
+        self._write_old_shape(
+            cache_path, _FakeClient(feedback=self.OLD_TEXT),
+            extra_rows=[("grades", "101:odd", "a" * 64, payload)],
+        )
+
+        with CacheStore(cache_path):
+            pass
+
+        rows = dict(
+            (key, (fingerprint, stored))
+            for key, fingerprint, stored in self._raw_rows(cache_path)
+        )
+        assert rows["101:odd"] == ("a" * 64, payload)
+        # The ordinary row beside it was still scrubbed.
+        assert self.OLD_TEXT not in rows["101:9"][1]
+
+    def test_an_unfamiliar_change_detail_is_kept(self, cache_path):
+        import sqlite3
+
+        self._write_old_shape(cache_path, _FakeClient(feedback=self.OLD_TEXT))
+        conn = sqlite3.connect(cache_path, isolation_level=None)
+        try:
+            conn.execute(
+                "INSERT INTO changes (site, category, item_key, kind, detail,"
+                " detected_at) VALUES (?, 'grades', '101:odd',"
+                " 'grade_updated', ?, ?)",
+                (SITE, '["a future shape"]', NOW - 3600),
+            )
+        finally:
+            conn.close()
+
+        with CacheStore(cache_path):
+            pass
+
+        conn = sqlite3.connect(cache_path)
+        try:
+            kept = dict(conn.execute(
+                "SELECT item_key, detail FROM changes"
+            ).fetchall())
+        finally:
+            conn.close()
+        assert kept["101:odd"] == '["a future shape"]'
+
+    def test_a_newer_schema_version_stops_the_destructive_pass(
+        self, cache_path,
+    ):
+        """A forward-compatibility guard, not a special case for one format.
+
+        Every rewrite this migration performs assumes the rows mean what
+        this build thinks they mean. Against a store a later Worsaga
+        wrote, that is exactly the assumption that is missing.
+        """
+        self._write_old_shape(
+            cache_path, _FakeClient(feedback=self.OLD_TEXT),
+            extra_rows=[(
+                "grades", "101:broken", "a" * 64, "{not json at all",
+            )],
+            markers=[("schema_version", "99")],
+        )
+        before = sorted(key for key, _, _ in self._raw_rows(cache_path))
+
+        with CacheStore(cache_path):
+            pass
+
+        assert sorted(key for key, _, _ in self._raw_rows(cache_path)) == before
+        assert self._markers(cache_path) == (None, None)
+        # Even the readable feedback is left alone: this build does not
+        # rewrite payloads whose shape it cannot vouch for.
+        assert self.OLD_TEXT.encode() in cache_path.read_bytes()
 
     def test_a_well_formed_row_is_scrubbed_in_place_never_deleted(
         self, cache_path,

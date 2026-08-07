@@ -52,6 +52,7 @@ import platformdirs
 from worsaga.cache import sanitize_payload
 from worsaga.client import DownloadError, MoodleWriteAttemptError
 from worsaga.config import _absolute_override
+from worsaga.demo import DEMO_BASE_URL
 from worsaga.extraction import (
     MAX_TEXT_PER_FILE,
     SUPPORTED_EXTENSIONS,
@@ -66,6 +67,7 @@ from worsaga.principal import (
     principal_meta_key,
     report_quarantine,
     resolve_read_scope,
+    scope_from_meta_key,
     scope_key,
     scopes_for_origin,
 )
@@ -93,6 +95,12 @@ _INDEX_REMEDY = (
 #: Marker for the per-account keying migration, and its revision.
 SCOPE_MIGRATION_META_KEY = "store_scope_namespaced"
 SCOPE_MIGRATION_VERSION = 1
+
+#: What to tell a user whose documents were quarantined. An index built
+#: before 0.8.2 carries no account stamp at all, so every document in it
+#: goes dark at once — and "your search returns nothing now" needs to
+#: arrive with the command that fixes it.
+_INDEX_REBUILD = "worsaga index"
 
 #: Default cap on files fetched per build run. Unchanged files are
 #: skipped without a fetch, so repeated runs make incremental progress
@@ -153,6 +161,39 @@ def default_index_path() -> Path:
     # resolve() so every process derives the same absolute path, exactly
     # as the cache, downloads, and state defaults do.
     return (Path(platformdirs.user_data_dir(_APP_NAME)) / "search.db").resolve()
+
+
+def demo_index_path(path: Path | None = None) -> Path:
+    """Return the demo-mode sibling of *path* (the default index by default).
+
+    Demo mode fabricates courses, files, and page text. Indexing it writes
+    that text into a real SQLite database, and until now the database it
+    wrote into was the user's own ``search.db`` — so trying the demo left
+    fifteen invented documents sitting in the file their real searches use.
+    Per-account keying already makes those rows invisible (they are filed
+    under the demo origin, so no real account's search or coverage count
+    can see them), but invisible is not the same as absent: it is still
+    the user's file, and they did not ask for anything to be put in it.
+
+    So demo mode gets its own file beside the real one. Deriving it rather
+    than hardcoding a location keeps ``WORSAGA_INDEX_PATH`` meaningful —
+    point the index somewhere and demo mode goes beside *that*.
+    """
+    index = default_index_path() if path is None else Path(path)
+    return index.with_name(f"{index.stem}-demo{index.suffix}")
+
+
+def _resolved_index_path(
+    path: str | Path | None, *, demo: bool,
+) -> str | Path | None:
+    """Pick the file a build or a search should use.
+
+    An explicit *path* always wins: a caller naming a file has said that
+    file is fine, and tests rely on that. Only the default is redirected.
+    """
+    if path is not None or not demo:
+        return path
+    return demo_index_path()
 
 
 def fts_match_expression(query: str) -> str:
@@ -278,8 +319,16 @@ class TextIndexStore:
         """
         try:
             done = self._meta_version(SCOPE_MIGRATION_META_KEY)
+            schema = self._meta_version("schema_version")
         except sqlite3.Error as exc:  # pragma: no cover - unreadable meta
             logger.debug("could not read the index keying marker: %s", exc)
+            return
+        if schema is not None and schema > SCHEMA_VERSION:
+            # Written by a newer Worsaga; its rows are not this build's to
+            # move. Same guard the cache applies, for the same reason.
+            logger.debug(
+                "left %s alone: it was written by a newer Worsaga", self.path,
+            )
             return
         if done is not None and done >= SCOPE_MIGRATION_VERSION:
             return
@@ -309,6 +358,7 @@ class TextIndexStore:
             groups=quarantined,
             store_label="search index",
             store_path=str(self.path),
+            rebuild=_INDEX_REBUILD,
         )
 
     def _namespace_documents_locked(self) -> tuple[int, int]:
@@ -371,11 +421,23 @@ class TextIndexStore:
         )
 
     def known_scopes(self) -> set[str]:
-        """Return every key this index still holds documents under."""
+        """Return every key this index holds documents under **or stamped**.
+
+        Includes accounts with a stamp and no documents — an index build
+        that verified an identity and then found nothing indexable leaves
+        exactly that. See :meth:`worsaga.cache.CacheStore.known_scopes`
+        for why leaving them out lets an unattributed search resolve to
+        somebody else's documents.
+        """
         rows = self._conn.execute(
             "SELECT DISTINCT site FROM documents"
         ).fetchall()
-        return {str(row[0]) for row in rows}
+        scopes = {str(row[0]) for row in rows}
+        for (key,) in self._conn.execute("SELECT key FROM meta").fetchall():
+            stamped = scope_from_meta_key(str(key))
+            if stamped:
+                scopes.add(stamped)
+        return scopes
 
     def scopes_for(self, site: str) -> list[str]:
         """Return the accounts' scopes this index holds for *site*."""
@@ -397,18 +459,25 @@ class TextIndexStore:
     def purge_scope(self, scope: str) -> int:
         """Delete every document, page, and stamp under *scope*.
 
-        Returns how many documents went. Pages are deleted through their
-        document, so nothing is left behind holding text.
+        Returns how many documents went. Pages are deleted through a
+        subquery on ``documents``, **inside** the transaction that deletes
+        the documents — never through a list of ids read beforehand. A
+        document written between the read and the write would then be
+        removed by the by-scope ``DELETE`` while its pages, which are not
+        in the captured list, survived it. Those pages hold course text,
+        no search can reach them once their document is gone, and no later
+        purge can find them either: unreachable text that nothing can
+        remove, which is the one outcome a purge must never produce.
         """
-        rows = self._conn.execute(
-            "SELECT id FROM documents WHERE site = ?", (scope,),
-        ).fetchall()
         self._conn.execute("BEGIN IMMEDIATE")
         try:
-            for (doc_id,) in rows:
-                self._conn.execute(
-                    "DELETE FROM pages WHERE doc_id = ?", (doc_id,),
-                )
+            removed = self._conn.execute(
+                "SELECT COUNT(*) FROM documents WHERE site = ?", (scope,),
+            ).fetchone()[0]
+            self._conn.execute(
+                "DELETE FROM pages WHERE doc_id IN"
+                " (SELECT id FROM documents WHERE site = ?)", (scope,),
+            )
             self._conn.execute("DELETE FROM documents WHERE site = ?", (scope,))
             self._conn.execute(
                 "DELETE FROM meta WHERE key = ?", (principal_meta_key(scope),),
@@ -417,7 +486,7 @@ class TextIndexStore:
         except BaseException:
             self._conn.execute("ROLLBACK")
             raise
-        return len(rows)
+        return int(removed)
 
     # ── Account binding ───────────────────────────────────────────
 
@@ -719,6 +788,11 @@ def build_text_index(
     started_at = int(time.time()) if now is None else int(now)
     site = client.base_url
     warnings: list[str] = []
+    # Fabricated documents never land in the user's real index; see
+    # :func:`demo_index_path`.
+    index_path = _resolved_index_path(
+        index_path, demo=bool(getattr(client, "is_demo", False)),
+    )
 
     courses = [
         course for course in client.get_courses()
@@ -899,7 +973,15 @@ def search_text_index(
     resolved from the index itself: the single account's documents it
     holds for this site, or nothing when it holds several sets and cannot
     tell which is asking. Nothing is ever searched across accounts.
+
+    A search of the demo site reads the demo index, so ``worsaga --demo
+    search-text`` finds what ``worsaga --demo index`` built. The site is
+    what decides, because this function has no client to ask and must not
+    acquire one.
     """
+    index_path = _resolved_index_path(
+        index_path, demo=canonical_origin(site) == canonical_origin(DEMO_BASE_URL),
+    )
     with TextIndexStore(index_path) as store:
         scope = store.read_scope(site, principal)
         store.check_principal(scope, principal)
@@ -934,6 +1016,7 @@ __all__ = [
     "TextIndexStore",
     "build_text_index",
     "default_index_path",
+    "demo_index_path",
     "fts_match_expression",
     "material_fingerprint",
     "search_text_index",

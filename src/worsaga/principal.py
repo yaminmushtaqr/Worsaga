@@ -56,6 +56,7 @@ already known and the read is exact.
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import re
 from typing import Any, Iterable
@@ -103,6 +104,19 @@ def canonical_origin(site: str) -> str:
     different Moodles with two different gradebooks; collapsing them to a
     bare origin would merge them.
 
+    A single terminal dot on the host goes (``moodle.x.edu.`` is the fully
+    qualified spelling of ``moodle.x.edu``, not another Moodle), and IPv6
+    literals are compressed, so ``[2001:db8::1]`` and
+    ``[2001:0db8:0000:0000:0000:0000:0000:0001]`` are one namespace.
+
+    **Internationalised hosts are deliberately left alone.** A Unicode
+    host and its punycode spelling produce different keys, which splits
+    one Moodle into two namespaces for anyone who changes how they type
+    it. That is a nuisance, and the direction is safe — splitting orphans
+    data behind a key nothing reads, it can never merge two accounts —
+    whereas normalising with ``idna`` brings its own equivalences and
+    failure modes to a function that must never raise. Not worth it here.
+
     Total by construction: a value that is not a URL at all — a bare
     label, which is what tests and hand-built keys use — is returned
     stripped, minus anything from the first ``#``, because the scope
@@ -111,8 +125,18 @@ def canonical_origin(site: str) -> str:
     text = str(site or "").strip()
     if not text:
         return ""
-    parts = urlsplit(text)
-    if not parts.scheme or not parts.netloc:
+    try:
+        parts = urlsplit(text)
+        scheme_ok = bool(parts.scheme and parts.netloc)
+    except ValueError:
+        # ``urlsplit`` itself rejects a malformed bracketed host
+        # (``https://[not:an:address]``), and this function is called on
+        # keys read back out of the database as well as on configured
+        # URLs — so it has to survive whatever is in there. Totality is
+        # not decoration: a raise here would come out of an ordinary
+        # store read.
+        scheme_ok = False
+    if not scheme_ok:
         return text.split("#", 1)[0].rstrip("/")
     scheme = parts.scheme.lower()
     try:
@@ -124,7 +148,13 @@ def canonical_origin(site: str) -> str:
         # that would break the key.
         return text.split("#", 1)[0].rstrip("/")
     if ":" in host:  # IPv6 literals lose their brackets to .hostname
+        try:
+            host = ipaddress.IPv6Address(host).compressed
+        except ValueError:
+            pass  # a scoped or malformed literal; keep it as written
         host = f"[{host}]"
+    elif host.endswith(".") and len(host) > 1:
+        host = host[:-1]
     authority = host
     if port is not None and str(port) != _DEFAULT_PORTS.get(scheme, ""):
         authority = f"{host}:{port}"
@@ -200,7 +230,7 @@ def resolve_read_scope(
 
 
 def report_quarantine(
-    *, groups: int, store_label: str, store_path: str,
+    *, groups: int, store_label: str, store_path: str, rebuild: str,
 ) -> None:
     """Say, in one line, that some legacy rows could not be attributed.
 
@@ -208,21 +238,47 @@ def report_quarantine(
     fires on the first open after an upgrade, in front of whatever the
     user actually ran, and a paragraph about storage internals there
     would be noise they learn to scroll past.
+
+    *rebuild* is the command that refills the store for this account, and
+    it is the whole point of the message. Quarantine is not an edge case:
+    a store written before 0.8.2 has rows and no account stamp at all, so
+    **everything in it** is quarantined on the first open, and the person
+    it happens to sees their search go empty or their change history
+    vanish. Telling them the rows are "ignored by every query" without
+    telling them how to get their data back is a diagnosis with no
+    treatment.
     """
     if groups <= 0:
         return
     logger.warning(
         "Quarantined %d group(s) of older rows in the local %s at %s: they "
         "predate per-account storage and name no Moodle account, so no "
-        "account may read them. They are ignored by every query and stay "
-        "until they are purged.",
-        groups, store_label, store_path,
+        "account may read them. Nothing was deleted, but this account sees "
+        "none of it: run '%s' to rebuild what it needs.",
+        groups, store_label, store_path, rebuild,
     )
 
 
 def principal_meta_key(scope: str) -> str:
     """Return the metadata key holding the stamp for *scope*."""
     return f"{PRINCIPAL_META_PREFIX}{scope}"
+
+
+def scope_from_meta_key(key: str) -> str | None:
+    """Return the scope a ``principal_userid:`` metadata key stamps.
+
+    The inverse of :func:`principal_meta_key`, and the reason a store's
+    idea of "which accounts are in here" cannot come from its data tables
+    alone: an account that authenticated and then wrote nothing — a sync
+    whose every category failed, an index build with nothing indexable —
+    has a stamp and no rows. Left out, it is not a candidate, and a store
+    holding two accounts looks like a store holding one, which is exactly
+    when an unattributed read must refuse rather than resolve.
+    """
+    text = str(key or "")
+    if not text.startswith(PRINCIPAL_META_PREFIX):
+        return None
+    return text[len(PRINCIPAL_META_PREFIX):]
 
 
 def known_principal(client: Any) -> int | None:
@@ -362,6 +418,7 @@ __all__ = [
     "principal_meta_key",
     "report_quarantine",
     "resolve_read_scope",
+    "scope_from_meta_key",
     "scope_key",
     "scope_origin",
     "scope_principal",

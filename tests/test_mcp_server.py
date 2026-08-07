@@ -1081,6 +1081,47 @@ class TestSecondAccountMcp:
             kept = store.get_changes(other, since_ts=0)
         assert [event["title"] for event in kept] == ["Not yours"]
 
+    def test_an_account_that_wrote_nothing_still_blocks_an_unattributed_read(
+        self, tmp_path, monkeypatch,
+    ):
+        """Finding: a stamped-but-empty account was invisible to the resolver.
+
+        Account B has rows. Account A authenticated and wrote nothing — a
+        sync that verified its identity and then had every fetch fail.
+        Counted only by rows, A does not exist, so a fresh unattributed
+        ``get_changes`` sees one "unambiguous" candidate and replays B's
+        private history to whoever asked. Counting stamps as well makes it
+        two candidates, and two candidates is a refusal.
+        """
+        from worsaga.cache import CacheStore
+        from worsaga.principal import scope_key
+
+        client, other = self._with_another_accounts_data(tmp_path, monkeypatch)
+        cache_path = tmp_path / "shared-cache.db"
+
+        # This session's own account: verified, stamped, no rows at all.
+        with CacheStore(cache_path) as store:
+            store.begin_immediate()
+            store.bind_principal(
+                scope_key(client.base_url, client.verified_userid),
+                client.verified_userid,
+            )
+            store.commit()
+
+        class _Cold:
+            """A fresh process: nothing verified yet, so no principal."""
+
+            base_url = client.base_url
+            verified_userid = None
+
+        with patch.object(mcp_server, "_get_client", return_value=_Cold()):
+            events = mcp_server.get_changes(since_days=3650)
+        assert events == []
+
+        # And with an identity, the read is exact rather than refused.
+        with CacheStore(cache_path) as store:
+            assert store.get_changes(other, since_ts=0)
+
     def test_a_tampered_stamp_is_still_a_structured_error(
         self, tmp_path, monkeypatch,
     ):

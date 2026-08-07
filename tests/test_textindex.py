@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+from pathlib import Path
 
 import pytest
 
@@ -13,6 +14,7 @@ from worsaga.textindex import (
     TextIndexStore,
     build_text_index,
     default_index_path,
+    demo_index_path,
     fts_match_expression,
     material_fingerprint,
     search_text_index,
@@ -460,6 +462,119 @@ class TestSafetyInvariants:
         text = json.dumps(result)
         assert "SECRET1234" not in text
         assert f"token={REDACTED}" in text
+
+
+class TestPurgeLeavesNoUnreachableText:
+    """A purge that orphans pages is worse than one that fails.
+
+    Pages hold extracted course text and are reachable only through their
+    document. Delete the document but not its pages and the text is still
+    in the file, matched by no search, and removable by no later purge:
+    unreachable text nothing can clear out, which is the one outcome a
+    privacy operation must never produce.
+    """
+
+    def _orphans(self, path):
+        conn = sqlite3.connect(path)
+        try:
+            return conn.execute(
+                "SELECT COUNT(*) FROM pages WHERE doc_id NOT IN"
+                " (SELECT id FROM documents)"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+
+    def test_a_plain_purge_leaves_nothing_behind(self, index_path):
+        build_text_index(_MutableClient(), index_path=index_path)
+        with TextIndexStore(index_path) as store:
+            assert store.purge_scope(SCOPE) > 0
+        assert self._orphans(index_path) == 0
+
+    def test_a_document_written_during_the_purge_is_not_orphaned(
+        self, index_path,
+    ):
+        """The window the id list opened.
+
+        A document arriving between "read the ids" and "delete by scope"
+        was deleted by the second and missed by the first, so its pages
+        outlived it. Reading the ids inside the same transaction closes
+        the window; this drives a write into it to prove that.
+        """
+        build_text_index(_MutableClient(), index_path=index_path)
+
+        class _InsertsOnBegin:
+            """Slips a document in just as the purge takes its lock."""
+
+            def __init__(self, conn, path):
+                self._conn = conn
+                self._path = path
+                self._done = False
+
+            def execute(self, sql, *args):
+                if sql.strip().upper().startswith("BEGIN") and not self._done:
+                    self._done = True
+                    other = sqlite3.connect(self._path, isolation_level=None)
+                    try:
+                        other.execute(
+                            "INSERT INTO documents (site, doc_key, course_id,"
+                            " course_shortname, file_name, fingerprint,"
+                            " page_count, indexed_at)"
+                            " VALUES (?, 'late:doc', 1, 'ECON101',"
+                            " 'late.pdf', 'fp', 1, 1)", (SCOPE,),
+                        )
+                        doc_id = other.execute(
+                            "SELECT id FROM documents WHERE doc_key = 'late:doc'"
+                        ).fetchone()[0]
+                        other.execute(
+                            "INSERT INTO pages (text, doc_id, page)"
+                            " VALUES ('late arriving course text', ?, 1)",
+                            (doc_id,),
+                        )
+                    finally:
+                        other.close()
+                return self._conn.execute(sql, *args)
+
+            def __getattr__(self, name):
+                return getattr(self._conn, name)
+
+        with TextIndexStore(index_path) as store:
+            store._conn = _InsertsOnBegin(store._conn, index_path)
+            store.purge_scope(SCOPE)
+
+        assert self._orphans(index_path) == 0
+        assert b"late arriving course text" not in Path(index_path).read_bytes()
+
+
+class TestDemoWritesIntoItsOwnIndex:
+    """Demo mode fabricates course text; it must not land in a real index."""
+
+    def test_a_demo_build_leaves_the_real_index_alone(self, env_index):
+        build_text_index(DemoMoodleClient(), max_files=2)
+        assert not Path(env_index).exists()
+        assert demo_index_path(env_index).exists()
+
+    def test_a_demo_search_reads_what_a_demo_build_wrote(self, env_index):
+        build_text_index(DemoMoodleClient(), max_files=3)
+        result = search_text_index(DemoMoodleClient().base_url, "elasticity")
+        assert result["hits"]
+        assert str(demo_index_path(env_index)) == result["index_path"]
+
+    def test_a_real_search_never_reads_the_demo_index(self, env_index):
+        build_text_index(DemoMoodleClient(), max_files=3)
+        result = search_text_index(SITE, "elasticity")
+        assert result["hits"] == []
+        assert result["index"]["documents"] == 0
+
+    def test_an_explicit_path_always_wins(self, env_index, tmp_path):
+        """A caller naming a file has said that file is fine."""
+        chosen = tmp_path / "chosen.db"
+        build_text_index(DemoMoodleClient(), index_path=chosen, max_files=2)
+        assert chosen.exists()
+        assert not demo_index_path(env_index).exists()
+
+    def test_the_demo_file_sits_beside_whatever_was_configured(self, tmp_path):
+        target = tmp_path / "deep" / "custom-name.db"
+        assert demo_index_path(target) == tmp_path / "deep" / "custom-name-demo.db"
 
 
 class TestCliSurface:
