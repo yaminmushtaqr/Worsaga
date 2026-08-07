@@ -1979,11 +1979,23 @@ def _fail_sync(result: dict) -> None:
     signal every scheduler already understands.
     """
     reason = result.get("warnings") or []
-    print(
-        "Error: the sync failed - nothing could be fetched from "
-        f"{result.get('site', 'Moodle')}.",
-        file=sys.stderr,
-    )
+    if result.get("write_refused"):
+        # Everything was fetched; the local store was what refused. Saying
+        # "nothing could be fetched" here would send the user to check a
+        # connection and a token that are both working, and the actual
+        # remedy — upgrade, or point at a different store — is in the
+        # warning printed immediately below.
+        print(
+            "Error: the sync could not be saved - nothing was written to "
+            "the local cache.",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            "Error: the sync failed - nothing could be fetched from "
+            f"{result.get('site', 'Moodle')}.",
+            file=sys.stderr,
+        )
     for warning in reason:
         print(f"  {warning}", file=sys.stderr)
     if result.get("circuit_open"):

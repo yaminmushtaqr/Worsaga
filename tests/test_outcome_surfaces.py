@@ -61,6 +61,31 @@ class TestCliSyncExitCode:
         assert "the sync failed" in err
         assert "network down" in err
 
+    def test_a_refused_write_does_not_blame_the_connection(self, capsys):
+        """A store this build will not write into fetched everything fine.
+
+        Both this and a total fetch failure write nothing and exit 1, so
+        they used to print the same headline — which sends somebody whose
+        network and token are working off to check their network and
+        token. The remedy is in the warning; the headline must not
+        contradict it.
+        """
+        refused = _result(
+            "failed",
+            warnings=["nothing was written to the local cache: it was "
+                      "written by a newer Worsaga"],
+            write_refused=True,
+        )
+        with patch.object(cli_module, "run_sync", return_value=refused):
+            with pytest.raises(SystemExit) as exc:
+                main(["--demo", "sync", "-q"])
+        assert exc.value.code == 1
+        err = capsys.readouterr().err
+        assert "could not be saved" in err
+        assert "newer Worsaga" in err
+        # The claim that would be false here, in the words it would use.
+        assert "nothing could be fetched" not in err
+
     def test_partial_still_exits_zero(self, capsys):
         partial = _result("partial", warnings=["forums: unavailable"])
         partial["categories"]["forums"]["synced"] = False

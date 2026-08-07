@@ -1018,6 +1018,13 @@ def _run_sync_locked(
                 "changes": [],
                 "warnings": warnings,
                 "cache_path": str(cache.path),
+                # Which of the two it was, for anything that reports this
+                # run in its own words. Both write nothing and both are
+                # "failed", but only one of them failed to *fetch*: a
+                # store this build declines to write into was read from
+                # Moodle perfectly well, and a caller that says otherwise
+                # sends the user to check a connection that is fine.
+                "write_refused": refusal is not None,
             })
         for name in SYNC_CATEGORIES:
             if name not in snapshots:
