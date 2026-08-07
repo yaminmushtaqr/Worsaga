@@ -978,7 +978,20 @@ def _run_sync_locked(
         # that holds for an empty cache as much as for a full one.
         principal = known_principal(client)
         scope = None if principal is None else scope_key(site, principal)
-        if scope is None or not cache.bind_principal(scope, principal):
+        # Two unrelated reasons this run may write nothing, and they need
+        # different words: a cache a newer Worsaga wrote is not a run that
+        # failed to authenticate, and telling somebody to check their
+        # credentials when the answer is "upgrade" wastes their evening.
+        refusal = cache.refuses_writes
+        if refusal is not None:
+            logger.warning(
+                "Nothing was written to the local sync cache: %s", refusal,
+            )
+            warnings.append(f"nothing was written to the local cache: {refusal}")
+        unattributed = refusal is None and (
+            scope is None or not cache.bind_principal(scope, principal)
+        )
+        if unattributed:
             logger.warning(
                 "Nothing could be fetched from %s this run, so the account "
                 "behind it was never verified. Every cached row is filed "
@@ -992,6 +1005,7 @@ def _run_sync_locked(
                 "succeeded, so this run could not be attributed to any "
                 "account"
             )
+        if refusal is not None or unattributed:
             # Every category is unsynced here, so this returns "failed" —
             # which is the point: a principal-suppressed run used to be
             # indistinguishable from a completely successful one that

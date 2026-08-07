@@ -42,6 +42,16 @@ quarantined one that the scrub's own "the next sync overwrites it"
 reasoning can never reach, because nothing ever syncs into a quarantined
 scope.
 
+Both migrations may fail and defer themselves to a later open, and the
+store stays writable in between — a contended write must not stop an
+ordinary sync. What that costs is that the keying pass can meet rows a
+sync wrote under the new key *after* the legacy rows it is moving, so it
+never overwrites what it finds: see :meth:`CacheStore._move_scope`. A
+cache a newer Worsaga wrote is the one case where writing is refused
+outright, because there the migrations stood down over what the rows
+mean and a sync would be making that same guess — see
+:meth:`CacheStore.bind_principal`.
+
 On POSIX the cache file is created owner-only (0600) *before* SQLite
 opens it, so the database and its rollback journal are private from the
 first byte, matching the credential file treatment. Set
@@ -147,6 +157,15 @@ _UNREADABLE = object()
 _CACHE_REMEDY = (
     "Delete that file and run 'worsaga sync' again to rebuild it for this "
     "account, or set WORSAGA_CACHE_PATH to a separate path per account."
+)
+
+#: Why a cache a newer Worsaga wrote takes no rows from this build, and
+#: what to do about it. Formatted with the file's path.
+_NEWER_SCHEMA_REFUSAL = (
+    "the sync cache at {path} was written by a newer Worsaga than this one, "
+    "and this build will not write rows into a format it has just admitted "
+    "it cannot be sure it understands. Run the newer Worsaga, or set "
+    "WORSAGA_CACHE_PATH to a separate path for this one."
 )
 
 # Keys that must never be persisted, at any nesting depth. Any key whose
@@ -374,11 +393,16 @@ class CacheStore:
             "INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
             ("schema_version", str(SCHEMA_VERSION)),
         )
+        #: Why this store will not accept rows, or None when it will.
+        #: Reads are unaffected — see :meth:`bind_principal`.
+        self.refuses_writes: str | None = None
         if self._schema_is_newer():
             # A build that knows more has written this file. Reading its
             # rows is one thing; rewriting them to a shape this code
             # invented is another, and neither migration below is worth
-            # the risk of mangling a format it cannot read.
+            # the risk of mangling a format it cannot read. Nor is an
+            # ordinary sync: see :meth:`bind_principal`.
+            self.refuses_writes = _NEWER_SCHEMA_REFUSAL.format(path=self.path)
             logger.debug(
                 "left %s alone: it was written by a newer Worsaga", self.path,
             )
@@ -457,7 +481,9 @@ class CacheStore:
         rows mean what this build thinks they mean. Against a store a
         later Worsaga wrote, that assumption is exactly what is missing,
         so nothing is touched at all. The same reasoning the scrub already
-        applies to its own marker, applied to the whole file.
+        applies to its own marker, applied to the whole file — and to the
+        sync's own writes, which make the same assumption and are refused
+        here too (:meth:`bind_principal`).
 
         An unreadable or absent value is *not* newer: it means an old or
         hand-edited store, and blocking migrations on it forever would
@@ -848,7 +874,7 @@ class CacheStore:
             if done is not None and done >= SCOPE_MIGRATION_VERSION:
                 self._conn.execute("COMMIT")
                 return
-            adopted, quarantined = self._namespace_rows_locked()
+            adopted, quarantined, dropped = self._namespace_rows_locked()
             self._set_meta(SCOPE_MIGRATION_META_KEY, SCOPE_MIGRATION_VERSION)
             self._conn.execute("COMMIT")
         except Exception as exc:
@@ -857,8 +883,9 @@ class CacheStore:
             return
         if adopted:
             logger.debug(
-                "keyed %d site(s) of cached rows to their account in %s",
-                adopted, self.path,
+                "keyed %d site(s) of cached rows to their account in %s, "
+                "dropping %d legacy row(s) the account already held",
+                adopted, self.path, dropped,
             )
         report_quarantine(
             groups=quarantined,
@@ -867,9 +894,14 @@ class CacheStore:
             rebuild=_CACHE_REBUILD,
         )
 
-    def _namespace_rows_locked(self) -> tuple[int, int]:
-        """Rewrite every attributable legacy key. Returns the two counts."""
-        adopted = quarantined = 0
+    def _namespace_rows_locked(self) -> tuple[int, int, int]:
+        """Rewrite every attributable legacy key. Returns the three counts.
+
+        ``(adopted, quarantined, dropped)`` — sites re-keyed, sites nobody
+        could be found for, and legacy rows discarded because the account
+        already held that key.
+        """
+        adopted = quarantined = dropped = 0
         for legacy in sorted(self.known_scopes()):
             if is_scoped_key(legacy):
                 continue
@@ -877,31 +909,65 @@ class CacheStore:
             if principal is None:
                 quarantined += 1
                 continue
-            self._move_scope(legacy, scope_key(legacy, principal), principal)
+            dropped += self._move_scope(
+                legacy, scope_key(legacy, principal), principal,
+            )
             adopted += 1
-        return adopted, quarantined
+        return adopted, quarantined, dropped
 
-    def _move_scope(self, legacy: str, scope: str, principal: int) -> None:
+    def _move_scope(self, legacy: str, scope: str, principal: int) -> int:
         """Rewrite one legacy key to *scope*, stamp included.
 
-        ``UPDATE OR REPLACE`` because two spellings of one origin
+        Returns how many legacy rows were discarded on the way, because
+        the scope already held a row under that primary key.
+
+        A collision is possible at all because two spellings of one origin
         (``https://example.edu`` and ``https://example.edu/``, say)
-        canonicalise
-        together, so the second one migrated can collide with the first on
-        a primary key. Both are the same account's rows for the same
-        Moodle, differing only in how the URL was typed, so either may
-        win; none of these tables owns child rows, which is what makes
-        replacing safe here and not in the search index.
+        canonicalise together, so the second one migrated meets the first
+        on ``(site, category, item_key)``. One of the two has to go, and
+        none of these tables owns child rows, which is what makes
+        discarding one safe here and not in the search index.
+
+        **Which one goes is the whole of this method.** ``UPDATE OR
+        REPLACE`` kept the row arriving from the legacy key, on the
+        reasoning that a duplicate is the same account's data either way
+        so either may win. That reasoning holds for the collision it was
+        written for and fails completely for the other way one arises:
+        this migration may *defer* itself (a contended write retries on a
+        later open) while the store stays writable, so a sync in between
+        writes fresh rows under the scope with the legacy rows still
+        sitting beside them. Replacing then put the pre-migration value
+        back over the value the user had just synced — a silent loss of
+        the newer data, in the one table where "either may win" was never
+        true.
+
+        So the row already under the scope wins, always: ``UPDATE OR
+        IGNORE`` moves what fits, and the sweep behind it deletes what did
+        not. First-writer-wins costs the spelling collision nothing (both
+        rows were defensible), and it is the difference between keeping
+        and losing the user's current data in the deferred case.
         """
+        dropped = 0
         for table in _SCOPED_TABLES:
             self._conn.execute(
-                f"UPDATE OR REPLACE {table} SET site = ? WHERE site = ?",
+                f"UPDATE OR IGNORE {table} SET site = ? WHERE site = ?",
                 (scope, legacy),
             )
+            # Whatever the update skipped is a duplicate of a row the
+            # scope already has. It cannot be left under the legacy key:
+            # the marker written straight after says this migration
+            # finished, so nothing would ever come back for it, and
+            # ``quarantined_scopes`` would report a key that names a
+            # perfectly good account as unattributable.
+            cursor = self._conn.execute(
+                f"DELETE FROM {table} WHERE site = ?", (legacy,),
+            )
+            dropped += max(0, cursor.rowcount)
         self._conn.execute(
             "DELETE FROM meta WHERE key = ?", (principal_meta_key(legacy),),
         )
         self._set_meta(principal_meta_key(scope), principal)
+        return dropped
 
     # ── Scopes ────────────────────────────────────────────────────
 
@@ -1018,13 +1084,23 @@ class CacheStore:
         migration now does deliberately, from recorded evidence, instead
         of implicitly, from whoever ran next.)
 
+        It also returns ``False`` for a cache a newer Worsaga wrote, which
+        is where the second half of :meth:`_schema_is_newer` lands. That
+        guard already stands both migrations down against such a file
+        because every rewrite they do assumes the rows mean what this
+        build thinks they mean — and :meth:`upsert_item` makes exactly the
+        same assumption about exactly the same columns, on rows the newer
+        build will read back. Declining to migrate a format and then
+        writing into it was two answers to one question. Reads are left
+        alone, because reading is the half that was never in doubt.
+
         A stamp that disagrees with the scope holding it raises
         :class:`~worsaga.principal.PrincipalMismatchError`. Nothing
         Worsaga writes can produce that — the scope is built from the same
         principal that gets stamped — so it means the file was edited or
         restored, and refusing is the only safe reading.
         """
-        if principal is None:
+        if principal is None or self.refuses_writes is not None:
             return False
         stamp = _bind_principal(
             stored=self.get_principal(scope),

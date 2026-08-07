@@ -1545,6 +1545,372 @@ class TestIndexNamespaceMigration:
         assert raw_site_keys(path, "documents") == {scope_key(SITE, 41)}
 
 
+def defer_the_keying(monkeypatch, store_class, method):
+    """Make one store's keying migration fail *inside* its guarded region.
+
+    The failure has to land where a contended write lands — on the call
+    the ``try`` block wraps — so the rollback, the unset marker, and the
+    "carry on and open anyway" path are all the real ones. Patching the
+    outer method instead would skip the ``try`` entirely and prove
+    nothing about what a deferral does.
+    """
+    import sqlite3
+
+    def _busy(self):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(store_class, method, _busy)
+
+
+class TestDeferredKeyingNeverClobbers:
+    """A migration that ran late must not undo what happened meanwhile.
+
+    The keying pass is allowed to defer itself, and the store stays
+    writable while it waits. So the rows it eventually moves can be older
+    than the rows already sitting under the account's key, and moving them
+    is only safe if it never overwrites and never resurrects.
+    """
+
+    def _fresh_cache_row(self, path, scope, *, item_key="101:9"):
+        with CacheStore(path) as cache:
+            assert cache.bind_principal(scope, 41) is True
+            cache.upsert_item(
+                scope, "grades", item_key, "fresh-fingerprint",
+                {"course_id": 101, "item_id": 9, "grade": "FRESH"}, now=900,
+            )
+            cache.set_category_state(scope, "grades", now=900, coverage=[101])
+
+    def test_a_synced_row_survives_the_migration_that_arrives_after_it(
+        self, tmp_path, monkeypatch,
+    ):
+        """The reported defect: the pre-migration value came back.
+
+        Open one defers the re-keying and then syncs, so the fresh row is
+        written under the account scope with the legacy row still beside
+        it. Open two migrates. The row the user last synced has to be the
+        row that is still there.
+        """
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, principal=41)
+        scope = scope_key(SITE, 41)
+
+        defer_the_keying(monkeypatch, CacheStore, "_namespace_rows_locked")
+        self._fresh_cache_row(path, scope)
+        monkeypatch.undo()
+
+        # The two really are side by side before the migration runs.
+        assert raw_site_keys(path) == {SITE, scope}
+
+        with CacheStore(path) as cache:
+            rows = cache.get_items(scope, "grades")
+            state = cache.get_category_state(scope, "grades")
+            assert cache.quarantined_scopes() == []
+
+        assert rows["101:9"]["payload"]["grade"] == "FRESH"
+        assert rows["101:9"]["fingerprint"] == "fresh-fingerprint"
+        # The baseline the next sync diffs against is the fresh one too: a
+        # stale coverage list re-reports every course it no longer names.
+        assert state == {"last_synced_at": 900, "coverage": [101]}
+        # And the legacy key is gone rather than left half-migrated.
+        assert raw_site_keys(path) == {scope}
+
+    def test_legacy_rows_the_account_lacks_still_arrive(
+        self, tmp_path, monkeypatch,
+    ):
+        """Refusing to clobber is not refusing to migrate.
+
+        Only the rows the scope already holds may be dropped. Everything
+        else is what the migration exists to carry over, and a fix that
+        threw the whole legacy set away would pass the test above while
+        losing more data than the bug did.
+        """
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, principal=41)
+        scope = scope_key(SITE, 41)
+
+        defer_the_keying(monkeypatch, CacheStore, "_namespace_rows_locked")
+        # A sync that wrote a *different* item under the account's key.
+        self._fresh_cache_row(path, scope, item_key="101:99")
+        monkeypatch.undo()
+
+        with CacheStore(path) as cache:
+            rows = cache.get_items(scope, "grades")
+            events = cache.get_changes(scope, since_ts=0)
+
+        assert set(rows) == {"101:9", "101:99"}
+        assert rows["101:99"]["payload"]["grade"] == "FRESH"
+        assert rows["101:9"]["payload"]["item_id"] == 9
+        # The recorded history came across as well; nothing in ``changes``
+        # can collide, so nothing in it may be dropped.
+        assert [event["kind"] for event in events] == ["grade_updated"]
+
+    def test_two_spellings_of_one_origin_still_collapse(self, tmp_path):
+        """The collision ``UPDATE OR REPLACE`` was chosen for.
+
+        Both keys are the same account's rows for the same Moodle, typed
+        two ways. Either row is a defensible winner, so first-writer-wins
+        is free here — but neither key may survive, and nothing may be
+        reported as unattributable.
+        """
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, principal=41)
+        seed_legacy_cache(path, site=SITE + "/", principal=41)
+        assert raw_site_keys(path) == {SITE, SITE + "/"}
+
+        with CacheStore(path) as cache:
+            rows = cache.get_items(scope_key(SITE, 41), "grades")
+            assert cache.quarantined_scopes() == []
+            assert cache.known_scopes() == {scope_key(SITE, 41)}
+
+        assert set(rows) == {"101:9"}
+        assert raw_site_keys(path) == {scope_key(SITE, 41)}
+        assert raw_site_keys(path, "category_syncs") == {scope_key(SITE, 41)}
+
+    def test_withdrawn_material_is_not_resurrected_in_the_index(
+        self, tmp_path, monkeypatch,
+    ):
+        """The index's version, and the worse one.
+
+        A build under the account's own key enumerates the course and
+        reconciles deletions against it, so its set is what the site
+        actually offers. The un-migrated set is the snapshot from before,
+        and the difference between them is the material that has since
+        been withdrawn. Merging brings it back into search.
+        """
+        path = tmp_path / "search.db"
+        self._seed_two_documents(path, principal=41)
+        scope = scope_key(SITE, 41)
+
+        defer_the_keying(
+            monkeypatch, TextIndexStore, "_namespace_documents_locked",
+        )
+        with TextIndexStore(path) as store:
+            assert store.bind_principal(scope, 41) is True
+            store.upsert_document(
+                scope, "101:kept", "fresh",
+                {"course_id": 101, "course_shortname": "ECON101",
+                 "file_name": "kept.pdf"},
+                [(1, "elasticity of demand")], now=900,
+            )
+            # The full-course build's own deletion pass: the course no
+            # longer offers 101:withdrawn, and this scope never had it.
+            assert store.delete_missing(scope, 101, {"101:kept"}) == 0
+            assert store.search(scope, "retracted") == []
+        monkeypatch.undo()
+
+        with TextIndexStore(path) as store:
+            assert store.quarantined_scopes() == [SITE]
+            assert store.stats(scope)["documents"] == 1
+
+        # The searchable answer, through the public entry point.
+        assert search_text_index(
+            SITE, "retracted", index_path=path, principal=41,
+        )["hits"] == []
+        assert search_text_index(
+            SITE, "elasticity", index_path=path, principal=41,
+        )["hits"]
+
+        # Nothing was destroyed to achieve that: the older set is still
+        # there, unreadable, and removable on request.
+        with TextIndexStore(path) as store:
+            assert store.purge_scope(SITE) == 2
+        assert raw_site_keys(path, "documents") == {scope}
+
+    def test_the_index_still_merges_two_spellings_of_one_origin(
+        self, tmp_path,
+    ):
+        """The migration's own work is not evidence somebody beat it to it.
+
+        Both spellings resolve to one scope, so the second one processed
+        finds the scope full — of rows this very migration just put there.
+        Treating that as "a build got here first" would strand half an
+        ordinary upgrade.
+        """
+        path = tmp_path / "search.db"
+        self._seed_two_documents(path, principal=41)
+        self._seed_two_documents(path, site=SITE + "/", principal=41)
+        scope = scope_key(SITE, 41)
+
+        with TextIndexStore(path) as store:
+            assert store.quarantined_scopes() == []
+            assert store.stats(scope)["documents"] == 2
+        assert raw_site_keys(path, "documents") == {scope}
+        # The duplicate went with its pages, not without them: an orphan
+        # page is course text no search reaches and no purge can find.
+        assert self._orphan_pages(path) == 0
+
+    def test_a_deferred_keying_still_lets_the_sync_write(self, tmp_path,
+                                                        monkeypatch):
+        """Deliberately *not* fail-closed, and this is the reason.
+
+        The usual cause of a deferral is a contended write — a ``watch``
+        loop and a manual sync meeting on one file. Refusing to write for
+        that open would turn a transient lock into a failed sync, with no
+        rows, a "failed" outcome and a warning about credentials, to
+        protect against a merge that is now safe on its own.
+        """
+        path = tmp_path / "cache.db"
+        defer_the_keying(monkeypatch, CacheStore, "_namespace_rows_locked")
+        result = run_sync(DemoMoodleClient(), cache_path=path)
+        monkeypatch.undo()
+
+        assert result["outcome"] == "success"
+        assert not [
+            warning for warning in result["warnings"]
+            if "nothing was written" in warning
+        ]
+        with CacheStore(path) as cache:
+            assert cache.get_items(DEMO_SCOPE, "grades")
+
+    def _seed_two_documents(self, path, *, site=SITE, principal=None):
+        """An index holding one kept document and one later withdrawn."""
+        import sqlite3
+
+        from worsaga.textindex import _SCHEMA
+
+        conn = sqlite3.connect(path, isolation_level=None)
+        try:
+            conn.executescript(_SCHEMA)
+            conn.executescript(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS pages USING fts5("
+                " text, doc_id UNINDEXED, page UNINDEXED,"
+                " tokenize = 'porter unicode61');"
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
+                ("schema_version", "1"),
+            )
+            if principal is not None:
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                    (principal_meta_key(site), str(principal)),
+                )
+            for doc_key, text in (
+                ("101:kept", "elasticity of demand"),
+                ("101:withdrawn", "retracted exam solutions"),
+            ):
+                conn.execute(
+                    "INSERT INTO documents (site, doc_key, course_id,"
+                    " course_shortname, file_name, fingerprint, page_count,"
+                    " indexed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (site, doc_key, 101, "ECON101", "week1.pdf", "old", 1, 100),
+                )
+                doc_id = conn.execute(
+                    "SELECT id FROM documents WHERE site = ? AND doc_key = ?",
+                    (site, doc_key),
+                ).fetchone()[0]
+                conn.execute(
+                    "INSERT INTO pages (text, doc_id, page) VALUES (?, ?, ?)",
+                    (text, doc_id, 1),
+                )
+        finally:
+            conn.close()
+
+    def _orphan_pages(self, path):
+        import sqlite3
+
+        conn = sqlite3.connect(path)
+        try:
+            return conn.execute(
+                "SELECT COUNT(*) FROM pages WHERE doc_id NOT IN"
+                " (SELECT id FROM documents)"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+
+
+class TestNewerSchemaRefusesWrites:
+    """A build that will not migrate a format will not write into it.
+
+    ``_schema_is_newer`` stands both migrations down against a file a
+    later Worsaga wrote, because every rewrite they do assumes the rows
+    mean what this build thinks they mean. An ordinary sync makes that
+    same assumption about the same columns, so it is refused too — while
+    reads, the half that was never in doubt, still work.
+    """
+
+    def _mark_newer(self, path):
+        import sqlite3
+
+        conn = sqlite3.connect(path, isolation_level=None)
+        try:
+            conn.execute(
+                "UPDATE meta SET value = '99' WHERE key = 'schema_version'",
+            )
+        finally:
+            conn.close()
+
+    def test_the_cache_refuses_to_bind_and_says_why(self, tmp_path):
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, principal=41)
+        self._mark_newer(path)
+
+        with CacheStore(path) as cache:
+            assert cache.refuses_writes is not None
+            assert "newer Worsaga" in cache.refuses_writes
+            assert "WORSAGA_CACHE_PATH" in cache.refuses_writes
+            assert cache.bind_principal(scope_key(SITE, 41), 41) is False
+
+        # Refusing to write is not refusing to exist: the rows are still
+        # readable, still un-migrated, and still nobody else's.
+        assert raw_site_keys(path) == {SITE}
+
+    def test_a_sync_against_a_newer_cache_writes_nothing(self, tmp_path):
+        path = tmp_path / "cache.db"
+        run_sync(DemoMoodleClient(), cache_path=path)
+        with CacheStore(path) as cache:
+            before = cache.get_items(DEMO_SCOPE, "grades")
+        assert before
+        self._mark_newer(path)
+
+        result = run_sync(DemoMoodleClient(), cache_path=path)
+
+        assert result["outcome"] == "failed"
+        # The warning names the real problem. Sending somebody to check
+        # their credentials when the answer is "run the newer build" is
+        # the failure mode this branch exists to avoid.
+        blocked = [
+            warning for warning in result["warnings"]
+            if "newer Worsaga" in warning
+        ]
+        assert len(blocked) == 1
+        assert "no Moodle call succeeded" not in " ".join(result["warnings"])
+        with CacheStore(path) as cache:
+            assert cache.get_items(DEMO_SCOPE, "grades") == before
+
+    def test_the_index_refuses_to_build_but_still_searches(self, tmp_path):
+        path = tmp_path / "search.db"
+        self._seed_indexed(path)
+        self._mark_newer(path)
+
+        with TextIndexStore(path) as store:
+            assert store.refuses_writes is not None
+            assert "WORSAGA_INDEX_PATH" in store.refuses_writes
+            assert store.bind_principal(DEMO_SCOPE, DEMO_USERID) is False
+
+        result = build_text_index(DemoMoodleClient(), index_path=path)
+        assert result["files_indexed"] == 0
+        assert [
+            warning for warning in result["warnings"]
+            if "newer Worsaga" in warning
+        ]
+        # Everything already in it is still searchable.
+        assert search_text_index(
+            DEMO_SITE, "photosynthesis", index_path=path,
+            principal=DEMO_USERID,
+        )["index"]["documents"] > 0
+
+    def _seed_indexed(self, path):
+        with TextIndexStore(path) as store:
+            store.bind_principal(DEMO_SCOPE, DEMO_USERID)
+            store.upsert_document(
+                DEMO_SCOPE, "1:one", "fp",
+                {"course_id": 1, "course_shortname": "BIO101",
+                 "file_name": "week1.pdf"},
+                [(1, "photosynthesis and respiration")], now=100,
+            )
+
+
 class TestAutosyncRecordGuard:
     """The record is bound opportunistically — install never goes online."""
 

@@ -26,8 +26,11 @@ Three rules follow from that, and they are the whole model:
   A store written before this keying holds rows under the bare site key.
   The one-time migration (in each store) adopts those into a principal's
   scope *only* where the store's own recorded stamp says whose they are,
-  which is the ordinary single-account upgrade. Anything left is
-  quarantined: ignored by every query, and removed only by purging it.
+  which is the ordinary single-account upgrade — and, in the search
+  index, only where nothing has refilled that scope since (the migration
+  may defer itself, and a set that a later run has already rebuilt and
+  reconciled must not be merged back into). Anything left is quarantined:
+  ignored by every query, and removed only by purging it.
 - **A read needs a scope too.** With a verified principal the scope is
   exact. Without one, an offline read uses the single scope the store
   holds for that origin — the single-account case, which is unchanged —
@@ -261,6 +264,38 @@ def report_quarantine(
     )
 
 
+def report_superseded(
+    *, groups: int, store_label: str, store_path: str, rebuild: str,
+) -> None:
+    """Say that some legacy rows were left alone because they went stale.
+
+    The other half of :func:`report_quarantine`, for rows that *do* name
+    an account and still must not be adopted into it.
+
+    The keying migration is allowed to defer itself — a contended write
+    rolls back and retries on a later open — while the store stays
+    writable. So a run in between can refill the account's scope straight
+    from Moodle with the un-migrated rows still sitting beside it, and
+    what the migration finds next time is two sets: one current and
+    reconciled against the site, one a snapshot from before it. Merging
+    them would put back exactly the material the newer run had already
+    dropped. Leaving the older set where it is costs a rebuild of whatever
+    it held and nothing else — no row is deleted, and nothing reads it —
+    which is why the command that does that rebuild is the message.
+    """
+    if groups <= 0:
+        return
+    logger.warning(
+        "Left %d group(s) of older rows in the local %s at %s where they "
+        "are: this account's rows were rebuilt while those were still "
+        "waiting to be re-keyed, so they are a stale copy, and merging them "
+        "would bring back material the rebuild had already dropped. Nothing "
+        "was deleted and nothing reads them: run '%s' if something is "
+        "missing.",
+        groups, store_label, store_path, rebuild,
+    )
+
+
 def principal_meta_key(scope: str) -> str:
     """Return the metadata key holding the stamp for *scope*."""
     return f"{PRINCIPAL_META_PREFIX}{scope}"
@@ -419,6 +454,7 @@ __all__ = [
     "known_principal",
     "principal_meta_key",
     "report_quarantine",
+    "report_superseded",
     "resolve_read_scope",
     "scope_from_meta_key",
     "scope_key",

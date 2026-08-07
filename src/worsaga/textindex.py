@@ -33,8 +33,12 @@ search their own documents out of one index file. Opening the store runs
 the one-time migration that moves site-keyed rows an older Worsaga wrote
 into the scope of the account it recorded as their owner; documents it
 cannot attribute are quarantined, matched by no search and counted in no
-stats. See :mod:`worsaga.principal` for the rules and the one gap in
-them.
+stats. So are documents it *can* attribute to an account whose scope a
+build has already refilled — the migration is allowed to defer itself,
+and a set that a later build has rebuilt and reconciled against Moodle
+must not have a pre-migration snapshot merged back into it, or material
+the user removed comes back. See :mod:`worsaga.principal` for the rules
+and the one gap in them.
 """
 
 from __future__ import annotations
@@ -66,6 +70,7 @@ from worsaga.principal import (
     known_principal,
     principal_meta_key,
     report_quarantine,
+    report_superseded,
     resolve_read_scope,
     scope_from_meta_key,
     scope_key,
@@ -101,6 +106,15 @@ SCOPE_MIGRATION_VERSION = 1
 #: goes dark at once — and "your search returns nothing now" needs to
 #: arrive with the command that fixes it.
 _INDEX_REBUILD = "worsaga index"
+
+#: Why an index a newer Worsaga wrote takes no documents from this build,
+#: and what to do about it. Formatted with the file's path.
+_NEWER_SCHEMA_REFUSAL = (
+    "the search index at {path} was written by a newer Worsaga than this "
+    "one, and this build will not write documents into a format it has "
+    "just admitted it cannot be sure it understands. Run the newer "
+    "Worsaga, or set WORSAGA_INDEX_PATH to a separate path for this one."
+)
 
 #: Default cap on files fetched per build run. Unchanged files are
 #: skipped without a fetch, so repeated runs make incremental progress
@@ -287,7 +301,19 @@ class TextIndexStore:
             "INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
             ("schema_version", str(SCHEMA_VERSION)),
         )
-        self._namespace_legacy_documents()
+        #: Why this store will not accept documents, or None when it
+        #: will. Reads are unaffected — see :meth:`bind_principal`.
+        self.refuses_writes: str | None = None
+        if self._schema_is_newer():
+            # Written by a newer Worsaga; its rows are not this build's to
+            # move, and not this build's to add to either. The same guard
+            # the cache applies, for the same reason.
+            self.refuses_writes = _NEWER_SCHEMA_REFUSAL.format(path=self.path)
+            logger.debug(
+                "left %s alone: it was written by a newer Worsaga", self.path,
+            )
+        else:
+            self._namespace_legacy_documents()
 
     def __enter__(self) -> TextIndexStore:
         return self
@@ -319,16 +345,8 @@ class TextIndexStore:
         """
         try:
             done = self._meta_version(SCOPE_MIGRATION_META_KEY)
-            schema = self._meta_version("schema_version")
         except sqlite3.Error as exc:  # pragma: no cover - unreadable meta
             logger.debug("could not read the index keying marker: %s", exc)
-            return
-        if schema is not None and schema > SCHEMA_VERSION:
-            # Written by a newer Worsaga; its rows are not this build's to
-            # move. Same guard the cache applies, for the same reason.
-            logger.debug(
-                "left %s alone: it was written by a newer Worsaga", self.path,
-            )
             return
         if done is not None and done >= SCOPE_MIGRATION_VERSION:
             return
@@ -338,7 +356,9 @@ class TextIndexStore:
             if done is not None and done >= SCOPE_MIGRATION_VERSION:
                 self._conn.execute("COMMIT")
                 return
-            adopted, quarantined = self._namespace_documents_locked()
+            adopted, quarantined, superseded = (
+                self._namespace_documents_locked()
+            )
             self._set_meta(SCOPE_MIGRATION_META_KEY, SCOPE_MIGRATION_VERSION)
             self._conn.execute("COMMIT")
         except Exception as exc:
@@ -360,10 +380,30 @@ class TextIndexStore:
             store_path=str(self.path),
             rebuild=_INDEX_REBUILD,
         )
+        report_superseded(
+            groups=superseded,
+            store_label="search index",
+            store_path=str(self.path),
+            rebuild=_INDEX_REBUILD,
+        )
 
-    def _namespace_documents_locked(self) -> tuple[int, int]:
-        adopted = quarantined = 0
-        for legacy in sorted(self.known_scopes()):
+    def _namespace_documents_locked(self) -> tuple[int, int, int]:
+        """Re-key every legacy site; returns the three verdict counts.
+
+        ``(adopted, quarantined, superseded)``. A legacy site is *adopted*
+        when the stamp says whose it is and the account's scope is not
+        already filled, *quarantined* when no stamp names anybody, and
+        *superseded* when a build got to that scope first — the case
+        below.
+        """
+        adopted = quarantined = superseded = 0
+        # Read once, before anything moves, and used for both the walk and
+        # the occupancy test — so a scope *this* migration fills is not
+        # then mistaken for one somebody else filled. Two spellings of one
+        # origin land in the same scope, and the second must still merge
+        # into the first.
+        occupied = self.known_scopes()
+        for legacy in sorted(occupied):
             if is_scoped_key(legacy):
                 continue
             principal = self.get_principal(legacy)
@@ -371,6 +411,27 @@ class TextIndexStore:
                 quarantined += 1
                 continue
             scope = scope_key(legacy, principal)
+            if scope in occupied:
+                # A build has already been here under the account's own
+                # key, which can only happen because this migration
+                # deferred itself once (a contended write) while the index
+                # stayed writable. That build enumerated the courses and
+                # reconciled deletions against what Moodle actually
+                # offers, so its set is current and complete; these
+                # documents are the snapshot from before it, and the
+                # difference between the two is precisely the material
+                # that has since been withdrawn. Merging them puts a
+                # document the user's own rebuild had already dropped back
+                # where a search will find it — an index that un-deletes
+                # course material, which is the worst thing a
+                # privacy-motivated store can do.
+                #
+                # So they stay where they are: read by nothing, deleted by
+                # nothing, purgeable, and reported with the command that
+                # rebuilds whatever they held. Adopting them is the only
+                # option ruled out, because it is the only one that lies.
+                superseded += 1
+                continue
             # Delete before updating, rather than ``UPDATE OR REPLACE``.
             # A document owns its pages through ``doc_id``, and REPLACE
             # would drop the row while leaving its pages behind as
@@ -399,7 +460,22 @@ class TextIndexStore:
             )
             self._set_meta(principal_meta_key(scope), principal)
             adopted += 1
-        return adopted, quarantined
+        return adopted, quarantined, superseded
+
+    def _schema_is_newer(self) -> bool:
+        """Whether a newer Worsaga's schema wrote this index.
+
+        The same forward-compatibility guard
+        :meth:`worsaga.cache.CacheStore._schema_is_newer` documents, on
+        the same reasoning: re-keying rows and adding rows both assume the
+        rows mean what this build thinks they mean, and against a file a
+        later Worsaga wrote that is the assumption that is missing.
+        """
+        try:
+            version = self._meta_version("schema_version")
+        except sqlite3.Error:  # pragma: no cover - unreadable meta
+            return False
+        return version is not None and version > SCHEMA_VERSION
 
     def _meta_version(self, key: str) -> int | None:
         """Return *key* as an integer, or None if absent or not one."""
@@ -448,7 +524,14 @@ class TextIndexStore:
         return resolve_read_scope(self.known_scopes(), site, principal)
 
     def quarantined_scopes(self, site: str | None = None) -> list[str]:
-        """Return the legacy keys the migration could not attribute."""
+        """Return the legacy keys the migration did not adopt.
+
+        Two reasons land here: no stamp names an owner, or an owner is
+        named but a build had already refilled that account's scope (see
+        :meth:`_namespace_documents_locked`). Either way the documents are
+        matched by no search, counted in no stats, and removed only by
+        :meth:`purge_scope`.
+        """
         origin = None if site is None else canonical_origin(site)
         return sorted(
             key for key in self.known_scopes()
@@ -514,11 +597,14 @@ class TextIndexStore:
 
         ``False`` — index nothing — when this run verified no identity.
         There is no unattributed namespace, so that holds for an empty
-        index as much as for a full one. A stamp disagreeing with the
-        scope holding it raises; see
-        :meth:`worsaga.cache.CacheStore.bind_principal`.
+        index as much as for a full one. ``False`` too for an index a
+        newer Worsaga wrote, for the reason
+        :meth:`worsaga.cache.CacheStore.bind_principal` gives: a build
+        that has just declined to re-key a format it cannot read has no
+        business adding rows to it. A stamp disagreeing with the scope
+        holding it raises; see that method again.
         """
-        if principal is None:
+        if principal is None or self.refuses_writes is not None:
             return False
         stamp = _bind_principal(
             stored=self.get_principal(scope),
@@ -815,7 +901,15 @@ def build_text_index(
         # one.
         principal = known_principal(client)
         scope = None if principal is None else scope_key(site, principal)
-        if scope is None or not store.bind_principal(scope, principal):
+        if store.refuses_writes is not None:
+            # Not the same thing as an unverified run, and not the same
+            # remedy either — see the sibling branch in ``run_sync``.
+            logger.warning(
+                "Nothing was indexed: %s", store.refuses_writes,
+            )
+            warnings.append(f"nothing was indexed: {store.refuses_writes}")
+            courses = []
+        elif scope is None or not store.bind_principal(scope, principal):
             logger.warning(
                 "The account behind this run was never verified, so the "
                 "documents it fetched could not be attributed to anybody; "
