@@ -1442,6 +1442,14 @@ class MoodleClient:
         :class:`MoodleRateLimitedError`. There is no tight retry: every
         retry waits.
 
+        **A unit of the shared budget is spent only when it will actually
+        fund a retry.** The attempt cap is checked first, so the attempt
+        that gives up takes nothing: it was never going to retry, whatever
+        the budget said. Spending it there was a real cost under fan-out —
+        every worker meeting a hard limit charged the origin one retry
+        nobody made, and the budget the next request found was smaller
+        than the documented one.
+
         **The cooldown is installed before the in-flight slot is given
         back.** Releasing first left a window in which a queued worker
         could take the slot, see no cooldown, and go straight onto a wire
@@ -1473,12 +1481,19 @@ class MoodleClient:
                         retry_after=retry_after, attempt=attempt,
                     )
 
-            budget_left = coordinator.take_retry_budget()
-            if attempt >= MAX_ATTEMPTS or not budget_left:
-                reason = (
-                    f"{attempt} attempt(s)" if budget_left
-                    else "the shared retry budget for this site"
-                )
+            # Attempts first, and the budget only if a retry is still on
+            # the table. Taking it unconditionally meant the attempt that
+            # gives up — the one that will not retry whatever the budget
+            # says — still spent a unit of the origin's shared allowance.
+            # Under fan-out that drained it early and made later requests
+            # fail sooner than the documented budget allows: N workers
+            # each meeting a hard limit burned N retries nobody used.
+            reason: str | None = None
+            if attempt >= MAX_ATTEMPTS:
+                reason = f"{attempt} attempt(s)"
+            elif not coordinator.take_retry_budget():
+                reason = "the shared retry budget for this site"
+            if reason is not None:
                 raise MoodleRateLimitedError(
                     f"Moodle answered HTTP {status} (rate limited) for "
                     f"{what} and Worsaga gave up after {reason}. The site "

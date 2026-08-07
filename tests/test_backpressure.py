@@ -224,6 +224,79 @@ class TestExhaustion:
         assert coordinator.cooldown_remaining() == 45.0
 
 
+def _budget_left(coordinator) -> int:
+    """Drain and count what is left of this origin's shared retry budget.
+
+    Measured through the coordinator's own front door rather than by
+    reading its deque, so the number is the one a real request would get.
+    """
+    remaining = 0
+    while coordinator.take_retry_budget():
+        remaining += 1
+    return remaining
+
+
+class TestTheBudgetPaysOnlyForRetriesThatHappen:
+    """A unit of the shared budget buys a retry, so an attempt that makes
+    none must not spend one.
+
+    The budget was taken *before* the attempt cap was checked, so the
+    attempt that gives up charged the origin for a retry it was never
+    going to make: three wire attempts, two waits, three units gone.
+    That is not a rounding error under fan-out. It is one wasted unit per
+    worker per hard limit, out of a budget of
+    ``ratelimit.RETRY_BUDGET`` shared by the whole origin — so the next
+    request finds a smaller allowance than the documented one and fails
+    sooner than it should.
+    """
+
+    def test_the_attempt_that_gives_up_spends_nothing(
+        self, client, coordinator, clock,
+    ):
+        transport = _Transport(script=[_http_error(429, "1")] * 5)
+        with patch("worsaga.client._open_url", side_effect=transport):
+            with pytest.raises(MoodleRateLimitedError) as exc:
+                client.call("core_enrol_get_users_courses")
+
+        attempts = transport.calls.count("core_enrol_get_users_courses")
+        retries = len(clock.sleeps)
+        # The premise, asserted rather than assumed: this really is the
+        # give-up-on-attempts path, and it really did retry twice.
+        assert attempts == ratelimit.MAX_ATTEMPTS
+        assert retries == ratelimit.MAX_ATTEMPTS - 1
+        assert f"{ratelimit.MAX_ATTEMPTS} attempt(s)" in str(exc.value)
+        # The point: the origin was charged per retry made, not per
+        # attempt sent.
+        assert _budget_left(coordinator) == ratelimit.RETRY_BUDGET - retries
+
+    def test_a_retry_that_is_actually_made_still_costs_a_unit(
+        self, client, coordinator, clock,
+    ):
+        # Guards the guard: not charging for the last attempt must not
+        # turn into not charging at all, or the budget stops bounding a
+        # fan-out.
+        transport = _Transport(script=[
+            _http_error(429, "1"), _Response(json.dumps([{"id": 1}]).encode()),
+        ])
+        with patch("worsaga.client._open_url", side_effect=transport):
+            assert client.call("core_enrol_get_users_courses") == [{"id": 1}]
+
+        assert clock.sleeps == [1.0]
+        assert _budget_left(coordinator) == ratelimit.RETRY_BUDGET - 1
+
+    def test_every_retry_still_waits(self, client, coordinator, clock):
+        # The property the reordering had to preserve: the budget check
+        # moved, the cooldown that makes a retry wait did not. One wait
+        # per retry, every one of them non-zero.
+        transport = _Transport(script=[
+            _http_error(429, "5"), _http_error(429, "7"), _Response(b"[]"),
+        ])
+        with patch("worsaga.client._open_url", side_effect=transport):
+            client.call("core_enrol_get_users_courses")
+        assert clock.sleeps == [5.0, 7.0]
+        assert _budget_left(coordinator) == ratelimit.RETRY_BUDGET - 2
+
+
 class TestCooldownIsInstalledBeforeTheSlotIsFreed:
     """A queued worker must never be admitted before the cooldown exists.
 
