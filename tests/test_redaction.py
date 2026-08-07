@@ -194,6 +194,25 @@ class TestRedactText:
         assert known_secrets() == ("TOKENVALUE123",)
         assert redact_text("using TOKENVALUE123 now") == f"using {REDACTED} now"
 
+    def test_a_secret_that_cannot_be_percent_encoded_still_registers(self):
+        """Arming must not raise, because it happens before the boundary.
+
+        ``os.environ`` and ``sys.argv`` are decoded with ``surrogateescape``,
+        so a ``WORSAGA_TOKEN`` that is not valid text at all arrives as lone
+        surrogates — and ``quote`` refuses to encode those. That raised out
+        of ``remember_secret``, which the CLI calls while installing its
+        output wrappers, so the failure printed against a bare stderr and
+        carried the whole value in its exception object. The encoded
+        spellings are simply skipped: a value that cannot be encoded cannot
+        arrive encoded either.
+        """
+        redact.forget_secrets()
+        unencodable = "\udcff" * 12
+        assert remember_secret(unencodable) is True
+        # No ``token=`` in the text, so this is the exact-secret rule
+        # answering rather than the parameter rule.
+        assert redact_text(f"got {unencodable} back") == f"got {REDACTED} back"
+
     def test_an_empty_configured_token_redacts_nothing(self):
         redact.forget_secrets()
         assert redact_text("plain text") == "plain text"
@@ -1059,16 +1078,97 @@ def test_ctrl_c_keeps_its_own_ending(capsys, monkeypatch):
     codebase uses. One raised anywhere else — while the parser is
     building, say — stays a KeyboardInterrupt all the way out, so the
     interpreter's own interrupt handling still sets the exit status.
+
+    A guard, not a regression: this passes before the redaction below
+    existed and has to keep passing after it, which is the whole point of
+    it. The interrupt the signal delivers carries no message and nothing
+    behind it, so every step taken on the way past has to be a no-op on
+    this one — same object, still bare, so the interpreter renders it the
+    way it always has.
     """
     from worsaga import cli
 
+    raised = KeyboardInterrupt()
+
     def _interrupt(argv):
-        raise KeyboardInterrupt
+        raise raised
 
     monkeypatch.setattr(cli, "_main", _interrupt)
-    with pytest.raises(KeyboardInterrupt):
+    with pytest.raises(KeyboardInterrupt) as excinfo:
         cli.main(["--demo", "courses"])
+    assert excinfo.value is raised
+    assert excinfo.value.args == ()
+    assert str(excinfo.value) == ""
     assert "Traceback" not in capsys.readouterr().err
+
+
+# ── An interrupt that carries something ───────────────────────────
+#
+# The interrupt is the one ending this module hands back to the
+# interpreter as an interrupt, so Ctrl-C keeps ending the process the way
+# Ctrl-C ends it. That means the interpreter prints it — with a traceback,
+# unlike SystemExit, and against the stderr the ``finally`` has already
+# unwrapped. Two things it prints belong to this boundary: the interrupt's
+# own message, and the exception chained behind it.
+
+
+def test_an_interrupt_carrying_text_is_redacted(monkeypatch):
+    """A ``KeyboardInterrupt("...")`` is not what the signal raises.
+
+    It is what a library raises, and outside the region ``_main`` guards —
+    parser construction, argument parsing, ``_apply_token_source`` — its
+    message used to go out verbatim. Inside a command it never leaked,
+    because ``_main`` catches the interrupt and exits 130; a test aimed
+    there proves nothing at all.
+    """
+    from worsaga import cli
+
+    monkeypatch.setenv("WORSAGA_TOKEN", SENTINEL)
+
+    def _interrupt():
+        raise KeyboardInterrupt(
+            f"interrupted at startup /server.php?wstoken={SENTINEL}",
+        )
+
+    monkeypatch.setattr(cli, "_build_parser", _interrupt)
+    with pytest.raises(KeyboardInterrupt) as excinfo:
+        cli.main(["--demo", "courses"])
+
+    assert SENTINEL not in str(excinfo.value)
+    assert REDACTED in str(excinfo.value)
+    # Still an interrupt, so the interpreter still ends the process the
+    # way it ends one. Only the text changed.
+    assert "interrupted at startup" in str(excinfo.value)
+
+
+def test_an_interrupt_drops_the_exception_chained_behind_it(monkeypatch):
+    """The shape a real Ctrl-C takes, and the one that bites.
+
+    The signal raises a *bare* interrupt — no message to redact. But an
+    interrupt raised while an ``except`` block is running carries that
+    block's exception as ``__context__``, and the traceback printer walks
+    the chain and prints it. "Hit Ctrl-C because it is hanging" while a
+    Moodle error quoting an authenticated URL is being handled is exactly
+    that shape, and the message printed was the handled exception's, not
+    the interrupt's.
+    """
+    from worsaga import cli
+
+    monkeypatch.setenv("WORSAGA_TOKEN", SENTINEL)
+
+    def _interrupt():
+        try:
+            raise RuntimeError(f"reading /server.php?wstoken={SENTINEL}")
+        except RuntimeError:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "_build_parser", _interrupt)
+    with pytest.raises(KeyboardInterrupt) as excinfo:
+        cli.main(["--demo", "courses"])
+
+    assert excinfo.value.args == ()
+    assert excinfo.value.__context__ is None
+    assert excinfo.value.__cause__ is None
 
 
 # ── The other endings ─────────────────────────────────────────────
@@ -1197,7 +1297,7 @@ def test_a_write_failure_during_the_report_still_exits_non_zero(
     assert SENTINEL not in capsys.readouterr().err
 
 
-def test_a_failed_drain_still_restores_the_streams(capsys):
+def test_a_failed_drain_still_restores_the_streams(capsys, monkeypatch):
     """Cleanup is unconditional, or the process stops redacting for good.
 
     The drain is allowed to fail — a stdout that cannot be written is a
@@ -1205,6 +1305,14 @@ def test_a_failed_drain_still_restores_the_streams(capsys):
     is putting the original streams back and taking the log filter off:
     a wrapper left installed outlives the command, and the *next* main()
     wraps the wrapper, nesting for the life of the process.
+
+    What the failure says is the part that leaked. This test used to raise
+    a token-free ``RuntimeError``, which is why it passed while a failing
+    write reported the authenticated URL it was failing to write — the
+    exception left ``main()`` *after* the restore below, so the
+    interpreter printed it against the bare stderr. It carries the token
+    now, and the assertion is that the failure still surfaces, still
+    non-zero, and no longer carrying it.
     """
     from worsaga import cli
     from worsaga.redact import RedactingStream
@@ -1215,19 +1323,32 @@ def test_a_failed_drain_still_restores_the_streams(capsys):
         def flush(self):
             if armed:
                 armed.clear()
-                raise RuntimeError("drain failed")
+                raise RuntimeError(
+                    f"drain failed for /pluginfile.php?token={SENTINEL}",
+                )
             super().flush()
 
     def _arm(args):
         print("what the command produced")
         armed.append(True)
 
+    monkeypatch.setenv("WORSAGA_TOKEN", SENTINEL)
     before = (sys.stdout, sys.stderr)
     with pytest.MonkeyPatch.context() as patched:
         patched.setattr(cli, "RedactingStream", _FlakyStream)
         patched.setattr(cli, "cmd_courses", _arm)
-        with pytest.raises(RuntimeError):
+        with pytest.raises(RuntimeError) as excinfo:
             cli.main(["--demo", "courses"])
+
+    # Surfaced, not swallowed: silently dropping a failed flush would
+    # trade a leak for a lie about what reached the terminal.
+    assert SENTINEL not in str(excinfo.value)
+    assert REDACTED in str(excinfo.value)
+    assert "drain failed for" in str(excinfo.value)
+    # Nothing behind it either, so the printer never walks to whatever the
+    # command was handling when the drain gave way.
+    assert excinfo.value.__cause__ is None
+    assert excinfo.value.__suppress_context__ is True
 
     assert (sys.stdout, sys.stderr) == before
     assert not isinstance(sys.stdout, RedactingStream)
@@ -1240,6 +1361,41 @@ def test_a_failed_drain_still_restores_the_streams(capsys):
 
     cli.main(["--demo", "courses"])
     assert "ECON101" in capsys.readouterr().out
+
+
+def test_one_failed_drain_does_not_cost_the_other_stream_its_output(capsys):
+    """A broken stdout must not swallow what stderr was still holding.
+
+    The wrappers hold back a tail that has no newline on it yet, and the
+    drain is what pushes it out. A stdout whose flush blew up used to end
+    the loop then and there, so stderr's tail — a warning, half an error
+    message — was never emitted at all.
+    """
+    from worsaga import cli
+    from worsaga.redact import RedactingStream
+
+    built = []
+
+    class _FlakyFirstStream(RedactingStream):
+        def __init__(self, stream, **kwargs):
+            super().__init__(stream, **kwargs)
+            built.append(self)
+
+        def flush(self):
+            if built and built[0] is self:
+                raise RuntimeError("stdout is gone")
+            super().flush()
+
+    def _partial(args):
+        print("stderr tail with no newline", end="", file=sys.stderr)
+
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(cli, "RedactingStream", _FlakyFirstStream)
+        patched.setattr(cli, "cmd_courses", _partial)
+        with pytest.raises(RuntimeError):
+            cli.main(["--demo", "courses"])
+
+    assert "stderr tail with no newline" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -1295,6 +1451,22 @@ def test_the_argv_scan_ignores_flags_that_take_no_value(monkeypatch):
 
     redact.forget_secrets()
     cli._remember_argv_tokens(["--token-stdin", "notifications"])
+    assert known_secrets() == ()
+
+
+def test_the_argv_scan_survives_an_argument_that_is_not_a_string():
+    """The scan promises it cannot fail; an argv is not always strings.
+
+    ``main()`` takes a list, and nothing obliges a host embedding Worsaga
+    to fill it with strings. The shape test that decides whether the item
+    after a value-less flag is a token is a regex, and a regex raises
+    TypeError on anything else — here, before the output wrappers exist,
+    so the failure would print against a bare stderr.
+    """
+    from worsaga import cli
+
+    redact.forget_secrets()
+    cli._remember_argv_tokens(["--token-stdin", 12345])
     assert known_secrets() == ()
 
 
@@ -1531,6 +1703,168 @@ def test_a_real_process_redacts_a_token_shaped_argument(tmp_path):
     assert HEX_SENTINEL not in proc.stderr
     assert HEX_SENTINEL not in proc.stdout
     assert REDACTED in proc.stderr
+
+
+#: Interrupts the run where ``_main``'s own handler does not reach.
+#:
+#: This is the trap. An interrupt raised *inside* a command never leaked:
+#: ``_main`` catches it and exits 130, and a test aimed there comes back
+#: clean while the hole is wide open. Parser construction is outside that
+#: guard, and so are argument parsing and ``_apply_token_source``.
+#:
+#: ``{body}`` is what the replaced ``_build_parser`` does.
+_INTERRUPT_DRIVER = '''\
+import os
+
+from worsaga import cli
+
+
+def _interrupted():
+{body}
+
+
+cli._build_parser = _interrupted
+cli.main(["--demo", "courses"])
+'''
+
+#: A KeyboardInterrupt with a message of its own. Not what the signal
+#: raises — what a library raises.
+_INTERRUPT_WITH_TEXT = '''\
+    raise KeyboardInterrupt(
+        "interrupted at startup https://moodle.example.edu"
+        "/webservice/rest/server.php?token=" + os.environ["WORSAGA_TOKEN"]
+    )'''
+
+#: What a real Ctrl-C looks like when it lands inside an ``except`` block:
+#: no message of its own, and the handled exception behind it as
+#: ``__context__``, which the traceback printer walks to and prints.
+_INTERRUPT_WITH_CONTEXT = '''\
+    try:
+        raise RuntimeError(
+            "reading credentials from https://moodle.example.edu"
+            "/webservice/rest/server.php?token=" + os.environ["WORSAGA_TOKEN"]
+        )
+    except RuntimeError:
+        raise KeyboardInterrupt'''
+
+#: An ordinary Ctrl-C: nothing to redact, nothing chained behind it.
+_INTERRUPT_BARE = "    raise KeyboardInterrupt"
+
+
+def _run_interrupt_child(body, tmp_path, **env_overrides):
+    driver = tmp_path / "interrupt_driver.py"
+    driver.write_text(_INTERRUPT_DRIVER.format(body=body))
+    return _run_child([str(driver)], tmp_path, **env_overrides)
+
+
+def test_a_real_process_redacts_a_text_carrying_interrupt(tmp_path):
+    """``KeyboardInterrupt`` was the one ending re-raised untouched."""
+    proc = _run_interrupt_child(
+        _INTERRUPT_WITH_TEXT, tmp_path, WORSAGA_TOKEN=SENTINEL,
+    )
+
+    assert proc.returncode != 0
+    assert SENTINEL not in proc.stderr
+    assert SENTINEL not in proc.stdout
+    # Reported, not swallowed, and still an interrupt: the message says
+    # where the run stopped, minus the one value that must not go out.
+    assert "interrupted at startup" in proc.stderr
+    assert REDACTED in proc.stderr
+    assert "KeyboardInterrupt" in proc.stderr
+
+
+def test_a_real_process_cuts_the_chain_behind_an_interrupt(tmp_path):
+    """The bare interrupt leaked too, through what was chained to it.
+
+    Nothing about the interrupt itself carries a token here. The token is
+    in the exception it was raised while handling, which the interpreter
+    prints above it under "During handling of the above exception".
+    """
+    proc = _run_interrupt_child(
+        _INTERRUPT_WITH_CONTEXT, tmp_path, WORSAGA_TOKEN=SENTINEL,
+    )
+
+    assert proc.returncode != 0
+    assert SENTINEL not in proc.stderr
+    assert SENTINEL not in proc.stdout
+    assert "During handling of the above exception" not in proc.stderr
+    assert "RuntimeError" not in proc.stderr
+    assert proc.stderr.rstrip().endswith("KeyboardInterrupt")
+
+
+def test_a_real_process_ends_an_ordinary_interrupt_as_it_always_did(tmp_path):
+    """The case users actually hit, and the one that must not change.
+
+    A guard rather than a regression — it passed before any of the above
+    existed. Ctrl-C delivers a bare ``KeyboardInterrupt``: no message to
+    redact, nothing chained behind it, so every step taken on the way past
+    is a no-op and the interpreter's own interrupt handling still ends the
+    process. Nothing starred out, nothing added.
+    """
+    proc = _run_interrupt_child(_INTERRUPT_BARE, tmp_path)
+
+    assert proc.returncode != 0
+    assert REDACTED not in proc.stderr
+    assert REDACTED not in proc.stdout
+    assert "During handling of the above exception" not in proc.stderr
+    # The exception line the interpreter prints for an interrupt with
+    # nothing in it: the type on its own, no colon, no message.
+    assert proc.stderr.rstrip().endswith("\nKeyboardInterrupt")
+    # And it is the interpreter's own ending for an uncaught interrupt,
+    # not a SystemExit wearing its name. Compared against a child that
+    # does nothing else rather than written out as a number: POSIX
+    # re-raises SIGINT, Windows exits STATUS_CONTROL_C_EXIT, and each
+    # reports it differently again.
+    bare = _run_child(["-c", "raise KeyboardInterrupt"], tmp_path)
+    assert proc.returncode == bare.returncode
+
+
+#: Breaks the drain in the ``finally``, which runs after every ending
+#: there is and reports what it could not write — which is whatever the
+#: command produced.
+_DRAIN_DRIVER = '''\
+import os
+
+from worsaga import cli
+from worsaga.redact import RedactingStream
+
+
+class _FlakyStream(RedactingStream):
+    def flush(self):
+        raise RuntimeError(
+            "disk error writing https://moodle.example.edu"
+            "/webservice/pluginfile.php?token=" + os.environ["WORSAGA_TOKEN"]
+        )
+
+
+cli.RedactingStream = _FlakyStream
+cli.main(["--demo", "courses"])
+'''
+
+
+def test_a_real_process_redacts_a_failed_drain(tmp_path):
+    """The last thing that can escape, and it escapes latest of all.
+
+    The drain runs inside the ``finally``, and its inner ``finally`` has
+    already put the unwrapped streams back by the time anything it raised
+    left ``main()`` — so the interpreter printed that exception exactly as
+    it stood. Only ``OSError`` and ``ValueError`` were ever expected there.
+    """
+    driver = tmp_path / "drain_driver.py"
+    driver.write_text(_DRAIN_DRIVER)
+    proc = _run_child([str(driver)], tmp_path, WORSAGA_TOKEN=SENTINEL)
+
+    assert SENTINEL not in proc.stderr
+    assert SENTINEL not in proc.stdout
+    # Still a failure, still loud, still non-zero: a stream that cannot be
+    # flushed is a real fault, and swallowing it would trade a leak for a
+    # lie about what reached the terminal.
+    assert proc.returncode != 0
+    assert "disk error writing" in proc.stderr
+    assert REDACTED in proc.stderr
+    # And the streams were restored on the way out, so the command's own
+    # output — written before the drain gave way — is still there.
+    assert "ECON101" in proc.stdout
 
 
 def test_a_real_process_leaves_a_subcommand_word_alone(tmp_path):

@@ -2771,8 +2771,12 @@ def _remember_argv_tokens(argv: list[str] | None) -> None:
         if "token" not in name.lower() or index + 1 >= len(items):
             continue
         following = items[index + 1]
-        if _TOKEN_FLAG_RE.fullmatch(name) or _MOODLE_TOKEN_RE.fullmatch(
-            following,
+        # The isinstance check is what keeps the "cannot fail" above true
+        # for a host that calls ``main()`` with an argv of its own making:
+        # ``fullmatch`` raises TypeError on anything that is not a string,
+        # and it would raise it here, before the boundary is installed.
+        if _TOKEN_FLAG_RE.fullmatch(name) or (
+            isinstance(following, str) and _MOODLE_TOKEN_RE.fullmatch(following)
         ):
             remember_secret(following)
 
@@ -2837,6 +2841,77 @@ def _crash_report(exc: BaseException) -> str:
         return "(crash report withheld: it could not be redacted)\n"
 
 
+def _disarm_interrupt(exc: BaseException) -> bool:
+    """Strip from a Ctrl-C the two things the interpreter would print raw.
+
+    Returns whether *exc* is now safe to re-raise unchanged, so the caller
+    can fall back to a fresh interrupt when even this could not be done.
+
+    An interrupt is the one exception this module deliberately does *not*
+    turn into a ``SystemExit``, because Ctrl-C has to keep ending the
+    process the way Ctrl-C ends it. That means the interpreter prints it,
+    from a stderr the ``finally`` has already unwrapped, and it prints two
+    things this module owns:
+
+    - the interrupt's **own message**. The signal never sets one — a
+      signal-delivered ``KeyboardInterrupt`` has empty ``args`` — but any
+      library may ``raise KeyboardInterrupt("...")`` with text in it, and
+      outside the region ``_main`` guards (parser construction, argument
+      parsing, ``_apply_token_source``) that text went out verbatim.
+    - the **chained exception**. This is the one that bites a real Ctrl-C:
+      an interrupt raised while an ``except`` block is running carries
+      that block's exception as ``__context__``, and the traceback printer
+      walks the chain and prints it. A Ctrl-C landing while a Moodle error
+      quoting an authenticated URL is being handled is not a contrived
+      case — it is what "hit Ctrl-C because it is hanging" looks like.
+
+    Done in place, and the caller re-raises with a bare ``raise``, because
+    the requirement above is exact: an ordinary Ctrl-C must produce the
+    output and the exit status it always did. Both operations are no-ops
+    on one — empty ``args`` are left alone rather than replaced by an
+    empty string, and there is no chain to cut — so its traceback comes
+    out byte for byte as before. Building a replacement exception instead
+    would append this function's caller to the traceback and re-root it,
+    which is a visible change to the case that must not change.
+
+    Clearing ``__context__`` rather than only setting
+    ``__suppress_context__`` costs a debugger the chained exception, and
+    buys not having to trust that every printer in every host honours a
+    suppression flag. The redacted message survives, which is the part
+    that says what happened.
+    """
+    try:
+        if exc.args:
+            exc.args = (redact_text(str(exc)),)
+        # Assigning ``__cause__`` sets ``__suppress_context__`` as a side
+        # effect; ``__context__`` is cleared as well so the chain is gone
+        # from the object, not merely unprinted.
+        exc.__cause__ = None
+        exc.__context__ = None
+    except BaseException:  # pragma: no cover - needs a hostile subclass
+        # Cannot raise, for the reason :func:`_crash_report` cannot: an
+        # exception escaping here would be printed by the interpreter with
+        # the interrupt attached as its context.
+        return False
+    return True
+
+
+def _redacted_drain_message(exc: BaseException) -> str:
+    """Describe a failed stream drain in text that carries no secret.
+
+    Cannot raise, for the reason :func:`_crash_report` cannot. The class
+    name is kept because it is the diagnosis and cannot itself be a
+    credential; the message is redacted because it can be — a failing
+    write reports what it was writing, and what this stream writes is
+    whatever the command produced.
+    """
+    try:
+        detail = redact_text(f"{type(exc).__name__}: {exc}")
+    except BaseException:  # pragma: no cover - needs a broken __str__
+        detail = "(the failure could not be described)"
+    return f"could not drain the redacting output stream: {detail}"
+
+
 def _redacted_exit_message(code: object) -> str:
     """Render a non-integer ``SystemExit`` code as redacted text.
 
@@ -2872,12 +2947,15 @@ def main(argv: list[str] | None = None) -> None:
     inside the guarded region keeps the fix local to the command it
     belongs to.
 
-    ``KeyboardInterrupt`` is re-raised untouched. Ctrl-C is the user's own
-    answer, not a fault: ``_main`` already turns an interrupt inside a
-    command into this codebase's 130, and one raised anywhere else stays a
-    ``KeyboardInterrupt`` all the way out so the interpreter's own
-    interrupt handling still sets the exit status. It gains no traceback
-    it did not have before.
+    ``KeyboardInterrupt`` is re-raised as itself, so Ctrl-C keeps ending
+    the process the way Ctrl-C ends it: ``_main`` already turns an
+    interrupt inside a command into this codebase's 130, and one raised
+    anywhere else stays a ``KeyboardInterrupt`` all the way out so the
+    interpreter's own interrupt handling still sets the exit status. It
+    gains no traceback it did not have before. What it loses first is any
+    text and any chained exception it carries, because the interpreter
+    prints both to the unwrapped stderr — see :func:`_disarm_interrupt`,
+    which is a no-op on the ordinary interrupt the signal delivers.
 
     ``SystemExit`` is re-raised too, but not quite untouched, because it
     is the one ending whose text this module does *not* print. The
@@ -2890,6 +2968,14 @@ def main(argv: list[str] | None = None) -> None:
     remembered to", so a text-carrying code is rendered and redacted on
     its way past. ``None`` and integer codes carry no text, exit
     silently, and are re-raised exactly as they came.
+
+    The drain in the ``finally`` is the last thing that can escape, and
+    it escapes latest of all: by then the wrappers are gone, so anything
+    it raises is printed by the interpreter as it stands. It is caught
+    whole, redacted while the boundary is still up, and re-raised as a
+    plain ``RuntimeError`` — surfaced, because a stream that cannot be
+    flushed is a real failure and swallowing it would trade a leak for a
+    lie, and non-zero, because that is how it ended before.
     """
     _reconfigure_streams()
     original_streams, wrappers = _redact_streams(argv)
@@ -2900,8 +2986,12 @@ def main(argv: list[str] | None = None) -> None:
         if code is None or isinstance(code, int):
             raise
         raise SystemExit(_redacted_exit_message(code)) from None
-    except KeyboardInterrupt:
-        raise
+    except KeyboardInterrupt as exc:
+        if _disarm_interrupt(exc):
+            raise
+        raise KeyboardInterrupt(
+            "(interrupt message withheld: it could not be redacted)",
+        ) from None
     except BaseException as exc:
         # Written to the wrapper rather than to sys.stderr so it lands on
         # the redacting stream even if the command replaced sys.stderr.
@@ -2924,12 +3014,37 @@ def main(argv: list[str] | None = None) -> None:
         # Draining first: the wrappers hold back a tail that could be half
         # a secret, and output the command produced must not be lost to
         # that.
+        drain_failure: str | None = None
         try:
             for wrapper in wrappers:
                 try:
                     wrapper.flush()
                 except (OSError, ValueError):
+                    # A closed pipe or a detached stream: the expected way
+                    # for this to fail, and nothing can be done about it.
                     pass
+                except BaseException as exc:
+                    # Anything else used to propagate from here — out of
+                    # main(), past the restore below, to an interpreter
+                    # that printed it against the bare stderr. What a
+                    # failing write says is what it was trying to write.
+                    #
+                    # ``BaseException`` rather than ``Exception`` for the
+                    # reason :func:`_crash_report` needs it, one layer
+                    # further out: a Ctrl-C landing here would leave with
+                    # whatever was already in flight as its ``__context__``
+                    # — an integer-coded ``SystemExit`` is never printed
+                    # itself, but chained behind a KeyboardInterrupt it is,
+                    # and so is the exception a command caught before
+                    # calling ``sys.exit``. The price is that an interrupt
+                    # arriving inside the drain is reported as the drain
+                    # failure it interrupted rather than as an interrupt.
+                    #
+                    # The first failure is the one reported, and the
+                    # remaining wrappers are still drained: one broken
+                    # stream must not cost the other its output.
+                    if drain_failure is None:
+                        drain_failure = _redacted_drain_message(exc)
         finally:
             # Unconditional, and that is the point. A drain that failed in
             # any other way used to skip this and leave both wrappers
@@ -2940,6 +3055,12 @@ def main(argv: list[str] | None = None) -> None:
             # one, and so is any embedding agent.
             sys.stdout, sys.stderr = original_streams
             remove_log_redaction()
+        if drain_failure is not None:
+            # After the restore, never instead of it. ``from None`` keeps
+            # the printer off the chain behind this: the exception in
+            # flight when the drain failed is already redacted or already
+            # silent, but the one *it* was handling need not be either.
+            raise RuntimeError(drain_failure) from None
 
 
 def _main(argv: list[str] | None = None) -> None:

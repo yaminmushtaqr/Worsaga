@@ -129,6 +129,32 @@ def _lowercase_escapes(text: str) -> str:
     return _PCT_ESCAPE_RE.sub(lambda match: match.group(0).lower(), text)
 
 
+def _percent_encodings(secret: str) -> tuple[str, ...]:
+    """Return the percent-encodings of *secret*, or none if it has none.
+
+    ``quote`` encodes as UTF-8 and raises on a lone surrogate, and a lone
+    surrogate is exactly what an undecodable byte in the environment or on
+    the command line becomes — ``os.environ`` and ``sys.argv`` are decoded
+    with ``surrogateescape``. So ``WORSAGA_TOKEN`` set to something that
+    is not text at all used to raise out of :func:`remember_secret`, which
+    is called while the CLI is arming its output boundary and therefore
+    *before* that boundary exists: the failure printed against a bare
+    stderr, and its exception object held the whole value.
+
+    A value that cannot be encoded also cannot arrive percent-encoded, so
+    there is nothing to catch here and nothing is lost by returning
+    none — the raw spelling is registered either way, which is the one
+    that would appear.
+    """
+    try:
+        return (
+            urllib.parse.quote(secret, safe=""),
+            urllib.parse.quote_plus(secret),
+        )
+    except UnicodeError:
+        return ()
+
+
 def _secret_forms(secret: str) -> tuple[str, ...]:
     """Return every spelling of *secret* that could reach an output stream.
 
@@ -139,10 +165,8 @@ def _secret_forms(secret: str) -> tuple[str, ...]:
     shorter spelling it contains.
     """
     forms = {secret}
-    for encoded in (
-        urllib.parse.quote(secret, safe=""),
-        urllib.parse.quote_plus(secret),
-    ):
+    for encoded in _percent_encodings(secret):
+        # Encoding an encoding cannot fail: the input is already ASCII.
         for form in (encoded, urllib.parse.quote(encoded, safe="")):
             forms.add(form)
             forms.add(_lowercase_escapes(form))
