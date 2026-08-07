@@ -705,10 +705,28 @@ MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 _JSON_CONTENT_HINTS = ("json", "text/plain")
 
 
+#: Every ``code`` a :class:`DownloadError` may carry, as data rather than
+#: only as prose in a docstring. The MCP server republishes these verbatim
+#: in the closed ``error_code`` vocabulary an agent branches on
+#: (:data:`worsaga.mcp_server.ERROR_CODES`), so a code added here and
+#: nowhere else would silently widen a set documented as complete. A test
+#: reads the literals this module actually raises and holds both to it.
+DOWNLOAD_ERROR_CODES = (
+    "auth",
+    "not_found",
+    "network",
+    "oversize",
+    "invalid_url",
+    "empty",
+    "rate_limited",
+    "redirect",
+)
+
+
 class DownloadError(RuntimeError):
     """A categorized, token-free download failure.
 
-    ``code`` is one of:
+    ``code`` is one of :data:`DOWNLOAD_ERROR_CODES`:
 
     - ``"auth"`` — Moodle rejected the credentials (HTTP 401/403).
     - ``"not_found"`` — the file does not exist (HTTP 404).

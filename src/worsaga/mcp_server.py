@@ -236,7 +236,10 @@ ERROR_CODES = (
     # read the cache with get_changes(), or try again shortly.
     "sync_in_progress",
     # DownloadError.code values (download_material / extract_material) and
-    # get_connection_info auth/network failures:
+    # get_connection_info auth/network failures. The full set is
+    # :data:`worsaga.client.DOWNLOAD_ERROR_CODES`, and a test holds this
+    # vocabulary to it — these are surfaced verbatim, so one added there
+    # and forgotten here would break the closed set agents branch on:
     "auth", "not_found", "network", "oversize", "invalid_url", "empty",
     # the Moodle site asked for fewer requests (HTTP 429/503) and the
     # retries allowed for one request ran out. Not a bad token and not an
@@ -246,6 +249,12 @@ ERROR_CODES = (
     # decided that; no token, account, or retry changes it, and there is
     # nothing for an agent to try next.
     "service_disabled",
+    # the site redirected a download somewhere Worsaga will not follow
+    # (scheme downgrade, user-info, a non-routable address, a target that
+    # would echo a credential, too many hops). The file was not fetched
+    # and retrying will meet the same redirect; the message names the
+    # destination's origin and path, never its query.
+    "redirect",
 )
 
 # Deterministic upper bound on the serialized ``extract_material`` response.

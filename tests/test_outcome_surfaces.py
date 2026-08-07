@@ -297,6 +297,57 @@ class TestMcpSyncNow:
         # The vocabulary stays a small closed set with no duplicates.
         assert len(ERROR_CODES) == len(set(ERROR_CODES))
 
+    def test_every_download_code_reaches_the_agent_vocabulary(self):
+        """A DownloadError code is republished by MCP, so it must be listed.
+
+        ``ERROR_CODES`` calls itself the complete set an agent may branch
+        on, and ``download_material`` puts ``DownloadError.code`` into it
+        verbatim. Adding a code to the client and forgetting the server
+        therefore breaks that promise silently — which is exactly what
+        happened when the redirect policy introduced ``"redirect"``.
+        """
+        from worsaga.client import DOWNLOAD_ERROR_CODES
+        from worsaga.mcp_server import ERROR_CODES
+
+        missing = set(DOWNLOAD_ERROR_CODES) - set(ERROR_CODES)
+        assert not missing, (
+            f"DownloadError code(s) {sorted(missing)} are surfaced to agents "
+            "but absent from mcp_server.ERROR_CODES"
+        )
+
+    def test_the_declared_download_codes_are_the_ones_raised(self):
+        """And the declared list is the truth about what the code raises.
+
+        The subset check above is only worth as much as
+        ``DOWNLOAD_ERROR_CODES`` being honest, so read the literals
+        ``client.py`` actually constructs a ``DownloadError`` with. A new
+        failure mode raised with a fresh code fails here rather than
+        reaching an agent as a value outside the closed set.
+        """
+        import ast
+        import inspect
+
+        from worsaga import client as client_module
+        from worsaga.client import DOWNLOAD_ERROR_CODES
+
+        tree = ast.parse(inspect.getsource(client_module))
+        raised = {
+            node.args[0].value
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "DownloadError"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+        }
+        assert raised, "found no DownloadError construction to check"
+        undeclared = raised - set(DOWNLOAD_ERROR_CODES)
+        assert not undeclared, (
+            f"client.py raises DownloadError code(s) {sorted(undeclared)} "
+            "that DOWNLOAD_ERROR_CODES does not declare"
+        )
+
 
 class _RateLimitedClient:
     """A client that meets HTTP 429 on every call it is asked to make."""
