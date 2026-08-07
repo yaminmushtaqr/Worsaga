@@ -885,7 +885,8 @@ class CacheStore:
         """Rewrite one legacy key to *scope*, stamp included.
 
         ``UPDATE OR REPLACE`` because two spellings of one origin
-        (``https://x.edu`` and ``https://x.edu/``, say) canonicalise
+        (``https://example.edu`` and ``https://example.edu/``, say)
+        canonicalise
         together, so the second one migrated can collide with the first on
         a primary key. Both are the same account's rows for the same
         Moodle, differing only in how the URL was typed, so either may

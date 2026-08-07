@@ -94,18 +94,20 @@ def canonical_origin(site: str) -> str:
     """Return the canonical spelling of *site* used as half of a scope key.
 
     Scheme and host are lowercased, a default port is dropped, and any
-    query, fragment, or trailing slash goes — so ``https://Moodle.X.EDU``,
-    ``https://moodle.x.edu:443`` and ``https://moodle.x.edu/`` are one
-    namespace rather than three. Userinfo is dropped with the rest of the
-    authority: a credential must never end up in a storage key.
+    query, fragment, or trailing slash goes — so
+    ``https://Moodle.EXAMPLE.EDU``, ``https://moodle.example.edu:443`` and
+    ``https://moodle.example.edu/`` are one namespace rather than three.
+    Userinfo is dropped with the rest of the authority: a credential must
+    never end up in a storage key.
 
     The **path is kept**. Moodle is very often installed under one
-    (``https://x.edu/moodle``), and two installations on one host are two
-    different Moodles with two different gradebooks; collapsing them to a
-    bare origin would merge them.
+    (``https://example.edu/moodle``), and two installations on one host
+    are two different Moodles with two different gradebooks; collapsing
+    them to a bare origin would merge them.
 
-    A single terminal dot on the host goes (``moodle.x.edu.`` is the fully
-    qualified spelling of ``moodle.x.edu``, not another Moodle), and IPv6
+    A single terminal dot on the host goes (``moodle.example.edu.`` is the
+    fully qualified spelling of ``moodle.example.edu``, not another
+    Moodle), and IPv6
     literals are compressed, so ``[2001:db8::1]`` and
     ``[2001:0db8:0000:0000:0000:0000:0000:0001]`` are one namespace.
 
