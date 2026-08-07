@@ -26,6 +26,7 @@ import os
 import shutil
 import subprocess
 import tarfile
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -90,6 +91,64 @@ PASSED = "Public release audit passed."
 # the repository itself.
 CREDENTIAL = "".join(["dead", "beef"] * 4)
 CREDENTIAL_LINE = f"auth_token = {CREDENTIAL}\n"
+
+# Phrases the two prose patterns look for. Assembled for the same reason,
+# and used to pin the text/binary split from both sides: they must be
+# caught in text and ignored in opaque bytes.
+PROSE = "Prop" + "rietary. Obtain it with a deploy" + " key.\n"
+
+# Wide encodings, with a byte-order mark ("utf-16", "utf-32") and without.
+WIDE = ("utf-16", "utf-16-le", "utf-16-be", "utf-32", "utf-32-le", "utf-32-be")
+
+
+def _can_symlink() -> bool:
+    """Can this process create a symbolic link at all?
+
+    On Windows it needs a privilege that is often absent, so the link
+    cases are probed rather than assumed the way bash is above.
+    """
+    with tempfile.TemporaryDirectory() as raw:
+        root = Path(raw)
+        (root / "target").write_text("x")
+        try:
+            os.symlink("target", root / "link")
+        except (OSError, NotImplementedError):  # pragma: no cover - platform
+            return False
+        return (root / "link").is_symlink()
+
+
+def _tar_keeps_symlinks() -> bool:
+    """Does the tar the script calls recreate a link member?
+
+    The audit's "not a regular file" check can only be driven where the
+    extraction produces one; a tar that refuses outright fails the audit
+    one step earlier, for a different reason.
+    """
+    if shutil.which("tar") is None:  # pragma: no cover - platform
+        return False
+    with tempfile.TemporaryDirectory() as raw:
+        root = Path(raw)
+        archive = root / "probe.tar.gz"
+        with tarfile.open(archive, "w:gz") as handle:
+            member = tarfile.TarInfo("probe/link")
+            member.type = tarfile.SYMTYPE
+            member.linkname = "elsewhere"
+            handle.addfile(member)
+        out = root / "out"
+        out.mkdir()
+        try:
+            subprocess.run(
+                ["tar", "-xzf", str(archive), "-C", str(out)],
+                capture_output=True,
+                timeout=60,
+            )
+        except OSError:  # pragma: no cover - platform
+            return False
+        return (out / "probe" / "link").is_symlink()
+
+
+SYMLINKS = _can_symlink() if not _REASON else False
+TAR_SYMLINKS = _tar_keeps_symlinks() if not _REASON else False
 
 
 def _worktree(tmp_path: Path) -> Path:
@@ -293,9 +352,16 @@ class TestBinaryFiles:
         assert PASSED not in result.stdout
 
     def test_an_innocent_tracked_binary_file_still_passes(self, tmp_path):
-        """No false positive, and the file is named rather than skipped."""
+        """No false positive, and the file is named rather than skipped.
+
+        The payload carries both phrases the prose patterns look for.
+        That is the point: those patterns are deliberately not applied to
+        opaque bytes, and a fixture of harmless filler would pass whether
+        or not that stayed true. This fails the moment someone widens the
+        binary scan to the full set.
+        """
         worktree = _worktree(tmp_path)
-        _track(worktree, "screenshot.bin", _binary("just some bytes"))
+        _track(worktree, "screenshot.bin", _binary(PROSE))
 
         result = _run(worktree, "--no-build")
 
@@ -303,6 +369,156 @@ class TestBinaryFiles:
         assert PASSED in result.stdout
         assert "read as binary in tracked files" in result.stdout
         assert "screenshot.bin" in result.stdout
+        assert "decoded as wide text" not in result.stdout
+
+    def test_the_same_prose_in_a_text_file_is_caught(self, tmp_path):
+        """The other side of the split: in text, the prose patterns fire."""
+        worktree = _worktree(tmp_path)
+        _track(worktree, "notes.md", PROSE.encode())
+
+        result = _run(worktree, "--no-build")
+
+        assert result.returncode == 1
+        assert "closed licence language in tracked files" in result.stderr
+        assert "non-public distribution language in tracked files" in result.stderr
+
+
+class TestWideEncodings:
+    """UTF-16/32 is text that reads as binary, and the gap was total.
+
+    Every second byte of UTF-16 ASCII is a NUL, so such a file was
+    classified binary - and then none of the patterns could match, because
+    a byte none of them accept sat between every two characters of the
+    credential. This is not exotic on this project's own platform:
+    PowerShell redirection writes UTF-16 by default.
+    """
+
+    @pytest.mark.parametrize("codec", WIDE)
+    def test_a_credential_survives_the_encoding(self, tmp_path, codec):
+        worktree = _worktree(tmp_path)
+        _track(worktree, "notes.txt", CREDENTIAL_LINE.encode(codec))
+
+        result = _run(worktree, "--no-build")
+
+        assert result.returncode == 1
+        assert "credential-shaped string in a wide-encoded tracked file" \
+            in result.stderr
+        assert CREDENTIAL in result.stderr
+        assert "decoded as wide text" in result.stdout
+        assert "notes.txt" in result.stdout
+        assert PASSED not in result.stdout
+
+    def test_decoded_text_gets_the_prose_patterns_too(self, tmp_path):
+        """Decoded wide text is text, so it is held to the full set.
+
+        This is what separates it from the binary path, where those two
+        patterns are deliberately not applied.
+        """
+        worktree = _worktree(tmp_path)
+        _track(worktree, "licence.txt", PROSE.encode("utf-16"))
+
+        result = _run(worktree, "--no-build")
+
+        assert result.returncode == 1
+        assert "closed licence language in a wide-encoded tracked file" \
+            in result.stderr
+        assert PASSED not in result.stdout
+
+    def test_a_wide_artifact_member_is_decoded_too(self, tmp_path):
+        worktree = _worktree(tmp_path)
+        dist = _dist(worktree)
+        _sdist(dist)
+        _wheel(dist, extra=("demo/notes.txt", CREDENTIAL_LINE.encode("utf-16")))
+
+        result = _run(worktree, "--dist-only")
+
+        assert result.returncode == 1
+        assert "credential-shaped string in a wide-encoded file" in result.stderr
+        assert PASSED not in result.stdout
+
+
+class TestNamesAndLinks:
+    """A path is content too, and a link is only ever its target.
+
+    Names were matched against the private-file list and nothing else, so
+    a secret used as a file name went in unnoticed. Links were opened
+    through to whatever they pointed at, which scans some other file and
+    leaves unexamined the one string git and an archive actually carry.
+    """
+
+    def test_a_credential_in_a_tracked_name_is_caught(self, tmp_path):
+        worktree = _worktree(tmp_path)
+        (worktree / "src").mkdir()
+        _track(worktree, f"src/{CREDENTIAL}.py", b"nothing to see here\n")
+
+        result = _run(worktree, "--no-build")
+
+        assert result.returncode == 1
+        assert "credential-shaped string in a tracked name or link target" \
+            in result.stderr
+        assert PASSED not in result.stdout
+
+    @pytest.mark.skipif(not SYMLINKS, reason="cannot create symbolic links here")
+    def test_a_credential_in_a_tracked_link_target_is_caught(self, tmp_path):
+        """The link text is what git stores, so it is what must be read.
+
+        The target it points at is an ordinary file with nothing in it;
+        following the link reads that and reports the repository clean.
+        """
+        worktree = _worktree(tmp_path)
+        _track(worktree, "ordinary.txt", b"harmless\n")
+        os.symlink(f"{CREDENTIAL}.txt", worktree / "alias.txt")
+        subprocess.run(
+            ["git", "add", "--", "alias.txt"],
+            cwd=worktree, check=True, capture_output=True,
+        )
+
+        result = _run(worktree, "--no-build")
+
+        assert result.returncode == 1
+        assert "credential-shaped string in a tracked name or link target" \
+            in result.stderr
+        assert "alias.txt -> " in result.stderr
+        assert PASSED not in result.stdout
+
+    def test_a_credential_in_an_artifact_member_name_is_caught(self, tmp_path):
+        worktree = _worktree(tmp_path)
+        dist = _dist(worktree)
+        _sdist(dist)
+        _wheel(dist, extra=(f"demo/{CREDENTIAL}.py", b"nothing to see here\n"))
+
+        result = _run(worktree, "--dist-only")
+
+        assert result.returncode == 1
+        assert "credential-shaped string in a name or link target inside" \
+            in result.stderr
+        assert PASSED not in result.stdout
+
+    @pytest.mark.skipif(
+        not TAR_SYMLINKS, reason="tar here cannot recreate a link member",
+    )
+    def test_a_link_inside_an_artifact_is_reported_and_fails(self, tmp_path):
+        """`find -type f` dropped it, so nothing scanned it and it passed."""
+        worktree = _worktree(tmp_path)
+        dist = _dist(worktree)
+        _wheel(dist)
+        path = dist / "demo-1.0.tar.gz"
+        data = b"Name: demo\n"
+        info = tarfile.TarInfo("demo-1.0/PKG-INFO")
+        info.size = len(data)
+        link = tarfile.TarInfo("demo-1.0/link")
+        link.type = tarfile.SYMTYPE
+        link.linkname = f"/opt/{CREDENTIAL}/secret"
+        with tarfile.open(path, "w:gz") as archive:
+            archive.addfile(info, io.BytesIO(data))
+            archive.addfile(link)
+
+        result = _run(worktree, "--dist-only")
+
+        assert result.returncode == 1
+        assert "not a regular file" in result.stderr
+        assert "demo-1.0/link -> " in result.stderr
+        assert PASSED not in result.stdout
 
     def test_a_credential_in_a_binary_artifact_member_is_caught(self, tmp_path):
         worktree = _worktree(tmp_path)
@@ -465,17 +681,43 @@ class TestDigestManifest:
         }
 
     def test_a_failing_audit_leaves_no_manifest(self, tmp_path):
-        """A manifest says these bytes passed. A failed run must not leave one."""
+        """A manifest says these bytes passed. A failed run must not leave one.
+
+        Seeded with an earlier run's file, because "does not write one" is
+        not the property that matters. Whatever verifies the manifest next
+        reads whatever is at that path, so a stale one that survives a
+        failed audit is worse than none at all: it describes bytes that
+        are no longer there and still looks authoritative.
+        """
         worktree = _worktree(tmp_path)
         dist = _dist(worktree)
         _sdist(dist)
         _wheel(dist)
         _wheel(dist, "demo-0.9-py3-none-any.whl")
+        stale = worktree / "digests.txt"
+        stale.write_text("0" * 64 + "  dist/from-an-older-run.whl\n")
 
         result = _run(worktree, "--dist-only", "--manifest", "digests.txt")
 
         assert result.returncode == 1
-        assert not (worktree / "digests.txt").exists()
+        assert not stale.exists()
+
+    def test_a_manifest_inside_dist_is_a_usage_error(self, tmp_path):
+        """dist/ is certified to hold two files, before the manifest exists.
+
+        Writing one into it afterwards adds a third entry that no check
+        ever saw, and every upload of the whole directory takes it.
+        """
+        worktree = _worktree(tmp_path)
+        dist = _dist(worktree)
+        _sdist(dist)
+        _wheel(dist)
+
+        result = _run(worktree, "--dist-only", "--manifest", "dist/digests.txt")
+
+        assert result.returncode == 2
+        assert "must not write inside dist/" in result.stderr
+        assert not (dist / "digests.txt").exists()
 
     def test_a_manifest_with_no_artifact_scan_is_a_usage_error(self, tmp_path):
         result = _run(_worktree(tmp_path), "--no-build", "--manifest", "digests.txt")

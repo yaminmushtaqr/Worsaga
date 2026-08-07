@@ -107,6 +107,38 @@ if ! git rev-parse --is-inside-work-tree > /dev/null 2>&1; then
     exit 1
 fi
 
+if [ -n "$MANIFEST" ]; then
+    # dist/ has to hold exactly the two distributions, and that is checked
+    # long before the manifest is written -- so a manifest written into it
+    # would be a third entry that no check ever saw and that every upload
+    # of the whole directory would take.
+    if python - "$MANIFEST" <<'PY'
+import os
+import sys
+
+manifest = os.path.realpath(sys.argv[1])
+dist = os.path.realpath("dist")
+try:
+    inside = os.path.commonpath([manifest, dist]) == dist
+except ValueError:  # different drives: certainly not inside
+    inside = False
+sys.exit(0 if inside else 1)
+PY
+    then
+        echo "$USAGE" >&2
+        echo "  --manifest must not write inside dist/" >&2
+        exit 2
+    fi
+    # Cleared before any work, not left for the end. A run that fails
+    # exits without writing one, and an earlier run's file sitting there
+    # would be picked up by whatever verifies "the" manifest next -- which
+    # is the whole point of the file, so a stale one is worse than none.
+    if [ -e "$MANIFEST" ] && ! rm -f "$MANIFEST"; then
+        echo "AUDIT FAIL: could not clear the earlier manifest at $MANIFEST" >&2
+        exit 1
+    fi
+fi
+
 WORK=$(mktemp -d)
 if [ -z "$WORK" ] || [ ! -d "$WORK" ]; then
     echo "AUDIT FAIL: could not create a temporary working directory." >&2
@@ -178,12 +210,51 @@ PRIVATE_FILE_NAMES='newplan[.]md|oldplan[.]md|plan-private[.]md|notes-private|se
 #     member is not caught. Every file treated this way is named in the
 #     output, so the narrower pattern set is visible in the log instead of
 #     being applied behind the maintainer's back.
+#
+# UTF-16 and UTF-32 are text that looks binary, and the distinction is not
+# academic here: PowerShell's redirection operators write UTF-16 by
+# default, as does "save as Unicode" in several Windows editors, so a note
+# or an exported config can plausibly arrive in it. Every second byte of
+# UTF-16 ASCII is a NUL, which classified such a file as binary -- and then
+# none of the patterns could match, because between every two characters of
+# the credential sat a byte that is not in any of them. Files whose bytes
+# are wide text are therefore decoded and the decoded text is scanned with
+# the full pattern set, in addition to the raw bytes. Detection is
+# deliberately strict, by BOM or by the NUL cadence plus a decode that has
+# to come out printable, because wide text gets the prose patterns and
+# mistaking a compressed blob for text is the false positive that stops a
+# release.
+#
+# Names are scanned as well as contents. A credential can be the file name,
+# or the target of a symbolic link -- and a link's target is all git stores
+# and all an artifact ships, so following it reads a file that was never
+# the thing to look at. Links are recorded as "path -> target" and their
+# targets scanned; they are not followed. Anything in an artifact that is
+# not a regular file is a finding rather than a silent skip, which is what
+# `find -type f` used to make it.
 
-# Split a NUL-delimited list of paths -- read from stdin, relative to
-# <root> -- into "<prefix>.text" and "<prefix>.binary", both NUL-delimited
-# and holding paths that are usable from the current directory. Every file
-# is read in full; a file that cannot be read is reported and makes this
-# exit non-zero, so it fails the audit instead of dropping out of the scan.
+# Sort a NUL-delimited list of paths -- read from stdin, relative to
+# <root> -- into the lists the scans below run over. Writes, all named
+# after <prefix>:
+#
+#   .text     NUL list of files that are text, for the full pattern set
+#   .binary   NUL list of files that are opaque bytes, for the leak shapes
+#   .decoded  NUL list of UTF-16/32 files decoded into .decoded.d/, which
+#             get the full pattern set because they are text
+#   .paths    one line per entry: the relative path, or "path -> target"
+#             for a symbolic link, for scanning names and link targets
+#   .wide     one line per decoded file, naming the encoding found
+#   .links    one line per symbolic link, as "path -> target": the
+#             target is scanned, the link is never followed
+#
+# The path lists hold paths usable from the current directory; .paths holds
+# relative ones, because the absolute form of a temporary directory on a
+# Windows runner contains a home-directory path and would match one of the
+# patterns being scanned for.
+#
+# Every regular file is read in full; a file that cannot be read is
+# reported and makes this exit non-zero, so it fails the audit instead of
+# dropping out of the scan.
 #
 # Done in Python, and with <root> passed as an argument rather than baked
 # into the paths on stdin, because this also runs on Windows: there a POSIX
@@ -198,29 +269,139 @@ import os
 import sys
 
 root, prefix = sys.argv[1], sys.argv[2]
+decoded_root = f"{prefix}.decoded.d"
 entries = [entry for entry in sys.stdin.buffer.read().split(b"\0") if entry]
-os.chdir(root)
+
+# Byte-order marks, longest first: the UTF-32LE mark starts with the
+# UTF-16LE one, so testing in the other order would truncate it.
+BOMS = (
+    (b"\xff\xfe\x00\x00", "utf-32-le"),
+    (b"\x00\x00\xfe\xff", "utf-32-be"),
+    (b"\xff\xfe", "utf-16-le"),
+    (b"\xfe\xff", "utf-16-be"),
+)
+# Without a mark the padding gives it away: UTF-16LE puts a NUL after each
+# ASCII byte, UTF-16BE before it, and UTF-32 pads with three.
+CADENCES = (
+    ("utf-16-le", 2, (1,)),
+    ("utf-16-be", 2, (0,)),
+    ("utf-32-le", 4, (1, 2, 3)),
+    ("utf-32-be", 4, (0, 1, 2)),
+)
+
+
+def decoded(blob, codec):
+    """Return *blob* as text, or None if it is not text in *codec*.
+
+    The second half of the test, and the reason it is this strict:
+    decoded text is scanned with the patterns that look for ordinary
+    English, so a compressed blob mistaken for text here is a release
+    blocked for no reason.
+    """
+    try:
+        text = blob.decode(codec)
+    except (UnicodeDecodeError, LookupError, ValueError):
+        return None
+    if not text or "\0" in text:
+        return None
+    readable = sum(1 for ch in text if ch.isprintable() or ch in "\t\r\n")
+    if readable < len(text) * 0.9:
+        return None
+    return text
+
+
+def wide_text(blob):
+    """Return (codec, text) if *blob* is UTF-16/32, else None."""
+    for mark, codec in BOMS:
+        if blob.startswith(mark):
+            text = decoded(blob[len(mark):], codec)
+            return (codec, text) if text is not None else None
+    for codec, width, padding in CADENCES:
+        units = len(blob) // width
+        if units < 8 or len(blob) % width:
+            continue
+        padded = sum(
+            1
+            for start in range(0, len(blob), width)
+            if all(blob[start + offset] == 0 for offset in padding)
+        )
+        if padded < units * 0.9:
+            continue
+        text = decoded(blob, codec)
+        if text is not None:
+            return codec, text
+    return None
+
 
 text = []
 binary = []
+decoded_files = []
+paths = []
+wide = []
+links = []
 errors = []
+
+os.chdir(root)
 for entry in entries:
     relative = os.fsdecode(entry)
     if relative.startswith("./"):
         relative = relative[2:]
+    usable = relative if root == "." else f"{root}/{relative}"
+
+    # A link is its target, and the target string is the whole of what git
+    # stores and what an archive ships. Reading through it would scan some
+    # other file instead and leave the link itself unexamined.
+    if os.path.islink(relative):
+        try:
+            target = os.readlink(relative)
+        except OSError as error:
+            errors.append(f"cannot read the link {relative}: {error}")
+            continue
+        paths.append(f"{relative} -> {target}")
+        links.append(f"{relative} -> {target}")
+        continue
+    paths.append(relative)
+    # Anything left that is not a regular file cannot be scanned, and an
+    # entry that was listed but never read must fail rather than pass.
+    if not os.path.isfile(relative):
+        errors.append(f"cannot read {relative}: not a regular file")
+        continue
     try:
         with open(relative, "rb") as handle:
             blob = handle.read()
     except OSError as error:
         errors.append(f"cannot read {relative}: {error}")
         continue
-    usable = relative if root == "." else f"{root}/{relative}"
-    (binary if b"\0" in blob else text).append(os.fsencode(usable))
+    if b"\0" not in blob:
+        text.append(os.fsencode(usable))
+        continue
+    binary.append(os.fsencode(usable))
+    found = wide_text(blob)
+    if found is None:
+        continue
+    codec, content = found
+    copy = f"{decoded_root}/{relative}"
+    os.makedirs(os.path.dirname(copy) or ".", exist_ok=True)
+    with open(copy, "w", encoding="utf-8", newline="") as handle:
+        handle.write(content)
+    decoded_files.append(os.fsencode(copy))
+    wide.append(f"{relative} ({codec})")
 
-for name, group in (("text", text), ("binary", binary)):
+for name, group in (
+    ("text", text), ("binary", binary), ("decoded", decoded_files),
+):
     with open(f"{prefix}.{name}", "wb") as handle:
         for path in group:
             handle.write(path + b"\0")
+for name, lines in (
+    ("paths", paths), ("wide", wide), ("links", links),
+):
+    with open(f"{prefix}.{name}", "w", encoding="utf-8", newline="\n") as handle:
+        for line in lines:
+            handle.write(line + "\n")
+# The name scan greps .paths, and scan_list takes a list of files to grep.
+with open(f"{prefix}.pathlist", "wb") as handle:
+    handle.write(os.fsencode(f"{prefix}.paths") + b"\0")
 
 for message in errors:
     print(message, file=sys.stderr)
@@ -295,38 +476,61 @@ scan_bytes() { scan_list -oHEa "$@"; }
 # same lists as the content scans, so a single enumeration feeds both and
 # a file that could not be read has already failed the audit by the time
 # either of them runs.
-# Args: <list-prefix> <where, for labels> <where, for the binary labels>
+# The full pattern set over one list of text files.
+# Args: <list-file> <where, for labels>
+scan_full() {
+    scan_text "$1" "non-public distribution language in $2" "$PAT_PRIVATE_DIST"
+    scan_text "$1" "closed licence language in $2" "$PAT_CLOSED" "$ALLOW_MARKED"
+    scan_text "$1" "non-example Moodle hostname in $2" \
+        "$PAT_MOODLE_HOST" "$ALLOW_EXAMPLE_HOST"
+    scan_text "$1" "local absolute path in $2" \
+        "$PAT_LOCAL_PATH" "$ALLOW_PLACEHOLDER_PATH"
+    scan_text "$1" "credential-shaped string in $2" \
+        "$PAT_CREDENTIALS" "$HASH_FILE_ALLOW"
+}
+
+# The leak shapes only: what is applied to opaque bytes, and to the names
+# and link targets. No prose, because neither is prose.
+# Args: <scanner> <list-file> <where, for labels>
+scan_leaks() {
+    "$1" "$2" "non-example Moodle hostname in $3" \
+        "$PAT_MOODLE_HOST" "$ALLOW_EXAMPLE_HOST"
+    "$1" "$2" "local absolute path in $3" \
+        "$PAT_LOCAL_PATH" "$ALLOW_PLACEHOLDER_PATH"
+    "$1" "$2" "credential-shaped string in $3" \
+        "$PAT_CREDENTIALS" "$HASH_FILE_ALLOW"
+}
+
+# Run every scan over one classified set. The name checks read the same
+# lists as the content scans, so a single enumeration feeds both and a file
+# that could not be read has already failed the audit by the time either of
+# them runs.
+# Args: <list-prefix> <where> <where, binary> <where, decoded> <where, names>
 scan_classified() {
     prefix="$1"
-    where="$2"
-    where_binary="$3"
-    scan_text "$prefix.text" "non-public distribution language in $where" \
-        "$PAT_PRIVATE_DIST"
-    scan_text "$prefix.text" "closed licence language in $where" \
-        "$PAT_CLOSED" "$ALLOW_MARKED"
-    scan_text "$prefix.text" "non-example Moodle hostname in $where" \
-        "$PAT_MOODLE_HOST" "$ALLOW_EXAMPLE_HOST"
-    scan_text "$prefix.text" "local absolute path in $where" \
-        "$PAT_LOCAL_PATH" "$ALLOW_PLACEHOLDER_PATH"
-    scan_text "$prefix.text" "credential-shaped string in $where" \
-        "$PAT_CREDENTIALS" "$HASH_FILE_ALLOW"
+    scan_full "$prefix.text" "$2"
 
     binary_names=$(tr '\0' '\n' < "$prefix.binary")
     if [ -n "$binary_names" ]; then
-        echo "-- read as binary in $where (leak shapes only):"
+        echo "-- read as binary in $2 (leak shapes only):"
         echo "$binary_names" | sed 's/^/     /'
     fi
-    scan_bytes "$prefix.binary" "non-example Moodle hostname in $where_binary" \
-        "$PAT_MOODLE_HOST" "$ALLOW_EXAMPLE_HOST"
-    scan_bytes "$prefix.binary" "local absolute path in $where_binary" \
-        "$PAT_LOCAL_PATH" "$ALLOW_PLACEHOLDER_PATH"
-    scan_bytes "$prefix.binary" "credential-shaped string in $where_binary" \
-        "$PAT_CREDENTIALS" "$HASH_FILE_ALLOW"
+    scan_leaks scan_bytes "$prefix.binary" "$3"
+
+    if [ -s "$prefix.wide" ]; then
+        echo "-- decoded as wide text and scanned in full in $2:"
+        sed 's/^/     /' "$prefix.wide"
+    fi
+    scan_full "$prefix.decoded" "$4"
+
+    # Names and link targets. Leak shapes only: a path is not prose, and
+    # the two prose patterns would fire on an ordinary word in a filename.
+    scan_leaks scan_text "$prefix.pathlist" "$5"
 }
 
 # Every name the audit read, one per line, for the name-only checks.
 list_names() {
-    cat "$1.text" "$1.binary" | tr '\0' '\n'
+    cat "$1.paths"
 }
 
 # Print the sha256 of every file in a directory, in sha256sum's format, so
@@ -365,7 +569,16 @@ if ! classify_paths . "$WORK/tracked" < "$WORK/tracked.raw"; then
     fail "could not read every tracked file"
 fi
 
-scan_classified "$WORK/tracked" "tracked files" "a tracked binary file"
+scan_classified "$WORK/tracked" "tracked files" "a tracked binary file" \
+    "a wide-encoded tracked file" "a tracked name or link target"
+
+# Tracked links are reported, not refused. A repository may legitimately
+# track one; what matters is that its target string was scanned above
+# rather than followed to some other file.
+if [ -s "$WORK/tracked.links" ]; then
+    echo "-- tracked links, scanned as their target text and not followed:"
+    sed 's/^/     /' "$WORK/tracked.links"
+fi
 
 bad_tracked=$(list_names "$WORK/tracked" | grep -E "$PRIVATE_FILE_NAMES" || true)
 if [ -n "$bad_tracked" ]; then
@@ -468,7 +681,11 @@ if [ "$ARTIFACT_MODE" != "none" ]; then
             fi
         done
 
-        if ! (cd "$ARTIFACT_DIR" && find . -type f -print0) > "$WORK/artifact.raw"; then
+        # Everything that is not a directory, not just regular files:
+        # `-type f` drops symbolic links and every other member kind on
+        # the floor, and a member that is not scanned is the fail-open
+        # this section exists to close.
+        if ! (cd "$ARTIFACT_DIR" && find . ! -type d -print0) > "$WORK/artifact.raw"; then
             fail "could not enumerate the files unpacked from the artifacts"
         fi
         # Both archives extracted and produced nothing is the vacuous pass
@@ -478,6 +695,14 @@ if [ "$ARTIFACT_MODE" != "none" ]; then
         fi
         if ! classify_paths "$ARTIFACT_DIR" "$WORK/artifact" < "$WORK/artifact.raw"; then
             fail "could not read every file unpacked from the artifacts"
+        fi
+
+        # A distribution should hold regular files and nothing else. A
+        # link, or anything else that cannot simply be read, is a member
+        # the content scans above did not open.
+        if [ -s "$WORK/artifact.links" ]; then
+            cat "$WORK/artifact.links" >&2
+            fail "symbolic link inside built artifact, which is not a regular file"
         fi
 
         bad_names=$(list_names "$WORK/artifact" | grep -E "$PRIVATE_FILE_NAMES" || true)
@@ -493,7 +718,9 @@ if [ "$ARTIFACT_MODE" != "none" ]; then
         fi
 
         scan_classified "$WORK/artifact" "built artifact" \
-            "a binary file inside the built artifact"
+            "a binary file inside the built artifact" \
+            "a wide-encoded file inside the built artifact" \
+            "a name or link target inside the built artifact"
     fi
 fi
 

@@ -42,6 +42,13 @@ against the bytes about to be published. Point it outside the checkout
 (`--manifest "${TMPDIR:-/tmp}/dist-digests.txt"`) so the `git status
 --short` above stays clean.
 
+Anything already at `PATH` is deleted before the audit starts, so a failed
+run cannot leave an earlier run's manifest for the next step to read as
+current. `PATH` inside `dist/` is refused outright: the one-sdist-one-wheel
+check has already run by the time the manifest is written, so a manifest
+there would be a third entry nothing ever inspected and every upload of the
+whole directory would take.
+
 Then run the MCP server out of the wheel itself, in a virtual environment
 that has nothing else in it (`smoke-env/Scripts/` on Windows):
 
@@ -75,6 +82,21 @@ licensing and distribution are not applied to them, because a blob can
 carry such a word innocently and a false positive here is a release that
 cannot ship. The audit names every file it read that way, so the narrower
 treatment is visible in its output.
+
+UTF-16 and UTF-32 files are the exception, and worth knowing about on
+Windows: PowerShell's redirection operators write UTF-16 by default, so a
+note or an exported config can arrive in it, and every second byte being a
+NUL made such a file read as binary while putting a byte no pattern accepts
+between every two characters of anything inside it. The audit detects wide
+text, decodes it, and scans the result with the full pattern set, listing
+what it decoded and in which encoding.
+
+Names are scanned as well as contents — a secret can be the file name — and
+so are the targets of symbolic links, which are never followed: the target
+string is the whole of what git stores and what an archive ships, so
+reading through a link scans some other file and leaves the link itself
+unexamined. A link inside a built artifact fails the audit outright, since
+a member that is not a regular file is a member nothing opened.
 
 ## Repository hygiene
 
