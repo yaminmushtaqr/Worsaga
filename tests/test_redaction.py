@@ -409,6 +409,111 @@ class TestRedactingStream:
         assert stream.encoding == "utf-8"
         assert stream.isatty() is False
 
+    def test_still_delegates_what_its_callers_actually_need(self, tmp_path):
+        """A guard on the denial below: it must not close the front door.
+
+        ``isatty`` is how the banner decides whether to draw and how rich
+        decides whether it is on a terminal; ``fileno`` is how terminal
+        width is measured and how pytest's capture machinery recognises
+        the stream; ``encoding`` and ``name`` are read by both. Delegating
+        those is the whole reason attribute access falls through at all.
+        """
+        real = (tmp_path / "delegated.txt").open("w", encoding="utf-8")
+        try:
+            stream = RedactingStream(real)
+            assert stream.isatty() is False
+            assert stream.fileno() == real.fileno()
+            assert stream.encoding == real.encoding
+            assert stream.name == real.name
+            assert stream.writable() is True
+        finally:
+            real.close()
+
+    @pytest.mark.parametrize(
+        "handle",
+        [lambda stream: stream.buffer, lambda stream: stream.buffer.raw],
+        ids=["buffer", "buffer.raw"],
+    )
+    def test_no_handle_it_hands_out_writes_past_it(self, armed, tmp_path,
+                                                   handle):
+        """Whatever the wrapper returns must redact too, at any depth.
+
+        ``.buffer`` was wrapped from the start and ``.buffer.raw`` was
+        not: the binary wrapper delegated unknown attributes straight
+        through, so one more dot reached the real file object and wrote
+        the token to it verbatim. Driven against a genuine file rather
+        than a stand-in, because the chain being tested — TextIOWrapper,
+        BufferedWriter, FileIO — is the one ``sys.stdout`` actually has.
+        """
+        path = tmp_path / "handles.txt"
+        real = path.open("w", encoding="utf-8")
+        try:
+            stream = RedactingStream(real)
+            target = handle(stream)
+            assert isinstance(target, redact.RedactingBytesStream)
+            target.write(f"through it: {SENTINEL}\n".encode())
+            target.flush()
+            stream.flush()
+        finally:
+            real.close()
+
+        written = path.read_text(encoding="utf-8")
+        assert SENTINEL not in written
+        assert REDACTED in written
+
+    def test_the_stream_underneath_is_never_handed_back(self, tmp_path):
+        """Every attribute that would unwrap this is answered, not passed on.
+
+        ``buffer`` and ``raw`` come back wrapped, on the binary facade as
+        well as the text one. ``detach`` — which returns the stream
+        underneath *and* invalidates its wrapper in the same move — is
+        refused, with AttributeError deliberately, so a caller
+        feature-detecting it with ``hasattr`` takes its fallback path
+        rather than dying on an exception it never expected. Nothing in
+        the package or in anything it depends on calls it.
+        """
+        real = (tmp_path / "underlying.txt").open("w", encoding="utf-8")
+        try:
+            stream = RedactingStream(real)
+            binary = stream.buffer
+            assert binary is not real.buffer
+            assert isinstance(binary, redact.RedactingBytesStream)
+
+            nested = binary.raw
+            assert nested is not real.buffer.raw
+            assert isinstance(nested, redact.RedactingBytesStream)
+
+            assert not hasattr(stream, "detach")
+            assert not hasattr(binary, "detach")
+            # A text stream has no ``raw`` of its own; asking must not
+            # fall through to the wrapped object either.
+            assert not hasattr(stream, "raw")
+            # ``__enter__`` on a text stream returns the stream itself,
+            # so calling it by name unwrapped this. ``with`` never
+            # reached it — dunders are looked up on the type, and neither
+            # wrapper defines one — and still does not.
+            assert not hasattr(stream, "__enter__")
+            with pytest.raises(TypeError):
+                with stream:
+                    pass
+        finally:
+            real.close()
+
+    def test_it_no_longer_offers_the_stream_it_wraps(self, tmp_path):
+        """``raw_stream`` returned the real file, and had no callers at all.
+
+        It contradicted the paragraph above it — ``buffer`` and ``raw``
+        were withheld because handing out the underlying stream is a
+        documented way past the wrapper, and this handed it out by name.
+        Deleted rather than blocked: nothing in the package or the suite
+        ever asked for it.
+        """
+        real = (tmp_path / "no-raw-stream.txt").open("w", encoding="utf-8")
+        try:
+            assert not hasattr(RedactingStream(real), "raw_stream")
+        finally:
+            real.close()
+
     def test_the_binary_buffer_is_wrapped_not_handed_over(self, armed):
         """.buffer used to be a documented way straight past the wrapper."""
         raw = io.BytesIO()
@@ -1363,6 +1468,43 @@ def test_a_failed_drain_still_restores_the_streams(capsys, monkeypatch):
     assert "ECON101" in capsys.readouterr().out
 
 
+def test_an_interrupt_during_the_drain_keeps_its_own_ending(capsys):
+    """Ctrl-C while output is flushing is still Ctrl-C.
+
+    The drain catches ``BaseException`` so that a failure there cannot
+    reach the interpreter carrying whatever was in flight. Catching the
+    interrupt with it turned a Ctrl-C landing in this one window into a
+    ``RuntimeError`` about a drain that did not really fail, ending the
+    process on 1 instead of on the interrupt's own status. The other
+    Ctrl-C tests interrupt parser construction, so none of them enters
+    this window.
+    """
+    from worsaga import cli
+    from worsaga.redact import RedactingStream
+
+    class _InterruptedStream(RedactingStream):
+        def flush(self):
+            raise KeyboardInterrupt
+
+    before = (sys.stdout, sys.stderr)
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(cli, "RedactingStream", _InterruptedStream)
+        with pytest.raises(KeyboardInterrupt) as excinfo:
+            cli.main(["--demo", "courses"])
+
+    assert excinfo.value.args == ()
+    # Cleanup is still unconditional, interrupt or not.
+    assert (sys.stdout, sys.stderr) == before
+    assert not any(
+        isinstance(existing, redact.RedactingLogFilter)
+        for existing in logging.getLogger().filters
+    )
+    capsys.readouterr()
+
+    cli.main(["--demo", "courses"])
+    assert "ECON101" in capsys.readouterr().out
+
+
 def test_one_failed_drain_does_not_cost_the_other_stream_its_output(capsys):
     """A broken stdout must not swallow what stderr was still holding.
 
@@ -1864,6 +2006,46 @@ def test_a_real_process_redacts_a_failed_drain(tmp_path):
     assert REDACTED in proc.stderr
     # And the streams were restored on the way out, so the command's own
     # output — written before the drain gave way — is still there.
+    assert "ECON101" in proc.stdout
+
+
+#: A Ctrl-C arriving in the one window the other interrupt tests miss:
+#: while the wrappers are being drained, after the command has finished.
+_DRAIN_INTERRUPT_DRIVER = '''\
+from worsaga import cli
+from worsaga.redact import RedactingStream
+
+
+class _InterruptedStream(RedactingStream):
+    def flush(self):
+        raise KeyboardInterrupt
+
+
+cli.RedactingStream = _InterruptedStream
+cli.main(["--demo", "courses"])
+'''
+
+
+def test_a_real_process_ends_a_drain_interrupt_as_an_interrupt(tmp_path):
+    """The status is the point, and only a real process has one.
+
+    Caught by the drain's ``BaseException`` handler, a Ctrl-C here came
+    out as a ``RuntimeError`` about a drain failure that never happened,
+    and the process exited 1 rather than on the interrupt's own status —
+    a user who pressed Ctrl-C while output was flushing got a spurious
+    crash. Compared against a child that does nothing but raise one,
+    rather than against a written-out number.
+    """
+    driver = tmp_path / "drain_interrupt_driver.py"
+    driver.write_text(_DRAIN_INTERRUPT_DRIVER)
+    proc = _run_child([str(driver)], tmp_path)
+    bare = _run_child(["-c", "raise KeyboardInterrupt"], tmp_path)
+
+    assert proc.returncode == bare.returncode
+    assert "RuntimeError" not in proc.stderr
+    assert "could not drain" not in proc.stderr
+    assert proc.stderr.rstrip().endswith("\nKeyboardInterrupt")
+    # The command's own output still made it out before the interrupt.
     assert "ECON101" in proc.stdout
 
 

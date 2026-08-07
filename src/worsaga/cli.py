@@ -2841,6 +2841,11 @@ def _crash_report(exc: BaseException) -> str:
         return "(crash report withheld: it could not be redacted)\n"
 
 
+#: Stands in for an interrupt message that could not be made safe. Says
+#: nothing about what it replaced, which is the point of replacing it.
+_INTERRUPT_WITHHELD = "(interrupt message withheld: it could not be redacted)"
+
+
 def _disarm_interrupt(exc: BaseException) -> bool:
     """Strip from a Ctrl-C the two things the interpreter would print raw.
 
@@ -2975,7 +2980,10 @@ def main(argv: list[str] | None = None) -> None:
     whole, redacted while the boundary is still up, and re-raised as a
     plain ``RuntimeError`` — surfaced, because a stream that cannot be
     flushed is a real failure and swallowing it would trade a leak for a
-    lie, and non-zero, because that is how it ended before.
+    lie, and non-zero, because that is how it ended before. An interrupt
+    is taken out of that catch first: Ctrl-C while output is flushing is
+    still Ctrl-C, and calling it a drain failure would both misname it
+    and end the process on 1 rather than on its own status.
     """
     _reconfigure_streams()
     original_streams, wrappers = _redact_streams(argv)
@@ -2989,9 +2997,7 @@ def main(argv: list[str] | None = None) -> None:
     except KeyboardInterrupt as exc:
         if _disarm_interrupt(exc):
             raise
-        raise KeyboardInterrupt(
-            "(interrupt message withheld: it could not be redacted)",
-        ) from None
+        raise KeyboardInterrupt(_INTERRUPT_WITHHELD) from None
     except BaseException as exc:
         # Written to the wrapper rather than to sys.stderr so it lands on
         # the redacting stream even if the command replaced sys.stderr.
@@ -3023,22 +3029,33 @@ def main(argv: list[str] | None = None) -> None:
                     # A closed pipe or a detached stream: the expected way
                     # for this to fail, and nothing can be done about it.
                     pass
+                except KeyboardInterrupt as exc:
+                    # Ahead of the catch below, and it has to be. Ctrl-C
+                    # while output is flushing is still Ctrl-C, and this
+                    # is the one window where reporting it as a drain
+                    # failure would be a lie *and* would end the process
+                    # on 1 instead of on the interrupt's own status.
+                    # Sanitized first, because it can carry text or a
+                    # chain like any other, and the restore below still
+                    # runs on the way past.
+                    if _disarm_interrupt(exc):
+                        raise
+                    raise KeyboardInterrupt(_INTERRUPT_WITHHELD) from None
                 except BaseException as exc:
                     # Anything else used to propagate from here — out of
                     # main(), past the restore below, to an interpreter
                     # that printed it against the bare stderr. What a
                     # failing write says is what it was trying to write.
                     #
-                    # ``BaseException`` rather than ``Exception`` for the
-                    # reason :func:`_crash_report` needs it, one layer
-                    # further out: a Ctrl-C landing here would leave with
-                    # whatever was already in flight as its ``__context__``
-                    # — an integer-coded ``SystemExit`` is never printed
-                    # itself, but chained behind a KeyboardInterrupt it is,
-                    # and so is the exception a command caught before
-                    # calling ``sys.exit``. The price is that an interrupt
-                    # arriving inside the drain is reported as the drain
-                    # failure it interrupted rather than as an interrupt.
+                    # ``BaseException`` rather than ``Exception``, with the
+                    # interrupt taken out above: what is left is every
+                    # other way a flush can go wrong, including the ones
+                    # that would arrive carrying whatever was already in
+                    # flight as ``__context__``. An integer-coded
+                    # ``SystemExit`` is never printed on its own, but it
+                    # is printed when something else is chained in front
+                    # of it, and so is the exception a command caught
+                    # before calling ``sys.exit``.
                     #
                     # The first failure is the one reported, and the
                     # remaining wrappers are still drained: one broken

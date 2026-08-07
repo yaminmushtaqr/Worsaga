@@ -401,6 +401,41 @@ class _HoldingRedactor:
         return redact_text(pending, secrets=self._secrets) if pending else ""
 
 
+#: Attribute names that hand back the stream *underneath* a wrapper.
+#: None of them is delegated, because each one is a way to write bytes
+#: past the redactor: ``buffer`` and ``raw`` are answered with a wrapper
+#: of their own, and ``detach`` — which returns the underlying stream and
+#: invalidates the wrapper in the same move — is refused outright.
+#:
+#: ``__enter__`` is on the list because a text stream's returns *itself*,
+#: so calling it by name unwrapped this. The ``with`` statement is not
+#: affected either way: it looks dunders up on the type, where neither
+#: wrapper defines one, so ``with sys.stdout:`` was a TypeError before
+#: this and stays one.
+#:
+#: Kept as one set consulted by both wrappers' ``__getattr__`` so that the
+#: rule is a list of names rather than a habit each class has to remember,
+#: and so that the nested case (``sys.stdout.buffer.raw``) is covered by
+#: the same line of code as the shallow one.
+_UNWRAPPING_ATTRS = frozenset({"__enter__", "buffer", "detach", "raw"})
+
+
+def _refuse_unwrapping(name: str) -> None:
+    """Raise for an attribute that would return the underlying stream.
+
+    ``AttributeError`` on purpose, and not something louder. It is what a
+    stream that genuinely lacks the attribute raises, it is what
+    ``hasattr`` is written to expect, and a caller feature-detecting
+    ``detach`` therefore takes its own fallback path instead of dying.
+    Anything else here would propagate straight out of a ``hasattr``.
+    """
+    raise AttributeError(
+        f"{name!r} is not available on a redacting stream: it would hand "
+        "back the stream underneath, which is what this wrapper exists to "
+        "sit in front of"
+    )
+
+
 class RedactingStream:
     """A text stream that redacts everything written through it.
 
@@ -411,10 +446,23 @@ class RedactingStream:
     is what the banner, the progress reporter, and pytest's capture
     fixtures rely on.
 
-    Two attributes are deliberately *not* passed through. ``buffer`` and
-    ``raw`` are the underlying binary stream, and handing them out would
-    offer a documented way to write bytes straight past this wrapper; they
-    return a :class:`RedactingBytesStream` instead.
+    What does *not* fall through is anything that returns the stream
+    underneath (:data:`_UNWRAPPING_ATTRS`). ``buffer`` and ``raw`` answer
+    with a :class:`RedactingBytesStream`, at any depth — ``.buffer.raw``
+    is a wrapper too, because an open delegation there was the same hole
+    one level down. ``detach`` is refused: it returns the underlying
+    stream and invalidates its wrapper in the same move, nothing in
+    Worsaga calls it, and neither does anything Worsaga depends on.
+
+    What this is not: a sandbox. Code that reaches for ``sys.__stdout__``,
+    calls ``os.write`` on a file descriptor obtained through ``fileno``,
+    or reads the private ``_stream`` attribute writes past this wrapper,
+    and is meant to — ``fileno`` in particular has to keep working for
+    the terminal detection the banner and the progress reporter do. The
+    guarantee is that the module does not *offer* a way past itself, not
+    that no way exists. Stated here for the same reason the facade split
+    below is: a boundary whose limits are written down is one the next
+    change can respect.
 
     That wrapper keeps redaction state of its own, so a secret written
     half through this stream and half through ``.buffer`` is matched by
@@ -435,12 +483,7 @@ class RedactingStream:
         self._stream = stream
         self._secrets = None if secrets is None else tuple(secrets)
         self._redactor = _HoldingRedactor(secrets)
-        self._buffer_wrapper: RedactingBytesStream | None = None
-
-    @property
-    def raw_stream(self) -> Any:
-        """The wrapped stream, for callers that need to unwrap it."""
-        return self._stream
+        self._binary_wrappers: dict[str, RedactingBytesStream] = {}
 
     @property
     def buffer(self) -> Any:
@@ -451,14 +494,21 @@ class RedactingStream:
         return self._binary("raw")
 
     def _binary(self, name: str) -> Any:
+        """Return a redacting wrapper for the binary stream *name*.
+
+        Cached per name rather than one wrapper for both: they are
+        different streams at different depths, and a wrapper that held
+        back part of a write for one of them must not be handed to the
+        other.
+        """
         underlying = getattr(self._stream, name, None)
         if underlying is None:
             raise AttributeError(name)
-        if self._buffer_wrapper is None:
-            self._buffer_wrapper = RedactingBytesStream(
-                underlying, secrets=self._secrets,
-            )
-        return self._buffer_wrapper
+        wrapper = self._binary_wrappers.get(name)
+        if wrapper is None:
+            wrapper = RedactingBytesStream(underlying, secrets=self._secrets)
+            self._binary_wrappers[name] = wrapper
+        return wrapper
 
     def write(self, text: Any) -> int:
         if not isinstance(text, str):
@@ -482,15 +532,18 @@ class RedactingStream:
 
     def _drain(self) -> None:
         """Push out anything the redactor is still holding."""
-        if self._buffer_wrapper is not None:
-            self._buffer_wrapper.flush()
+        for wrapper in self._binary_wrappers.values():
+            wrapper.flush()
         rest = self._redactor.drain()
         if rest:
             self._stream.write(rest)
 
     def __getattr__(self, name: str) -> Any:
-        # Only reached for attributes this class does not define, and
-        # never for ``buffer``/``raw`` (properties above take precedence).
+        # Only reached for attributes this class does not define — and for
+        # ``buffer``/``raw`` when the properties above raise, since an
+        # AttributeError out of a descriptor falls through to here.
+        if name in _UNWRAPPING_ATTRS:
+            _refuse_unwrapping(name)
         return getattr(self.__dict__["_stream"], name)
 
 
@@ -502,11 +555,37 @@ class RedactingBytesStream:
     even when it is not valid UTF-8 at all. Holding works exactly as it
     does for text, so a secret split across two ``write`` calls is caught
     here too.
+
+    Answers ``buffer``/``raw``/``detach`` exactly as the text wrapper
+    does, which is what makes ``sys.stdout.buffer.raw`` a wrapper rather
+    than a file object: this class sits one level down from the text
+    facade, and delegating there would simply move the bypass instead of
+    closing it.
     """
 
     def __init__(self, stream: Any, *, secrets: Sequence[str] | None = None):
         self._stream = stream
+        self._secrets = None if secrets is None else tuple(secrets)
         self._redactor = _HoldingRedactor(secrets)
+        self._binary_wrappers: dict[str, RedactingBytesStream] = {}
+
+    @property
+    def buffer(self) -> Any:
+        return self._binary("buffer")
+
+    @property
+    def raw(self) -> Any:
+        return self._binary("raw")
+
+    def _binary(self, name: str) -> Any:
+        underlying = getattr(self._stream, name, None)
+        if underlying is None:
+            raise AttributeError(name)
+        wrapper = self._binary_wrappers.get(name)
+        if wrapper is None:
+            wrapper = RedactingBytesStream(underlying, secrets=self._secrets)
+            self._binary_wrappers[name] = wrapper
+        return wrapper
 
     def write(self, data: Any) -> int:
         if isinstance(data, str):
@@ -523,6 +602,8 @@ class RedactingBytesStream:
             self.write(line)
 
     def flush(self) -> None:
+        for wrapper in self._binary_wrappers.values():
+            wrapper.flush()
         rest = self._redactor.drain()
         if rest:
             self._stream.write(rest.encode("utf-8", "surrogateescape"))
@@ -533,6 +614,8 @@ class RedactingBytesStream:
         self._stream.close()
 
     def __getattr__(self, name: str) -> Any:
+        if name in _UNWRAPPING_ATTRS:
+            _refuse_unwrapping(name)
         return getattr(self.__dict__["_stream"], name)
 
 
