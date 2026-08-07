@@ -3,11 +3,13 @@
 import ast
 import contextlib
 import email.message
+import http.client
 import inspect
 import logging
 import threading
 import urllib.error
 import urllib.parse
+import urllib.request
 
 import pytest
 from unittest.mock import patch
@@ -37,6 +39,7 @@ from worsaga.client import (
     is_service_disabled_error,
 )
 from worsaga.config import MoodleConfig
+from worsaga.redact import secret_forms
 
 
 @pytest.fixture()
@@ -1440,16 +1443,19 @@ class TestRedirectsFollowed:
         assert origins == ["https://moodle.example.com"]
 
 
+def _refused_download(client, location, *, status=302):
+    """Drive one refused redirect and hand back the DownloadError."""
+    transport = _HopTransport([_redirect(status, location)])
+    with patch("worsaga.client._open_url", side_effect=transport):
+        with pytest.raises(DownloadError) as exc_info:
+            client.download_file(MOODLE_FILE)
+    # Refused means refused: the destination was never requested.
+    assert len(transport.urls) == 1
+    return exc_info.value
+
+
 class TestRedirectsRefused:
-    @staticmethod
-    def _refused(client, location, *, status=302):
-        transport = _HopTransport([_redirect(status, location)])
-        with patch("worsaga.client._open_url", side_effect=transport):
-            with pytest.raises(DownloadError) as exc_info:
-                client.download_file(MOODLE_FILE)
-        # Refused means refused: the destination was never requested.
-        assert len(transport.urls) == 1
-        return exc_info.value
+    _refused = staticmethod(_refused_download)
 
     @pytest.mark.parametrize("location", [
         "http://files.cdn-example.net/bucket/file.txt",
@@ -1699,3 +1705,314 @@ class TestRedirectHopCredentials:
             for node in ast.walk(tree) if isinstance(node, ast.Call)
         }
         assert "install_opener" not in called
+
+
+# ── Redirect policy: review-round hardening ────────────────────────
+#
+# Six holes found reviewing the policy above, each reproduced before it
+# was fixed. The theme of most of them: the policy judged the URL as
+# ``urlsplit`` parses it, while ``Request``/``http.client`` act on
+# something else.
+
+#: A real Moodle token shape - 32 hex characters. It gets its own fixture
+#: because ``secret_forms`` collapses to a single spelling for it (there is
+#: nothing in hex that ``quote`` escapes), which is exactly the case where
+#: matching the forms alone is weakest.
+HEX_TOKEN = "a1b2c3d4e5f6071829304a5b6c7d8e9f"
+
+
+@pytest.fixture()
+def hex_token_client():
+    return MoodleClient(config=MoodleConfig(
+        url="https://moodle.example.com", token=HEX_TOKEN, userid=1,
+    ))
+
+
+class TestEncodedAuthority:
+    """``Request`` unquotes the authority; ``urlsplit`` does not.
+
+    So a policy that reads the parsed hostname and a fetch that uses
+    ``Request.host`` can be looking at two different hosts, and every
+    address-class and user-info rule becomes bypassable by writing the
+    authority percent-encoded.
+    """
+
+    @pytest.mark.parametrize("location,decodes_to", [
+        ("https://127%2E0%2E0%2E1/x", "127.0.0.1"),
+        ("https://169%2E254%2E169%2E254/latest/meta-data/", "169.254.169.254"),
+        ("https://%5B%3A%3A1%5D/private", "[::1]"),
+        ("https://user%40evil.example/path", "user@evil.example"),
+        ("https://evil.example%2Ecom/x", "evil.example.com"),
+        ("https://moodle.example.com%2Eevil.net/x", "moodle.example.com.evil.net"),
+    ])
+    def test_a_percent_encoded_authority_is_refused(
+        self, redirect_client, location, decodes_to,
+    ):
+        # The premise: urllib really would connect somewhere else.
+        assert urllib.request.Request(location).host == decodes_to
+        error = _refused_download(redirect_client, location)
+        assert error.code == "redirect"
+        assert "percent-encoded" in str(error)
+
+    def test_a_request_whose_authority_is_not_the_one_checked_is_refused(
+        self, redirect_client,
+    ):
+        """The reconciliation, which closes the class rather than the cases.
+
+        Refusing encoded authorities already stops every spelling known
+        today, so the only way to reach this check is to disable the rule
+        in front of it - which is precisely the situation it exists for: a
+        spelling some future urllib decodes and this policy does not.
+        """
+        transport = _HopTransport([_redirect(302, "https://127%2E0%2E0%2E1/x")])
+        with patch("worsaga.client._unsafe_authority", return_value=None), \
+             patch("worsaga.client._open_url", side_effect=transport):
+            with pytest.raises(DownloadError) as exc_info:
+                redirect_client.download_file(MOODLE_FILE)
+
+        assert exc_info.value.code == "redirect"
+        assert "not the one that was checked" in str(exc_info.value)
+        assert len(transport.urls) == 1
+
+    def test_the_reconciliation_passes_an_ordinary_target(self, redirect_client):
+        # Guards the guard: it must compare authorities, not refuse them.
+        presigned = f"https://files.cdn-example.net/b/f.txt?{PRESIGNED_QUERY}"
+        transport = _HopTransport([_redirect(302, presigned), _FakeResponse(b"ok")])
+        with patch("worsaga.client._open_url", side_effect=transport):
+            assert redirect_client.download_file(MOODLE_FILE) == b"ok"
+        assert transport.urls[1] == presigned
+
+
+class TestSameOriginAuthority:
+    """Same origin is not a licence to skip the *authority* rules.
+
+    A Location whose user-info hides the real authority behind a matching
+    hostname compares equal on origin, and used to be followed verbatim -
+    with the token still in its query.
+    """
+
+    def test_a_same_origin_target_with_user_info_is_refused(self, redirect_client):
+        sneaky = (
+            "https://evil.example@moodle.example.com/pluginfile.php/1/f.txt"
+            f"?token={urllib.parse.quote(REDIRECT_TOKEN, safe='')}"
+        )
+        # The premise: the origin comparison really does call this a match.
+        from worsaga.client import _effective_origin
+
+        assert (
+            _effective_origin(urllib.parse.urlparse(sneaky))
+            == _effective_origin(
+                urllib.parse.urlparse("https://moodle.example.com")
+            )
+        )
+        error = _refused_download(redirect_client, sneaky)
+        assert error.code == "redirect"
+        assert "user-info" in str(error)
+
+    @pytest.mark.parametrize("location", [
+        "https://moodle%2Eexample%2Ecom/pluginfile.php/1/f.txt",
+        "https://moodle.example.com/bad path",
+    ])
+    def test_same_origin_targets_still_face_the_authority_rules(
+        self, redirect_client, location,
+    ):
+        assert _refused_download(redirect_client, location).code == "redirect"
+
+    def test_a_clean_same_origin_target_is_still_followed(self, redirect_client):
+        # The authority rules must not cost the ordinary case.
+        moved = "https://moodle.example.com/pluginfile.php/123/moved.txt"
+        transport = _HopTransport([_redirect(302, moved), _FakeResponse(b"ok")])
+        with patch("worsaga.client._open_url", side_effect=transport):
+            assert redirect_client.download_file(MOODLE_FILE) == b"ok"
+        assert transport.urls[1] == moved
+
+
+class TestEncodedTokenEcho:
+    def test_secret_forms_collapses_for_a_real_token_shape(self):
+        # The premise of the test below, asserted rather than assumed: for
+        # 32 hex characters there is exactly one spelling, so a substring
+        # match against the forms cannot see an encoded echo on its own.
+        assert len(secret_forms(HEX_TOKEN)) == 1
+
+    @pytest.mark.parametrize("spelling", [
+        HEX_TOKEN,
+        "".join(f"%{ord(c):02x}" for c in HEX_TOKEN),
+        "".join(f"%{ord(c):02X}" for c in HEX_TOKEN),
+        "".join(f"%25{ord(c):02x}" for c in HEX_TOKEN),
+    ])
+    def test_an_encoded_token_spelling_is_still_refused(
+        self, hex_token_client, spelling,
+    ):
+        """Raw, and encoded even where nothing needed encoding.
+
+        This is the shape a proxy or plugin produces when it reflects the
+        request URL back with aggressive encoding - the unintentional echo
+        the rule exists for, rather than a crafted one.
+        """
+        error = _refused_download(
+            hex_token_client,
+            f"https://files.cdn-example.net/bucket/file.txt?auth={spelling}",
+        )
+        assert error.code == "redirect"
+        assert "echo an authentication credential" in str(error)
+
+    @pytest.mark.parametrize("name", ["%74oken", "wsTOKEN"])
+    def test_an_encoded_credential_parameter_name_is_refused(
+        self, hex_token_client, name,
+    ):
+        error = _refused_download(
+            hex_token_client,
+            f"https://files.cdn-example.net/bucket/file.txt?{name}=whatever",
+        )
+        assert error.code == "redirect"
+
+    def test_a_clean_presigned_target_is_still_followed(self, hex_token_client):
+        """The accept path, with the token shape that widened the check.
+
+        A policy that refused everything would pass every rejection test in
+        this file and break every Moodle site that offloads to a CDN.
+        """
+        presigned = f"https://files.cdn-example.net/bucket/123/file.txt?{PRESIGNED_QUERY}"
+        transport = _HopTransport([_redirect(302, presigned), _FakeResponse(b"pdf")])
+        with patch("worsaga.client._open_url", side_effect=transport):
+            assert hex_token_client.download_file(MOODLE_FILE) == b"pdf"
+        assert transport.urls[1] == presigned
+        assert "X-Amz-Signature=9f8e7d6c5b4a39281706" in transport.urls[1]
+
+
+class TestControlCharacterTargets:
+    """``http.client`` raises ``InvalidURL`` quoting the path and query.
+
+    On a cross-host hop that query is a presigned bearer credential, and
+    the exception is neither an ``OSError`` nor a ``URLError``, so it used
+    to escape ``download_file`` entirely. Both halves are fixed: the target
+    is refused at policy time, and the boundary catches the exception
+    anyway.
+    """
+
+    @pytest.mark.parametrize("bad", [" ", "\x00", "\x1f", "\x7f"])
+    def test_a_target_with_control_characters_is_refused_and_sanitized(
+        self, redirect_client, bad,
+    ):
+        error = _refused_download(
+            redirect_client,
+            f"https://files.cdn-example.net/bucket/x{bad}y?{PRESIGNED_QUERY}",
+        )
+        assert error.code == "redirect"                      # structured
+        assert "control characters" in str(error)
+        for secret in ("X-Amz-Signature", "9f8e7d6c5b4a39281706", "AKIAEXAMPLE"):
+            assert secret not in str(error)                  # sanitized
+
+    def test_an_invalid_url_from_the_transport_is_caught_and_sanitized(
+        self, redirect_client,
+    ):
+        """The second half, proven with the policy out of the picture.
+
+        Whatever reaches ``http.client``, its ``InvalidURL`` message quotes
+        the request path and query. This asserts the guarantee holds
+        independently of the policy half being complete.
+        """
+        boom = http.client.InvalidURL(
+            f"URL can't contain control characters. '/x?{PRESIGNED_QUERY}'"
+        )
+        assert not isinstance(boom, OSError)
+        assert not isinstance(boom, urllib.error.URLError)
+
+        with patch("worsaga.client._open_url", side_effect=boom):
+            with pytest.raises(DownloadError) as exc_info:
+                redirect_client.download_file(MOODLE_FILE)
+
+        error = exc_info.value
+        assert error.code == "network"
+        assert error.__context__ is None
+        for secret in ("X-Amz-Signature", "9f8e7d6c5b4a39281706", "AKIAEXAMPLE"):
+            assert secret not in str(error)
+
+
+class TestNoBearerUrlOnTheExceptionChain:
+    """``raise ... from None`` suppresses display, not the attribute.
+
+    ``__context__`` still referenced the urllib error, and a urllib error
+    from a cross-host hop holds the presigned URL. Nothing in Worsaga
+    printed it, but this module promises those URLs do not survive.
+    """
+
+    def test_a_categorised_http_failure_carries_no_context(self, redirect_client):
+        cdn = f"https://files.cdn-example.net/b/f.txt?{PRESIGNED_QUERY}"
+        transport = _HopTransport([
+            _redirect(302, cdn),
+            urllib.error.HTTPError(cdn, 404, "gone", None, None),
+        ])
+        with patch("worsaga.client._open_url", side_effect=transport):
+            with pytest.raises(DownloadError) as exc_info:
+                redirect_client.download_file(MOODLE_FILE)
+
+        error = exc_info.value
+        assert error.code == "not_found"
+        assert error.__cause__ is None
+        assert error.__context__ is None
+        assert "9f8e7d6c5b4a39281706" not in str(error)
+
+    def test_a_refused_redirect_carries_no_context_either(self, redirect_client):
+        error = _refused_download(
+            redirect_client,
+            f"http://files.cdn-example.net/b/f.txt?{PRESIGNED_QUERY}",
+        )
+        assert error.__cause__ is None
+        assert error.__context__ is None
+
+    def test_an_invalid_url_refusal_carries_no_context(self, redirect_client):
+        with pytest.raises(DownloadError) as exc_info:
+            redirect_client.download_file("https://evil.example.com/pluginfile.php/1/f")
+        assert exc_info.value.code == "invalid_url"
+        assert exc_info.value.__context__ is None
+
+
+class TestEveryThreeHundredIsHandled:
+    @pytest.mark.parametrize("status", [300, 301, 302, 303, 304, 305, 306, 307, 308])
+    def test_the_web_service_path_refuses_every_3xx_structurally(
+        self, redirect_client, status,
+    ):
+        # "Refuse redirects outright" has to mean every 3xx, not only the
+        # five that relocate: a 300 may carry a Location too.
+        transport = _HopTransport([
+            _redirect(status, "https://elsewhere.example.net/webservice/rest/server.php"),
+        ])
+        with patch("worsaga.client._open_url", side_effect=transport):
+            with pytest.raises(MoodleRedirectError) as exc_info:
+                redirect_client.site_info()
+        assert exc_info.value.status == status
+        assert exc_info.value.errorcode == "redirect"
+        assert len(transport.urls) == 1
+
+    @pytest.mark.parametrize("status", [300, 304, 305, 306])
+    def test_the_download_path_reports_a_non_relocation_3xx_as_network(
+        self, redirect_client, status,
+    ):
+        error = _refused_download(
+            redirect_client,
+            "https://moodle.example.com/pluginfile.php/1/f.txt",
+            status=status,
+        )
+        assert error.code == "network"
+        assert "relocation statuses" in str(error)
+
+    @pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+    def test_the_download_path_still_follows_the_five_that_relocate(
+        self, redirect_client, status,
+    ):
+        moved = "https://moodle.example.com/pluginfile.php/123/moved.txt"
+        transport = _HopTransport([_redirect(status, moved), _FakeResponse(b"ok")])
+        with patch("worsaga.client._open_url", side_effect=transport):
+            assert redirect_client.download_file(MOODLE_FILE) == b"ok"
+
+    def test_a_non_3xx_http_error_is_untouched(self, redirect_client):
+        # The 3xx gate widened; it must not have swallowed anything else.
+        transport = _HopTransport([
+            urllib.error.HTTPError(MOODLE_FILE, 500, "boom", None, None),
+        ])
+        with patch("worsaga.client._open_url", side_effect=transport):
+            with pytest.raises(DownloadError) as exc_info:
+                redirect_client.download_file(MOODLE_FILE)
+        assert exc_info.value.code == "network"
+        assert "HTTP 500" in str(exc_info.value)
