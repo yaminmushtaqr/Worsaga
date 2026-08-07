@@ -45,6 +45,8 @@ artifacts/
 # Virtual environments
 .venv/
 venv/
+# The throwaway environment the release checks install the built wheel into
+smoke-env/
 
 # Python bytecode
 __pycache__/

@@ -119,17 +119,18 @@ All notable changes to Worsaga are documented in this file.
   `worsaga changes` and `get_changes()` replay, so no configuration turns
   that surface into a feed of instructor comments.
 
-  **The text already in your cache is removed, not just the text from now
-  on.** Changing what a sync writes would have left every existing cache
-  exactly as it was: a grade row for an item that never turns up in another
-  snapshot is never rewritten, and every grade change event ever recorded
-  holds the before-and-after feedback it was recorded with, which
-  `worsaga changes` replays for as long as the cache exists. So the first
-  time this version opens an older cache it scrubs both — the stored grade
-  rows and the recorded change events — replacing the words with the same
-  presence flag and hash a new sync writes, and then rebuilds the database
-  file, because SQLite otherwise leaves the old, longer record sitting in
-  free space where anything reading the file as bytes would still find it.
+  **This is designed to remove the text already in your cache, not only
+  the text from now on.** Changing what a sync writes would have left
+  every existing cache exactly as it was: a grade row for an item that
+  never turns up in another snapshot is never rewritten, and every grade
+  change event ever recorded holds the before-and-after feedback it was
+  recorded with, which `worsaga changes` replays for as long as the cache
+  exists. So the first time this version opens an older cache it scrubs
+  both — the stored grade rows and the recorded change events — replacing
+  the words with the same presence flag and hash a new sync writes, and
+  then rebuilds the database file, because SQLite otherwise leaves the
+  old, longer record sitting in free space where anything reading the file
+  as bytes would still find it.
   It runs once. The row rewrite is a single transaction, so a cache it
   cannot finish is left untouched and retried the next time rather than
   failing to open; the file rebuild cannot be part of that transaction
@@ -137,6 +138,13 @@ All notable changes to Worsaga are documented in this file.
   own, so a rebuild that could not run — a busy database, a full disk — is
   retried on a later open instead of being recorded as done while the
   words are still there.
+
+  Where it stops short is one row at a time: a grade row whose stored JSON
+  no longer parses, or will not re-encode, is skipped rather than deleted
+  and the migration still records itself as done. Such a row is inert to
+  Worsaga — nothing reads it — but its words stay in the file until a
+  later sync overwrites that row, which for an item that never appears in
+  another snapshot does not happen.
 
   The cache and the search index now also open with SQLite's
   `secure_delete` on, so content a delete or an update frees is zeroed
@@ -218,12 +226,13 @@ All notable changes to Worsaga are documented in this file.
   rather than instructions to act on, and how to collect less. It is
   recorded per site in the state directory so it appears once, and it is
   never shown in demo mode or under `-q`.
-- **Token redaction at every boundary.** A new `worsaga.redact` module is
-  the single definition of what a secret looks like, and it now governs
-  every way data leaves the process. Two rules: the configured token in any
-  of its encoded spellings (raw, percent-, plus-, and double-encoded, in
-  upper- and lower-case escape forms), and any `token`-like query parameter
-  whatever its value — with `=` written literally, as `%3D`, or as `%253D`.
+- **Token redaction designed into every output boundary.** A new
+  `worsaga.redact` module is the single definition of what a secret looks
+  like, and it is applied at each of the boundaries data leaves this
+  process by. Two rules: the configured token in any of its encoded
+  spellings (raw, percent-, plus-, and double-encoded, in upper- and
+  lower-case escape forms), and any `token`-like query parameter whatever
+  its value — with `=` written literally, as `%3D`, or as `%253D`.
   The second rule closes the gaps where Moodle's own links passed through
   unchanged: a notification's `contexturl`, a calendar event URL, and forum
   and assignment `view_url` fields are redacted at the record factory.
@@ -240,6 +249,12 @@ All notable changes to Worsaga are documented in this file.
   weaker pattern and so persisted encoded forms that the output boundary
   caught. The token is registered from every source it can arrive by,
   including `--token-stdin`.
+
+  What that does not cover: an unexpected exception escaping the CLI's own
+  handling is formatted by the interpreter *after* the wrapped streams have
+  been put back, so a secret carried in such a message would reach stderr
+  unfiltered. The rule holds at the boundaries listed above; it is not a
+  guarantee about every byte a crashing process can emit.
 - **MCP input caps on every tool, whatever the profile.** Day windows are
   clamped to 0-730 (look-ahead) and 0-365 (look-back), `search_text` results
   to 200, `get_changes` to 500 events, and `build_search_index` to its

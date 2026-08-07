@@ -11,10 +11,35 @@
 # git-ignored pattern file; that list is intentionally not part of this
 # script or this repository.
 #
-# Usage: scripts/audit_public_release.sh [--no-build]
-#   --no-build   skip building/scanning wheel and sdist artifacts
+# Usage: scripts/audit_public_release.sh [--no-build | --dist-only]
+#   --no-build    skip the artifact scan entirely
+#   --dist-only   scan the artifacts already in dist/ instead of building
+#                 fresh ones
+#
+# The tracked-file scans run in every mode.
+#
+# --dist-only exists so a publishing pipeline can build once and audit the
+# files it is about to upload. Building inside the audit means the audit can
+# only ever vouch for its own copy, and the copy that reaches the index is a
+# second, unscanned build.
 
 set -u
+
+# build      build fresh artifacts and scan those (the default)
+# dist-only  scan whatever is already in dist/
+# none       tracked files only
+ARTIFACT_MODE=build
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --no-build) ARTIFACT_MODE=none ;;
+        --dist-only) ARTIFACT_MODE=dist-only ;;
+        *)
+            echo "usage: $0 [--no-build | --dist-only]" >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
 
 # The tracked-file scans are built on git ls-files; outside a work tree
 # they would scan nothing and the audit would pass vacuously.
@@ -73,6 +98,27 @@ tracked_files() {
     git ls-files
 }
 
+# Print the sha256 of every distribution in a directory, so the log names
+# the exact bytes the audit read — and, in a build-once pipeline, shows
+# that they are the bytes that were uploaded. Done in Python because the
+# checksum command is spelled differently on Linux and macOS, and Python
+# is already required here for the build and the wheel scan.
+artifact_digests() {
+    python - "$1" <<'PY'
+import hashlib
+import pathlib
+import sys
+
+directory = pathlib.Path(sys.argv[1])
+for path in sorted(directory.iterdir()):
+    if not path.is_file():
+        continue
+    if path.suffix != ".whl" and not path.name.endswith(".tar.gz"):
+        continue
+    print(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.as_posix()}")
+PY
+}
+
 echo "== Scanning tracked files =="
 
 # scan_files reads the file list from stdin via process substitution, NOT
@@ -92,14 +138,28 @@ if [ -n "$bad_tracked" ]; then
 fi
 
 # ── Artifact scan ───────────────────────────────────────────────────
-if [ "${1:-}" != "--no-build" ]; then
-    echo "== Building artifacts =="
-    rm -rf dist
-    if ! python -m build > /dev/null 2>&1; then
-        fail "python -m build failed"
+if [ "$ARTIFACT_MODE" != "none" ]; then
+    artifacts_ready=1
+    if [ "$ARTIFACT_MODE" = "build" ]; then
+        echo "== Building artifacts =="
+        rm -rf dist
+        if ! python -m build > /dev/null 2>&1; then
+            fail "python -m build failed"
+            artifacts_ready=0
+        fi
     else
+        echo "== Auditing the artifacts already in dist/ (not rebuilt) =="
+        if [ ! -d dist ]; then
+            fail "--dist-only: there is no dist/ directory to scan"
+            artifacts_ready=0
+        fi
+    fi
+    if [ "$artifacts_ready" -eq 1 ]; then
         AUDIT_TMP=$(mktemp -d)
         trap 'rm -rf "$AUDIT_TMP"' EXIT
+
+        echo "== Artifact digests (sha256) =="
+        artifact_digests dist
 
         echo "== Scanning sdist and wheel contents =="
         found_sdist=0
@@ -109,7 +169,7 @@ if [ "${1:-}" != "--no-build" ]; then
             mkdir -p "$AUDIT_TMP/sdist"
             tar -xzf "$sdist" -C "$AUDIT_TMP/sdist"
         done
-        [ "$found_sdist" -eq 1 ] || fail "no sdist produced"
+        [ "$found_sdist" -eq 1 ] || fail "no sdist in dist/"
         found_wheel=0
         for wheel in dist/*.whl; do
             [ -e "$wheel" ] || continue
@@ -117,7 +177,7 @@ if [ "${1:-}" != "--no-build" ]; then
             mkdir -p "$AUDIT_TMP/wheel"
             python -m zipfile -e "$wheel" "$AUDIT_TMP/wheel" > /dev/null
         done
-        [ "$found_wheel" -eq 1 ] || fail "no wheel produced"
+        [ "$found_wheel" -eq 1 ] || fail "no wheel in dist/"
 
         bad_names=$(find "$AUDIT_TMP" -type f | grep -E "$PRIVATE_FILE_NAMES" || true)
         if [ -n "$bad_names" ]; then

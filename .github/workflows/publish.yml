@@ -35,19 +35,46 @@ jobs:
       - name: Install build tools
         run: python -m pip install --upgrade pip build twine
 
-      - name: Public release audit (tracked files + built artifacts)
-        run: bash scripts/audit_public_release.sh
+      # Built once, here, before anything installs into this job's
+      # environment. Every step below audits, checks, smoke-tests and
+      # uploads these same files: an audit that builds its own copy can
+      # only ever vouch for the copy it built, not for the one that is
+      # published.
+      - name: Build distributions
+        run: |
+          rm -rf dist
+          python -m build
+
+      - name: Public release audit (tracked files + the built artifacts)
+        run: bash scripts/audit_public_release.sh --dist-only
+
+      - name: Check package metadata
+        run: python -m twine check dist/*
 
       - name: Run tests
         run: |
           python -m pip install -e ".[dev,mcp,yaml]"
           python -m pytest -q
 
-      - name: Build
-        run: python -m build
+      # The tests above run against the source tree. This runs the MCP
+      # server out of the wheel, in a virtual environment that has nothing
+      # else in it, because the dependency that can be right in the
+      # repository and wrong in the artifact is the mcp extra itself.
+      - name: Smoke-test the built wheel with the mcp extra
+        shell: bash
+        run: |
+          wheel="$(ls dist/*.whl)"
+          python -m venv smoke-env
+          smoke-env/bin/python -m pip install --upgrade pip
+          smoke-env/bin/python -m pip install "${wheel}[mcp]"
+          smoke-env/bin/worsaga --version
+          WORSAGA_DEMO=1 smoke-env/bin/python scripts/mcp_smoke.py
 
-      - name: Check package metadata
-        run: python -m twine check dist/*
+      # Last look at the bytes before they leave the job, so the log
+      # records which files were published and the audit's own digest
+      # listing above can be compared against it.
+      - name: Record artifact digests (sha256)
+        run: sha256sum dist/*
 
       - name: Store release distributions
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

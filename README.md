@@ -496,13 +496,14 @@ Pass `--store-feedback` (or set `WORSAGA_SYNC_STORE_FEEDBACK=1`) if you do
 want the text cached. Even then it stays out of the recorded change events
 that `worsaga changes` and the MCP `get_changes()` replay.
 
-Upgrading also removes the feedback an earlier version already cached. The
-first time this version opens an older cache it scrubs the stored grade
-rows *and* the change events `worsaga changes` replays, then rebuilds the
-database file so the words are not left behind in freed pages. Those rows
-are re-fingerprinted to the new shape at the same time, so the first sync
-afterwards is an ordinary comparison: nothing is reported for a gradebook
-that did not change, and an edit made across the upgrade is reported once.
+Upgrading is also designed to clear the feedback an earlier version already
+cached. The first time this version opens an older cache it scrubs the
+stored grade rows *and* the change events `worsaga changes` replays, then
+rebuilds the database file so the words are not left behind in freed pages.
+Those rows are re-fingerprinted to the new shape at the same time, so the
+first sync afterwards is an ordinary comparison: nothing is reported for a
+gradebook that did not change, and an edit made across the upgrade is
+reported once.
 A row the scrub did not reach — a cache shared with an older Worsaga, which
 rewrites fingerprints on its way past — is still recognised as an older
 shape and counted as `re-fingerprinted (storage format changed, not
@@ -513,6 +514,12 @@ credential — detected by rechecking that row's old fingerprint against
 what is stored, not by guessing from the words: those stored words are not
 the words Moodle sent, so the row is adopted quietly rather than compared
 and reported as a change nobody made.
+
+The scrub reaches every row it can read. A grade row whose stored JSON no
+longer parses, or will not re-encode, is skipped rather than deleted and
+the migration still records itself as done: that row is inert to Worsaga,
+but its words stay in the file until a later sync overwrites it — which for
+an item that never appears in another snapshot does not happen.
 
 `worsaga sync` exits **1** when it could not fetch a single category, so a
 script or a scheduled job can tell a working sync from one that silently
@@ -809,13 +816,18 @@ wrote on your work. Worsaga treats that as a distinct category.
 
 ### Token hygiene at the output boundary
 
-The Moodle token is redacted from everything Worsaga prints or returns. The
-CLI wraps its own stdout and stderr, and every MCP tool result (and any
-exception message) passes through the same filter. Two rules apply: the
-configured token in any of its encoded spellings, and any `token`-like
-query parameter whatever its value — which is what catches the credentials
-Moodle mints into the links it hands back, such as a notification's
-`contexturl` or a calendar event URL.
+Worsaga is designed to redact the Moodle token from what it prints and what
+it returns. The CLI wraps its own stdout and stderr, and every MCP tool
+result (and any exception message) passes through the same filter. Two rules
+apply: the configured token in any of its encoded spellings, and any
+`token`-like query parameter whatever its value — which is what catches the
+credentials Moodle mints into the links it hands back, such as a
+notification's `contexturl` or a calendar event URL.
+
+The boundary is those wrapped streams and those tool results. An unexpected
+crash sits outside it: the interpreter formats the traceback after the CLI
+has put the real streams back, so a secret carried in an unhandled
+exception's message would print unfiltered.
 
 Reading changes nothing on Moodle, but read-only LMS data is still sensitive.
 Course materials, grades, messages, notifications, and Moodle URLs may all

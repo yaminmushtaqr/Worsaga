@@ -8,12 +8,34 @@ Run from a clean checkout:
 
 ```bash
 git status --short
-bash scripts/audit_public_release.sh
 python -m pip install --upgrade build twine
 pytest
 python -m build
+bash scripts/audit_public_release.sh --dist-only
 python -m twine check dist/*
 ```
+
+Build once, then audit and publish those files. `--dist-only` scans the
+`dist/` that is already there instead of building its own copy, which is the
+only way the audited artifacts and the published artifacts are provably the
+same ones; the tracked-file scans run either way. Plain
+`bash scripts/audit_public_release.sh` still builds first, for a check that
+is not part of a release. The audit prints the sha256 of each artifact it
+read, so a published file can be matched back to the run that cleared it.
+
+Then run the MCP server out of the wheel itself, in a virtual environment
+that has nothing else in it (`smoke-env/Scripts/` on Windows):
+
+```bash
+python -m venv smoke-env
+smoke-env/bin/python -m pip install "$(ls dist/*.whl)[mcp]"
+smoke-env/bin/worsaga --version
+WORSAGA_DEMO=1 smoke-env/bin/python scripts/mcp_smoke.py
+```
+
+The test suite runs against `src/`, so it cannot catch a dependency that is
+right in `pyproject.toml` and wrong in the built distribution — an import
+failure there surfaces at the client's start-up, not in CI.
 
 Inspect package contents:
 
@@ -62,7 +84,9 @@ git tag vX.Y.Z
 git push origin vX.Y.Z
 ```
 
-The workflow audits, tests, builds, checks, and publishes the package.
+The workflow builds the distributions once, then audits them, checks their
+metadata, runs the tests, smoke-tests the wheel's MCP server, records their
+sha256 digests, and publishes those same files.
 
 ## Manual fallback
 
