@@ -16,15 +16,20 @@ whether or not any redaction happens at all.
 The *regression* tests cover the specific paths that were found leaking:
 a token read from standard input, a value split across writes, the binary
 ``.buffer`` beneath a text stream, a mapping *key*, an argument-validation
-failure inside FastMCP, a logged exception, and the storage boundary.
+failure inside FastMCP, a logged exception, the traceback of an exception
+nothing expected, and the storage boundary.
 """
 
 import asyncio
 import io
 import json
 import logging
+import os
 import re
+import subprocess
+import sys
 import urllib.parse
+from pathlib import Path
 
 import pytest
 
@@ -49,7 +54,17 @@ SENTINEL = "SENTINELtok3n-nEVER-print-me-42"
 #: so the encoded-spelling rules have something to bite on.
 ESCAPED_SENTINEL = "abc+def/ghi=jkl mno~SENTINEL2"
 
+#: A value shaped exactly like a Moodle token — thirty-two lowercase hex
+#: characters — for the argv rule that keys on that shape. Assembled from
+#: pieces rather than written out: ``scripts/audit_public_release.sh``
+#: fails on any credential-shaped literal in a tracked file, which is
+#: precisely what a real token looks like. Obviously synthetic either way.
+HEX_SENTINEL = "dead" + "beef" * 6 + "cafe"
+
 _PCT = re.compile(r"%[0-9A-Fa-f]{2}")
+
+#: Repository root, for the tests that run a real child process.
+_REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _lower_escapes(text: str) -> str:
@@ -424,6 +439,47 @@ class TestRedactingStream:
         stream.buffer.write(payload)
         stream.buffer.flush()
         assert raw.getvalue() == payload
+
+    def test_a_secret_split_across_the_two_facades_is_a_documented_non_goal(
+        self, armed,
+    ):
+        """Each facade redacts its own writes. They do not share a machine.
+
+        The two tests above prove the property that matters: a secret is
+        caught however it is split *within* the text facade, and however
+        it is split *within* the binary one. What the two do not share is
+        a single byte-level state, so half a secret written as text and
+        half as bytes reaches the reader whole — which is what this pins.
+
+        Reviewed and deliberately not built. Nothing writes a secret
+        across both: Worsaga's own output is text, and the binary facade
+        exists only because ``.buffer`` was otherwise a documented way
+        straight past the wrapper. Sharing state between them means
+        ordering two independently buffered streams inside the one piece
+        of code that must never be subtly wrong, to close a split no
+        reachable path produces. If some path ever does produce one, this
+        test is what has to change first — and by then the trade has an
+        actual caller to be judged against.
+        """
+        raw = io.BytesIO()
+
+        class _Text:
+            buffer = raw
+
+            def write(self, text):
+                return raw.write(text.encode())
+
+            def flush(self):
+                pass
+
+        stream = RedactingStream(_Text())
+        stream.write(SENTINEL[:10])
+        stream.flush()
+        stream.buffer.write(SENTINEL[10:].encode())
+        stream.buffer.flush()
+        # Neither half matched anything on its own, so the sink holds the
+        # value entire. Current, deliberate behaviour — not an aspiration.
+        assert raw.getvalue() == SENTINEL.encode()
 
 
 class TestLogRedaction:
@@ -897,6 +953,124 @@ def test_a_failing_command_still_restores_the_streams(monkeypatch):
     assert (sys.stdout, sys.stderr) == before
 
 
+# ── The crash path ────────────────────────────────────────────────
+#
+# An exception ``_main`` does not name used to leave ``main()`` entirely.
+# By then the ``finally`` had restored the real stderr, so the
+# interpreter's own traceback printer — which knows nothing about any of
+# this — wrote the exception's message out verbatim. A message quoting an
+# authenticated URL is exactly how a token gets into one.
+
+
+class UnexpectedFailure(Exception):
+    """An exception class ``_main``'s except chain does not name."""
+
+
+def _crashing_command(message):
+    def _boom(args):
+        raise UnexpectedFailure(message)
+
+    return _boom
+
+
+def test_an_unexpected_exception_prints_a_redacted_traceback(
+    capsys, monkeypatch,
+):
+    from worsaga import cli
+
+    monkeypatch.setenv("WORSAGA_TOKEN", SENTINEL)
+    monkeypatch.setattr(cli, "cmd_courses", _crashing_command(
+        f"upstream failure for /pluginfile.php?token={SENTINEL}",
+    ))
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--demo", "courses"])
+
+    assert excinfo.value.code == 1
+    captured = capsys.readouterr()
+    assert SENTINEL not in captured.err
+    assert SENTINEL not in captured.out
+    # Reported, not swallowed: the diagnosis a bug report needs survives,
+    # minus the one value that must not.
+    assert "Traceback" in captured.err
+    assert "UnexpectedFailure" in captured.err
+    assert REDACTED in captured.err
+
+
+def test_a_crashing_command_still_restores_the_streams(monkeypatch):
+    import sys
+
+    from worsaga import cli
+
+    monkeypatch.setattr(cli, "cmd_courses", _crashing_command("boom"))
+    before = (sys.stdout, sys.stderr)
+    with pytest.raises(SystemExit):
+        cli.main(["--demo", "courses"])
+    assert (sys.stdout, sys.stderr) == before
+
+
+def test_a_crash_leaves_the_next_command_untouched(capsys):
+    """No process-global state, because a host calls main() repeatedly.
+
+    This is why the report is formatted inside the guarded region rather
+    than by a ``sys.excepthook``: a hook only runs once the exception has
+    left ``main()``, which is after the ``finally`` restores the streams,
+    so it would have to stay installed to be of any use — and then it
+    would outlive the command that installed it.
+    """
+    from worsaga import cli
+
+    # A context of its own: the suite-wide isolation fixture shares this
+    # test's ``monkeypatch``, so undoing that one would take the fake
+    # credentials and the blocked urlopen down with the patch under test.
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(cli, "cmd_courses", _crashing_command("boom"))
+        with pytest.raises(SystemExit):
+            cli.main(["--demo", "courses"])
+    capsys.readouterr()
+
+    cli.main(["--demo", "courses"])
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.err
+    assert "ECON101" in captured.out
+
+
+def test_a_deliberate_exit_is_not_turned_into_a_traceback(capsys, monkeypatch):
+    """Every sys.exit in the CLI has already printed its own message."""
+    from worsaga import cli
+
+    def _exit(argv):
+        print("Error: something the CLI knows how to say", file=sys.stderr)
+        sys.exit(3)
+
+    monkeypatch.setattr(cli, "_main", _exit)
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--demo", "courses"])
+
+    assert excinfo.value.code == 3
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.err
+    assert "something the CLI knows how to say" in captured.err
+
+
+def test_ctrl_c_keeps_its_own_ending(capsys, monkeypatch):
+    """Ctrl-C is the user's answer, not a crash, and gains no traceback.
+
+    ``_main`` turns an interrupt inside a command into the 130 exit this
+    codebase uses. One raised anywhere else — while the parser is
+    building, say — stays a KeyboardInterrupt all the way out, so the
+    interpreter's own interrupt handling still sets the exit status.
+    """
+    from worsaga import cli
+
+    def _interrupt(argv):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "_main", _interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        cli.main(["--demo", "courses"])
+    assert "Traceback" not in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(
     "argv",
     [
@@ -943,13 +1117,59 @@ def test_the_argv_scan_ignores_flags_that_take_no_value(monkeypatch):
 
     Registering it would strike the *subcommand* out of everything this
     run printed — which is why the separated form is restricted to flags
-    that genuinely take a value, and the joined form is not.
+    that genuinely take a value (or, since the shape rule below, to a
+    value that could not be a command name), and the joined form is not.
     """
     from worsaga import cli
 
     redact.forget_secrets()
     cli._remember_argv_tokens(["--token-stdin", "notifications"])
     assert known_secrets() == ()
+
+
+@pytest.mark.parametrize(
+    "following",
+    [HEX_SENTINEL, HEX_SENTINEL.upper(), "notifications", "search-text",
+     "not-a-token-at-all"],
+    ids=["moodle-shaped", "upper-case-hex", "subcommand", "hyphenated-command",
+         "ordinary-word"],
+)
+def test_only_a_token_shaped_value_after_a_value_less_flag_registers(
+    following,
+):
+    """The narrowing: content decides where position cannot.
+
+    ``--token-stdin SECRET`` is an error whose value argparse echoes back,
+    and nothing about the *position* separates a pasted credential from a
+    command name. Thirty-two lowercase hex characters is what
+    ``managetoken.php`` issues and is not any command word, so that shape
+    — and only that shape — arms the redactor. Upper-case hex is left out
+    on purpose: Moodle does not mint it, and every character class the
+    rule accepts is one more way to strike a real word out of real output.
+    """
+    from worsaga import cli
+
+    redact.forget_secrets()
+    cli._remember_argv_tokens(["--token-stdin", following])
+    expected = (following,) if following == HEX_SENTINEL else ()
+    assert known_secrets() == expected
+
+
+def test_a_token_shaped_value_after_token_stdin_is_not_echoed(capsys):
+    """End to end through the parse failure that used to print it."""
+    from worsaga import cli
+
+    redact.forget_secrets()
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--token-stdin", HEX_SENTINEL])
+    assert excinfo.value.code != 0
+    captured = capsys.readouterr()
+    assert HEX_SENTINEL not in captured.out
+    assert HEX_SENTINEL not in captured.err
+    assert REDACTED in captured.err
+    # The other half of the trade, in the same output: every real command
+    # name argparse lists is still spelled out.
+    assert "notifications" in captured.err
 
 
 def test_a_stdin_run_redacts_the_token_and_nothing_else(capsys, monkeypatch):
@@ -976,6 +1196,127 @@ def test_output_held_by_the_wrapper_is_not_lost_at_exit(capsys, monkeypatch):
     monkeypatch.setattr(cli, "cmd_courses", _partial)
     cli.main(["--demo", "courses"])
     assert "tail with no newline" in capsys.readouterr().out
+
+
+# ── The same guarantees in a real process ─────────────────────────
+#
+# Everything above runs inside pytest, where ``sys.stdout``/``sys.stderr``
+# are already capture objects and the process never actually ends. The
+# crash path is precisely where those differences matter: what leaked was
+# the interpreter's own traceback printer writing to a stderr that
+# ``main()``'s ``finally`` had just restored. So these three drive real
+# children, wrapper install and restore included.
+
+
+def _child_env(tmp_path, **overrides):
+    """An environment for a child that escapes the isolation fixture.
+
+    Every path and credential the child could resolve is pinned here. An
+    *empty* creds file rather than an unset ``WORSAGA_CREDS_PATH``,
+    because unset falls through to the developer's real ``config.json``.
+    """
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(_REPO_ROOT / "src")
+    for var in ("WORSAGA_URL", "WORSAGA_TOKEN", "WORSAGA_USERID",
+                "WORSAGA_DEMO"):
+        env.pop(var, None)
+    creds = tmp_path / "empty-config.json"
+    creds.write_text("{}")
+    env["WORSAGA_CREDS_PATH"] = str(creds)
+    env["WORSAGA_CACHE_PATH"] = str(tmp_path / "cache.db")
+    env["WORSAGA_INDEX_PATH"] = str(tmp_path / "search.db")
+    env["WORSAGA_STATE_DIR"] = str(tmp_path / "state")
+    env["WORSAGA_DOWNLOADS_DIR"] = str(tmp_path / "downloads")
+    env.update(overrides)
+    return env
+
+
+def _run_child(args, tmp_path, **env_overrides):
+    return subprocess.run(
+        [sys.executable, *args],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        cwd=str(_REPO_ROOT),
+        env=_child_env(tmp_path, **env_overrides),
+        timeout=60,
+    )
+
+
+#: Drives the real ``main()`` into an exception nothing expects, with the
+#: configured token woven into its message the way a urllib error carrying
+#: an authenticated URL would carry it.
+_CRASH_DRIVER = '''\
+import os
+
+from worsaga import cli
+
+
+class UnexpectedFailure(Exception):
+    """Deliberately outside _main's except chain."""
+
+
+def _boom(args):
+    raise UnexpectedFailure(
+        "upstream failure for https://moodle.example.edu"
+        "/webservice/pluginfile.php?token=" + os.environ["WORSAGA_TOKEN"]
+    )
+
+
+cli.cmd_courses = _boom
+cli.main(["--demo", "courses"])
+'''
+
+
+def test_a_real_process_redacts_an_unexpected_traceback(tmp_path):
+    """The gap itself: a crash used to print the token to a bare stderr.
+
+    Injected from a driver script rather than through a hook in the CLI:
+    a production switch that makes Worsaga crash on demand would be a
+    worse thing to own than this file.
+    """
+    driver = tmp_path / "crash_driver.py"
+    driver.write_text(_CRASH_DRIVER)
+    proc = _run_child([str(driver)], tmp_path, WORSAGA_TOKEN=SENTINEL)
+
+    assert proc.returncode != 0
+    assert SENTINEL not in proc.stderr
+    assert SENTINEL not in proc.stdout
+    assert "Traceback" in proc.stderr
+    assert "UnexpectedFailure" in proc.stderr
+    assert REDACTED in proc.stderr
+
+
+def test_a_real_process_redacts_a_token_shaped_argument(tmp_path):
+    """``worsaga --token-stdin <32 hex>``: argparse echoes what it rejects."""
+    proc = _run_child(
+        ["-m", "worsaga.cli", "--token-stdin", HEX_SENTINEL], tmp_path,
+    )
+
+    assert proc.returncode != 0
+    assert HEX_SENTINEL not in proc.stderr
+    assert HEX_SENTINEL not in proc.stdout
+    assert REDACTED in proc.stderr
+
+
+def test_a_real_process_leaves_a_subcommand_word_alone(tmp_path):
+    """The trade the shape rule protects, in the output that shows it.
+
+    ``--token-stdin notifications`` is a perfectly ordinary invocation
+    with a stray flag; the failure here is the stray flag. Argparse prints
+    the whole list of command names on its way out, and every one of them
+    has to still be readable — which is what registering the item after a
+    value-less flag unconditionally would have destroyed.
+    """
+    proc = _run_child(
+        ["-m", "worsaga.cli", "--token-stdin", "notifications", "--nope"],
+        tmp_path,
+    )
+
+    assert proc.returncode != 0
+    assert "notifications" in proc.stderr
+    assert REDACTED not in proc.stderr
+    assert REDACTED not in proc.stdout
 
 
 # ── Property sweep: every MCP tool ────────────────────────────────

@@ -43,6 +43,7 @@ import json
 import os
 import re
 import sys
+import traceback
 import urllib.error
 from pathlib import Path
 
@@ -107,6 +108,7 @@ from worsaga.redact import (
     RedactingStream,
     install_log_redaction,
     redact_payload,
+    redact_text,
     remember_secret,
     remove_log_redaction,
 )
@@ -2694,6 +2696,14 @@ def _reconfigure_streams() -> None:
 #: takes no value — is not one of them.
 _TOKEN_FLAG_RE = re.compile(r"--[A-Za-z0-9-]*token")
 
+#: The shape of a Moodle web-service token: thirty-two lowercase
+#: hexadecimal characters, which is what ``managetoken.php`` issues. No
+#: subcommand this CLI defines — and no ordinary word — looks like that,
+#: which is what makes it safe to register the item *after* a value-less
+#: token flag when, and only when, it matches (see
+#: :func:`_remember_argv_tokens`).
+_MOODLE_TOKEN_RE = re.compile(r"[a-f0-9]{32}")
+
 
 def _remember_argv_tokens(argv: list[str] | None) -> None:
     """Register a token written on the command line, before parsing it.
@@ -2715,10 +2725,12 @@ def _remember_argv_tokens(argv: list[str] | None) -> None:
       is always an error, and the value is precisely what argparse echoes
       back. Over-registering here can only make this process redact more
       of its own output.
-    - ``--NAME VALUE`` registers the next item only for a flag whose name
-      *ends* in "token", which is the shape of a flag that takes one.
-      Registering whatever follows a bare ``--token-stdin`` would register
-      the *subcommand* — and then ``notifications`` would be struck out of
+    - ``--NAME VALUE`` registers the next item for a flag whose name
+      *ends* in "token", which is the shape of a flag that takes one —
+      and, for any other token-named flag, only when the next item is
+      shaped like a Moodle token (:data:`_MOODLE_TOKEN_RE`). Registering
+      *whatever* follows a bare ``--token-stdin`` would register the
+      *subcommand*, and then ``notifications`` would be struck out of
       every line this run printed.
 
     The second rule accepts flags this CLI does not define, and that is
@@ -2730,10 +2742,18 @@ def _remember_argv_tokens(argv: list[str] | None) -> None:
     flags would print a real token in exchange for tidier wording on a
     command that did not run.
 
-    That leaves one gap: ``--token-stdin SECRET``, written with a space,
-    is a value argparse reports as an unrecognised argument, and this
-    cannot tell it from a subcommand. Accepted, because guessing wrong in
-    the other direction corrupts ordinary output.
+    ``--token-stdin SECRET``, written with a space, is the case the shape
+    test exists for. Argparse reports that value back as an unrecognised
+    argument or an invalid subcommand choice, and nothing about its
+    *position* distinguishes a pasted credential from a command name — so
+    its *content* decides: thirty-two lowercase hex characters is a
+    Moodle token and never a subcommand, and gets registered; anything
+    else is left alone so a real command word survives into the error
+    message. The residue is a secret of some other shape typed there —
+    a token from a site that mints them differently, a password pasted by
+    mistake — which still escapes into that one argparse line. Accepted:
+    the alternative is guessing in the direction that corrupts the output
+    of every ordinary run.
 
     Values too short to be a token are ignored by
     :func:`~worsaga.redact.remember_secret`, so an accidental match on
@@ -2747,8 +2767,14 @@ def _remember_argv_tokens(argv: list[str] | None) -> None:
         if separator:
             if "token" in name.lower():
                 remember_secret(value)
-        elif _TOKEN_FLAG_RE.fullmatch(name) and index + 1 < len(items):
-            remember_secret(items[index + 1])
+            continue
+        if "token" not in name.lower() or index + 1 >= len(items):
+            continue
+        following = items[index + 1]
+        if _TOKEN_FLAG_RE.fullmatch(name) or _MOODLE_TOKEN_RE.fullmatch(
+            following,
+        ):
+            remember_secret(following)
 
 
 def _redact_streams(argv: list[str] | None = None) -> tuple[tuple, tuple]:
@@ -2776,18 +2802,83 @@ def _redact_streams(argv: list[str] | None = None) -> tuple[tuple, tuple]:
     return original, wrappers
 
 
+def _crash_report(exc: BaseException) -> str:
+    """Return *exc*'s traceback as redacted text, without ever raising.
+
+    Called from the one place that has no second chance: if this
+    function failed, the exception it failed on would chain to the
+    original one and the interpreter would print *that* — token and all —
+    to a stderr that has already been unwrapped. So a formatter that
+    cannot format (a custom exception with a broken ``__str__`` is the
+    only realistic way there) loses its detail rather than its redaction.
+
+    The text is redacted here as well as by the stream it is written to.
+    That is not distrust of the wrapper; it is that this string exists as
+    a value before it is written, and a crash report is the one piece of
+    output that must be safe to hand anywhere, including a fallback
+    stream if writing to the wrapper ever fails.
+    """
+    try:
+        text = "".join(
+            traceback.format_exception(type(exc), exc, exc.__traceback__)
+        )
+    except Exception:  # pragma: no cover - needs a broken __str__
+        text = f"{type(exc).__name__}: (traceback could not be formatted)\n"
+    return redact_text(text)
+
+
 def main(argv: list[str] | None = None) -> None:
+    """Run the CLI with every byte it prints passing through the redactor.
+
+    The crash path is part of that guarantee and used not to be. An
+    exception nobody expected — one carrying an authenticated URL in its
+    message, say — used to propagate out of here, and by then the
+    ``finally`` below had already put the *original* stderr back, so the
+    interpreter's traceback printer wrote the token out verbatim.
+
+    It is caught and reported here rather than by a ``sys.excepthook``,
+    which was the other candidate: the hook only runs once the exception
+    has left this function, which is after the ``finally`` would have
+    restored it, so a hook would have to stay installed to be of any use.
+    That is process-global state outliving the command, and ``main()`` is
+    called many times over in one process by the test suite. Formatting
+    inside the guarded region keeps the fix local to the command it
+    belongs to.
+
+    ``SystemExit`` and ``KeyboardInterrupt`` are re-raised untouched.
+    Every ``sys.exit`` in this module is a deliberate ending with its
+    message already printed, and Ctrl-C is the user's own answer, not a
+    fault: ``_main`` already turns an interrupt inside a command into this
+    codebase's 130, and one raised anywhere else stays a
+    ``KeyboardInterrupt`` all the way out so the interpreter's own
+    interrupt handling still sets the exit status. Neither gains a
+    traceback it did not have before.
+    """
     _reconfigure_streams()
     original_streams, wrappers = _redact_streams(argv)
     try:
         _main(argv)
+    except (SystemExit, KeyboardInterrupt):
+        raise
+    except BaseException as exc:
+        # Written to the wrapper rather than to sys.stderr so it lands on
+        # the redacting stream even if the command replaced sys.stderr.
+        try:
+            wrappers[1].write(_crash_report(exc))
+        except (OSError, ValueError):  # pragma: no cover - closed stderr
+            pass
+        # Non-zero, and the same code an uncaught exception exited with
+        # before. ``from None`` keeps the original off the interpreter's
+        # printer; it stays reachable as ``__context__`` for a debugger.
+        raise SystemExit(1) from None
     finally:
         # Runs on the normal path, on SystemExit from every sys.exit
-        # below, and on KeyboardInterrupt. Draining first: the wrappers
-        # hold back a tail that could be half a secret, and output the
-        # command produced must not be lost to that. Restoring after: a
-        # wrapper left installed would outlive the command in any host
-        # that calls main() more than once (the test suite does).
+        # below, on KeyboardInterrupt, and after the crash report above.
+        # Draining first: the wrappers hold back a tail that could be half
+        # a secret, and output the command produced must not be lost to
+        # that. Restoring after: a wrapper left installed would outlive
+        # the command in any host that calls main() more than once (the
+        # test suite does).
         for wrapper in wrappers:
             try:
                 wrapper.flush()

@@ -392,6 +392,16 @@ class RedactingStream:
     offer a documented way to write bytes straight past this wrapper; they
     return a :class:`RedactingBytesStream` instead.
 
+    That wrapper keeps redaction state of its own, so a secret written
+    half through this stream and half through ``.buffer`` is matched by
+    neither — the one split the holding redactor does not close.
+    Reviewed and left that way: nothing writes a secret across both
+    facades (Worsaga's output is text; the binary one exists to close the
+    bypass above), and sharing a single byte-level state between two
+    independently buffered streams is complication in the code that must
+    never be subtly wrong. A regression test pins the behaviour, so the
+    day some path does split a value across them, that test fails first.
+
     ``write`` reports the length of what the caller asked to write, not of
     what was written: a caller counting characters is tracking its own
     output, and neither redaction nor buffering is its business.
