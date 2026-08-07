@@ -14,7 +14,8 @@ So every test gets, automatically:
 - `config`'s platform paths (and every module that imported
   `DEFAULT_CONFIG_PATH` by value) redirected into ``tmp_path``;
 - cache, index, and operational-state paths redirected into ``tmp_path``;
-- a `urlopen` that raises instead of reaching the network;
+- a `urlopen` *and* a client wire seam that raise instead of reaching the
+  network;
 - a fresh set of per-origin rate coordinators whose pacing sleeps do
   nothing, so wire-level tests neither wait 250 ms per request nor inherit
   a cooldown or a spent retry budget from the test before them;
@@ -23,8 +24,14 @@ So every test gets, automatically:
 - an empty record of already-reported relative-override refusals, which
   are warned about once per process.
 
-Tests that legitimately fake transport patch `urlopen` themselves and so
+Tests that legitimately fake transport patch the seam themselves and so
 override the guard for their own scope; demo-mode tests never reach it.
+
+Both names are blocked, and both are needed. `worsaga.client` no longer
+calls `urlopen`: it opens every request through its own no-redirect opener
+behind `_open_url`, so blocking `urlopen` alone would leave the client free
+to reach the real network. `urlopen` stays blocked anyway, because it is
+the name any *other* module (or a future one) would reach for.
 """
 
 import urllib.request
@@ -33,6 +40,7 @@ import pytest
 
 import worsaga as worsaga_package
 from worsaga import cli as cli_module
+from worsaga import client as client_module
 from worsaga import config as config_module
 from worsaga import ratelimit as ratelimit_module
 from worsaga import redact as redact_module
@@ -96,6 +104,7 @@ def isolate_worsaga_environment(tmp_path, monkeypatch):
         raise AssertionError("unmocked network call in test")
 
     monkeypatch.setattr(urllib.request, "urlopen", _blocked)
+    monkeypatch.setattr(client_module, "_open_url", _blocked)
     yield
     ratelimit_module.for_testing_reset()
     redact_module.forget_secrets()

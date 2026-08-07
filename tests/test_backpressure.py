@@ -132,7 +132,7 @@ class TestRetryAfterHonoured:
             _http_error(429, "30"),
             _Response(json.dumps([{"id": 1}]).encode()),
         ])
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             result = client.call("core_enrol_get_users_courses")
         assert result == [{"id": 1}]
         # One wait, exactly as long as the server asked for.
@@ -144,13 +144,13 @@ class TestRetryAfterHonoured:
             _http_error(429, "Tue, 14 Nov 2023 22:14:20 GMT"),
             _Response(b"[]"),
         ])
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             client.call("core_enrol_get_users_courses")
         assert clock.sleeps == [60.0]
 
     def test_wait_is_capped(self, client, coordinator, clock):
         transport = _Transport(script=[_http_error(503, "86400"), _Response(b"[]")])
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             client.call("core_enrol_get_users_courses")
         assert clock.sleeps == [ratelimit.MAX_RETRY_AFTER_SECONDS]
 
@@ -158,7 +158,7 @@ class TestRetryAfterHonoured:
         self, client, coordinator, clock,
     ):
         transport = _Transport(script=[_http_error(503), _Response(b"[]")])
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             client.call("core_enrol_get_users_courses")
         # rng is pinned to 1.0, so full jitter yields the whole first step.
         assert clock.sleeps == [ratelimit.BACKOFF_BASE_SECONDS]
@@ -167,7 +167,7 @@ class TestRetryAfterHonoured:
         transport = _Transport(script=[
             _http_error(429, "5"), _http_error(429, "7"), _Response(b"[]"),
         ])
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             client.call("core_enrol_get_users_courses")
         assert clock.sleeps == [5.0, 7.0]
         assert all(wait > 0 for wait in clock.sleeps)
@@ -176,7 +176,7 @@ class TestRetryAfterHonoured:
 class TestExhaustion:
     def test_gives_up_after_max_attempts(self, client, coordinator, clock):
         transport = _Transport(script=[_http_error(429, "1")] * 5)
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             with pytest.raises(MoodleRateLimitedError) as exc:
                 client.call("core_enrol_get_users_courses")
         assert exc.value.status == 429
@@ -189,7 +189,7 @@ class TestExhaustion:
         self, client, coordinator,
     ):
         transport = _Transport(script=[_http_error(429, "1")] * 5)
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             with pytest.raises(MoodleRateLimitedError) as exc:
                 client.call("core_enrol_get_users_courses")
         message = str(exc.value)
@@ -204,7 +204,7 @@ class TestExhaustion:
         for _ in range(ratelimit.RETRY_BUDGET):
             coordinator.take_retry_budget()
         transport = _Transport(script=[_http_error(429, "1")] * 5)
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             with pytest.raises(MoodleRateLimitedError) as exc:
                 client.call("core_enrol_get_users_courses")
         assert "shared retry budget" in str(exc.value)
@@ -216,7 +216,7 @@ class TestExhaustion:
         for _ in range(ratelimit.RETRY_BUDGET):
             coordinator.take_retry_budget()
         transport = _Transport(script=[_http_error(429, "45")] * 5)
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             with pytest.raises(MoodleRateLimitedError):
                 client.call("core_enrol_get_users_courses")
         # Even a request that gave up leaves the cooldown behind for
@@ -279,7 +279,7 @@ class TestCooldownIsInstalledBeforeTheSlotIsFreed:
         first_client = MoodleClient(config=cfg)
         second_client = MoodleClient(config=cfg)
 
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             # Warm the identity check so the timeline is only the calls
             # under test.
             first_client.call("core_enrol_get_users_courses")
@@ -317,7 +317,7 @@ class TestCooldownIsInstalledBeforeTheSlotIsFreed:
 class TestOtherStatusesAreUntouched:
     def test_403_is_not_retried(self, client, coordinator):
         transport = _Transport(script=[_http_error(403), _Response(b"[]")])
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             with pytest.raises(urllib.error.HTTPError):
                 client.call("core_enrol_get_users_courses")
         assert transport.calls.count("core_enrol_get_users_courses") == 1
@@ -340,7 +340,7 @@ class TestDownloadsAreLimited:
             return start
 
         coordinator.acquire = _record  # type: ignore[method-assign]
-        with patch("urllib.request.urlopen",
+        with patch("worsaga.client._open_url",
                    return_value=_Response(b"PDF", {"Content-Length": "3"})):
             assert client.download_file(self._url()) == b"PDF"
         # A bulk download is exactly the traffic a site notices, so it is
@@ -354,7 +354,7 @@ class TestDownloadsAreLimited:
             rng=lambda: 1.0, load_state=False,
         )
         ratelimit.for_testing_register(paced)
-        with patch("urllib.request.urlopen",
+        with patch("worsaga.client._open_url",
                    return_value=_Response(b"PDF", {"Content-Length": "3"})):
             client.download_file(self._url())
             client.download_file(self._url())
@@ -365,7 +365,7 @@ class TestDownloadsAreLimited:
             _http_error(429, "20"),
             _Response(b"PDF", {"Content-Length": "3"}),
         ])
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             assert client.download_file(self._url()) == b"PDF"
         assert clock.sleeps == [20.0]
 
@@ -373,7 +373,7 @@ class TestDownloadsAreLimited:
         self, client, coordinator,
     ):
         transport = _Transport(script=[_http_error(429, "1")] * 5)
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             with pytest.raises(DownloadError) as exc:
                 client.download_file(self._url())
         # Callers of download_file branch on DownloadError.code, so a
@@ -384,7 +384,7 @@ class TestDownloadsAreLimited:
 
     def test_oversize_download_is_not_retried(self, client, coordinator):
         big = _Response(b"x" * 50, {"Content-Length": "999999999999"})
-        with patch("urllib.request.urlopen", return_value=big):
+        with patch("worsaga.client._open_url", return_value=big):
             with pytest.raises(DownloadError) as exc:
                 client.download_file(self._url())
         assert exc.value.code == "oversize"
@@ -396,24 +396,24 @@ class TestDownloadsAreLimited:
 class TestBoundedResponses:
     def test_normal_json_still_works(self, client, coordinator):
         transport = _Transport(payload=json.dumps({"ok": 1}).encode())
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             assert client.call("core_enrol_get_users_courses") == {"ok": 1}
 
     def test_missing_content_type_is_allowed(self, client, coordinator):
         transport = _Transport(script=[_Response(b'{"ok": 2}', {})])
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             assert client.call("core_enrol_get_users_courses") == {"ok": 2}
 
     def test_text_plain_is_allowed(self, client, coordinator):
         transport = _Transport(script=[_Response(
             b"[]", {"Content-Type": "text/plain; charset=utf-8"},
         )])
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             assert client.call("core_enrol_get_users_courses") == []
 
     def test_html_login_page_is_a_typed_failure(self, client, coordinator):
         page = b"<!doctype html><title>Sign in</title>"
-        with patch("urllib.request.urlopen", return_value=_Response(
+        with patch("worsaga.client._open_url", return_value=_Response(
             page, {"Content-Type": "text/html; charset=utf-8"},
         )):
             with pytest.raises(MoodleResponseError) as exc:
@@ -427,7 +427,7 @@ class TestBoundedResponses:
     def test_invalid_json_is_a_typed_failure_not_a_decode_error(
         self, client, coordinator,
     ):
-        with patch("urllib.request.urlopen", return_value=_Response(
+        with patch("worsaga.client._open_url", return_value=_Response(
             b"not json at all", {"Content-Type": "application/json"},
         )):
             with pytest.raises(MoodleResponseError) as exc:
@@ -441,7 +441,7 @@ class TestBoundedResponses:
     ):
         huge = b"[" + b"0," * (MAX_RESPONSE_BYTES // 2) + b"0]"
         assert len(huge) > MAX_RESPONSE_BYTES
-        with patch("urllib.request.urlopen", return_value=_Response(huge)):
+        with patch("worsaga.client._open_url", return_value=_Response(huge)):
             with pytest.raises(MoodleResponseError) as exc:
                 client.call("core_enrol_get_users_courses")
         assert str(MAX_RESPONSE_BYTES) in str(exc.value)
@@ -461,7 +461,7 @@ class TestBoundedResponses:
                 return b"[]"
 
         transport = _Transport(script=[_Liar(b"[]")])
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             client.call("core_enrol_get_users_courses")
         # cap + 1, so an unbounded body can never be fully allocated.
         assert asked["size"] == MAX_RESPONSE_BYTES + 1

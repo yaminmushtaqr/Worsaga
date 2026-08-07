@@ -1,7 +1,10 @@
 """Tests for the read-only Moodle client safeguards."""
 
 import ast
+import contextlib
+import email.message
 import inspect
+import logging
 import threading
 import urllib.error
 import urllib.parse
@@ -16,6 +19,7 @@ from worsaga.client import (
     ALLOWED_FUNCTIONS,
     BLOCKED_PATTERNS,
     IDENTITY_PARAMS,
+    MAX_REDIRECTS,
     SELF_SCOPED_PARAMS,
     SERVICE_DISABLED_MESSAGE,
     AssignmentNotFoundError,
@@ -23,6 +27,7 @@ from worsaga.client import (
     DownloadError,
     MoodleClient,
     MoodleParameterError,
+    MoodleRedirectError,
     MoodleRequestError,
     MoodleScopeError,
     MoodleServiceDisabledError,
@@ -84,7 +89,7 @@ def _dispatched_wsfunctions() -> set[str]:
 
 
 class _FakeTransport:
-    """A ``urllib.request.urlopen`` stand-in for wire-level client tests.
+    """A ``worsaga.client._open_url`` stand-in for wire-level client tests.
 
     Before the call under test the client verifies its user id against
     ``core_webservice_get_site_info`` and, for a course-scoped read, checks
@@ -186,7 +191,7 @@ class TestAllowlist:
             seen["ua"] = req.get_header("User-agent")
             return transport(req, timeout)
 
-        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+        with patch("worsaga.client._open_url", side_effect=_fake_urlopen):
             client.call("core_enrol_get_users_courses", userid=1)
 
         from worsaga import __version__
@@ -268,7 +273,7 @@ class TestSelfScope:
     @pytest.mark.parametrize("wsfunction,param", _SCOPED)
     def test_other_user_refused_before_any_request(self, client, wsfunction, param):
         transport = _FakeTransport()
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             with pytest.raises(MoodleScopeError, match="not the authenticated user"):
                 client.call(wsfunction, **{param: 99})
         # Only the client's own identity check went out; the named-user
@@ -278,14 +283,14 @@ class TestSelfScope:
     @pytest.mark.parametrize("wsfunction,param", _SCOPED)
     def test_omitted_identity_param_is_injected(self, client, wsfunction, param):
         transport = _FakeTransport()
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             client.call(wsfunction)
         assert transport.params_for(wsfunction)[param] == [str(transport.userid)]
 
     @pytest.mark.parametrize("wsfunction,param", _SCOPED)
     def test_own_userid_is_accepted(self, client, wsfunction, param):
         transport = _FakeTransport()
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             client.call(wsfunction, **{param: transport.userid})
         assert transport.params_for(wsfunction)[param] == [str(transport.userid)]
 
@@ -293,7 +298,7 @@ class TestSelfScope:
         # Moodle params travel as strings; the comparison must not reject
         # the authenticated user just because the caller passed "1".
         transport = _FakeTransport(courses=[{"id": 10}])
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             client.call(
                 "gradereport_user_get_grade_items",
                 courseid=10,
@@ -310,7 +315,7 @@ class TestSelfScope:
         # as MoodleParameterError and with no request at all. Both are
         # MoodleWriteAttemptError, so no orchestrator swallows either.
         transport = _FakeTransport()
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             with pytest.raises(MoodleWriteAttemptError, match="BLOCKED"):
                 client.call(
                     "mod_assign_get_submission_status", assignid=1, userid=99,
@@ -321,7 +326,7 @@ class TestSelfScope:
         # useridfrom=0 means "any sender" and must stay untouched; only
         # useridto says whose mailbox is being read.
         transport = _FakeTransport()
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             client.call("core_message_get_messages", useridfrom=0)
         params = transport.params_for("core_message_get_messages")
         assert params["useridfrom"] == ["0"]
@@ -365,7 +370,7 @@ class TestVerifiedPrincipal:
     def test_site_info_userid_wins_over_configured_hint(self, caplog):
         client = self._client(999)
         transport = _FakeTransport(userid=7, courses=[{"id": 10}])
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             with caplog.at_level("WARNING"):
                 client.call("gradereport_user_get_grade_items", courseid=10)
 
@@ -379,14 +384,14 @@ class TestVerifiedPrincipal:
     def test_configured_id_never_reaches_the_wire(self):
         client = self._client(999)
         transport = _FakeTransport(userid=7)
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             client.call("core_message_get_messages")
         assert transport.params_for("core_message_get_messages")["useridto"] == ["7"]
 
     def test_site_info_is_fetched_once_per_client(self):
         client = self._client(7)
         transport = _FakeTransport(userid=7)
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             client.call("core_message_get_messages")
             client.call("message_popup_get_popup_notifications")
             client.call("core_message_get_messages")
@@ -397,7 +402,7 @@ class TestVerifiedPrincipal:
 
         client = self._client(7)
         transport = _FakeTransport(userid=7)
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             client.call("core_message_get_messages")
             assert fetch_site_info(client)["userid"] == 7
         assert transport.functions.count("core_webservice_get_site_info") == 1
@@ -405,7 +410,7 @@ class TestVerifiedPrincipal:
     def test_matching_hint_warns_nothing(self, caplog):
         client = self._client(7)
         transport = _FakeTransport(userid=7)
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             with caplog.at_level("WARNING"):
                 client.call("core_message_get_messages")
         assert [r for r in caplog.records if r.levelname == "WARNING"] == []
@@ -413,7 +418,7 @@ class TestVerifiedPrincipal:
     def test_failed_verification_never_falls_back_to_the_hint(self):
         client = self._client(999)
         with patch(
-            "urllib.request.urlopen",
+            "worsaga.client._open_url",
             side_effect=urllib.error.URLError("connection refused"),
         ):
             with pytest.raises(urllib.error.URLError):
@@ -422,21 +427,21 @@ class TestVerifiedPrincipal:
     def test_site_without_a_user_id_is_refused_not_assumed(self):
         client = self._client(999)
         with patch(
-            "urllib.request.urlopen", return_value=_FakeResponse(b"{}"),
+            "worsaga.client._open_url", return_value=_FakeResponse(b"{}"),
         ):
             with pytest.raises(MoodleScopeError, match="did not report"):
                 client.call("core_message_get_messages")
 
     def test_site_info_is_not_callable_through_the_public_call(self, client):
         # exposed: False -- reachable only through MoodleClient.site_info().
-        with patch("urllib.request.urlopen") as mock_urlopen:
+        with patch("worsaga.client._open_url") as mock_urlopen:
             with pytest.raises(MoodleWriteAttemptError, match="internal to Worsaga"):
                 client.call("core_webservice_get_site_info")
         mock_urlopen.assert_not_called()
 
     def test_site_info_wrapper_still_works(self, client):
         transport = _FakeTransport(userid=7)
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             assert client.site_info() == {"userid": 7}
 
     def test_mutating_the_returned_site_info_cannot_poison_identity(self):
@@ -444,7 +449,7 @@ class TestVerifiedPrincipal:
         # rewrite the id every later request was scoped to.
         client = self._client(7)
         transport = _FakeTransport(userid=7)
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             info = client.site_info()
             info["userid"] = 999
             assert client.userid == 7
@@ -486,7 +491,7 @@ class TestServerErrorTokenRedaction:
         transport = self._transport(
             f"Invalid parameter: wstoken={self.TOKEN} was rejected"
         )
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             with pytest.raises(MoodleRequestError) as exc:
                 self._client().get_courses()
         text = str(exc.value)
@@ -503,7 +508,7 @@ class TestServerErrorTokenRedaction:
             url="https://moodle.example.com", token=token, userid=1,
         ))
         transport = self._transport(f"bad request: wstoken={encoded}")
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             with pytest.raises(MoodleRequestError) as exc:
                 client.get_courses()
         assert encoded not in str(exc.value)
@@ -511,7 +516,7 @@ class TestServerErrorTokenRedaction:
 
     def test_errorcode_is_redacted_as_well(self):
         transport = self._transport("nope", errorcode=f"bad-{self.TOKEN}")
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             with pytest.raises(MoodleRequestError) as exc:
                 self._client().get_courses()
         assert self.TOKEN not in exc.value.errorcode
@@ -519,7 +524,7 @@ class TestServerErrorTokenRedaction:
 
     def test_ordinary_errors_are_untouched(self):
         transport = self._transport("Invalid token - token not found")
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             with pytest.raises(MoodleRequestError) as exc:
                 self._client().get_courses()
         assert str(exc.value) == (
@@ -550,7 +555,7 @@ class TestParameterPolicy:
     def test_unknown_parameter_refused_before_any_request(
         self, client, wsfunction, params,
     ):
-        with patch("urllib.request.urlopen") as mock_urlopen:
+        with patch("worsaga.client._open_url") as mock_urlopen:
             with pytest.raises(MoodleParameterError, match="not part of what Worsaga"):
                 client.call(wsfunction, **params)
         mock_urlopen.assert_not_called()
@@ -565,7 +570,7 @@ class TestParameterPolicy:
         so the refusal is structural and must not cost even the site-info
         request that verifying an id would need.
         """
-        with patch("urllib.request.urlopen") as mock_urlopen:
+        with patch("worsaga.client._open_url") as mock_urlopen:
             with pytest.raises(MoodleParameterError, match="BLOCKED"):
                 client.call(
                     "mod_assign_get_submission_status", assignid=1, userid=value,
@@ -577,7 +582,7 @@ class TestParameterPolicy:
         # the verified id -- that one site-info call is the identity
         # mechanism, not the widened request.
         transport = _FakeTransport(userid=7)
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             with pytest.raises(MoodleScopeError):
                 client.call(
                     "gradereport_user_get_grade_items", courseid=10, userid=99,
@@ -586,7 +591,7 @@ class TestParameterPolicy:
 
     def test_array_parameters_are_accepted(self, client):
         transport = _FakeTransport(courses=[{"id": 10}, {"id": 11}])
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             client.get_forums_by_courses([10, 11])
         params = transport.params_for("mod_forum_get_forums_by_courses")
         assert params["courseids[0]"] == ["10"]
@@ -608,7 +613,7 @@ class TestEnrolmentScope:
     ])
     def test_non_enrolled_course_never_reaches_moodle(self, client, method, args):
         transport = _FakeTransport(courses=self.COURSES)
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             with pytest.raises(CourseNotFoundError):
                 getattr(client, method)(*args)
         # Only identity + enrolment discovery went out.
@@ -618,20 +623,20 @@ class TestEnrolmentScope:
 
     def test_calendar_by_course_is_scoped_too(self, client):
         transport = _FakeTransport(courses=self.COURSES)
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             with pytest.raises(CourseNotFoundError):
                 client.get_calendar_events(course_ids=[999999])
         assert "core_calendar_get_calendar_events" not in transport.functions
 
     def test_enrolled_course_is_allowed_through(self, client):
         transport = _FakeTransport(courses=self.COURSES)
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             client.get_course_contents(10)
         assert transport.params_for("core_course_get_contents")["courseid"] == ["10"]
 
     def test_enrolment_set_is_fetched_once_for_many_reads(self, client):
         transport = _FakeTransport(courses=self.COURSES)
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             client.get_course_contents(10)
             client.get_user_grade_items(10)
             client.get_forums_by_courses([10])
@@ -639,7 +644,7 @@ class TestEnrolmentScope:
 
     def test_listing_courses_refreshes_the_enrolment_memo(self, client):
         transport = _FakeTransport(courses=self.COURSES)
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             assert client.enrolled_course_ids() == frozenset({10})
             transport.courses = [{"id": 10}, {"id": 11}]
             client.get_courses()
@@ -663,7 +668,7 @@ class TestEnrolmentScope:
         self, client, wsfunction, params,
     ):
         transport = _FakeTransport(courses=self.COURSES)
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             with pytest.raises(CourseNotFoundError):
                 client.call(wsfunction, **params)
         assert wsfunction not in transport.functions
@@ -672,13 +677,13 @@ class TestEnrolmentScope:
     def test_raw_call_allows_an_enrolled_course(self, client, wsfunction, params):
         enrolled = {key: 10 for key in params}
         transport = _FakeTransport(courses=self.COURSES)
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             client.call(wsfunction, **enrolled)
         assert wsfunction in transport.functions
 
     def test_raw_call_checks_every_id_in_an_array_param(self, client):
         transport = _FakeTransport(courses=self.COURSES)
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             with pytest.raises(CourseNotFoundError):
                 client.call(
                     "mod_forum_get_forums_by_courses",
@@ -725,7 +730,7 @@ class TestEnrolmentScope:
                 state["active"] -= 1
             return _FakeResponse(body)
 
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             slow = threading.Thread(target=client.get_courses)
             slow.start()
             assert started.wait(5.0)
@@ -783,7 +788,7 @@ class TestClientConvenienceMethods:
         # Guarded at the wire, not just the call() seam: the request body
         # always carries the site-verified userid.
         transport = _FakeTransport(userid=7, courses=[{"id": 10}])
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             client.get_user_grade_items(10)
 
         params = transport.params_for("gradereport_user_get_grade_items")
@@ -796,7 +801,7 @@ class TestClientConvenienceMethods:
         # scoped discovery through core_enrol_get_users_courses is the
         # sanctioned path, and nothing called this.
         assert "core_course_get_courses" not in ALLOWED_FUNCTIONS
-        with patch("urllib.request.urlopen") as mock_urlopen:
+        with patch("worsaga.client._open_url") as mock_urlopen:
             with pytest.raises(MoodleWriteAttemptError):
                 client.call("core_course_get_courses", **{"options[ids][0]": 5})
         mock_urlopen.assert_not_called()
@@ -807,7 +812,7 @@ class TestClientConvenienceMethods:
         # authenticated user's own gradebook comes from
         # gradereport_user_get_grade_items.
         assert "core_grades_get_grades" not in ALLOWED_FUNCTIONS
-        with patch("urllib.request.urlopen") as mock_urlopen:
+        with patch("worsaga.client._open_url") as mock_urlopen:
             with pytest.raises(MoodleWriteAttemptError):
                 client.call(
                     "core_grades_get_grades", courseid=10, **{"userids[0]": 99},
@@ -860,7 +865,7 @@ class TestClientConvenienceMethods:
 
     def test_get_messages_wire_params_carry_verified_userid(self, client):
         transport = _FakeTransport(userid=7)
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             client.get_messages()
         assert transport.params_for("core_message_get_messages")["useridto"] == ["7"]
 
@@ -891,14 +896,14 @@ class TestClientConvenienceMethods:
 class TestDownloadFile:
     def test_download_file_reads_files_within_default_cap(self, client):
         payload = b"x" * (11 * 1024 * 1024)
-        with patch("urllib.request.urlopen", return_value=_FakeResponse(payload)):
+        with patch("worsaga.client._open_url", return_value=_FakeResponse(payload)):
             data = client.download_file("https://moodle.example.com/pluginfile.php/123/file.pptx")
         assert data == payload
         assert len(data) == len(payload)
 
     def test_download_file_oversize_body_is_skipped_not_truncated(self, client):
         payload = b"abcdef"
-        with patch("urllib.request.urlopen", return_value=_FakeResponse(payload)):
+        with patch("worsaga.client._open_url", return_value=_FakeResponse(payload)):
             with pytest.raises(DownloadError) as exc_info:
                 client.download_file(
                     "https://moodle.example.com/pluginfile.php/123/file.txt",
@@ -908,7 +913,7 @@ class TestDownloadFile:
 
     def test_download_file_oversize_content_length_precheck(self, client):
         response = _FakeResponse(b"", headers={"Content-Length": str(60 * 1024 * 1024)})
-        with patch("urllib.request.urlopen", return_value=response):
+        with patch("worsaga.client._open_url", return_value=response):
             with pytest.raises(DownloadError) as exc_info:
                 client.download_file(
                     "https://moodle.example.com/pluginfile.php/123/big.pdf",
@@ -917,7 +922,7 @@ class TestDownloadFile:
 
     def test_download_file_uncapped_when_explicitly_requested(self, client):
         payload = b"abcdef"
-        with patch("urllib.request.urlopen", return_value=_FakeResponse(payload)):
+        with patch("worsaga.client._open_url", return_value=_FakeResponse(payload)):
             data = client.download_file(
                 "https://moodle.example.com/pluginfile.php/123/file.txt",
                 max_bytes=None,
@@ -931,7 +936,7 @@ class TestDownloadFile:
             seen["url"] = req.full_url
             return _FakeResponse(b"ok")
 
-        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+        with patch("worsaga.client._open_url", side_effect=_fake_urlopen):
             data = client.download_file(
                 "https://moodle.example.com/pluginfile.php/123/file.txt?forcedownload=1",
             )
@@ -947,7 +952,7 @@ class TestDownloadFile:
             seen["ua"] = req.get_header("User-agent")
             return _FakeResponse(b"ok")
 
-        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+        with patch("worsaga.client._open_url", side_effect=_fake_urlopen):
             client.download_file(
                 "https://moodle.example.com/pluginfile.php/123/file.txt",
             )
@@ -956,7 +961,7 @@ class TestDownloadFile:
         assert seen["ua"] == _user_agent()
 
     def test_download_file_rejects_external_host_before_tokenizing(self, client):
-        with patch("urllib.request.urlopen") as mock_urlopen:
+        with patch("worsaga.client._open_url") as mock_urlopen:
             with pytest.raises(DownloadError) as exc_info:
                 client.download_file(
                     "https://evil.example.com/pluginfile.php/123/file.txt",
@@ -969,7 +974,7 @@ class TestDownloadFile:
         # The configured base URL is stored canonically (no :443), but a
         # Moodle instance may still emit file URLs carrying one; comparing
         # raw netlocs read that as a different origin.
-        with patch("urllib.request.urlopen", return_value=_FakeResponse(b"ok")):
+        with patch("worsaga.client._open_url", return_value=_FakeResponse(b"ok")):
             data = client.download_file(
                 "https://moodle.example.com:443/pluginfile.php/123/file.txt",
             )
@@ -980,14 +985,14 @@ class TestDownloadFile:
         local = MoodleClient(config=MoodleConfig(
             url="http://localhost", token="fake", userid=1,
         ))
-        with patch("urllib.request.urlopen", return_value=_FakeResponse(b"ok")):
+        with patch("worsaga.client._open_url", return_value=_FakeResponse(b"ok")):
             data = local.download_file(
                 "http://localhost:80/pluginfile.php/123/file.txt",
             )
         assert data == b"ok"
 
     def test_download_file_still_rejects_a_genuinely_different_port(self, client):
-        with patch("urllib.request.urlopen") as mock_urlopen:
+        with patch("worsaga.client._open_url") as mock_urlopen:
             with pytest.raises(DownloadError) as exc_info:
                 client.download_file(
                     "https://moodle.example.com:8443/pluginfile.php/123/file.txt",
@@ -996,7 +1001,7 @@ class TestDownloadFile:
         mock_urlopen.assert_not_called()
 
     def test_download_file_rejects_non_file_moodle_url(self, client):
-        with patch("urllib.request.urlopen") as mock_urlopen:
+        with patch("worsaga.client._open_url") as mock_urlopen:
             with pytest.raises(DownloadError) as exc_info:
                 client.download_file(
                     "https://moodle.example.com/mod/url/view.php?id=123",
@@ -1011,7 +1016,7 @@ class TestDownloadFile:
             "https://moodle.example.com/pluginfile.php/123/file.txt?token=fake",
             status, "boom", hdrs=None, fp=None,
         )
-        with patch("urllib.request.urlopen", side_effect=error):
+        with patch("worsaga.client._open_url", side_effect=error):
             with pytest.raises(DownloadError) as exc_info:
                 client.download_file(
                     "https://moodle.example.com/pluginfile.php/123/file.txt",
@@ -1024,7 +1029,7 @@ class TestDownloadFile:
 
     def test_download_file_categorizes_network_errors(self, client):
         with patch(
-            "urllib.request.urlopen",
+            "worsaga.client._open_url",
             side_effect=urllib.error.URLError("connection refused"),
         ):
             with pytest.raises(DownloadError) as exc_info:
@@ -1034,7 +1039,7 @@ class TestDownloadFile:
         assert exc_info.value.code == "network"
 
     def test_download_file_empty_body_is_structured_error(self, client):
-        with patch("urllib.request.urlopen", return_value=_FakeResponse(b"")):
+        with patch("worsaga.client._open_url", return_value=_FakeResponse(b"")):
             with pytest.raises(DownloadError) as exc_info:
                 client.download_file(
                     "https://moodle.example.com/pluginfile.php/123/file.txt",
@@ -1075,7 +1080,7 @@ class TestDomainNotFoundErrors:
 
     def test_course_contents_missing_record_raises_course_not_found(self, client):
         transport = _missing_record_transport(999999)
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             with pytest.raises(CourseNotFoundError) as exc_info:
                 client.get_course_contents(999999)
         assert exc_info.value.course_id == 999999
@@ -1092,13 +1097,13 @@ class TestDomainNotFoundErrors:
             errorcode="invalidcourseid",
             message="No se puede encontrar el registro",
         )
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             with pytest.raises(CourseNotFoundError):
                 client.get_course_contents(42)
 
     def test_grade_items_missing_record_raises_course_not_found(self, client):
         transport = _missing_record_transport(555)
-        with patch("urllib.request.urlopen", side_effect=transport):
+        with patch("worsaga.client._open_url", side_effect=transport):
             with pytest.raises(CourseNotFoundError) as exc_info:
                 client.get_user_grade_items(555)
         assert exc_info.value.course_id == 555
@@ -1108,7 +1113,7 @@ class TestDomainNotFoundErrors:
             errorcode="invalidrecord",
             message="Can't find data record in database table assign.",
         )
-        with patch("urllib.request.urlopen", return_value=response):
+        with patch("worsaga.client._open_url", return_value=response):
             with pytest.raises(AssignmentNotFoundError) as exc_info:
                 client.get_assignment_submission_status(777)
         assert exc_info.value.assignment_id == 777
@@ -1122,7 +1127,7 @@ class TestDomainNotFoundErrors:
             errorcode="accessexception",
             message="Access control exception",
         )
-        with patch("urllib.request.urlopen", return_value=response):
+        with patch("worsaga.client._open_url", return_value=response):
             with pytest.raises(MoodleRequestError) as exc_info:
                 client.get_course_contents(1)
         assert not isinstance(exc_info.value, CourseNotFoundError)
@@ -1158,7 +1163,7 @@ class TestServiceDisabled:
 
     @pytest.mark.parametrize("errorcode", PAYLOADS)
     def test_client_raises_the_dedicated_error(self, client, errorcode):
-        with patch("urllib.request.urlopen", side_effect=self._transport(errorcode)):
+        with patch("worsaga.client._open_url", side_effect=self._transport(errorcode)):
             with pytest.raises(MoodleServiceDisabledError) as exc_info:
                 client.site_info()
         assert str(exc_info.value) == SERVICE_DISABLED_MESSAGE
@@ -1203,7 +1208,7 @@ class TestServiceDisabled:
     def test_connection_check_reports_service_disabled(self, client):
         from worsaga.doctor import ConnectionCheckError, fetch_site_info
 
-        with patch("urllib.request.urlopen",
+        with patch("worsaga.client._open_url",
                    side_effect=self._transport("enablewsdescription")):
             with pytest.raises(ConnectionCheckError) as exc_info:
                 fetch_site_info(client)
@@ -1214,7 +1219,7 @@ class TestServiceDisabled:
         from worsaga import mcp_server
 
         with patch.object(mcp_server, "_get_client", return_value=client), \
-             patch("urllib.request.urlopen",
+             patch("worsaga.client._open_url",
                    side_effect=self._transport("servicenotavailable")):
             result = mcp_server.get_connection_info()
         assert result["error_code"] == "service_disabled"
@@ -1224,7 +1229,7 @@ class TestServiceDisabled:
     def test_cli_doctor_prints_the_message(self, capsys):
         from worsaga.cli import main
 
-        with patch("urllib.request.urlopen",
+        with patch("worsaga.client._open_url",
                    side_effect=self._transport("enablewsdescription")):
             with pytest.raises(SystemExit) as exc_info:
                 main(["doctor"])
@@ -1232,3 +1237,465 @@ class TestServiceDisabled:
         out = capsys.readouterr().out
         assert SERVICE_DISABLED_MESSAGE in out
         assert "token" not in out.lower().replace("web-service", "")
+
+
+# ── Redirect policy ────────────────────────────────────────────────
+#
+# urllib's default opener follows redirects silently. The client replaces
+# it with one that follows nothing and judges each Location itself, so
+# these tests drive the seam (``worsaga.client._open_url``) and assert on
+# what each hop actually put on the wire.
+
+#: A base64-shaped token. The ``+`` and ``/`` are the point: they are what
+#: make the percent-encoded and double-encoded spellings differ from the
+#: raw one, so the token-echo tests can tell the three apart. A hex token
+#: encodes to itself and would make those tests agree by accident.
+REDIRECT_TOKEN = "rEd1rect+Suite/Token0123456789ab"
+
+MOODLE_FILE = "https://moodle.example.com/pluginfile.php/123/file.txt"
+
+#: A presigned object-store URL of the shape a real Moodle site emits when
+#: it offloads pluginfile.php. The query is a bearer credential in its own
+#: right, which is why no refusal is allowed to reproduce it.
+PRESIGNED_QUERY = (
+    "X-Amz-Algorithm=AWS4-HMAC-SHA256"
+    "&X-Amz-Credential=AKIAEXAMPLE%2F20260101%2Feu-west-1%2Fs3%2Faws4_request"
+    "&X-Amz-Expires=900"
+    "&X-Amz-Signature=9f8e7d6c5b4a39281706"
+)
+
+
+@pytest.fixture()
+def redirect_client():
+    """A client whose token is long enough to be worth echoing."""
+    return MoodleClient(config=MoodleConfig(
+        url="https://moodle.example.com", token=REDIRECT_TOKEN, userid=1,
+    ))
+
+
+def _redirect(status: int, location: str | None) -> urllib.error.HTTPError:
+    """A 3xx as the no-redirect opener delivers it: an HTTPError + headers."""
+    headers = email.message.Message()
+    if location is not None:
+        headers["Location"] = location
+    return urllib.error.HTTPError(MOODLE_FILE, status, "redirect", headers, None)
+
+
+class _HopTransport:
+    """Replays a script of hops, recording exactly what each one sent.
+
+    Each entry is either an exception to raise (a redirect) or a response
+    to return. :attr:`urls` and :attr:`headers` are what the assertions are
+    really about: which URL each hop requested, and which headers it
+    carried while doing it.
+    """
+
+    def __init__(self, script):
+        self.script = list(script)
+        self.urls: list[str] = []
+        self.headers: list[list[tuple[str, str]]] = []
+
+    def __call__(self, req, timeout=30):
+        self.urls.append(req.full_url)
+        self.headers.append(sorted(req.header_items()))
+        if not self.script:
+            raise AssertionError(f"unexpected extra request to {req.full_url}")
+        step = self.script.pop(0)
+        if isinstance(step, BaseException):
+            raise step
+        return step
+
+    def header_names(self, hop: int) -> list[str]:
+        return sorted(name.lower() for name, _ in self.headers[hop])
+
+
+def _request_header_literals() -> list[list[str]]:
+    """Return the header names of every ``Request(...)`` the client builds.
+
+    Read off the module's AST rather than its text, so a header named only
+    in a docstring does not count and one built for real cannot hide.
+    """
+    import worsaga.client as client_module
+
+    tree = ast.parse(inspect.getsource(client_module))
+    built: list[list[str]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+        if name != "Request":
+            continue
+        for keyword in node.keywords:
+            if keyword.arg == "headers" and isinstance(keyword.value, ast.Dict):
+                built.append([
+                    key.value for key in keyword.value.keys
+                    if isinstance(key, ast.Constant)
+                ])
+    return built
+
+
+class TestRedirectsFollowed:
+    def test_same_origin_redirect_is_followed_verbatim(self, redirect_client):
+        # A token echoed back to the origin that issued it is where the
+        # token already belongs, so the Location is used exactly as written.
+        moved = (
+            "https://moodle.example.com/pluginfile.php/123/moved.txt"
+            f"?token={urllib.parse.quote(REDIRECT_TOKEN, safe='')}"
+            "&forcedownload=1"
+        )
+        transport = _HopTransport([_redirect(302, moved), _FakeResponse(b"payload")])
+        with patch("worsaga.client._open_url", side_effect=transport):
+            data = redirect_client.download_file(MOODLE_FILE)
+
+        assert data == b"payload"
+        assert len(transport.urls) == 2
+        assert transport.urls[1] == moved
+        assert "token=" in transport.urls[1]
+        assert "forcedownload=1" in transport.urls[1]
+
+    def test_cross_host_https_redirect_keeps_the_presigned_signature(
+        self, redirect_client,
+    ):
+        # The whole reason cross-host hops are allowed at all: a real site
+        # offloading pluginfile.php to S3 or a CDN. Tidying the query would
+        # invalidate the signature and break every such site.
+        presigned = (
+            f"https://files.cdn-example.net/bucket/123/file.txt?{PRESIGNED_QUERY}"
+        )
+        transport = _HopTransport([
+            _redirect(302, presigned), _FakeResponse(b"cdn bytes"),
+        ])
+        with patch("worsaga.client._open_url", side_effect=transport):
+            data = redirect_client.download_file(MOODLE_FILE)
+
+        assert data == b"cdn bytes"
+        assert transport.urls[1] == presigned
+        assert "X-Amz-Signature=9f8e7d6c5b4a39281706" in transport.urls[1]
+
+        # Nothing of Worsaga's goes to the other host: one header, and it
+        # is the User-Agent. No token, no cookie, no Authorization.
+        assert transport.header_names(1) == ["user-agent"]
+        assert REDIRECT_TOKEN not in transport.urls[1]
+        assert "token" not in transport.urls[1].lower()
+
+    @pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+    def test_every_redirect_status_is_recognised(self, redirect_client, status):
+        moved = "https://moodle.example.com/pluginfile.php/123/moved.txt"
+        transport = _HopTransport([_redirect(status, moved), _FakeResponse(b"ok")])
+        with patch("worsaga.client._open_url", side_effect=transport):
+            assert redirect_client.download_file(MOODLE_FILE) == b"ok"
+        assert transport.urls[1] == moved
+
+    def test_a_relative_location_resolves_against_the_current_hop(
+        self, redirect_client,
+    ):
+        transport = _HopTransport([
+            _redirect(302, "/pluginfile.php/123/elsewhere.txt"),
+            _FakeResponse(b"ok"),
+        ])
+        with patch("worsaga.client._open_url", side_effect=transport):
+            assert redirect_client.download_file(MOODLE_FILE) == b"ok"
+        assert transport.urls[1] == (
+            "https://moodle.example.com/pluginfile.php/123/elsewhere.txt"
+        )
+
+    def test_every_hop_takes_its_own_slot_under_the_base_origin(
+        self, redirect_client,
+    ):
+        """Three hops are three requests, and the coordinator sees three.
+
+        Also pins the conservative half of the rule: a hop that lands on a
+        CDN is still paced by the *base* origin's coordinator, so one
+        download cannot split itself across two rate budgets.
+        """
+        slots: list[str] = []
+        origins: list[str] = []
+
+        class _RecordingCoordinator:
+            @contextlib.contextmanager
+            def request_slot(self):
+                slots.append("slot")
+                yield 0.0
+
+            def note_backpressure(self, **kwargs):
+                raise AssertionError("no backpressure in this test")
+
+            def take_retry_budget(self):
+                raise AssertionError("no retry in this test")
+
+        def _coordinator_for(url):
+            origins.append(url)
+            return _RecordingCoordinator()
+
+        transport = _HopTransport([
+            _redirect(302, f"https://files.cdn-example.net/b/f.txt?{PRESIGNED_QUERY}"),
+            _FakeResponse(b"ok"),
+        ])
+        with patch("worsaga.client.coordinator_for", side_effect=_coordinator_for), \
+             patch("worsaga.client._open_url", side_effect=transport):
+            assert redirect_client.download_file(MOODLE_FILE) == b"ok"
+
+        assert slots == ["slot", "slot"]
+        assert origins == ["https://moodle.example.com"]
+
+
+class TestRedirectsRefused:
+    @staticmethod
+    def _refused(client, location, *, status=302):
+        transport = _HopTransport([_redirect(status, location)])
+        with patch("worsaga.client._open_url", side_effect=transport):
+            with pytest.raises(DownloadError) as exc_info:
+                client.download_file(MOODLE_FILE)
+        # Refused means refused: the destination was never requested.
+        assert len(transport.urls) == 1
+        return exc_info.value
+
+    @pytest.mark.parametrize("location", [
+        "http://files.cdn-example.net/bucket/file.txt",
+        "ftp://files.cdn-example.net/bucket/file.txt",
+    ])
+    def test_a_cross_host_scheme_that_is_not_https_is_refused(
+        self, redirect_client, location,
+    ):
+        error = self._refused(redirect_client, location)
+        assert error.code == "redirect"
+        assert "not https" in str(error)
+
+    def test_user_info_in_the_target_is_refused_and_never_reported(
+        self, redirect_client,
+    ):
+        error = self._refused(
+            redirect_client,
+            "https://sneaky:hunter2@files.cdn-example.net/bucket/file.txt",
+        )
+        assert error.code == "redirect"
+        assert "user-info" in str(error)
+        # The credentials must not survive into the report either.
+        assert "sneaky" not in str(error)
+        assert "hunter2" not in str(error)
+
+    @pytest.mark.parametrize("host", [
+        "10.0.0.1",
+        "169.254.169.254",
+        "127.0.0.1",
+        "192.168.1.1",
+        "172.16.0.1",
+        "[::1]",
+        "[::ffff:127.0.0.1]",
+        "0.0.0.0",
+    ])
+    def test_a_non_routable_ip_literal_target_is_refused(
+        self, redirect_client, host,
+    ):
+        error = self._refused(redirect_client, f"https://{host}/bucket/file.txt")
+        assert error.code == "redirect"
+        assert "non-routable IP address" in str(error)
+
+    def test_a_public_ip_literal_target_is_allowed(self, redirect_client):
+        # Guards the guard: the IP rule must reject address *classes*, not
+        # every literal, or it would be indistinguishable from "no literals".
+        transport = _HopTransport([
+            _redirect(302, "https://93.184.216.34/bucket/file.txt"),
+            _FakeResponse(b"ok"),
+        ])
+        with patch("worsaga.client._open_url", side_effect=transport):
+            assert redirect_client.download_file(MOODLE_FILE) == b"ok"
+
+    def test_more_hops_than_the_cap_are_refused(self, redirect_client):
+        chain = [
+            _redirect(302, f"https://moodle.example.com/pluginfile.php/123/{n}.txt")
+            for n in range(MAX_REDIRECTS + 1)
+        ]
+        transport = _HopTransport(chain)
+        with patch("worsaga.client._open_url", side_effect=transport):
+            with pytest.raises(DownloadError) as exc_info:
+                redirect_client.download_file(MOODLE_FILE)
+
+        assert exc_info.value.code == "redirect"
+        assert f"more than {MAX_REDIRECTS} redirects" in str(exc_info.value)
+        # The cap is on hops followed, so the original plus MAX_REDIRECTS.
+        assert len(transport.urls) == MAX_REDIRECTS + 1
+
+    @pytest.mark.parametrize("spelling", [
+        REDIRECT_TOKEN,
+        urllib.parse.quote(REDIRECT_TOKEN, safe=""),
+        urllib.parse.quote(urllib.parse.quote(REDIRECT_TOKEN, safe=""), safe=""),
+        urllib.parse.quote(REDIRECT_TOKEN, safe="").replace("%2B", "%2b").replace(
+            "%2F", "%2f",
+        ),
+    ])
+    def test_a_target_echoing_this_client_token_is_refused(
+        self, redirect_client, spelling,
+    ):
+        """Raw, percent-encoded, double-encoded, lower-case-escape.
+
+        Every spelling ``worsaga.redact.secret_forms`` knows, because that
+        is the function this check reuses rather than re-deriving.
+        """
+        error = self._refused(
+            redirect_client,
+            f"https://files.cdn-example.net/bucket/file.txt?auth={spelling}",
+        )
+        assert error.code == "redirect"
+        assert "echo an authentication credential" in str(error)
+        assert REDIRECT_TOKEN not in str(error)
+
+    @pytest.mark.parametrize("name", ["token", "wstoken", "WSTOKEN", "Token"])
+    def test_a_target_carrying_a_credential_parameter_is_refused(
+        self, redirect_client, name,
+    ):
+        # Somebody else's credential is still a credential: the parameter
+        # name is refused whatever value it carries.
+        error = self._refused(
+            redirect_client,
+            f"https://files.cdn-example.net/bucket/file.txt?{name}=notourtoken",
+        )
+        assert error.code == "redirect"
+        assert "echo an authentication credential" in str(error)
+
+    def test_a_redirect_without_a_location_is_a_network_failure(
+        self, redirect_client,
+    ):
+        error = self._refused(redirect_client, None)
+        # Not a destination Worsaga refused — a server that answered a
+        # relocation without saying where. That is a broken reply.
+        assert error.code == "network"
+        assert "no Location header" in str(error)
+
+    def test_the_refusal_never_reports_the_presigned_query(
+        self, redirect_client, caplog,
+    ):
+        """Item 7b: origin and path get reported, the query never does.
+
+        A cross-host presigned URL's query *is* a temporary credential, and
+        it is the kind the redactor deliberately cannot match — no
+        token-ish parameter name, nothing token-shaped. So the check is
+        that it was never built into any report in the first place: not the
+        message, not the repr, not anything at WARNING or above.
+        """
+        target = (
+            f"http://files.cdn-example.net/bucket/123/file.txt?{PRESIGNED_QUERY}"
+        )
+        transport = _HopTransport([_redirect(302, target)])
+
+        with caplog.at_level(logging.WARNING):
+            with patch("worsaga.client._open_url", side_effect=transport):
+                with pytest.raises(DownloadError) as exc_info:
+                    redirect_client.download_file(MOODLE_FILE)
+
+        error = exc_info.value
+        assert error.code == "redirect"
+        logged = "\n".join(
+            record.getMessage() for record in caplog.records
+            if record.levelno >= logging.WARNING
+        )
+        # A refused download has to be visible to whoever can fix the site.
+        assert logged.strip()
+
+        for surface in (str(error), repr(error), logged):
+            assert "http://files.cdn-example.net/bucket/123/file.txt" in surface
+            for secret in (
+                "X-Amz-Signature", "9f8e7d6c5b4a39281706",
+                "X-Amz-Credential", "AKIAEXAMPLE",
+                "X-Amz-Algorithm", "X-Amz-Expires", "?",
+            ):
+                assert secret not in surface, (secret, surface)
+
+
+class TestWebServiceRedirectsRefused:
+    def test_a_web_service_post_answered_with_a_redirect_is_refused(
+        self, redirect_client,
+    ):
+        # Following it would be worse than useless: urllib's own 302
+        # handling turns the POST into a bodiless GET, so the "successful"
+        # reply would answer a request that no longer carried the call.
+        elsewhere = (
+            "https://relocated.example.net:8443/webservice/rest/server.php"
+            f"?wstoken={REDIRECT_TOKEN}&wsfunction=core_webservice_get_site_info"
+        )
+        transport = _HopTransport([_redirect(302, elsewhere)])
+        with patch("worsaga.client._open_url", side_effect=transport):
+            with pytest.raises(MoodleRedirectError) as exc_info:
+                redirect_client.site_info()
+
+        error = exc_info.value
+        assert isinstance(error, MoodleRequestError)
+        assert error.status == 302
+        assert error.errorcode == "redirect"
+        # Nothing was fetched from the destination.
+        assert len(transport.urls) == 1
+
+        message = str(error)
+        assert "302" in message
+        assert "core_webservice_get_site_info" in message
+        # Sanitized: origin (with its explicit port) and path, no query.
+        assert (
+            "https://relocated.example.net:8443/webservice/rest/server.php"
+            in message
+        )
+        assert "wstoken" not in message
+        assert REDIRECT_TOKEN not in message
+        assert "?" not in message
+
+    def test_a_same_origin_web_service_redirect_is_refused_too(
+        self, redirect_client,
+    ):
+        # Same origin is not a licence on the API path: server.php does not
+        # redirect, so one that does is a misconfiguration either way.
+        transport = _HopTransport([
+            _redirect(302, "https://moodle.example.com/login/index.php"),
+        ])
+        with patch("worsaga.client._open_url", side_effect=transport):
+            with pytest.raises(MoodleRedirectError) as exc_info:
+                redirect_client.site_info()
+        assert "must not be redirected" in str(exc_info.value)
+        assert len(transport.urls) == 1
+
+
+class TestRedirectHopCredentials:
+    def test_every_request_the_client_builds_carries_only_a_user_agent(self):
+        """No Cookie, no Authorization, anywhere — checked structurally.
+
+        A redirect hop is built fresh rather than copied from the request
+        before it, so there is nothing to forget to strip; this asserts the
+        stronger property that no header of that kind is constructed at all.
+        """
+        built = _request_header_literals()
+        assert built, "the AST scan found no Request(headers=...) at all"
+        for names in built:
+            assert names == ["User-Agent"], names
+
+    def test_the_client_has_no_cookie_jar(self):
+        # urllib only keeps cookies if an HTTPCookieProcessor is installed,
+        # and the module's opener is built by hand precisely so that the
+        # handler list is something a reader can check.
+        import worsaga.client as client_module
+
+        handlers = client_module._NO_REDIRECT_OPENER.handlers
+        assert not any(
+            isinstance(handler, urllib.request.HTTPCookieProcessor)
+            for handler in handlers
+        )
+        assert any(
+            isinstance(handler, client_module._NoRedirectHandler)
+            for handler in handlers
+        )
+
+    def test_the_opener_is_never_installed_globally(self):
+        """``install_opener`` is never *called*, only explained.
+
+        Matched against the AST rather than the source text, for the same
+        reason the allowlist reachability scan is: the module names the
+        function in a comment saying why it does not use it, and a text
+        search cannot tell that apart from using it.
+        """
+        import worsaga.client as client_module
+
+        tree = ast.parse(inspect.getsource(client_module))
+        called = {
+            node.func.attr if isinstance(node.func, ast.Attribute)
+            else getattr(node.func, "id", "")
+            for node in ast.walk(tree) if isinstance(node, ast.Call)
+        }
+        assert "install_opener" not in called

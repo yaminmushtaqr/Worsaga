@@ -55,6 +55,17 @@ class TestNetworkIsolation:
         with pytest.raises(AssertionError, match="unmocked network call"):
             urllib.request.urlopen("https://moodle.test.invalid")
 
+    def test_the_client_wire_seam_is_blocked(self):
+        # The client opens requests through its own no-redirect opener, not
+        # through urlopen, so blocking urlopen alone would no longer stop
+        # it. This is the name that actually reaches the network now.
+        import worsaga.client as client_module
+
+        with pytest.raises(AssertionError, match="unmocked network call"):
+            client_module._open_url(
+                urllib.request.Request("https://moodle.test.invalid"),
+            )
+
     def test_a_real_client_call_cannot_reach_the_network(self):
         from worsaga.client import MoodleClient
 

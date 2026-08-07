@@ -25,6 +25,18 @@ most two concurrent requests per site, at least 250 ms between request
 starts, and a cooldown honoured across threads and processes when the site
 answers 429 or 503. There is deliberately no second path to the network.
 
+Redirects are not delegated to ``urllib``. Its default opener follows them
+silently, which on the web-service path would quietly convert an
+authenticated POST into a bodiless GET, and on the download path would
+carry a token-bearing URL to whatever host a ``Location`` header named. So
+this module opens every request through a no-redirect opener (see
+:func:`_open_url`) and judges each ``Location`` itself: refused outright
+for a web-service call, and for a download allowed only under the graded
+policy in :meth:`MoodleClient._next_hop` — same-origin as written, and
+cross-host only when the target is https, has no user-info, is not a
+non-routable IP literal, and would not echo a credential. Nothing about a
+refused target is ever reported beyond its origin and path.
+
 Permitted: read-only data fetching only.
 Forbidden: submitting assignments, opening quizzes, posting, uploading, or any
            action that creates or modifies data on Moodle.
@@ -33,6 +45,7 @@ Forbidden: submitting assignments, opening quizzes, posting, uploading, or any
 from __future__ import annotations
 
 import copy
+import ipaddress
 import json
 import logging
 import re
@@ -40,13 +53,14 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Callable
+from typing import Any, Callable, NoReturn
 
 from worsaga.config import MoodleConfig
-from worsaga.redact import redact_text
+from worsaga.redact import redact_text, secret_forms
 from worsaga.ratelimit import (
     BACKPRESSURE_STATUSES,
     MAX_ATTEMPTS,
+    OriginCoordinator,
     coordinator_for,
 )
 
@@ -410,6 +424,50 @@ class MoodleResponseError(MoodleRequestError):
         super().__init__(message, errorcode="invalidresponse")
 
 
+class MoodleRedirectError(MoodleRequestError):
+    """Worsaga would not follow a redirect the site asked it to follow.
+
+    Two shapes, both refusals:
+
+    - **A web-service call was redirected at all.** Moodle's
+      ``server.php`` does not redirect; one that does means a moved site,
+      a captive portal, or a login wall standing in front of the API. It
+      is refused rather than followed, and not only out of caution:
+      ``urllib``'s own 302 handling turns a POST into a bodiless GET, so
+      the "successful" reply would be to a request that no longer carried
+      the call at all.
+    - **A download redirect the graded policy refused** — a scheme
+      downgrade, user-info in the target, a non-routable IP literal, a
+      target that would echo a credential, a missing ``Location``, or more
+      hops than the cap allows.
+
+    ``target`` is the destination reduced to origin and path by
+    :func:`_redirect_target_label`, **never** its query. That is the whole
+    point of the type: a cross-host redirect target is routinely a
+    presigned URL whose query *is* a temporary credential, and this
+    exception is printed, logged, and pasted into bug reports.
+
+    ``download_code`` is the stable :class:`DownloadError` code this
+    becomes on the download path: ``"redirect"`` for a destination that
+    was judged and refused, ``"network"`` for a 3xx that was never a
+    usable redirect in the first place — a broken server rather than a
+    refused destination.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int = 0,
+        target: str = "",
+        download_code: str = "redirect",
+    ):
+        super().__init__(message, errorcode="redirect")
+        self.status = status
+        self.target = target
+        self.download_code = download_code
+
+
 class CourseNotFoundError(RuntimeError):
     """Raised when a course id is not enrolled or does not exist.
 
@@ -659,6 +717,11 @@ class DownloadError(RuntimeError):
     - ``"empty"`` — the server returned no data.
     - ``"rate_limited"`` — the site asked for fewer requests (HTTP
       429/503) and the retries allowed for one request ran out.
+    - ``"redirect"`` — the site redirected the download somewhere Worsaga
+      will not follow: a scheme downgrade, user-info in the target, a
+      non-routable IP literal, a target that would echo a credential, or
+      more hops than the cap allows. The message names the destination's
+      origin and path only, never its query.
 
     Messages never contain tokens or authenticated URLs.
     """
@@ -774,6 +837,207 @@ def _effective_origin(parsed: urllib.parse.ParseResult) -> tuple[str, str, int]:
     if port is None:
         port = 443 if scheme == "https" else 80
     return scheme, (parsed.hostname or "").lower(), port
+
+
+# ─────────────────────────────────────────────────────────────────
+# Redirect policy
+#
+# urllib follows redirects in the *opener*, not in the call, and its
+# default opener follows them silently. Worsaga cannot afford that on
+# either path it uses, so it opens everything through an opener that
+# follows nothing and decides for itself. See the module docstring.
+# ─────────────────────────────────────────────────────────────────
+
+#: The 3xx statuses that mean "go here instead". Deliberately not the
+#: whole 3xx range: 304 (not modified) and 305 (use proxy) are not
+#: relocations, and are left to surface as ordinary HTTP failures.
+REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+#: How many redirects one download may follow. A site that offloads
+#: ``pluginfile.php`` to an object store or a CDN normally spends one;
+#: three leaves room for a bucket alias or a regional edge in front of it,
+#: and stops a redirect loop from turning one download into unbounded
+#: traffic against somebody else's host.
+MAX_REDIRECTS = 3
+
+#: Query parameter names that carry a Moodle credential, whoever's it is.
+_CREDENTIAL_PARAMS = frozenset({"token", "wstoken"})
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """A redirect handler that declines to build the follow-up request.
+
+    Returning ``None`` from :meth:`redirect_request` means "there is no
+    next request to make": the 3xx falls through to
+    ``http_error_default`` and arrives as an
+    :class:`urllib.error.HTTPError` that still carries the response
+    headers — which is exactly what :meth:`MoodleClient._next_hop` needs
+    in order to read ``Location`` and judge it before anything is fetched.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+#: Built once, at import, and **never** installed globally.
+#: ``urllib.request.install_opener`` would rewrite the redirect behaviour
+#: of every other library sharing this process, which is not Worsaga's to
+#: change; an opener held here binds the policy to this module alone.
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+
+
+def _open_url(req: urllib.request.Request, timeout: int = 30) -> Any:
+    """Put one request on the wire, following nothing.
+
+    The single seam between this module and the network: the one place the
+    no-redirect opener is reached, and the one name a test replaces to
+    fake transport. Every hop of a redirect chain comes back through here
+    as its own call, so nothing reaches the network without passing the
+    caller's own judgement first.
+    """
+    return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
+
+
+def _redirect_target_label(url: str) -> str:
+    """Return ``scheme://host[:port]/path`` for a redirect target.
+
+    The query and the fragment are dropped and user-info is never
+    reproduced. This is not tidiness. A cross-host redirect target is
+    routinely a presigned object-store or CDN URL whose *query is the
+    credential*: an ``X-Amz-Signature`` and its expiry grant whoever holds
+    them the same read the redirect was offering. Those carry no
+    ``token``-ish parameter name and look nothing like a Moodle token, so
+    :func:`worsaga.redact.redact_text` cannot recognise them and would
+    pass them straight through into a log line or a pasted bug report.
+    The only dependable defence is never to build them into the string,
+    which is what this does — reporting is reduced at construction, not
+    scrubbed afterwards.
+    """
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+    except ValueError:
+        return "(unparsable redirect target)"
+    scheme = (parsed.scheme or "").lower()
+    if not host:
+        return "(redirect target with no host)"
+    netloc = f"{host}:{port}" if port is not None else host
+    path = parsed.path or "/"
+    return f"{scheme}://{netloc}{path}" if scheme else f"//{netloc}{path}"
+
+
+def _ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Return *host* as an IP address, or ``None`` if it is a DNS name.
+
+    Names are deliberately **not** resolved. A lookup here would make a
+    security decision depend on an answer that can differ from the one the
+    connection gets a moment later — the classic DNS-rebinding race — so
+    it would buy the appearance of a guarantee and not the guarantee. The
+    address rules below are therefore a best-effort defence against the
+    literal forms of an SSRF target, and are documented as exactly that
+    rather than dressed up as complete.
+    """
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        return None
+
+
+def _is_globally_routable(
+    address: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> bool:
+    """Whether an IP literal is a public internet address.
+
+    Every class is named explicitly rather than trusting ``is_global``
+    alone, because what ``is_global`` covers has changed between the
+    Python versions this package supports. The v4 address embedded in a v6
+    form is checked as well: ``::ffff:127.0.0.1`` is loopback in every
+    sense that matters, and ``IPv6Address.is_loopback`` answers False for
+    it.
+    """
+    candidates = [address]
+    for attribute in ("ipv4_mapped", "sixtofour"):
+        embedded = getattr(address, attribute, None)
+        if embedded is not None:
+            candidates.append(embedded)
+    return all(
+        candidate.is_global
+        and not (
+            candidate.is_loopback
+            or candidate.is_private
+            or candidate.is_link_local
+            or candidate.is_reserved
+            or candidate.is_multicast
+            or candidate.is_unspecified
+        )
+        for candidate in candidates
+    )
+
+
+def _echoes_a_credential(url: str, query: str, token: str) -> bool:
+    """Whether a redirect target would hand a credential to another host.
+
+    Two independent rules, because they catch different mistakes:
+
+    - a query parameter *named* ``token`` or ``wstoken``, whatever its
+      value — a site or a proxy reflecting a credential parameter into the
+      redirect it emits, regardless of whose credential it is;
+    - this client's own token appearing anywhere in the target, in any of
+      the spellings :func:`worsaga.redact.secret_forms` knows: raw,
+      percent-encoded, double-encoded (a link carried inside another
+      link's query), and the lower-case-escape variant of each. Reusing
+      that function instead of re-deriving the spellings here is the
+      point — one definition of what this secret looks like, shared with
+      the redactor, so neither can learn a spelling the other misses.
+
+    Either rule refuses the redirect outright. Stripping the offending
+    parameter and following anyway was the obvious alternative and is
+    worse: it turns a site's misconfiguration — or an injected
+    ``Location`` — into a request Worsaga invented, aimed at a host that
+    was already caught trying to take a credential.
+    """
+    for name, _value in urllib.parse.parse_qsl(query, keep_blank_values=True):
+        if name.lower() in _CREDENTIAL_PARAMS:
+            return True
+    if not token:
+        return False
+    return any(form and form in url for form in secret_forms(token))
+
+
+def _cross_host_refusal(url: str, token: str) -> str | None:
+    """Return why *url* is an unsafe cross-host redirect target, or None.
+
+    Every condition must hold for a hop to a host that is not the
+    configured Moodle site. The returned reason is a fixed phrase and
+    never quotes any part of the URL, so a caller can put it in a message
+    without re-deriving what is safe to print.
+    """
+    try:
+        target = urllib.parse.urlsplit(url)
+        host = (target.hostname or "").lower()
+        port = target.port
+    except ValueError:
+        return "the target is not a usable URL"
+
+    # https only. This rejects a downgrade to cleartext and, with it,
+    # every non-HTTP scheme a Location could name.
+    if target.scheme.lower() != "https":
+        return "the target is not https"
+    if "@" in target.netloc:
+        return "the target carries user-info credentials"
+    if not host:
+        return "the target has no host"
+    if port is not None and not 0 < port < 65536:
+        return "the target has an invalid port"
+
+    address = _ip_literal(host)
+    if address is not None and not _is_globally_routable(address):
+        return "the target is a non-routable IP address"
+
+    if _echoes_a_credential(url, target.query, token):
+        return "the target would echo an authentication credential"
+    return None
 
 
 class MoodleClient:
@@ -942,13 +1206,85 @@ class MoodleClient:
         read_fn: Callable[[Any], Any],
         what: str,
         timeout: int = 30,
+        follow_redirects: bool = False,
     ) -> Any:
-        """Issue one request under this origin's rate coordinator.
+        """Issue one logical request — and its redirects — under this
+        origin's rate coordinator.
 
         The single place every request Worsaga makes goes through — the
         web-service dispatcher and :meth:`download_file` both — so the
         pacing, the two-in-flight ceiling, and the backpressure rules hold
         for all of them and cannot be forgotten at one call site.
+
+        A 3xx arrives here as an :class:`urllib.error.HTTPError`, because
+        the opener behind :func:`_open_url` follows nothing. Each one is
+        handed to :meth:`_next_hop`, which either returns the request for
+        the next hop or refuses. ``follow_redirects`` defaults to
+        **False**: a call site gets the safe behaviour without asking for
+        it, and only :meth:`download_file` — the one path where a redirect
+        is a normal answer from a real Moodle site — opts in.
+
+        Every hop is a full turn of this loop, so every hop takes its own
+        paced slot rather than riding in on the first one's. That is
+        deliberate politeness: three hops are three requests, and the
+        coordinator should see them as three. They are all paced under the
+        *base* origin's coordinator even when a hop lands on a CDN —
+        conservative in the safe direction, and it keeps one download from
+        splitting itself across two rate budgets.
+
+        The hop counter is kept apart from the retry ``attempt`` counter
+        in :meth:`_issue_paced`: a site that answers 429 twice and then
+        redirects has spent no hops, and a chain of three redirects has
+        spent no retries. Mixing them would let one budget silently
+        consume the other.
+
+        ``read_fn`` consumes the response *inside* the slot, so the slot is
+        held for exactly as long as the wire is busy. Anything it raises
+        propagates unchanged.
+        """
+        coordinator = coordinator_for(self.base_url)
+        followed = 0
+        while True:
+            try:
+                return self._issue_paced(
+                    req,
+                    read_fn=read_fn,
+                    what=what,
+                    timeout=timeout,
+                    coordinator=coordinator,
+                )
+            except urllib.error.HTTPError as exc:
+                if exc.code not in REDIRECT_STATUSES:
+                    raise
+                status = exc.code
+                location = _header_value(exc, "Location")
+                current_url = req.full_url
+                _close_quietly(exc)
+            # Deliberately *outside* the handler. Everything below can
+            # raise, and inside an ``except`` block Python would attach the
+            # HTTPError as the new exception's context — an object whose
+            # ``url`` is the authenticated request URL, token and all.
+            # Once the handler has exited there is no context to attach.
+            req = self._next_hop(
+                current_url,
+                location,
+                status=status,
+                what=what,
+                followed=followed,
+                follow_redirects=follow_redirects,
+            )
+            followed += 1
+
+    def _issue_paced(
+        self,
+        req: urllib.request.Request,
+        *,
+        read_fn: Callable[[Any], Any],
+        what: str,
+        timeout: int,
+        coordinator: OriginCoordinator,
+    ) -> Any:
+        """Put one hop on the wire, riding out the site's own backpressure.
 
         On HTTP 429/503 the coordinator records a cooldown for the *whole
         origin* (honouring ``Retry-After`` when the server sent one) and
@@ -968,17 +1304,15 @@ class MoodleClient:
         the wait itself) happens after the slot is released, so a
         backing-off request never occupies one.
 
-        ``read_fn`` consumes the response *inside* the slot, so the slot is
-        held for exactly as long as the wire is busy. Anything it raises
-        propagates unchanged.
+        The coordinator is passed in rather than looked up, so every hop of
+        a redirect chain is paced by the one the caller chose.
         """
-        coordinator = coordinator_for(self.base_url)
         attempt = 0
         while True:
             attempt += 1
             with coordinator.request_slot():
                 try:
-                    with urllib.request.urlopen(req, timeout=timeout) as response:
+                    with _open_url(req, timeout=timeout) as response:
                         return read_fn(response)
                 except urllib.error.HTTPError as exc:
                     if exc.code not in BACKPRESSURE_STATUSES:
@@ -1011,6 +1345,139 @@ class MoodleClient:
                 self.base_url, status, what, delay, source,
                 attempt + 1, MAX_ATTEMPTS,
             )
+
+    def _next_hop(
+        self,
+        current_url: str,
+        location: str | None,
+        *,
+        status: int,
+        what: str,
+        followed: int,
+        follow_redirects: bool,
+    ) -> urllib.request.Request:
+        """Judge one redirect and return the request for the next hop.
+
+        The graded policy, in the order it is applied:
+
+        1. No ``Location`` (or one that is not a usable URL) — nothing to
+           follow. A broken server rather than a refused destination, so
+           on the download path it lands as a *network* failure.
+        2. ``follow_redirects`` is False — the web-service path, where any
+           redirect is a misconfiguration. Refused with the status and the
+           sanitized destination, and nothing is fetched.
+        3. More than :data:`MAX_REDIRECTS` hops — refused.
+        4. **Same origin as the configured Moodle site** — followed
+           exactly as the site wrote it, query and all. A token echoed
+           back to the origin that issued it is where the token already
+           belongs, and rewriting the URL would break the ordinary case of
+           a site relocating its own file endpoint.
+        5. **Any other host** — followed only if every condition in
+           :func:`_cross_host_refusal` holds. When it is followed, the
+           ``Location`` is used *verbatim*: an object store's presigned
+           signature parameters are what make the URL work at all, and a
+           client that tidied the query would break every Moodle site that
+           offloads ``pluginfile.php`` to S3 or a CDN.
+
+        The hop request is built fresh, carrying nothing but the
+        User-Agent. Worsaga's token is never re-attached to a redirect
+        target, and there is no cookie jar and no Authorization header
+        anywhere in this client to forget to strip.
+        """
+        if not (location or "").strip():
+            self._refuse_redirect(
+                what,
+                status=status,
+                target="",
+                reason="the reply carried no Location header",
+                download_code="network",
+            )
+
+        try:
+            target_url = urllib.parse.urljoin(current_url, location.strip())
+        except ValueError:
+            self._refuse_redirect(
+                what,
+                status=status,
+                target="",
+                reason="the Location header is not a usable URL",
+                download_code="network",
+            )
+
+        # Reduced to origin and path here, once, and only this value is
+        # allowed into a message or a log line from now on.
+        target = self._redact_token(_redirect_target_label(target_url))
+
+        if not follow_redirects:
+            self._refuse_redirect(
+                what,
+                status=status,
+                target=target,
+                reason=(
+                    "a web-service call must not be redirected, so the "
+                    "configured Moodle URL is wrong or something is "
+                    "standing in front of the API"
+                ),
+            )
+
+        if followed >= MAX_REDIRECTS:
+            self._refuse_redirect(
+                what,
+                status=status,
+                target=target,
+                reason=f"more than {MAX_REDIRECTS} redirects were followed",
+            )
+
+        try:
+            same_origin = _effective_origin(
+                urllib.parse.urlparse(target_url)
+            ) == _effective_origin(urllib.parse.urlparse(self.base_url))
+        except ValueError:
+            same_origin = False
+
+        if not same_origin:
+            refusal = _cross_host_refusal(target_url, self._config.token)
+            if refusal is not None:
+                self._refuse_redirect(
+                    what, status=status, target=target, reason=refusal,
+                )
+
+        return urllib.request.Request(
+            target_url, headers={"User-Agent": _user_agent()},
+        )
+
+    def _refuse_redirect(
+        self,
+        what: str,
+        *,
+        status: int,
+        target: str,
+        reason: str,
+        download_code: str = "redirect",
+    ) -> NoReturn:
+        """Report and raise one sanitized redirect refusal.
+
+        The single place a refusal becomes text, so the log line and the
+        exception cannot drift apart and there is exactly one construction
+        site to audit for what it may contain. *target* has already been
+        reduced to origin and path by :func:`_redirect_target_label`, and
+        *reason* is a fixed phrase that quotes no part of the URL —
+        together they are the whole of what is ever said about a
+        destination Worsaga would not visit.
+
+        Warned rather than kept silent: a site whose downloads are being
+        refused needs the refusal to be visible to whoever can fix it, and
+        a message built to be safe to paste is a message worth logging.
+        """
+        where = f" to {target}" if target else ""
+        message = (
+            f"Worsaga did not follow the HTTP {status} redirect for "
+            f"{what}{where}: {reason}."
+        )
+        logger.warning("%s", message)
+        raise MoodleRedirectError(
+            message, status=status, target=target, download_code=download_code,
+        )
 
     def call(self, wsfunction: str, **params) -> dict | list:
         """Call a Moodle web-service function (read-only only).
@@ -1329,12 +1796,23 @@ class MoodleClient:
         failure, never a silently truncated result. Pass
         ``max_bytes=None`` only when an uncapped read is intended.
 
+        This is the one path that follows redirects, because on a real
+        Moodle site a redirect is an ordinary answer: plenty of them
+        offload ``pluginfile.php`` to an object store or a CDN and reply
+        with a 302 to a presigned URL. Up to :data:`MAX_REDIRECTS` hops are
+        followed under the graded policy in :meth:`_next_hop` — same-origin
+        as written, cross-host only when it is https, free of user-info,
+        not a non-routable IP literal, and would not echo a credential.
+        Anything else is refused, and the refusal names the destination's
+        origin and path only.
+
         Raises
         ------
         DownloadError
             With a stable ``code`` (``auth``, ``not_found``, ``network``,
-            ``oversize``, ``invalid_url``, ``empty``, ``rate_limited``).
-            Error messages never contain tokens or authenticated URLs.
+            ``oversize``, ``invalid_url``, ``empty``, ``rate_limited``,
+            ``redirect``). Error messages never contain tokens,
+            authenticated URLs, or a redirect target's query.
         """
         name = _download_display_name(fileurl)
         try:
@@ -1371,9 +1849,16 @@ class MoodleClient:
             # download is exactly the traffic a site notices, so it is
             # paced and bounded with everything else rather than running
             # beside the limiter.
-            data = self._issue(req, read_fn=_read, what=f"'{name}'")
+            data = self._issue(
+                req, read_fn=_read, what=f"'{name}'", follow_redirects=True,
+            )
         except DownloadError:
             raise
+        except MoodleRedirectError as exc:
+            # Already sanitized at construction: origin and path, never a
+            # query. Passed through verbatim rather than rebuilt, so there
+            # is no second place where a destination becomes text.
+            raise DownloadError(exc.download_code, str(exc)) from None
         except MoodleRateLimitedError:
             raise DownloadError(
                 "rate_limited",
@@ -1451,7 +1936,7 @@ class MoodleClient:
             for key, value in urllib.parse.parse_qsl(
                 target.query, keep_blank_values=True,
             )
-            if key.lower() not in {"token", "wstoken"}
+            if key.lower() not in _CREDENTIAL_PARAMS
         ]
         query.append(("token", self._config.token))
         return urllib.parse.urlunparse(
