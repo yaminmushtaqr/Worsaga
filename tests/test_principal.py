@@ -896,6 +896,97 @@ class TestLegacyNamespaceMigration:
             assert store.quarantined_scopes(SITE) == []
 
 
+class TestMigrationHoldsNothingOpen:
+    """Handles and locks around the migration, which Windows is strict about.
+
+    A migration that leaves a connection or a transaction open is invisible
+    on POSIX and a hard failure on Windows, where the file cannot then be
+    deleted or written by anybody else.
+    """
+
+    def test_the_file_can_be_deleted_after_migrating(self, tmp_path):
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, principal=41)
+        with CacheStore(path):
+            pass
+        path.unlink()
+        assert not path.exists()
+
+    def test_the_file_can_be_deleted_after_purging(self, tmp_path):
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, principal=None)
+        with CacheStore(path) as store:
+            store.purge_scope(SITE)
+        path.unlink()
+        assert not path.exists()
+
+    def test_the_read_only_reader_closes_its_handle(self, tmp_path):
+        from worsaga.cache import read_last_sync_at
+
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, principal=41)
+        assert read_last_sync_at(SITE, path) == 100
+        # Every early return in that reader has to run its ``finally``.
+        assert read_last_sync_at("https://nothing.invalid", path) is None
+        path.unlink()
+        assert not path.exists()
+
+    def test_a_busy_database_defers_the_migration_without_failing(
+        self, tmp_path, monkeypatch,
+    ):
+        """A contended write must not stop a cache from opening.
+
+        The migration rolls back, leaves its marker unset, and holds no
+        transaction — so the rows stay exactly where they were rather than
+        half moved, and the next open retries the whole thing.
+        """
+        import sqlite3
+
+        from worsaga.cache import CacheStore as _Store
+
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, principal=41)
+
+        def _busy(self):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(_Store, "_namespace_rows_locked", _busy)
+        with CacheStore(path) as store:
+            assert store._conn.in_transaction is False
+        monkeypatch.undo()
+
+        # Nothing moved, and nothing was recorded as done.
+        assert raw_site_keys(path) == {SITE}
+        # The next unobstructed open finishes the job.
+        with CacheStore(path):
+            pass
+        assert raw_site_keys(path) == {scope_key(SITE, 41)}
+
+    def test_a_deferred_migration_hides_nothing_in_the_meantime(
+        self, tmp_path, monkeypatch,
+    ):
+        """The failure direction is "invisible", never "somebody else's".
+
+        Until the re-keying lands the rows are under a key no query
+        builds, so a store that keeps failing to migrate reads as empty —
+        not as another account's.
+        """
+        import sqlite3
+
+        from worsaga.cache import CacheStore as _Store
+
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, principal=41)
+
+        def _busy(self):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(_Store, "_namespace_rows_locked", _busy)
+        with CacheStore(path) as store:
+            assert store.get_items(scope_key(SITE, 41), "grades") == {}
+            assert store.get_items(scope_key(SITE, 77), "grades") == {}
+
+
 class TestScrubThenNamespaceOrdering:
     """The two migrations run in one open, and the order is load-bearing.
 
