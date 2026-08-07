@@ -742,7 +742,15 @@ class DownloadError(RuntimeError):
       more hops than the cap allows. The message names the destination's
       origin and path only, never its query.
 
-    Messages never contain tokens or authenticated URLs.
+    Messages never contain tokens or authenticated URLs — and that is
+    made true where each untrusted piece becomes text, not at the CLI or
+    MCP boundary further out. Every message here is built around the
+    display name from :func:`_download_display_name`, which is a
+    *server*-chosen path tail and is scrubbed there; a redirect
+    destination is reduced to origin and path by
+    :func:`_redirect_target_label` before it is quoted. This class is
+    part of a public Python API, so a caller holding the raw exception
+    gets the same guarantee a CLI user does.
     """
 
     def __init__(self, code: str, message: str):
@@ -790,7 +798,12 @@ def _close_quietly(response: Any) -> None:
         pass
 
 
-def _read_json_response(response: Any, wsfunction: str) -> dict | list:
+def _read_json_response(
+    response: Any,
+    wsfunction: str,
+    *,
+    scrub: Callable[[str], str] = redact_text,
+) -> dict | list:
     """Read a bounded web-service reply and return the parsed JSON.
 
     Three ways this refuses, all as :class:`MoodleResponseError`:
@@ -802,8 +815,13 @@ def _read_json_response(response: Any, wsfunction: str) -> dict | list:
     - the bytes do not parse as JSON.
 
     None of the messages quote the body — only its size and declared type.
+    The declared type is itself a *server-chosen* string that two of those
+    messages reproduce, so it goes through *scrub* first, exactly as the
+    download path's display name does: a proxy or a WAF answering with a
+    header built out of the request it refused is the same shape of leak
+    from a different direction.
     """
-    content_type = (_header_value(response, "Content-Type") or "").strip()
+    content_type = scrub((_header_value(response, "Content-Type") or "").strip())
     body = response.read(MAX_RESPONSE_BYTES + 1)
     if body is None:
         body = b""
@@ -836,11 +854,38 @@ def _read_json_response(response: Any, wsfunction: str) -> dict | list:
         ) from None
 
 
-def _download_display_name(fileurl: str) -> str:
-    """Return a token-free display name (URL path tail) for error text."""
+def _download_display_name(
+    fileurl: str, *, scrub: Callable[[str], str] = redact_text,
+) -> str:
+    """Return a token-free display name (URL path tail) for error text.
+
+    The tail of a file URL's path is chosen by the **server**, and a
+    Moodle can put a credential there: a file literally named after the
+    token, or a tokenised file endpoint that carries one as a path
+    segment. Dropping the query — which is all this used to do — leaves
+    that untouched.
+
+    It matters because this one string is the subject of every download
+    failure message there is: each of the failures
+    :meth:`MoodleClient.download_file` builds directly, the rate-limit
+    refusal in :meth:`MoodleClient._issue_paced`, and the redirect
+    refusal in :meth:`MoodleClient._refuse_redirect` — the last two
+    because it is passed to :meth:`MoodleClient._issue` as *what*.
+    :class:`DownloadError` promises its messages carry no token, and
+    the CLI and MCP boundaries scrubbing them on the way out does not
+    make that promise true — a caller using this module as the public
+    Python API it is holds the raw exception and can log it.
+
+    So the scrub happens here, where the untrusted value first becomes
+    text, rather than at a boundary further out. *scrub* defaults to the
+    process-wide registry (every :class:`~worsaga.config.MoodleConfig`
+    registers its token when it is built); the client passes its own
+    :meth:`MoodleClient._redact_token`, which knows this client's token
+    whether or not anything registered it.
+    """
     path = urllib.parse.urlparse(str(fileurl or "")).path
     tail = urllib.parse.unquote(path.rsplit("/", 1)[-1]) if path else ""
-    return tail or "(file)"
+    return (scrub(tail) or "(file)") if tail else "(file)"
 
 
 def _effective_origin(parsed: urllib.parse.ParseResult) -> tuple[str, str, int]:
@@ -1742,7 +1787,9 @@ class MoodleClient:
         )
         result = self._issue(
             req,
-            read_fn=lambda response: _read_json_response(response, wsfunction),
+            read_fn=lambda response: _read_json_response(
+                response, wsfunction, scrub=self._redact_token,
+            ),
             what=wsfunction,
         )
 
@@ -1970,7 +2017,7 @@ class MoodleClient:
             ``redirect``). Error messages never contain tokens,
             authenticated URLs, or a redirect target's query.
         """
-        name = _download_display_name(fileurl)
+        name = _download_display_name(fileurl, scrub=self._redact_token)
         invalid: str | None = None
         try:
             url = self._authenticated_file_url(fileurl)
@@ -2066,7 +2113,12 @@ class MoodleClient:
                 "here because it can quote the request URL.",
             )
         except urllib.error.URLError as exc:
-            reason = getattr(exc, "reason", exc)
+            # ``reason`` is whatever the transport put there — a socket
+            # error, an SSL failure, or an OSError a handler wrapped —
+            # and urllib builds some of those around the request it was
+            # making. Scrubbed for the same reason the display name is:
+            # this message is the one thing that survives the handler.
+            reason = self._redact_token(str(getattr(exc, "reason", exc)))
             failure = (
                 "network", f"network request failed for '{name}': {reason}",
             )

@@ -20,6 +20,7 @@ from worsaga.client import (
     ALLOWED_FUNCTION_POLICIES,
     ALLOWED_FUNCTIONS,
     BLOCKED_PATTERNS,
+    DOWNLOAD_ERROR_CODES,
     IDENTITY_PARAMS,
     MAX_REDIRECTS,
     SELF_SCOPED_PARAMS,
@@ -31,6 +32,7 @@ from worsaga.client import (
     MoodleParameterError,
     MoodleRedirectError,
     MoodleRequestError,
+    MoodleResponseError,
     MoodleScopeError,
     MoodleServiceDisabledError,
     MoodleWriteAttemptError,
@@ -39,7 +41,8 @@ from worsaga.client import (
     is_service_disabled_error,
 )
 from worsaga.config import MoodleConfig
-from worsaga.redact import secret_forms
+from worsaga.ratelimit import MAX_ATTEMPTS
+from worsaga.redact import REDACTED, forget_secrets, secret_forms
 
 
 @pytest.fixture()
@@ -2020,3 +2023,183 @@ class TestEveryThreeHundredIsHandled:
                 redirect_client.download_file(MOODLE_FILE)
         assert exc_info.value.code == "network"
         assert "HTTP 500" in str(exc_info.value)
+
+
+# ── A credential in the name the server chose ──────────────────────
+#
+# ``_download_display_name`` keeps the last segment of the URL path, and
+# that segment is the *server's* to choose. Moodle's tokenised file
+# endpoint carries a credential as a path segment, and a file named after
+# a token needs no server bug at all — so the one string every download
+# failure message is built around can be the token itself.
+
+#: A Moodle file URL whose last path segment *is* the configured token.
+TOKEN_NAMED_FILE = f"https://moodle.example.com/pluginfile.php/123/{HEX_TOKEN}"
+
+
+def _token_named_failure(code: str):
+    """Return ``(fileurl, transport script, kwargs)`` provoking *code*.
+
+    Every entry aims at a URL whose display name is the token, so each of
+    the eight declared codes gets its message built around a credential.
+    """
+    def http(status: int, headers: dict | None = None):
+        carried = email.message.Message()
+        for name, value in (headers or {}).items():
+            carried[name] = value
+        return urllib.error.HTTPError(
+            TOKEN_NAMED_FILE, status, "boom", carried, None,
+        )
+
+    scenarios = {
+        # Refused before anything is sent — and the name is built anyway.
+        "invalid_url": (
+            f"https://moodle.example.com/mod/url/view.php/{HEX_TOKEN}", [], {},
+        ),
+        "empty": (TOKEN_NAMED_FILE, [_FakeResponse(b"")], {}),
+        "oversize": (
+            TOKEN_NAMED_FILE, [_FakeResponse(b"abcdef")], {"max_bytes": 3},
+        ),
+        "auth": (TOKEN_NAMED_FILE, [http(403)], {}),
+        "not_found": (TOKEN_NAMED_FILE, [http(404)], {}),
+        "network": (TOKEN_NAMED_FILE, [urllib.error.URLError("refused")], {}),
+        # Met on every attempt, so the retries run out.
+        "rate_limited": (
+            TOKEN_NAMED_FILE,
+            [http(429, {"Retry-After": "1"})] * MAX_ATTEMPTS,
+            {},
+        ),
+        # A cross-host scheme downgrade: judged, and refused.
+        "redirect": (
+            TOKEN_NAMED_FILE,
+            [http(302, {"Location": "http://files.example.net/x"})],
+            {},
+        ),
+    }
+    assert code in scenarios, (
+        f"no scenario reproduces DownloadError code {code!r} against a "
+        "token-named file; add one rather than leaving the path unchecked"
+    )
+    return scenarios[code]
+
+
+class TestATokenInTheDisplayNameNeverReachesTheMessage:
+    """``DownloadError`` promises token-free messages; make it true here.
+
+    The CLI and the MCP server both redact on the way out, so this was
+    never a live user-visible leak. But ``DownloadError`` states the
+    guarantee on its own terms, and ``MoodleClient`` is a public Python
+    API: a caller that catches the exception and logs it gets whatever
+    the message holds, with no boundary in between. So the untrusted
+    piece is scrubbed where it becomes text.
+
+    The registry is emptied immediately before each download, so nothing
+    below can pass on the strength of a secret some other layer happened
+    to register — only the client's own token can do the work.
+    """
+
+    @pytest.mark.parametrize("code", sorted(DOWNLOAD_ERROR_CODES))
+    def test_no_download_failure_quotes_the_token(self, hex_token_client, code):
+        fileurl, script, kwargs = _token_named_failure(code)
+        # The premise: the name really is the credential.
+        assert HEX_TOKEN in fileurl
+        forget_secrets()
+
+        transport = _HopTransport(script)
+        with patch("worsaga.client._open_url", side_effect=transport):
+            with pytest.raises(DownloadError) as exc_info:
+                hex_token_client.download_file(fileurl, **kwargs)
+
+        error = exc_info.value
+        assert error.code == code
+        message = str(error)
+        assert HEX_TOKEN not in message, message
+        assert not any(HEX_TOKEN in str(arg) for arg in error.args), error.args
+        # Positive half: the name was there and was replaced, rather than
+        # the message having quietly stopped naming the file at all.
+        assert REDACTED in message, message
+
+    def test_an_ordinary_filename_is_still_reported_as_written(
+        self, hex_token_client,
+    ):
+        # Guards the guard: redaction must not flatten every name into
+        # ``***``, or the failure stops telling anyone which file failed.
+        forget_secrets()
+        transport = _HopTransport([
+            urllib.error.HTTPError(MOODLE_FILE, 404, "nf", None, None),
+        ])
+        with patch("worsaga.client._open_url", side_effect=transport):
+            with pytest.raises(DownloadError) as exc_info:
+                hex_token_client.download_file(
+                    "https://moodle.example.com/pluginfile.php/123/lecture-04.pdf",
+                )
+        message = str(exc_info.value)
+        assert "lecture-04.pdf" in message
+        assert REDACTED not in message
+
+    def test_a_credential_parameter_in_the_name_goes_too(self, hex_token_client):
+        """The other redaction rule, reached through the same seam.
+
+        A path segment can carry a credential belonging to somebody
+        else — one this client was never configured with — written the
+        way Moodle writes them into the links it returns. Catching that
+        is the parameter rule's job, and it applies here because the
+        scrub is the shared implementation rather than a bespoke compare
+        against our own token.
+        """
+        forget_secrets()
+        stranger = "wstoken%3Dnot-this-clients-credential"
+        transport = _HopTransport([
+            urllib.error.HTTPError(MOODLE_FILE, 404, "nf", None, None),
+        ])
+        with patch("worsaga.client._open_url", side_effect=transport):
+            with pytest.raises(DownloadError) as exc_info:
+                hex_token_client.download_file(
+                    f"https://moodle.example.com/pluginfile.php/123/{stranger}",
+                )
+        message = str(exc_info.value)
+        assert "not-this-clients-credential" not in message
+        assert REDACTED in message
+
+
+class TestServerChosenStringsInWebServiceMessages:
+    """The same class of exposure on the web-service path.
+
+    A reply's declared ``Content-Type`` is server-chosen text that two
+    ``MoodleResponseError`` messages reproduce verbatim, and ``URLError``
+    carries a ``reason`` urllib may have built around the request it was
+    making. Neither is the download display name, and both are the same
+    mistake: an untrusted string quoted into a message that promises not
+    to carry a credential.
+    """
+
+    @pytest.mark.parametrize("content_type", [
+        "text/html; boundary=" + HEX_TOKEN,
+        "application/x-echo; wstoken=" + HEX_TOKEN,
+    ])
+    def test_a_declared_content_type_cannot_carry_the_token(
+        self, hex_token_client, content_type,
+    ):
+        forget_secrets()
+        response = _FakeResponse(
+            b"<html>login</html>", headers={"Content-Type": content_type},
+        )
+        with patch("worsaga.client._open_url", return_value=response):
+            with pytest.raises(MoodleResponseError) as exc_info:
+                hex_token_client.site_info()
+        message = str(exc_info.value)
+        assert HEX_TOKEN not in message, message
+        assert REDACTED in message
+
+    def test_a_url_error_reason_cannot_carry_the_token(self, hex_token_client):
+        forget_secrets()
+        reason = f"tunnel to /pluginfile.php?token={HEX_TOKEN} failed"
+        with patch(
+            "worsaga.client._open_url",
+            side_effect=urllib.error.URLError(reason),
+        ):
+            with pytest.raises(DownloadError) as exc_info:
+                hex_token_client.download_file(MOODLE_FILE)
+        message = str(exc_info.value)
+        assert exc_info.value.code == "network"
+        assert HEX_TOKEN not in message, message
