@@ -7,6 +7,7 @@ preserved as structured dicts.
 
 import inspect
 import json
+import time
 
 import pytest
 from unittest.mock import patch
@@ -1020,7 +1021,11 @@ class TestSecondAccountMcp:
             store.bind_principal(other, 999)
             store.record_change(
                 other, "grades", "1:1",
-                {"kind": "grade_updated", "title": "Not yours"}, now=1,
+                {"kind": "grade_updated", "title": "Not yours"},
+                # Recent on purpose. Dated at the epoch it fell outside
+                # every window ``get_changes`` can ask for, so the tests
+                # below passed whether or not the scoping worked.
+                now=int(time.time()),
             )
             store.commit()
         with TextIndexStore(index_path) as store:
@@ -1064,7 +1069,15 @@ class TestSecondAccountMcp:
     def test_get_changes_never_replays_the_other_accounts_history(
         self, tmp_path, monkeypatch,
     ):
-        client, _ = self._with_another_accounts_data(tmp_path, monkeypatch)
+        from worsaga.cache import CacheStore
+
+        client, other = self._with_another_accounts_data(tmp_path, monkeypatch)
+        # Prove the event is real and inside the window being asked for,
+        # so an empty answer below is the scoping and not the clock.
+        with CacheStore(tmp_path / "shared-cache.db") as store:
+            theirs = store.get_changes(other, since_ts=0)
+        assert [event["title"] for event in theirs] == ["Not yours"]
+
         with patch.object(mcp_server, "_get_client", return_value=client):
             events = mcp_server.get_changes(since_days=365)
         assert all(event.get("title") != "Not yours" for event in events)
