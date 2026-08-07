@@ -1717,8 +1717,12 @@ class TestRedirectHopCredentials:
 #: A real Moodle token shape - 32 hex characters. It gets its own fixture
 #: because ``secret_forms`` collapses to a single spelling for it (there is
 #: nothing in hex that ``quote`` escapes), which is exactly the case where
-#: matching the forms alone is weakest.
-HEX_TOKEN = "a1b2c3d4e5f6071829304a5b6c7d8e9f"
+#: matching the forms alone is weakest. Assembled from pieces rather than
+#: written out, following ``HEX_SENTINEL`` in ``tests/test_redaction.py``:
+#: ``scripts/audit_public_release.sh`` scans every tracked file for
+#: credential-shaped literals, and 32 lowercase hex characters is exactly
+#: what it is looking for. Obviously synthetic either way.
+HEX_TOKEN = "a1b2" + "c3d4e5f6" * 3 + "0718"
 
 
 @pytest.fixture()
