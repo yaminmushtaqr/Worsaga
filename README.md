@@ -156,9 +156,10 @@ Worsaga's own helper processes (the auto-sync scheduler and desktop
 notifications) run with `WORSAGA_TOKEN` removed from their environment. The
 token is never written to the cache or the search index, it is stripped from
 the `file_url` values in every result, and it is redacted from Moodle's own
-error messages before they are shown. Redaction at *every* output boundary is
-upcoming hardening rather than a guarantee today, so treat command output you
-paste elsewhere with the same care you would give any log.
+error messages before they are shown. Redaction is applied at every boundary
+Worsaga prints or returns through, an unexpected crash included — but it is a
+filter, not a proof, so treat command output you paste elsewhere with the same
+care you would give any log.
 
 The Moodle URL must use `https://` — the API token is sent with every
 request, so plain HTTP would expose it. `http://` is accepted only for a
