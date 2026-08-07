@@ -516,15 +516,19 @@ what is stored, not by guessing from the words: those stored words are not
 the words Moodle sent, so the row is adopted quietly rather than compared
 and reported as a change nobody made.
 
-The scrub reaches every row it can read. A grade row whose stored JSON will
-not parse — or will not re-encode once scrubbed — is skipped rather than
-deleted and the migration still records itself as done, so its words stay
-in the file. A row that will not parse is not inert, either: reading a
-category decodes every row it selects, so such a row can make reads of that
-category fail outright. It takes corruption or truncation from outside
-Worsaga to produce one, because every row Worsaga writes is valid JSON. If
-it happens, delete the cache file and let the next sync rebuild it —
-`worsaga config` prints its path.
+The scrub reaches every row it can read, and **deletes the ones it
+cannot**. A grade row whose stored JSON will not parse, or will not
+re-encode once scrubbed, is removed rather than left in place: skipping it
+would leave its words in the file with the migration recorded as done, so
+nothing would ever come back for them. Nothing is lost that was usable —
+such a row is not inert but actively harmful, because reading a category
+decodes every row it selects, so one unreadable row can make reads of that
+category fail outright. Rows that parse are never deleted, whatever shape
+they are in. It takes corruption or truncation from outside Worsaga to
+produce an unreadable row, because every row Worsaga writes is valid JSON.
+
+A cache written by a *newer* Worsaga is left alone entirely — neither
+migration runs against a format this build cannot be sure it understands.
 
 `worsaga sync` exits **1** when it could not fetch a single category, so a
 script or a scheduled job can tell a working sync from one that silently
@@ -534,9 +538,25 @@ reached nothing; a partial sync prints its warnings and exits 0. With
 
 The cache lives in the platform-native user data directory
 (`WORSAGA_CACHE_PATH` overrides the location). Tokens and authenticated URLs
-are never written to it, and cache rows are keyed by Moodle site, so demo-mode
-data never mixes with real course data. The MCP equivalents are `sync_now()`
-and `get_changes()`.
+are never written to it, and every row is keyed by **both** the Moodle site
+and the account that fetched it — the user id the site itself reports, not
+one you can configure — so two accounts on one machine keep separate
+histories and separate search results, and demo-mode data never mixes with
+real course data. The MCP equivalents are `sync_now()` and `get_changes()`.
+
+**Upgrading an older store.** Rows written before per-account keying carry
+no account, and Worsaga will not guess whose they are: it adopts them only
+when the store itself recorded the account, and otherwise **quarantines**
+them — they stay in the file, are ignored by every query, and are removed
+only when you purge. A store written by 0.8.2 carries that record, so the
+ordinary upgrade is seamless. An older one may not, in which case your
+cached history or search results go quiet until you rebuild them with
+`worsaga sync` or `worsaga index`; the one-line notice printed on the first
+run afterwards says which. Reading with no verified account — `worsaga
+changes` and `worsaga search-text` make no network request, so in a fresh
+process there is no account to check against — resolves to the single
+account a store holds, and reports nothing at all when it holds two rather
+than guessing which one is asking.
 
 ## Watch mode and auto-sync
 
