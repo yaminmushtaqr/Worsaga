@@ -5,7 +5,9 @@ exit code of ``worsaga sync``, the ``outcome`` field on the MCP payload,
 and the one-line messages a human reads on stderr.
 """
 
+import email.message
 import json
+import urllib.error
 
 import pytest
 from unittest.mock import patch
@@ -13,7 +15,13 @@ from unittest.mock import patch
 from worsaga import cli as cli_module
 from worsaga import syncstate
 from worsaga.cli import main
-from worsaga.client import MoodleRateLimitedError
+from worsaga.client import (
+    DOWNLOAD_ERROR_CODES,
+    DownloadError,
+    MoodleClient,
+    MoodleRateLimitedError,
+)
+from worsaga.config import MoodleConfig
 
 SITE = "https://moodle.example.edu"
 
@@ -315,37 +323,270 @@ class TestMcpSyncNow:
             "but absent from mcp_server.ERROR_CODES"
         )
 
-    def test_the_declared_download_codes_are_the_ones_raised(self):
-        """And the declared list is the truth about what the code raises.
 
-        The subset check above is only worth as much as
-        ``DOWNLOAD_ERROR_CODES`` being honest, so read the literals
-        ``client.py`` actually constructs a ``DownloadError`` with. A new
-        failure mode raised with a fresh code fails here rather than
-        reaching an agent as a value outside the closed set.
+# ── The download-code vocabulary ───────────────────────────────────
+#
+# ``DOWNLOAD_ERROR_CODES`` is republished verbatim as part of the closed
+# set an agent branches on, so "the declaration is the truth" has to be
+# a checked property rather than a claim.
+#
+# It is checked twice below, from opposite ends, because neither half
+# subsumes the other:
+#
+# - :meth:`test_each_declared_code_is_what_the_client_actually_raises`
+#   drives all eight failure modes through ``download_file`` with a
+#   scripted transport. It tests the real path, so no construction shape
+#   can hide from it, and a code misspelled where it is raised fails
+#   here.
+# - :func:`_download_codes_in_source` reads the module, so a *ninth*
+#   code introduced on a path nobody thought to script cannot slip past
+#   for want of a scenario.
+#
+# The previous single test was source-reading only, and it lied: it
+# matched ``DownloadError("literal", ...)`` alone and therefore saw
+# three of the eight codes, missing every one assigned into a tuple and
+# raised through ``DownloadError(*failure)`` — including ``"redirect"``,
+# the code the declaration was introduced for. Its assertion was a
+# subset check, which a scan that sees nothing at all satisfies. Both
+# halves below assert *equality* with the declared set for exactly that
+# reason.
+
+DOWNLOAD_URL = f"{SITE}/pluginfile.php/123/notes.pdf"
+
+
+class _Reply:
+    """A ``_open_url`` result: context manager, headers, bounded read."""
+
+    def __init__(self, body: bytes = b"ok", headers: dict | None = None):
+        self.body = body
+        self.headers = headers or {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self, size=None):
+        return self.body if size is None else self.body[:size]
+
+
+def _status(code: int, headers: dict | None = None) -> urllib.error.HTTPError:
+    """A bodiless HTTP failure as the no-redirect opener delivers one."""
+    carried = email.message.Message()
+    for name, value in (headers or {}).items():
+        carried[name] = value
+    return urllib.error.HTTPError(DOWNLOAD_URL, code, "boom", carried, None)
+
+
+class _Wire:
+    """Replays a script of replies, repeating the last one indefinitely.
+
+    Repeating matters for the rate-limit scenario, which has to meet the
+    same refusal on every attempt. An empty script is an assertion
+    failure, so a scenario that expects no request proves it.
+    """
+
+    def __init__(self, *script):
+        self.script = list(script)
+        self.urls: list[str] = []
+
+    def __call__(self, req, timeout=30):
+        self.urls.append(req.full_url)
+        if not self.script:
+            raise AssertionError(f"unexpected request to {req.full_url}")
+        step = self.script.pop(0) if len(self.script) > 1 else self.script[0]
+        if isinstance(step, BaseException):
+            raise step
+        return step
+
+
+def _download_scenario(code: str):
+    """Return ``(fileurl, wire script, kwargs)`` that provokes *code*.
+
+    Raises rather than returning a default for a code it does not know,
+    so adding a code to ``DOWNLOAD_ERROR_CODES`` without a way to
+    reproduce it fails loudly instead of going untested.
+    """
+    if code == "invalid_url":
+        # Not a Moodle file endpoint: refused before anything is sent.
+        return f"{SITE}/mod/url/view.php?id=1", (), {}
+    if code == "empty":
+        return DOWNLOAD_URL, (_Reply(b""),), {}
+    if code == "oversize":
+        return DOWNLOAD_URL, (_Reply(b"abcdef"),), {"max_bytes": 3}
+    if code == "auth":
+        return DOWNLOAD_URL, (_status(403),), {}
+    if code == "not_found":
+        return DOWNLOAD_URL, (_status(404),), {}
+    if code == "network":
+        return DOWNLOAD_URL, (_status(500),), {}
+    if code == "rate_limited":
+        # Met on every attempt, so the retries run out. The suite's
+        # coordinators sleep through a no-op, so nothing actually waits.
+        return DOWNLOAD_URL, (_status(429, {"Retry-After": "1"}),), {}
+    if code == "redirect":
+        # A cross-host scheme downgrade: judged, and refused.
+        return (
+            DOWNLOAD_URL,
+            (_status(302, {"Location": "http://files.example.net/x"}),),
+            {},
+        )
+    raise AssertionError(
+        f"no scenario reproduces DownloadError code {code!r}; add one "
+        "rather than leaving a declared code undriven"
+    )
+
+
+def _download_codes_in_source() -> set[str]:
+    """Return every code literal ``client.py`` can put in a DownloadError.
+
+    Reads the three construction shapes the module actually uses, and
+    **fails on a fourth** rather than quietly returning a short answer —
+    which is precisely how the version this replaces came to see three
+    codes out of eight while claiming to see them all:
+
+    - ``DownloadError("literal", ...)``, a direct construction;
+    - ``failure = ("literal", ...)`` raised later as
+      ``DownloadError(*failure)`` — the shape the whole download failure
+      table uses, deliberately built outside the ``except`` handler so
+      no urllib error is attached as context;
+    - ``failure = (exc.download_code, ...)``, the redirect path, where
+      the code rides in on a ``MoodleRedirectError``. Resolved from the
+      ``download_code=`` literals passed at the refusal sites plus the
+      keyword-only default they fall back to.
+    """
+    import ast
+    import inspect
+
+    from worsaga import client as client_module
+
+    tree = ast.parse(inspect.getsource(client_module))
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+
+    def _string(node) -> str | None:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        return None
+
+    # Names splatted into a DownloadError: ``DownloadError(*failure)``.
+    splatted = {
+        arg.value.id
+        for node in calls
+        if isinstance(node.func, ast.Name) and node.func.id == "DownloadError"
+        for arg in node.args
+        if isinstance(arg, ast.Starred) and isinstance(arg.value, ast.Name)
+    }
+
+    # Every value ``MoodleRedirectError.download_code`` can hold: the
+    # literals passed at the refusal sites, and the parameter defaults.
+    redirect_codes = {
+        _string(keyword.value)
+        for node in calls
+        for keyword in node.keywords
+        if keyword.arg == "download_code" and _string(keyword.value) is not None
+    }
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        spec = node.args
+        defaults = dict(zip(
+            [arg.arg for arg in spec.args][len(spec.args) - len(spec.defaults):],
+            spec.defaults,
+        ))
+        defaults.update(dict(zip(
+            [arg.arg for arg in spec.kwonlyargs], spec.kw_defaults,
+        )))
+        fallback = _string(defaults.get("download_code"))
+        if fallback is not None:
+            redirect_codes.add(fallback)
+
+    codes: set[str] = set()
+    unresolved: list[str] = []
+
+    for node in calls:
+        if not (isinstance(node.func, ast.Name) and node.func.id == "DownloadError"):
+            continue
+        if not node.args:
+            unresolved.append("DownloadError() with no code argument")
+            continue
+        first = node.args[0]
+        if isinstance(first, ast.Starred):
+            continue  # Resolved through the assignment below.
+        literal = _string(first)
+        if literal is None:
+            unresolved.append(f"DownloadError(<{type(first).__name__}>, ...)")
+        else:
+            codes.add(literal)
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Tuple):
+            continue
+        if not any(
+            isinstance(target, ast.Name) and target.id in splatted
+            for target in node.targets
+        ):
+            continue
+        if not node.value.elts:
+            unresolved.append("an empty failure tuple")
+            continue
+        first = node.value.elts[0]
+        literal = _string(first)
+        if literal is not None:
+            codes.add(literal)
+        elif isinstance(first, ast.Attribute) and first.attr == "download_code":
+            codes |= redirect_codes
+        else:
+            unresolved.append(
+                f"failure tuple beginning with <{type(first).__name__}>"
+            )
+
+    assert not unresolved, (
+        "this scan cannot see the code in: " + "; ".join(sorted(unresolved))
+        + " — teach it that shape rather than letting it report a short "
+        "answer, which is how it silently covered three codes of eight"
+    )
+    return codes
+
+
+class TestDownloadCodeVocabulary:
+    @pytest.mark.parametrize("expected", sorted(DOWNLOAD_ERROR_CODES))
+    def test_each_declared_code_is_what_the_client_actually_raises(
+        self, expected,
+    ):
+        """Every declared code, driven out of ``download_file`` for real.
+
+        A code misspelled where it is raised no longer passes: this
+        compares what the client produced against the declaration, on
+        the real path, with no source text involved.
         """
-        import ast
-        import inspect
+        fileurl, script, kwargs = _download_scenario(expected)
+        client = MoodleClient(
+            config=MoodleConfig(url=SITE, token="scenario-token", userid=1),
+        )
+        wire = _Wire(*script)
+        with patch("worsaga.client._open_url", side_effect=wire):
+            with pytest.raises(DownloadError) as exc_info:
+                client.download_file(fileurl, **kwargs)
 
-        from worsaga import client as client_module
-        from worsaga.client import DOWNLOAD_ERROR_CODES
+        assert exc_info.value.code == expected
+        assert exc_info.value.code in DOWNLOAD_ERROR_CODES
+        if not script:
+            assert wire.urls == [], "nothing should have gone on the wire"
 
-        tree = ast.parse(inspect.getsource(client_module))
-        raised = {
-            node.args[0].value
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "DownloadError"
-            and node.args
-            and isinstance(node.args[0], ast.Constant)
-            and isinstance(node.args[0].value, str)
-        }
-        assert raised, "found no DownloadError construction to check"
-        undeclared = raised - set(DOWNLOAD_ERROR_CODES)
-        assert not undeclared, (
-            f"client.py raises DownloadError code(s) {sorted(undeclared)} "
-            "that DOWNLOAD_ERROR_CODES does not declare"
+    def test_the_source_declares_exactly_the_codes_it_can_raise(self):
+        """And no ninth code hides on a path nobody scripted.
+
+        Equality, not containment: a scan that goes blind to a
+        construction shape fails here instead of reporting a subset that
+        trivially passes.
+        """
+        codes = _download_codes_in_source()
+        assert codes == set(DOWNLOAD_ERROR_CODES), (
+            "client.py can raise DownloadError code(s) "
+            f"{sorted(codes - set(DOWNLOAD_ERROR_CODES))} that are not "
+            "declared, and declares "
+            f"{sorted(set(DOWNLOAD_ERROR_CODES) - codes)} that it never raises"
         )
 
 
