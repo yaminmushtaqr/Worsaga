@@ -155,7 +155,7 @@ def _percent_encodings(secret: str) -> tuple[str, ...]:
         return ()
 
 
-def _secret_forms(secret: str) -> tuple[str, ...]:
+def secret_forms(secret: str) -> tuple[str, ...]:
     """Return every spelling of *secret* that could reach an output stream.
 
     The raw value, the two percent-encodings ``urlencode`` produces, each
@@ -163,6 +163,14 @@ def _secret_forms(secret: str) -> tuple[str, ...]:
     link's query string), and the lower-case-escape spelling of all of
     them. Longest first, so a double-encoded form is replaced before the
     shorter spelling it contains.
+
+    Public because it now has a second caller. The Moodle client's
+    redirect policy has to answer "would this URL hand our token to
+    another host?", which is the same question this module answers when it
+    scrubs an output stream, and the two must not drift: a spelling one
+    knows about and the other does not is exactly the gap a leak fits
+    through. So there is one definition of what a secret looks like, and
+    both read it.
     """
     forms = {secret}
     for encoded in _percent_encodings(secret):
@@ -204,7 +212,7 @@ def remember_secret(value: Any) -> bool:
         return False
     with _lock:
         if secret not in _secrets:
-            _secrets[secret] = _secret_forms(secret)
+            _secrets[secret] = secret_forms(secret)
     return True
 
 
@@ -231,7 +239,7 @@ def _forms(secrets: Iterable[str] | None) -> tuple[str, ...]:
     collected: list[str] = []
     for secret in secrets:
         if isinstance(secret, str) and len(secret.strip()) >= MIN_SECRET_LENGTH:
-            collected.extend(_secret_forms(secret.strip()))
+            collected.extend(secret_forms(secret.strip()))
     return tuple(sorted(set(collected), key=len, reverse=True))
 
 
@@ -708,4 +716,5 @@ __all__ = [
     "redact_url",
     "remember_secret",
     "remove_log_redaction",
+    "secret_forms",
 ]
