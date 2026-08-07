@@ -515,11 +515,15 @@ what is stored, not by guessing from the words: those stored words are not
 the words Moodle sent, so the row is adopted quietly rather than compared
 and reported as a change nobody made.
 
-The scrub reaches every row it can read. A grade row whose stored JSON no
-longer parses, or will not re-encode, is skipped rather than deleted and
-the migration still records itself as done: that row is inert to Worsaga,
-but its words stay in the file until a later sync overwrites it — which for
-an item that never appears in another snapshot does not happen.
+The scrub reaches every row it can read. A grade row whose stored JSON will
+not parse — or will not re-encode once scrubbed — is skipped rather than
+deleted and the migration still records itself as done, so its words stay
+in the file. A row that will not parse is not inert, either: reading a
+category decodes every row it selects, so such a row can make reads of that
+category fail outright. It takes corruption or truncation from outside
+Worsaga to produce one, because every row Worsaga writes is valid JSON. If
+it happens, delete the cache file and let the next sync rebuild it —
+`worsaga config` prints its path.
 
 `worsaga sync` exits **1** when it could not fetch a single category, so a
 script or a scheduled job can tell a working sync from one that silently
@@ -824,10 +828,10 @@ apply: the configured token in any of its encoded spellings, and any
 credentials Moodle mints into the links it hands back, such as a
 notification's `contexturl` or a calendar event URL.
 
-The boundary is those wrapped streams and those tool results. An unexpected
-crash sits outside it: the interpreter formats the traceback after the CLI
-has put the real streams back, so a secret carried in an unhandled
-exception's message would print unfiltered.
+That covers an unexpected crash as well. A traceback from an exception the
+CLI did not handle is formatted and filtered while the wrapped streams are
+still in place, rather than being printed by the interpreter after they have
+been put back, and the command still exits non-zero.
 
 Reading changes nothing on Moodle, but read-only LMS data is still sensitive.
 Course materials, grades, messages, notifications, and Moodle URLs may all

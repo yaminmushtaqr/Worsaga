@@ -10,6 +10,7 @@ Run from a clean checkout:
 git status --short
 python -m pip install --upgrade build twine
 pytest
+rm -rf dist
 python -m build
 bash scripts/audit_public_release.sh --dist-only
 python -m twine check dist/*
@@ -22,6 +23,13 @@ same ones; the tracked-file scans run either way. Plain
 `bash scripts/audit_public_release.sh` still builds first, for a check that
 is not part of a release. The audit prints the sha256 of each artifact it
 read, so a published file can be matched back to the run that cleared it.
+
+**Clear `dist/` first**, as above. `python -m build` adds to that directory
+rather than replacing it, so an earlier version's wheel or sdist survives
+there, gets audited alongside the new one, and is uploaded by any command
+that expands `dist/*`. The audit refuses a `dist/` holding anything other
+than exactly one sdist and exactly one wheel, and refuses an archive it
+cannot extract rather than scanning the empty directory that would leave.
 
 Then run the MCP server out of the wheel itself, in a virtual environment
 that has nothing else in it (`smoke-env/Scripts/` on Windows):
@@ -95,5 +103,10 @@ Use a scoped PyPI API token only if trusted publishing is unavailable:
 ```bash
 python -m twine upload dist/*
 ```
+
+This uploads every distribution in `dist/`, so it publishes exactly what the
+audit cleared only if `dist/` was cleared before the build. Run the
+pre-release checks above first; the audit fails on a `dist/` that holds
+anything else.
 
 Never commit PyPI tokens.

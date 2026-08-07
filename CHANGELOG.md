@@ -140,11 +140,15 @@ All notable changes to Worsaga are documented in this file.
   words are still there.
 
   Where it stops short is one row at a time: a grade row whose stored JSON
-  no longer parses, or will not re-encode, is skipped rather than deleted
-  and the migration still records itself as done. Such a row is inert to
-  Worsaga — nothing reads it — but its words stay in the file until a
-  later sync overwrites that row, which for an item that never appears in
-  another snapshot does not happen.
+  will not parse — or will not re-encode once scrubbed — is skipped rather
+  than deleted and the migration still records itself as done, so its words
+  stay in the file. A row that will not parse is not sitting there
+  harmlessly, either: reading a category decodes every row it selects, so a
+  row the migration could not read is a row that can make reads of that
+  category fail outright. It takes corruption or truncation from outside
+  Worsaga to produce one, because every row Worsaga writes is valid JSON,
+  and the remedy when it happens is to delete the cache file and let the
+  next sync rebuild it.
 
   The cache and the search index now also open with SQLite's
   `secure_delete` on, so content a delete or an update frees is zeroed

@@ -16,25 +16,46 @@
 #   --dist-only   scan the artifacts already in dist/ instead of building
 #                 fresh ones
 #
-# The tracked-file scans run in every mode.
+# The two options are mutually exclusive, and the tracked-file scans run in
+# every mode.
 #
 # --dist-only exists so a publishing pipeline can build once and audit the
 # files it is about to upload. Building inside the audit means the audit can
 # only ever vouch for its own copy, and the copy that reaches the index is a
 # second, unscanned build.
+#
+# Whichever mode scans artifacts, dist/ must hold exactly one sdist and
+# exactly one wheel, and both must extract: a leftover from an earlier
+# version would otherwise be scanned here and uploaded by a `twine upload
+# dist/*`, and an archive that cannot be read would be scanned as an empty
+# directory and reported as passing.
 
 set -u
+
+USAGE="usage: $0 [--no-build | --dist-only]"
 
 # build      build fresh artifacts and scan those (the default)
 # dist-only  scan whatever is already in dist/
 # none       tracked files only
 ARTIFACT_MODE=build
+mode_chosen=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --no-build) ARTIFACT_MODE=none ;;
-        --dist-only) ARTIFACT_MODE=dist-only ;;
+        --no-build | --dist-only)
+            if [ "$mode_chosen" -eq 1 ]; then
+                echo "$USAGE" >&2
+                echo "  --no-build and --dist-only are mutually exclusive" >&2
+                exit 2
+            fi
+            mode_chosen=1
+            if [ "$1" = "--no-build" ]; then
+                ARTIFACT_MODE=none
+            else
+                ARTIFACT_MODE=dist-only
+            fi
+            ;;
         *)
-            echo "usage: $0 [--no-build | --dist-only]" >&2
+            echo "$USAGE" >&2
             exit 2
             ;;
     esac
@@ -154,30 +175,63 @@ if [ "$ARTIFACT_MODE" != "none" ]; then
             artifacts_ready=0
         fi
     fi
+    # Counted before anything is extracted or scanned. A dist/ that was
+    # never cleared holds an earlier version's files as well, and scanning
+    # "whatever is there" is how a stale artifact gets audited into a
+    # release — and, where the upload is `twine upload dist/*`, published.
+    if [ "$artifacts_ready" -eq 1 ]; then
+        sdist_count=0
+        for sdist in dist/*.tar.gz; do
+            [ -e "$sdist" ] || continue
+            sdist_count=$((sdist_count + 1))
+        done
+        wheel_count=0
+        for wheel in dist/*.whl; do
+            [ -e "$wheel" ] || continue
+            wheel_count=$((wheel_count + 1))
+        done
+        if [ "$sdist_count" -ne 1 ] || [ "$wheel_count" -ne 1 ]; then
+            echo "dist/ holds $sdist_count sdist(s) and $wheel_count wheel(s)" >&2
+            fail "expected exactly one sdist and one wheel in dist/"
+            artifacts_ready=0
+        fi
+    fi
     if [ "$artifacts_ready" -eq 1 ]; then
         AUDIT_TMP=$(mktemp -d)
         trap 'rm -rf "$AUDIT_TMP"' EXIT
 
         echo "== Artifact digests (sha256) =="
-        artifact_digests dist
+        # An artifact that cannot even be read is a finding: the scans
+        # below would otherwise carry on over whatever did unpack.
+        if ! artifact_digests dist; then
+            fail "could not hash the artifacts in dist/"
+        fi
 
         echo "== Scanning sdist and wheel contents =="
-        found_sdist=0
+        # One directory per archive. Co-extracting into a shared path lets
+        # a later archive overwrite an earlier one's files, which is
+        # exactly the difference an audit is supposed to see.
+        index=0
         for sdist in dist/*.tar.gz; do
             [ -e "$sdist" ] || continue
-            found_sdist=1
-            mkdir -p "$AUDIT_TMP/sdist"
-            tar -xzf "$sdist" -C "$AUDIT_TMP/sdist"
+            index=$((index + 1))
+            mkdir -p "$AUDIT_TMP/sdist-$index"
+            # An extraction that fails must fail the audit. Left
+            # unchecked, the content scans run over an empty directory and
+            # the run reports "audit passed" having inspected nothing.
+            if ! tar -xzf "$sdist" -C "$AUDIT_TMP/sdist-$index"; then
+                fail "could not extract $sdist"
+            fi
         done
-        [ "$found_sdist" -eq 1 ] || fail "no sdist in dist/"
-        found_wheel=0
+        index=0
         for wheel in dist/*.whl; do
             [ -e "$wheel" ] || continue
-            found_wheel=1
-            mkdir -p "$AUDIT_TMP/wheel"
-            python -m zipfile -e "$wheel" "$AUDIT_TMP/wheel" > /dev/null
+            index=$((index + 1))
+            mkdir -p "$AUDIT_TMP/wheel-$index"
+            if ! python -m zipfile -e "$wheel" "$AUDIT_TMP/wheel-$index" > /dev/null; then
+                fail "could not extract $wheel"
+            fi
         done
-        [ "$found_wheel" -eq 1 ] || fail "no wheel in dist/"
 
         bad_names=$(find "$AUDIT_TMP" -type f | grep -E "$PRIVATE_FILE_NAMES" || true)
         if [ -n "$bad_names" ]; then
