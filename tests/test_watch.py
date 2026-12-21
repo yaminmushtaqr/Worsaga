@@ -649,7 +649,7 @@ class TestCyclesThatCannotTakeTheLock:
         captured = capsys.readouterr()
         assert client.course_fetches == 0
         assert captured.out.count(
-            "skipped (the sync lock could not be created)"
+            "skipped (the sync lock could not be taken)"
         ) == 2
         # The reason, in full, where a person will see it: what failed,
         # where, and what still works.
@@ -665,7 +665,7 @@ class TestCyclesThatCannotTakeTheLock:
              patch("time.sleep"):
             main(["watch", "--cycles", "1", "--no-notify", "-q"])
         captured = capsys.readouterr()
-        assert "skipped (the sync lock could not be created)" in captured.out
+        assert "skipped (the sync lock could not be taken)" in captured.out
         assert "Warning: the sync lock could not be created in" in captured.err
 
     def test_json_carries_the_reason(self, capsys, no_lock_files):

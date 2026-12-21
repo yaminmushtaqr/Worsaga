@@ -221,3 +221,31 @@ def test_the_plain_reader_still_returns_everything():
     client = Mock()
     client.get_popup_notifications.return_value = _mixed_notifications()
     assert [row["id"] for row in get_notifications(client)] == [4, 3, 2, 1]
+
+
+class TestTheLimitIsSaidWhereTheFilterIsOffered:
+    """Both filters run here, over the newest 100 Moodle returns.
+
+    Neither function Moodle offers can be asked for unread notifications
+    only, or for messages since a time, so what a surface promises has
+    to stop at what can be kept.
+    """
+
+    def test_the_notifications_option(self, capsys):
+        from worsaga.cli import main
+
+        with pytest.raises(SystemExit):
+            main(["notifications", "--help"])
+        text = " ".join(capsys.readouterr().out.split())
+        assert "Only request unread notifications" not in text
+        assert "the newest 100 are fetched either way" in text
+        assert "an unread one older than those 100 is not shown" in text
+
+    def test_the_messages_tool(self):
+        pytest.importorskip("mcp")
+        from worsaga import mcp_server
+
+        text = " ".join((mcp_server.get_messages.__doc__ or "").split())
+        assert "every message Moodle will return" not in text
+        assert "The newest 100 messages are fetched" in text
+        assert "not every message there is" in text

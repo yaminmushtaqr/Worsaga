@@ -1459,8 +1459,11 @@ def get_notifications(unread_only: bool = False) -> dict[str, Any]:
 def get_messages(since_days: int | None = None) -> list[dict[str, Any]]:
     """Return messages without marking them read.
 
-    *since_days* is clamped to 0-365; omit it for every message Moodle
-    will return.
+    The newest 100 messages are fetched, and *since_days* (clamped to
+    0-365) is applied to those here: Moodle's function has no time
+    filter to ask for. A window holding more than 100 messages returns
+    only its newest 100, and omitting *since_days* returns those 100,
+    not every message there is.
     """
     client = _get_client()
     announce_third_party_collection(

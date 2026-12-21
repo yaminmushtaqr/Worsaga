@@ -2048,15 +2048,23 @@ class TestCliSurface:
         with patch("worsaga.cli.autosync_status", return_value=fake):
             main(["auto-sync", "status"])
         captured = capsys.readouterr()
+        err = " ".join(captured.err.split())
         assert "last outcome: skipped" in captured.out
-        assert "lock file could not be created" in captured.err
-        assert "worsaga config" in captured.err
+        # Both causes, since the record does not say which it was: a
+        # directory nothing can be created in, and an abandoned lock that
+        # cannot be deleted from a directory that is otherwise fine.
+        assert "no lock file can be created in that directory" in err
+        assert "by a sync that is no longer running cannot be deleted" in err
+        assert "worsaga config" in err
         # A sync started by hand gets past the missing lock, not past a
         # directory the cache cannot be written to either.
-        assert "not stopped by this" not in captured.err
-        assert "needs the same directory to write the cache" in captured.err
-        # And the limit of this report: it shows what could be recorded.
-        assert "a skipped run leaves no record" in captured.err
+        assert "not stopped by this" not in err
+        assert "needs the same directory to write the cache" in err
+        # And the limit of this report: it shows what could be recorded,
+        # and promises nothing about what a scheduler keeps.
+        assert "a skipped run leaves no record" in err
+        assert "scheduler's own log has the message" not in err
+        assert "some schedulers keep in a log and others discard" in err
 
     def test_status_says_nothing_extra_for_an_ordinary_skip(self, capsys):
         fake = {"platform": "windows", "method": "schtasks",
@@ -2096,7 +2104,7 @@ class TestCliSurface:
             main(["auto-sync", "status"])
         captured = capsys.readouterr()
         assert "last outcome: skipped" in captured.out
-        assert "lock file could not be created" in captured.err
+        assert "could not take its lock" in captured.err
 
     def test_status_unknown_human(self, capsys):
         fake = {"platform": "windows", "method": "schtasks",

@@ -513,7 +513,12 @@ def _build_parser() -> argparse.ArgumentParser:
     nf.add_argument(
         "--unread-only",
         action="store_true",
-        help="Only request unread notifications",
+        help=(
+            "Show only unread notifications. Moodle cannot be asked for "
+            "those alone, so the newest 100 are fetched either way and "
+            "the read ones among them are left out here; an unread one "
+            "older than those 100 is not shown"
+        ),
     )
 
     ib = sub.add_parser("inbox", parents=[_shared], help="Show inbox messages")
@@ -3094,11 +3099,12 @@ def cmd_watch(args: argparse.Namespace) -> None:
         if result.get("outcome") == "skipped":
             if result.get("skipped_reason") == SKIPPED_UNAVAILABLE:
                 # Said in full every cycle, quiet or not: it is the same
-                # broken directory each time, and it stays broken until
-                # somebody reads this.
+                # broken directory, or the same lock nobody can delete,
+                # each time, and it stays that way until somebody reads
+                # this.
                 print(
                     f"[{stamp}] cycle {result['cycle']}: skipped (the sync "
-                    "lock could not be created)"
+                    "lock could not be taken)"
                 )
                 print(f"Warning: {_skip_detail(result)}.", file=sys.stderr)
                 return
@@ -3245,18 +3251,22 @@ def cmd_autosync(args: argparse.Namespace) -> None:
         ):
             # A scheduled run has nobody to tell when it is skipped, so
             # this is where a person finds out why nothing is arriving.
+            # The record keeps the reason and not which of its two
+            # causes it was, so both are named.
             print(
-                "  The last unattended sync was skipped because its lock "
-                "file could not be created beside the local cache. "
-                "Unattended syncs stay skipped until that directory exists "
-                "and can be written to ('worsaga config' shows where the "
-                "cache is). A 'worsaga sync' you start yourself does not "
-                "wait for the lock, but it needs the same directory to "
-                "write the cache.\n"
+                "  The last unattended sync was skipped because it could "
+                "not take its lock beside the local cache: either no lock "
+                "file can be created in that directory, or a lock left "
+                "there by a sync that is no longer running cannot be "
+                "deleted. Unattended syncs stay skipped until that is put "
+                "right ('worsaga config' shows where the cache is). A "
+                "'worsaga sync' you start yourself does not wait for the "
+                "lock, but it needs the same directory to write the cache.\n"
                 "  This reason is here because the sync state could be "
                 "written. When it cannot be, a skipped run leaves no "
                 "record and this command keeps showing the outcome before "
-                "it; the scheduler's own log has the message then.",
+                "it. The run printed its reason to its error output, which "
+                "some schedulers keep in a log and others discard.",
                 file=sys.stderr,
             )
         streak = int(sync_state.get("consecutive_failures") or 0)
