@@ -267,6 +267,50 @@ class TestTheShippedWorkflows:
         assert any(path[2:] == ("runs-on",) for path, _ in seen)
 
 
+class TestThePublishingWorkflow:
+    def test_the_audited_digests_are_stored_before_the_project_runs(self):
+        """The manifest says which bytes were cleared; it has to stay true.
+
+        The build job goes on to install the project and run its tests,
+        and all of that runs as the user who owns the manifest. So the
+        manifest is stored as an artifact in the step straight after the
+        audit, where nothing from the tree has run yet, and the job that
+        publishes checks the distributions against that stored copy.
+        """
+        text = (WORKFLOWS / "publish.yml").read_text(encoding="utf-8")
+        steps = {
+            job: [
+                (path[3:], line, scalar)
+                for path, line, scalar in _scalars(text)
+                if path[:3] == ("jobs", job, "steps")
+            ]
+            for job in ("build", "publish")
+        }
+        audited = next(
+            line for path, line, scalar in steps["build"]
+            if path == ("run",) and "audit_public_release.sh" in scalar
+        )
+        stored = next(
+            line for path, line, scalar in steps["build"]
+            if path == ("with", "name") and scalar == "release-digests"
+        )
+
+        assert audited < stored
+        between = [
+            (path, scalar) for path, line, scalar in steps["build"]
+            if audited < line < stored and path in (("run",), ("uses",))
+        ]
+        assert len(between) == 1
+        assert between[0][0] == ("uses",) and "upload-artifact" in between[0][1]
+        assert ("with", "name") in {
+            path for path, _, scalar in steps["publish"] if scalar == "release-digests"
+        }
+        assert any(
+            path == ("run",) and 'sha256sum -c "$digests"' in scalar
+            for path, _, scalar in steps["publish"]
+        )
+
+
 class TestMisplacedContexts:
     def test_the_runner_context_in_a_job_level_env_is_refused(self):
         """The mistake that made the publishing workflow unable to start."""

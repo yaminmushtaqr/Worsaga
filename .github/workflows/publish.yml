@@ -64,6 +64,22 @@ jobs:
       - name: Public release audit (tracked files + the built artifacts)
         run: bash scripts/audit_public_release.sh --dist-only --manifest "$RUNNER_TEMP/$DIGESTS_NAME"
 
+      # Stored now, as the very next step, and not with the distributions
+      # at the end. Everything below installs and runs the project -- its
+      # whole test suite -- as the same user that owns the manifest, so a
+      # copy still sitting on this runner is only as good as that code is
+      # careful. The copy stored here is out of its reach, and it is the
+      # one the publishing job checks the distributions against.
+      #
+      # Carried as its own artifact rather than inside dist/, which must
+      # hold nothing but the two distributions.
+      - name: Store the audited digests
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-digests
+          path: ${{ runner.temp }}/${{ env.DIGESTS_NAME }}
+          if-no-files-found: error
+
       - name: Check package metadata
         run: python -m twine check dist/*
 
@@ -95,6 +111,11 @@ jobs:
       # whole test suite -- so the audit's guarantee is only worth what a
       # comparison makes it worth. Printing digests into a log that
       # nothing diffs is not that comparison.
+      #
+      # This one is against the manifest still on this runner, which the
+      # same code could have touched, so it is here to fail early and say
+      # why. The comparison a release rests on is the publishing job's,
+      # against the copy that was stored straight after the audit.
       - name: Verify the artifacts still match the audited digests
         shell: bash
         run: |
@@ -117,15 +138,6 @@ jobs:
         with:
           name: release-distributions
           path: dist/
-          if-no-files-found: error
-
-      # Carried as its own artifact rather than inside dist/, which must
-      # hold nothing but the two distributions.
-      - name: Store the audited digests
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: release-digests
-          path: ${{ runner.temp }}/${{ env.DIGESTS_NAME }}
           if-no-files-found: error
 
   # Publishing is gated on the ref being a tag, not on how the run was
@@ -157,9 +169,11 @@ jobs:
           name: release-digests
           path: ${{ runner.temp }}
 
-      # Checked again here because this is a different runner: the upload
-      # and download round trip is the last place the bytes could change,
-      # and this is the job that actually publishes them.
+      # The check the release rests on. The manifest is the copy stored
+      # straight after the audit, before the build job installed or ran
+      # anything from the tree, and the distributions are the ones that
+      # job uploaded at its end: if anything changed them in between, or
+      # on the way here, they do not match and nothing is published.
       - name: Verify the artifacts match the audited digests
         shell: bash
         run: |
