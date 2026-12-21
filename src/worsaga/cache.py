@@ -202,25 +202,46 @@ _NEWER_SCHEMA_UNREADABLE = (
 
 
 #: What a caller is told when a cache's version marker could not be read
-#: at all. Formatted with the file's path and the reason SQLite or the
-#: operating system gave.
+#: at all. Formatted with the file's path, the reason SQLite or the
+#: operating system gave, and what to do about it
+#: (:func:`unreadable_remedy`).
 _UNREADABLE_STORE = (
     "the sync cache at {path} could not be read ({reason}), so this build "
-    "cannot tell which Worsaga wrote it and has not written to it. If "
-    "another Worsaga command is running, let it finish and try again; if "
-    "this keeps happening the file is damaged - delete it and run 'worsaga "
-    "sync' to rebuild it."
+    "cannot tell which Worsaga wrote it and has not written to it. {remedy}"
 )
+
+#: The two things there are to do about a store that could not be read.
+#: Only the first is a reason to delete anything: a file nobody is
+#: allowed to open, a folder that is a file, a lock that outlasted the
+#: wait are all failures to *reach* the store, and it used to be called
+#: damaged, with the advice to delete it, for every one of them.
+_REMEDY_DAMAGED = (
+    "The file is not a database this build can open. If it is a damaged "
+    "store and not some other file, delete it and run 'worsaga {command}' "
+    "to rebuild it."
+)
+_REMEDY_OUT_OF_REACH = (
+    "If another Worsaga command is running, let it finish and try again; "
+    "otherwise check that the file and the folder it is in are yours to "
+    "read and write. This is a problem reaching the file, not with what "
+    "it holds, so deleting it is not the fix."
+)
+
+#: SQLite's primary result codes for "the contents are wrong".
+_SQLITE_CORRUPT = 11
+_SQLITE_NOTADB = 26
 
 #: How long a connection waits for another process's lock, in
 #: milliseconds, before the statement fails. One number for the look at
 #: the version marker and for the store's own connection.
 _BUSY_TIMEOUT_MS = 10_000
 
-#: SQLite's primary result code for "this connection may not write". The
-#: extended codes that share it are what a read-only connection reports
-#: when the file needs a writer before anything can read it.
-_SQLITE_READONLY = 8
+#: SQLite's extended result code for the one read a read-only connection
+#: cannot do and a writable one can: the file has a rollback journal
+#: beside it from a writer that died, and only a connection allowed to
+#: write may roll it back (``SQLITE_READONLY_ROLLBACK``, the primary code
+#: 8 with 3 in the next byte).
+_SQLITE_READONLY_ROLLBACK = 8 | (3 << 8)
 
 
 class StoreRefusedError(RuntimeError):
@@ -252,11 +273,14 @@ class StoreUnreadableError(StoreRefusedError):
 
     def __init__(
         self, message: str, *, reason: str = "",
-        needs_writable_open: bool = False,
+        needs_writable_open: bool = False, damaged: bool = False,
     ) -> None:
         super().__init__(message)
         self.reason = reason
         self.needs_writable_open = needs_writable_open
+        #: SQLite read the file and said its contents are not a database,
+        #: as opposed to the file not being reachable at all.
+        self.damaged = damaged
 
 
 def _read_only_uri(path: PurePath) -> str:
@@ -288,6 +312,7 @@ def _open_read_only(path: Path) -> sqlite3.Connection | None:
     try:
         info = os.stat(path)
     except (FileNotFoundError, NotADirectoryError):
+        _refuse_a_path_through_a_file(path)
         return None
     if not stat.S_ISREG(info.st_mode):
         raise OSError(f"'{path}' exists and is not a regular file")
@@ -295,6 +320,35 @@ def _open_read_only(path: Path) -> sqlite3.Connection | None:
         _read_only_uri(path.resolve()), uri=True,
         timeout=_BUSY_TIMEOUT_MS / 1000, isolation_level=None,
     )
+
+
+def _refuse_a_path_through_a_file(path: Path) -> None:
+    """Raise if *path* can never exist because a parent of it is a file.
+
+    "Not there" has two meanings and only one of them is an answer. A
+    store whose folder has not been made yet will be created by this
+    build. A path that runs *through* a regular file — the folder's own
+    name already taken by one — cannot be created by anybody, and the
+    operating system reports the two alike (``NotADirectoryError`` on
+    POSIX, and plain "path not found" on Windows). Read as "nothing
+    there yet", it let a whole sync or build be fetched for a store that
+    could not be opened to take it.
+
+    The nearest parent that exists decides: a folder is fine, anything
+    else is refused. A parent that cannot be inspected at all raises
+    what the inspection raised.
+    """
+    for parent in Path(path).parents:
+        try:
+            info = os.stat(parent)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            raise NotADirectoryError(
+                f"'{parent}' is not a folder, so nothing can be kept "
+                "inside it"
+            )
+        return
 
 
 def _stored_version(conn: sqlite3.Connection, key: str) -> int | None:
@@ -312,8 +366,12 @@ def _stored_version(conn: sqlite3.Connection, key: str) -> int | None:
     a caller that could not see the marker go on to create tables in a
     store a newer Worsaga had written.
     """
+    # Compared the way SQLite resolves a name, which is without regard to
+    # case: a store whose table is spelled ``Meta`` answers the query
+    # below, so it must not be taken here for a store with no table.
     if conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'"
+        "SELECT 1 FROM sqlite_master"
+        " WHERE type = 'table' AND name = 'meta' COLLATE NOCASE"
     ).fetchone() is None:
         return None
     row = conn.execute(
@@ -328,12 +386,45 @@ def _stored_version(conn: sqlite3.Connection, key: str) -> int | None:
 
 
 def _needs_writable_open(exc: BaseException) -> bool:
-    """Whether *exc* is a read-only connection asking for a writer."""
+    """Whether *exc* is SQLite saying only a writer can read this file.
+
+    One condition, :data:`_SQLITE_READONLY_ROLLBACK`, and nothing else
+    that happens to be about read-only things: a file the user may not
+    write, a read-only folder, or an operating-system error whose path
+    contains the words are all "could not look", and answering those
+    with a writable open is the opposite of leaving the file alone.
+    """
+    if not isinstance(exc, sqlite3.Error):
+        return False
     code = getattr(exc, "sqlite_errorcode", None)
     if code is not None:
-        return code & 0xFF == _SQLITE_READONLY
-    # Python 3.10 does not expose the code; the message is SQLite's own.
+        return code == _SQLITE_READONLY_ROLLBACK
+    # Python 3.10 does not expose the code, so the message has to do: it
+    # is SQLite's own, and the same for every read-only condition.
     return "readonly database" in str(exc).lower()
+
+
+def _is_damage(exc: BaseException) -> bool:
+    """Whether *exc* is SQLite saying the file's contents are wrong.
+
+    Everything else that stops a store being read is a failure to reach
+    it, and the two want opposite advice.
+    """
+    if not isinstance(exc, sqlite3.DatabaseError):
+        return False
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None:
+        return code & 0xFF in (_SQLITE_CORRUPT, _SQLITE_NOTADB)
+    # Python 3.10 does not expose the code; SQLite's two messages do.
+    message = str(exc).lower()
+    return "not a database" in message or "malformed" in message
+
+
+def unreadable_remedy(exc: StoreUnreadableError, command: str) -> str:
+    """Return what to do about *exc*; *command* is what rebuilds the store."""
+    if exc.damaged:
+        return _REMEDY_DAMAGED.format(command=command)
+    return _REMEDY_OUT_OF_REACH
 
 
 def stored_schema_version(path: str | Path) -> int | None:
@@ -370,6 +461,7 @@ def stored_schema_version(path: str | Path) -> int | None:
             f"the store at {target} could not be read: {reason}",
             reason=reason,
             needs_writable_open=_needs_writable_open(exc),
+            damaged=_is_damage(exc),
         ) from exc
 
 
@@ -431,8 +523,12 @@ def _open_store(
         # the journal and left a readable window. (POSIX modes only; on
         # Windows the file inherits the profile directory's ACLs.)
         ensure_private_file(path)
-    conn = sqlite3.connect(path, isolation_level=None)
+    conn: sqlite3.Connection | None = None
     try:
+        # Inside the guard with everything after it: a file that cannot
+        # be opened at all is a store that could not be read, and says
+        # so in the same words as one whose first statement failed.
+        conn = sqlite3.connect(path, isolation_level=None)
         conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
         # Zero freed content at delete and update time on every SQLite
         # build. Debian and Ubuntu compile theirs with this already on;
@@ -444,16 +540,24 @@ def _open_store(
         conn.execute("BEGIN IMMEDIATE")
         version = _stored_version(conn, "schema_version")
     except sqlite3.Error as exc:
-        _abandon(conn)
+        if conn is not None:
+            _abandon(conn)
         reason = str(exc) or type(exc).__name__
         raise StoreUnreadableError(
             f"the store at {path} could not be read: {reason}", reason=reason,
+            damaged=_is_damage(exc),
         ) from exc
     if version is not None and version > known_version:
         _abandon(conn)
         return _read_only_connection(path), True
     if recovering:
-        ensure_private_file(path)
+        try:
+            ensure_private_file(path)
+        except BaseException:
+            # The connection holds the write lock by now; a caller that
+            # never receives it cannot be the one to let go.
+            _abandon(conn)
+            raise
     return conn, False
 
 
@@ -469,6 +573,7 @@ def _read_only_connection(path: Path) -> sqlite3.Connection:
         reason = str(exc) or type(exc).__name__
         raise StoreUnreadableError(
             f"the store at {path} could not be read: {reason}", reason=reason,
+            damaged=_is_damage(exc),
         ) from exc
 
 
@@ -502,7 +607,10 @@ def write_refusal(path: str | Path | None = None) -> str | None:
     except StoreUnreadableError as exc:
         if exc.needs_writable_open:
             return None
-        return _UNREADABLE_STORE.format(path=cache_path, reason=exc.reason)
+        return _UNREADABLE_STORE.format(
+            path=cache_path, reason=exc.reason,
+            remedy=unreadable_remedy(exc, "sync"),
+        )
     if version is not None and version > SCHEMA_VERSION:
         return _NEWER_SCHEMA_REFUSAL.format(path=cache_path)
     return None
@@ -1229,13 +1337,18 @@ def _migration_is_pending(
     marker: str = SCOPE_MIGRATION_META_KEY,
     version: int = SCOPE_MIGRATION_VERSION,
 ) -> bool:
-    """Whether this database has not yet had the per-account keying pass."""
-    try:
-        row = conn.execute(
-            "SELECT value FROM meta WHERE key = ?", (marker,),
-        ).fetchone()
-    except sqlite3.Error:
-        return False
+    """Whether this database has not yet had the per-account keying pass.
+
+    A read that fails raises what SQLite raised. It used to answer "not
+    pending", which is not a neutral thing to say: it is the answer that
+    stops a stamped legacy key standing for its account
+    (:func:`_offline_candidates`), so a store holding two accounts, read
+    at a moment when this one row could not be, resolved to the other
+    account's scope. Not knowing is not an answer either way.
+    """
+    row = conn.execute(
+        "SELECT value FROM meta WHERE key = ?", (marker,),
+    ).fetchone()
     if row is None:
         return True
     try:
@@ -1309,8 +1422,11 @@ class CacheStore:
             self._conn, newer = _open_store(self.path, SCHEMA_VERSION)
         except StoreUnreadableError as exc:
             raise StoreUnreadableError(
-                _UNREADABLE_STORE.format(path=self.path, reason=exc.reason),
-                reason=exc.reason,
+                _UNREADABLE_STORE.format(
+                    path=self.path, reason=exc.reason,
+                    remedy=unreadable_remedy(exc, "sync"),
+                ),
+                reason=exc.reason, damaged=exc.damaged,
             ) from exc
         if newer:
             # A build that knows more has written this file. Reading its
@@ -1571,12 +1687,19 @@ class CacheStore:
         rather than assumed: a file something else created as UTF-16
         would otherwise have every one of its rows fail to decode, and a
         row that fails to decode is a row the scrub deletes.
+
+        Which is also why there is no fallback. If the question cannot be
+        asked, or the answer is not an encoding this build knows, this
+        raises and the scrub is deferred whole: guessing UTF-8 for a
+        UTF-16 file would delete every grade row in it as unreadable.
         """
-        try:
-            row = self._conn.execute("PRAGMA encoding").fetchone()
-        except sqlite3.Error:
-            row = None
-        return _SQLITE_TEXT_CODECS.get(str(row[0]) if row else "", "utf-8")
+        row = self._conn.execute("PRAGMA encoding").fetchone()
+        name = str(row[0]) if row else ""
+        if name not in _SQLITE_TEXT_CODECS:
+            raise sqlite3.DatabaseError(
+                f"the file's text encoding could not be established ({name!r})"
+            )
+        return _SQLITE_TEXT_CODECS[name]
 
     def _decode_row(self, stored: Any, codec: str = "utf-8") -> Any:
         """Return one stored JSON column, or :data:`_UNREADABLE`.

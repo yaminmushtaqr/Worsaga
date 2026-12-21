@@ -964,6 +964,204 @@ class TestAMarkerThatCouldNotBeReadIsNotAnAnswer:
         path.mkdir()
         assert read_last_sync_at("https://moodle.example.com", path) is None
 
+    @pytest.mark.parametrize("below", ["cache.db", "deeper/still/cache.db"])
+    def test_a_path_that_runs_through_a_file_refuses(self, tmp_path, below):
+        """A parent that is a file is not a folder nobody has made yet.
+
+        The operating system reports the two alike, and read as "nothing
+        there yet" a whole sync was fetched for a cache that could never
+        be opened to take it.
+        """
+        from worsaga.cache import (
+            StoreUnreadableError,
+            stored_schema_version,
+            write_refusal,
+        )
+
+        (tmp_path / "taken").write_text("a file, where a folder would go")
+        path = tmp_path / "taken" / below
+        with pytest.raises(StoreUnreadableError):
+            stored_schema_version(path)
+        refusal = write_refusal(path)
+        assert refusal is not None and "not a folder" in refusal
+        with pytest.raises(StoreUnreadableError):
+            CacheStore(path)
+        assert (tmp_path / "taken").read_text() == (
+            "a file, where a folder would go"
+        )
+        assert read_last_sync_at("https://moodle.example.com", path) is None
+
+    @pytest.mark.parametrize("failure", [
+        PermissionError(13, "Permission denied"),
+        sqlite3.OperationalError("database is locked"),
+        sqlite3.OperationalError("unable to open database file"),
+        OSError(5, "Input/output error"),
+    ], ids=lambda exc: str(exc))
+    def test_a_file_nobody_could_reach_is_not_called_damaged(
+        self, tmp_path, monkeypatch, failure,
+    ):
+        """Deleting the cache does nothing for a folder you cannot read.
+
+        Every failure to read the marker used to end in the same advice:
+        the file is damaged, delete it.
+        """
+        from worsaga import cache as cache_module
+        from worsaga.cache import StoreUnreadableError, write_refusal
+
+        path = tmp_path / "cache.db"
+        with CacheStore(path):
+            pass
+
+        def _fails(target):
+            raise failure
+
+        monkeypatch.setattr(cache_module, "_open_read_only", _fails)
+        refusal = write_refusal(path)
+        assert "could not be read" in refusal
+        assert "damaged" not in refusal and "delete it and" not in refusal
+        assert "not the fix" in refusal
+        with pytest.raises(StoreUnreadableError) as raised:
+            CacheStore(path)
+        assert raised.value.damaged is False
+        assert "delete it and" not in str(raised.value)
+
+    def test_a_path_through_a_file_is_not_called_damaged(self, tmp_path):
+        from worsaga.cache import write_refusal
+
+        (tmp_path / "taken").write_text("a file, where a folder would go")
+        refusal = write_refusal(tmp_path / "taken" / "cache.db")
+        assert "delete it and" not in refusal
+
+    @pytest.mark.parametrize("contents", [
+        b"this is not a database, " * 64,
+    ])
+    def test_a_file_that_is_not_a_database_is_the_one_to_delete(
+        self, tmp_path, contents,
+    ):
+        from worsaga.cache import StoreUnreadableError, write_refusal
+
+        path = tmp_path / "cache.db"
+        path.write_bytes(contents)
+        refusal = write_refusal(path)
+        assert "delete it and run 'worsaga sync'" in refusal
+        with pytest.raises(StoreUnreadableError) as raised:
+            CacheStore(path)
+        assert raised.value.damaged is True
+        assert "delete it and run 'worsaga sync'" in str(raised.value)
+        assert path.read_bytes() == contents
+
+    def test_a_folder_nobody_has_made_yet_refuses_nothing(self, tmp_path):
+        from worsaga.cache import stored_schema_version, write_refusal
+
+        path = tmp_path / "not" / "made" / "yet" / "cache.db"
+        assert stored_schema_version(path) is None
+        assert write_refusal(path) is None
+        with CacheStore(path) as store:
+            assert store.refuses_writes is None
+        assert path.exists()
+
+    @pytest.mark.parametrize("spelling", ["Meta", "META", "mEtA"])
+    def test_a_marker_table_spelled_in_another_case_is_still_read(
+        self, tmp_path, spelling,
+    ):
+        """SQLite resolves names without regard to case; the look must too.
+
+        Compared exactly, a newer store whose table is spelled ``Meta``
+        read as a store with no marker at all, passed both checks, and
+        was given this build's tables.
+        """
+        from worsaga.cache import stored_schema_version, write_refusal
+
+        path = tmp_path / "cache.db"
+        conn = sqlite3.connect(path, isolation_level=None)
+        try:
+            conn.execute(
+                f"CREATE TABLE {spelling}"
+                " (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+            )
+            conn.execute(
+                f"INSERT INTO {spelling} VALUES ('schema_version', '99')"
+            )
+        finally:
+            conn.close()
+        before = _digest(path)
+
+        assert stored_schema_version(path) == 99
+        assert "newer Worsaga" in write_refusal(path)
+        with CacheStore(path) as store:
+            assert store.refuses_writes is not None
+        assert _tables(path)[0] == spelling
+        assert len(_tables(path)) <= 2  # the table and its index
+        assert _digest(path) == before
+
+    def test_a_file_that_will_not_open_is_a_cache_that_could_not_be_read(
+        self, tmp_path, monkeypatch,
+    ):
+        """The open itself used to sit outside the guard and escape raw."""
+        from worsaga.cache import StoreUnreadableError
+
+        path = tmp_path / "cache.db"
+        real = sqlite3.connect
+
+        def _connect(target, *args, **kwargs):
+            if not kwargs.get("uri"):
+                raise sqlite3.OperationalError("unable to open database file")
+            return real(target, *args, **kwargs)
+
+        monkeypatch.setattr(sqlite3, "connect", _connect)
+        with pytest.raises(StoreUnreadableError, match="unable to open"):
+            CacheStore(path)
+
+    def test_a_failed_recovery_does_not_keep_the_write_lock(
+        self, tmp_path, monkeypatch,
+    ):
+        """Raised after the lock was taken, with nobody left to release it."""
+        from worsaga import cache as cache_module
+
+        path = tmp_path / "cache.db"
+        with CacheStore(path) as store:
+            store.record_sync_run(self.SCOPE, 1, 2, {})
+        _crash_inside_a_write(path, "INSERT INTO filler VALUES ('last')")
+
+        def _fails(target, *args, **kwargs):
+            raise OSError("the permission step failed")
+
+        monkeypatch.setattr(cache_module, "ensure_private_file", _fails)
+        with pytest.raises(OSError, match="permission step") as failed:
+            CacheStore(path)
+        # While the failure is still being looked at, and so is every
+        # frame that led to it.
+        assert failed.value is not None
+        other = sqlite3.connect(path, isolation_level=None, timeout=0)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            other.execute("ROLLBACK")
+        finally:
+            other.close()
+
+    def test_only_a_journal_left_behind_is_answered_by_a_writable_open(self):
+        """Not every read-only error, and not words in somebody's path."""
+        from worsaga.cache import _needs_writable_open
+
+        def _sqlite(code):
+            exc = sqlite3.OperationalError(
+                "attempt to write a readonly database",
+            )
+            if code is not None:
+                exc.sqlite_errorcode = code
+            return exc
+
+        assert _needs_writable_open(_sqlite(8 | (3 << 8))) is True
+        # The plain code, a moved file, a folder that cannot be written.
+        for code in (8, 8 | (4 << 8), 8 | (6 << 8)):
+            assert _needs_writable_open(_sqlite(code)) is False
+        # An interpreter that does not say which: SQLite's own message.
+        assert _needs_writable_open(_sqlite(None)) is True
+        assert _needs_writable_open(PermissionError(
+            13, "Permission denied", "/srv/readonly database/cache.db",
+        )) is False
+        assert _needs_writable_open(OSError("readonly database")) is False
+
     def test_a_file_swapped_in_after_the_first_look_is_not_written(
         self, tmp_path, monkeypatch,
     ):
@@ -986,6 +1184,55 @@ class TestAMarkerThatCouldNotBeReadIsNotAnAnswer:
                 store._conn.execute("CREATE TABLE intruder (x)")
         assert "items" not in _tables(path)
         assert "intruder" not in _tables(path)
+
+    def test_a_file_swapped_in_after_tightening_keeps_its_permissions(
+        self, tmp_path, monkeypatch,
+    ):
+        """Nothing after the locked look may touch a newer file's mode.
+
+        (A file that appears *before* the permission step is tightened to
+        owner-only with every other file at this path, which is the one
+        change a newer store can see; see the test above.)
+        """
+        from worsaga import cache as cache_module
+
+        path = tmp_path / "cache.db"
+        real = sqlite3.connect
+        swapped = []
+        tightened = []
+        tighten = cache_module.ensure_private_file
+
+        def _connect(target, *args, **kwargs):
+            if not kwargs.get("uri") and not swapped:
+                swapped.append(True)
+                os.remove(target)
+                _newer_cache(target, with_tables=False)
+                os.chmod(target, 0o644)
+            return real(target, *args, **kwargs)
+
+        def _tighten(target, *args, **kwargs):
+            # Where the modes mean nothing (Windows) the call is still
+            # the thing that must not happen, so the call is what counts.
+            tightened.append(bool(swapped))
+            return tighten(target, *args, **kwargs)
+
+        monkeypatch.setattr(sqlite3, "connect", _connect)
+        monkeypatch.setattr(cache_module, "ensure_private_file", _tighten)
+        mode = None
+        try:
+            with CacheStore(path) as store:
+                mode = _mode(path)
+                assert store.refuses_writes is not None
+        finally:
+            monkeypatch.undo()
+        assert swapped
+        # Once before the swap, for the file this build was creating, and
+        # never again for the one that took its place.
+        assert tightened == [False]
+        assert _mode(path) == mode
+        if os.name != "nt":
+            assert mode == 0o644
+        assert "items" not in _tables(path)
 
     def test_a_crashed_write_does_not_lock_the_cache_out_for_good(
         self, tmp_path,

@@ -84,6 +84,7 @@ from worsaga.cache import (
     demo_sibling,
     sanitize_key,
     sanitize_payload,
+    unreadable_remedy,
     storable_text,
     stored_schema_version,
 )
@@ -162,9 +163,7 @@ _NEWER_SCHEMA_UNREADABLE = (
 _UNREADABLE_INDEX = (
     "the search index at {path} could not be read ({reason}), so this "
     "build cannot tell which Worsaga wrote it and has not written to it. "
-    "If another Worsaga command is running, let it finish and try again; "
-    "if this keeps happening the file is damaged - delete it and run "
-    "'worsaga index' to rebuild it."
+    "{remedy}"
 )
 
 #: Meta key prefix for the courses a build has rebuilt in full under one
@@ -245,7 +244,10 @@ def write_refusal(path: str | Path | None = None) -> str | None:
     except StoreUnreadableError as exc:
         if exc.needs_writable_open:
             return None
-        return _UNREADABLE_INDEX.format(path=index_path, reason=exc.reason)
+        return _UNREADABLE_INDEX.format(
+            path=index_path, reason=exc.reason,
+            remedy=unreadable_remedy(exc, "index"),
+        )
     if version is not None and version > SCHEMA_VERSION:
         return _NEWER_SCHEMA_REFUSAL.format(path=index_path)
     return None
@@ -388,7 +390,10 @@ class TextIndexStore:
             self._conn, newer = _open_store(self.path, SCHEMA_VERSION)
         except StoreUnreadableError as exc:
             raise IndexUnreadableError(
-                _UNREADABLE_INDEX.format(path=self.path, reason=exc.reason)
+                _UNREADABLE_INDEX.format(
+                    path=self.path, reason=exc.reason,
+                    remedy=unreadable_remedy(exc, "index"),
+                )
             ) from exc
         if newer:
             # Written by a newer Worsaga; its rows are not this build's to

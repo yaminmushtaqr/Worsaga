@@ -1201,19 +1201,71 @@ class TestAnIndexThatCouldNotBeReadIsNotWritten:
         assert [w for w in result["warnings"] if "database is locked" in w]
 
     def test_a_refused_build_does_not_create_the_index_it_was_refused(
-        self, index_path,
+        self, tmp_path,
     ):
-        """Opening a store creates it; a build told no must not open one."""
+        """Opening a store creates it; a build told no must not open one.
+
+        Refused here because the folder it would go in is a file, which
+        the look before the first request has to tell from a folder
+        nobody has made yet: read as that, every course was fetched for
+        an index that could never be opened.
+        """
+        (tmp_path / "taken").write_text("a file, where a folder would go")
+        index_path = tmp_path / "taken" / "search.db"
         client = _CountingIndexClient()
-        result = build_text_index(
-            client, index_path=index_path, refusal="somebody said no",
-        )
+        result = build_text_index(client, index_path=index_path)
         assert client.requests == 0
         assert result["outcome"] == "failed"
         assert result["write_refused"] is True
-        assert result["warnings"] == ["nothing was indexed: somebody said no"]
+        assert [w for w in result["warnings"] if "not a folder" in w]
         assert result["index_path"] == str(index_path)
-        assert not index_path.exists()
+        assert (tmp_path / "taken").read_text() == (
+            "a file, where a folder would go"
+        )
+
+    def test_only_a_file_that_is_not_a_database_is_the_one_to_delete(
+        self, tmp_path,
+    ):
+        """An index nobody could reach is not a damaged index."""
+        from worsaga.textindex import write_refusal
+
+        (tmp_path / "taken").write_text("a file, where a folder would go")
+        unreachable = write_refusal(tmp_path / "taken" / "search.db")
+        assert "delete it and" not in unreachable
+        assert "not the fix" in unreachable
+
+        garbage = tmp_path / "search.db"
+        garbage.write_bytes(b"this is not a database, " * 64)
+        assert "delete it and run 'worsaga index'" in write_refusal(garbage)
+        with pytest.raises(TextIndexError, match="delete it and run"):
+            TextIndexStore(garbage)
+
+    def test_a_folder_nobody_has_made_yet_is_made(self, tmp_path):
+        index_path = tmp_path / "not" / "made" / "yet" / "search.db"
+        result = build_text_index(_MutableClient(), index_path=index_path)
+        assert result["outcome"] == "success"
+        assert index_path.exists()
+
+    def test_a_marker_table_spelled_in_another_case_is_still_read(
+        self, index_path,
+    ):
+        conn = sqlite3.connect(index_path, isolation_level=None)
+        try:
+            conn.execute(
+                "CREATE TABLE Meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+            )
+            conn.execute("INSERT INTO Meta VALUES ('schema_version', '99')")
+        finally:
+            conn.close()
+        digest = _file_digest(index_path)
+
+        client = _CountingIndexClient()
+        result = build_text_index(client, index_path=index_path)
+        assert client.requests == 0
+        assert result["failure_reason"] == "write_refused"
+        with TextIndexStore(index_path) as store:
+            assert store.refuses_writes is not None
+        assert _file_digest(index_path) == digest
 
     def test_a_refused_build_leaves_a_newer_index_and_its_folder_alone(
         self, index_path,

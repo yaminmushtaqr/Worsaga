@@ -1684,6 +1684,52 @@ class TestTheScrubJudgesEachRowOnItsOwn:
         assert payload["item_id"] == 9 and "feedback" not in payload
         assert self._stored(path, "SELECT COUNT(*) FROM changes") == [(1,)]
 
+    @pytest.mark.parametrize("encoding", ["UTF-16le", "UTF-16be"])
+    def test_an_encoding_that_cannot_be_asked_for_defers_the_scrub(
+        self, tmp_path, monkeypatch, encoding,
+    ):
+        """Guessing UTF-8 there deleted every grade row as unreadable."""
+        path = tmp_path / "cache.db"
+        conn = sqlite3.connect(path, isolation_level=None)
+        try:
+            conn.execute(f"PRAGMA encoding = '{encoding}'")
+            conn.execute("CREATE TABLE made_first (x)")
+            conn.execute("DROP TABLE made_first")
+        finally:
+            conn.close()
+        seed_legacy_cache(path, principal=41)
+
+        def _no_encoding_pragma(action, first, *rest):
+            if action == sqlite3.SQLITE_PRAGMA and first == "encoding":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        def _connect(*args, **kwargs):
+            conn = _REAL_CONNECT(*args, **kwargs)
+            conn.set_authorizer(_no_encoding_pragma)
+            return conn
+
+        with monkeypatch.context() as patched:
+            patched.setattr(sqlite3, "connect", _connect)
+            with CacheStore(path):
+                pass
+
+        # Nothing judged, nothing deleted, and nothing recorded as done.
+        rows = self._stored(path, "SELECT item_key, payload FROM items")
+        assert [key for key, _ in rows] == ["101:9"]
+        assert json.loads(rows[0][1])["feedback"] == LEGACY_FEEDBACK
+        assert self._stored(path, "SELECT COUNT(*) FROM changes") == [(1,)]
+        assert self._stored(
+            path, "SELECT COUNT(*) FROM meta WHERE key LIKE 'feedback%'",
+        ) == [(0,)]
+
+        # Asked again once it can be, and done then.
+        with CacheStore(path):
+            pass
+        rows = self._stored(path, "SELECT item_key, payload FROM items")
+        assert [key for key, _ in rows] == ["101:9"]
+        assert "feedback" not in json.loads(rows[0][1])
+
 
 class TestIndexNamespaceMigration:
     """The search index runs the same migration on its one table."""
@@ -2606,6 +2652,109 @@ class TestAKeyingPassThatLandsMidReadNeverPicksTheOtherAccount:
         seed_legacy_cache(path, principal=41)
         _another_opener(CacheStore, path, "_namespace_legacy_rows")()
         assert raw_site_keys(path) == {scope_key(SITE, 41)}
+
+
+def _failing_the_keying_marker_read(monkeypatch):
+    """Make reading the keying pass's own marker fail, and nothing else.
+
+    A connection that raises SQLite's "locked" for that one statement,
+    which is what a busy file gives a reader. Every other statement runs.
+    """
+    from worsaga import cache as cache_module
+    from worsaga import textindex as index_module
+
+    markers = {
+        (cache_module.SCOPE_MIGRATION_META_KEY,),
+        (index_module.SCOPE_MIGRATION_META_KEY,),
+    }
+
+    class _Connection(sqlite3.Connection):
+        def execute(self, sql, parameters=(), /):
+            if tuple(parameters) in markers:
+                raise sqlite3.OperationalError("database is locked")
+            return super().execute(sql, parameters)
+
+    def _connect(*args, **kwargs):
+        return _REAL_CONNECT(*args, factory=_Connection, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", _connect)
+
+
+class TestNotKnowingWhetherThePassRanIsNotAnAnswer:
+    """ "Could not read the marker" used to be read as "the pass has run".
+
+    Which is the answer that stops a waiting account's legacy key
+    standing for it. With one account waiting under its stamp and a
+    second already under its scope, a single failed read left the second
+    as the only candidate, and its rows were handed to whoever asked.
+    """
+
+    def _two_accounts_one_waiting(self, path, store_class, method, monkeypatch):
+        other = scope_key(SITE, 77)
+        with monkeypatch.context() as patched:
+            defer_the_keying(patched, store_class, method)
+            with store_class(path) as store:
+                assert store.bind_principal(other, 77) is True
+                if store_class is CacheStore:
+                    store.record_sync_run(other, 400, 500, {})
+                else:
+                    store.upsert_document(
+                        other, "101:theirs", "fp",
+                        {"course_id": 101, "file_name": "theirs.pdf"},
+                        [(1, "comparative advantage")], now=500,
+                    )
+                assert store.read_scope(SITE) is None
+        return other
+
+    def test_the_cache_raises_rather_than_choosing(self, tmp_path, monkeypatch):
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, principal=41)
+        self._two_accounts_one_waiting(
+            path, CacheStore, "_namespace_rows_locked", monkeypatch,
+        )
+        defer_the_keying(monkeypatch, CacheStore, "_namespace_rows_locked")
+        _failing_the_keying_marker_read(monkeypatch)
+        with CacheStore(path) as cache:
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                cache.read_scope(SITE)
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                cache.scopes_for(SITE)
+
+    def test_the_status_reader_says_unknown(self, tmp_path, monkeypatch):
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, principal=41)
+        self._two_accounts_one_waiting(
+            path, CacheStore, "_namespace_rows_locked", monkeypatch,
+        )
+        assert read_last_sync_at(SITE, path) is None
+        _failing_the_keying_marker_read(monkeypatch)
+        # Still nothing: and above all not the other account's 500.
+        assert read_last_sync_at(SITE, path) is None
+
+    def test_the_index_raises_rather_than_choosing(self, tmp_path, monkeypatch):
+        path = tmp_path / "search.db"
+        TestIndexNamespaceMigration()._seed(path, principal=41)
+        self._two_accounts_one_waiting(
+            path, TextIndexStore, "_namespace_documents_locked", monkeypatch,
+        )
+        defer_the_keying(
+            monkeypatch, TextIndexStore, "_namespace_documents_locked",
+        )
+        _failing_the_keying_marker_read(monkeypatch)
+        with TextIndexStore(path) as store:
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                store.read_scope(SITE)
+
+    def test_the_failure_these_tests_inject_is_only_that_read(
+        self, tmp_path, monkeypatch,
+    ):
+        """The control: an ordinary store opens, writes and reads under it."""
+        _failing_the_keying_marker_read(monkeypatch)
+        scope = scope_key(SITE, 41)
+        with CacheStore(tmp_path / "cache.db") as cache:
+            assert cache.bind_principal(scope, 41) is True
+            cache.record_sync_run(scope, 1, 2, {})
+            assert cache.last_sync_at(scope) == 2
 
 
 class TestAStampLeftBehindIsNotAnAccountForEver:
