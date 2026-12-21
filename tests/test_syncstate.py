@@ -6,8 +6,10 @@ import urllib.error
 import pytest
 from unittest.mock import patch
 
+from worsaga import cli as cli_module
 from worsaga import syncstate
 from worsaga.cache import CacheStore
+from worsaga.cli import main
 from worsaga.client import (
     DownloadError,
     MoodleRateLimitedError,
@@ -703,6 +705,21 @@ class TestRunSyncLock:
             holder.release()
         assert read_site_state(SITE)["consecutive_failures"] == 1
 
+    def test_a_skip_remembers_why_until_a_run_goes(self, tmp_path):
+        from worsaga.synclock import SyncLock
+
+        cache_path = tmp_path / "cache.db"
+        holder = SyncLock(SITE, cache_path)
+        holder.acquire()
+        try:
+            run_sync(_FakeClient(), cache_path=cache_path)
+        finally:
+            holder.release()
+        assert read_site_state(SITE)["skipped_reason"] == "sync_in_progress"
+        run_sync(_FakeClient(), cache_path=cache_path)
+        # The reason describes the latest run only; it must not outlive it.
+        assert "skipped_reason" not in read_site_state(SITE)
+
     def test_the_lock_is_released_after_a_normal_run(self, tmp_path):
         from worsaga.synclock import lock_path
 
@@ -734,3 +751,164 @@ class TestRunSyncLock:
         cache_path = tmp_path / "cache.db"
         run_sync(_Demo(), cache_path=cache_path)
         assert not lock_path(SITE, cache_path).exists()
+
+
+class _CountingClient(_FakeClient):
+    """Counts course-list fetches: the first request any sync makes."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.course_fetches = 0
+
+    def get_courses(self):
+        self.course_fetches += 1
+        return super().get_courses()
+
+
+@pytest.fixture()
+def no_lock_files(monkeypatch):
+    """The lock directory is broken: no lock file can be created in it."""
+    from worsaga import synclock
+
+    def _refuse(*args, **kwargs):
+        raise PermissionError("read-only volume")
+
+    monkeypatch.setattr(synclock, "open_new_private_file", _refuse)
+
+
+class TestLockThatCannotBeCreated:
+    """Who is asking decides: a person runs unlocked, a schedule skips.
+
+    The state lock that guards ``syncstate.json`` is made of the same
+    class and fails the same way under this fixture; it is advisory, so
+    the outcome is still recorded, which is part of what these check.
+    """
+
+    def test_an_unattended_run_is_skipped_and_makes_no_request(
+        self, tmp_path, no_lock_files,
+    ):
+        client = _CountingClient()
+        cache_path = tmp_path / "cache.db"
+        result = run_sync(client, cache_path=cache_path, unattended=True)
+        assert result["outcome"] == "skipped"
+        assert result["skipped_reason"] == "lock_unavailable"
+        assert client.course_fetches == 0
+        # A run that is not happening must not bring the store into being.
+        assert not cache_path.exists()
+        # The one warning is the reason, worded for somebody to act on.
+        (reason,) = result["warnings"]
+        assert str(tmp_path) in reason
+        assert "read-only volume" in reason
+        assert "unattended run was skipped" in reason
+        assert "already running" not in reason
+
+    def test_a_manual_run_warns_and_goes_ahead(
+        self, tmp_path, no_lock_files, caplog,
+    ):
+        client = _CountingClient()
+        with caplog.at_level("WARNING", logger="worsaga.synclock"):
+            result = run_sync(client, cache_path=tmp_path / "cache.db")
+        # A person at the keyboard is not blocked by a broken directory.
+        assert result["outcome"] == "success"
+        assert client.course_fetches == 1
+        assert "Running without it" in caplog.text
+
+    def test_the_skip_is_not_a_failure_and_opens_nothing(
+        self, tmp_path, no_lock_files,
+    ):
+        record_outcome(SITE, "failed", failure_class="network", now=10)
+        before = read_site_state(SITE)
+        for _ in range(5):
+            run_sync(
+                _CountingClient(), cache_path=tmp_path / "cache.db",
+                unattended=True,
+            )
+        state = read_site_state(SITE)
+        assert state["last_outcome"] == "skipped"
+        assert state["skipped_reason"] == "lock_unavailable"
+        # However many cycles are skipped, the streak, the class and the
+        # circuit are exactly where the last real run left them.
+        assert state["consecutive_failures"] == before["consecutive_failures"]
+        assert state["failure_class"] == before["failure_class"]
+        assert state["circuit_open"] is False
+        assert circuit_state(SITE) is None
+
+    def test_the_skip_does_not_close_an_open_circuit_either(
+        self, tmp_path, no_lock_files,
+    ):
+        record_outcome(SITE, "failed", failure_class="auth", now=10)
+        result = run_sync(
+            _CountingClient(), cache_path=tmp_path / "cache.db",
+            unattended=True,
+        )
+        # The circuit is consulted first, so this run is refused by it
+        # and never reaches the lock.
+        assert result["outcome"] == "failed"
+        assert result["circuit_open"] is True
+        assert circuit_state(SITE) is not None
+
+    def test_an_unknown_reason_is_not_stored(self):
+        state = record_outcome(
+            SITE, "skipped", skipped_reason="because", now=10,
+        )
+        assert "skipped_reason" not in state
+        assert "skipped_reason" not in read_site_state(SITE)
+
+    def test_a_reason_is_only_kept_for_a_skipped_run(self):
+        state = record_outcome(
+            SITE, "failed", failure_class="network",
+            skipped_reason="lock_unavailable", now=10,
+        )
+        assert "skipped_reason" not in state
+
+
+class TestLockThatCannotBeCreatedAtTheCli:
+    """What `worsaga sync` prints and returns, by hand and scheduled."""
+
+    def _run(self, argv, client):
+        with patch.object(cli_module, "_client", return_value=client):
+            main(argv)
+
+    def test_the_scheduled_command_is_skipped_and_says_what_to_fix(
+        self, capsys, no_lock_files,
+    ):
+        client = _CountingClient()
+        # Exactly what the scheduler runs. Skipped is not failed, so the
+        # command returns normally; the reason is on stderr because it is
+        # the one skip that needs somebody to do something.
+        self._run(["sync", "--quiet", "--unattended"], client)
+        captured = capsys.readouterr()
+        assert client.course_fetches == 0
+        assert "Sync skipped: the sync lock could not be created in" in captured.err
+        assert "read-only volume" in captured.err
+        assert "another Worsaga sync is already running" not in captured.out
+        assert "Synced" not in captured.out
+
+    def test_the_same_command_by_hand_runs(self, capsys, no_lock_files):
+        client = _CountingClient()
+        self._run(["sync", "--quiet"], client)
+        captured = capsys.readouterr()
+        assert client.course_fetches == 1
+        assert f"Synced {SITE}" in captured.out
+        assert "Sync skipped" not in captured.err
+
+    def test_json_carries_the_reason(self, capsys, no_lock_files):
+        self._run(["--json", "sync", "--unattended"], _CountingClient())
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["outcome"] == "skipped"
+        assert payload["skipped_reason"] == "lock_unavailable"
+        assert "unattended run was skipped" in payload["warnings"][0]
+
+    def test_a_busy_lock_keeps_its_own_wording(self, capsys, tmp_path):
+        from worsaga.cache import default_cache_path
+        from worsaga.synclock import SyncLock
+
+        holder = SyncLock(SITE, default_cache_path())
+        assert holder.acquire()
+        try:
+            self._run(["sync", "--unattended"], _CountingClient())
+        finally:
+            holder.release()
+        captured = capsys.readouterr()
+        assert "another Worsaga sync is already running" in captured.out
+        assert "could not be created" not in captured.err

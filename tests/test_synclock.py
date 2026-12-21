@@ -7,7 +7,13 @@ import os
 import pytest
 
 from worsaga import synclock
-from worsaga.synclock import LOCK_TTL_SECONDS, SyncLock, lock_path
+from worsaga.synclock import (
+    LOCK_TTL_SECONDS,
+    SKIPPED_BUSY,
+    SKIPPED_UNAVAILABLE,
+    SyncLock,
+    lock_path,
+)
 
 SITE = "https://moodle.example.edu"
 OTHER = "https://moodle.other.example.edu"
@@ -294,14 +300,103 @@ class TestLivenessProbe:
         assert synclock._process_is_gone(424242) is False
 
 
+def _refuse_lock_files(monkeypatch):
+    """Make every attempt to create a lock file fail, as on a read-only disk."""
+    def _refuse(*args, **kwargs):
+        raise PermissionError("read-only volume")
+
+    monkeypatch.setattr(synclock, "open_new_private_file", _refuse)
+
+
 class TestDegradedFilesystem:
     def test_an_uncreatable_lock_does_not_stop_a_sync(self, tmp_path, monkeypatch):
-        def _refuse(*args, **kwargs):
-            raise PermissionError("read-only volume")
-
-        monkeypatch.setattr(synclock, "open_new_private_file", _refuse)
+        _refuse_lock_files(monkeypatch)
         lock = SyncLock(SITE, tmp_path / "cache.db")
         # Syncing without the lock is exactly what Worsaga did before it
         # existed; refusing to sync at all would be a regression.
         assert lock.acquire() is True
+        assert lock.skipped_reason is None
         lock.release()
+
+    def test_running_unlocked_is_said_out_loud(self, tmp_path, monkeypatch, caplog):
+        _refuse_lock_files(monkeypatch)
+        lock = SyncLock(SITE, tmp_path / "cache.db")
+        with caplog.at_level("WARNING", logger="worsaga.synclock"):
+            lock.acquire()
+        assert "Running without it" in caplog.text
+        assert "read-only volume" in caplog.text
+
+    def test_a_required_lock_that_cannot_be_created_is_not_taken(
+        self, tmp_path, monkeypatch, caplog,
+    ):
+        _refuse_lock_files(monkeypatch)
+        lock = SyncLock(SITE, tmp_path / "cache.db", required=True)
+        with caplog.at_level("WARNING", logger="worsaga.synclock"):
+            assert lock.acquire() is False
+        assert lock.held is False
+        assert lock.skipped_reason == SKIPPED_UNAVAILABLE
+        # Never "running without it": this caller was told it did not go.
+        assert "Running without it" not in caplog.text
+        assert "Not running without it" in caplog.text
+        lock.release()  # nothing to release, and must not raise
+
+    def test_the_reason_names_what_to_fix(self, tmp_path, monkeypatch):
+        _refuse_lock_files(monkeypatch)
+        lock = SyncLock(SITE, tmp_path / "cache.db", required=True)
+        lock.acquire()
+        message = lock.skip_message()
+        assert message == lock.unavailable_message()
+        # The directory and the system's own error: the two things the
+        # person reading it can act on.
+        assert str(tmp_path) in message
+        assert "read-only volume" in message
+        assert "unattended run was skipped" in message
+        assert "worsaga sync" in message
+        # Not the busy wording, which would send them looking for a
+        # second process that does not exist.
+        assert "already running" not in message
+
+    def test_a_required_lock_that_can_be_created_is_an_ordinary_lock(self, cache):
+        lock = SyncLock(SITE, cache, required=True)
+        assert lock.acquire() is True
+        assert lock.held is True
+        other = SyncLock(SITE, cache, required=True)
+        assert other.acquire() is False
+        # Busy and uncreatable are different skips with different remedies.
+        assert other.skipped_reason == SKIPPED_BUSY
+        assert other.skip_message() == other.busy_message()
+        lock.release()
+        assert not lock.path.exists()
+
+    def test_the_reason_is_reset_by_a_later_successful_acquire(
+        self, tmp_path, monkeypatch,
+    ):
+        lock = SyncLock(SITE, tmp_path / "cache.db", required=True)
+        with monkeypatch.context() as patcher:
+            _refuse_lock_files(patcher)
+            assert lock.acquire() is False
+        assert lock.acquire() is True
+        assert lock.skipped_reason is None
+        lock.release()
+
+    @pytest.mark.parametrize("required", [False, True])
+    def test_a_lock_directory_that_is_a_file_is_not_a_busy_lock(
+        self, tmp_path, required,
+    ):
+        # No patching: a real path whose "directory" is a regular file.
+        # Creating that directory fails with FileExistsError, which used
+        # to be read as "the lock file exists" - so every run, by hand or
+        # not, was skipped as if another sync were running, for good.
+        blocker = tmp_path / "not-a-directory"
+        blocker.write_text("in the way", encoding="utf-8")
+        lock = SyncLock(SITE, blocker / "cache.db", required=required)
+        taken = lock.acquire()
+        assert lock.skipped_reason != SKIPPED_BUSY
+        if required:
+            assert taken is False
+            assert lock.skipped_reason == SKIPPED_UNAVAILABLE
+            assert str(blocker) in lock.skip_message()
+        else:
+            assert taken is True
+        lock.release()
+        assert blocker.read_text(encoding="utf-8") == "in the way"

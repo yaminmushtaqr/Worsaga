@@ -892,21 +892,28 @@ def run_sync(
                 },
             )
 
+    # A run nobody is watching must hold the lock to go: where the lock
+    # file cannot even be created, it is skipped rather than run unlocked
+    # alongside whatever else is unattended on this machine. A run a
+    # person started warns and carries on.
     lock = None if is_demo else SyncLock(
-        origin, _resolved_cache_path(cache_path),
+        origin, _resolved_cache_path(cache_path), required=unattended,
     )
     if lock is not None and not lock.acquire():
-        logger.info("Sync of %s skipped: %s", site, lock.busy_message())
+        logger.info("Sync of %s skipped: %s", site, lock.skip_message())
         result = _no_run_result(
             site,
             started_at=started_at,
             cache_path=cache_path,
             outcome="skipped",
-            warning=lock.busy_message(),
+            warning=lock.skip_message(),
             categories=selected,
-            extra={"skipped_reason": "sync_in_progress"},
+            extra={"skipped_reason": lock.skipped_reason},
         )
-        record_outcome(origin, "skipped", now=started_at)
+        record_outcome(
+            origin, "skipped", now=started_at,
+            skipped_reason=lock.skipped_reason,
+        )
         return result
 
     try:

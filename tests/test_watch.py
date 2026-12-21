@@ -6,7 +6,10 @@ import subprocess
 import pytest
 from unittest.mock import patch
 
+from worsaga import cli as cli_module
 from worsaga import notify as notify_mod
+from worsaga import synclock
+from worsaga import syncstate
 from worsaga import watch as watch_mod
 from worsaga.cli import main
 from worsaga.client import MoodleWriteAttemptError
@@ -466,6 +469,135 @@ class TestBackoff:
         assert sleeps == [1200]
         assert summary["failures"] == 2
         assert summary["consecutive_failures"] == 2
+
+
+SITE = "https://moodle.example.edu"
+
+
+class _OfflineClient:
+    """A non-demo client that answers from memory and counts what it is asked.
+
+    Demo mode takes no lock and consults no circuit, so the paths that
+    decide whether an unattended cycle may go at all need a client that is
+    not the demo one. ``course_fetches`` counts the course-list request,
+    which is the first thing any sync asks for.
+    """
+
+    base_url = SITE
+    is_demo = False
+
+    def __init__(self):
+        self.course_fetches = 0
+
+    def get_courses(self):
+        self.course_fetches += 1
+        return [{"id": 101, "shortname": "ECON101", "fullname": "Economics"}]
+
+    def enrolled_course_ids(self):
+        return frozenset({101})
+
+    @property
+    def verified_userid(self):
+        return 4242
+
+    def get_assignments_by_courses(self, course_ids):
+        return {"courses": []}
+
+    def get_quizzes(self, course_ids=None):
+        return {"quizzes": []}
+
+    def get_course_contents(self, course_id):
+        return []
+
+    def get_user_grade_items(self, course_id):
+        return {"usergrades": []}
+
+
+@pytest.fixture()
+def no_lock_files(monkeypatch):
+    """The lock directory is broken: no lock file can be created in it."""
+    def _refuse(*args, **kwargs):
+        raise PermissionError("read-only volume")
+
+    monkeypatch.setattr(synclock, "open_new_private_file", _refuse)
+
+
+class TestCyclesThatCannotTakeTheLock:
+    """A broken lock directory skips unattended cycles; it does not fail them."""
+
+    def test_every_cycle_is_skipped_and_none_makes_a_request(
+        self, tmp_path, no_lock_files,
+    ):
+        client = _OfflineClient()
+        seen, sleeps = [], []
+        summary = run_watch(
+            client, interval_seconds=600, max_cycles=3, notify=False,
+            cache_path=tmp_path / "cache.db", sleep_fn=sleeps.append,
+            on_cycle=seen.append, rng=lambda: 0.5,
+        )
+        assert client.course_fetches == 0
+        assert [c["outcome"] for c in seen] == ["skipped"] * 3
+        assert {c["skipped_reason"] for c in seen} == {"lock_unavailable"}
+        assert summary["skipped"] == 3
+        # Not failures: nothing was attempted, so the loop neither counts
+        # them nor backs off, and it keeps the interval it was given.
+        assert summary["failures"] == 0
+        assert summary["consecutive_failures"] == 0
+        assert sleeps == [600, 600]
+        assert all(c["backoff"] is False for c in seen[:-1])
+        # And nothing was opened that a later run would have to close.
+        assert syncstate.circuit_state(SITE) is None
+        assert syncstate.read_site_state(SITE)["last_outcome"] == "skipped"
+
+    def test_a_working_lock_lets_the_same_loop_sync(self, tmp_path):
+        # The control: same client, same loop, lock directory intact.
+        client = _OfflineClient()
+        summary = run_watch(
+            client, max_cycles=1, notify=False,
+            cache_path=tmp_path / "cache.db", sleep_fn=lambda s: None,
+        )
+        assert client.course_fetches == 1
+        assert summary["skipped"] == 0
+
+    def test_the_cli_says_why_each_cycle_was_skipped(
+        self, capsys, no_lock_files,
+    ):
+        client = _OfflineClient()
+        with patch.object(cli_module, "_client", return_value=client), \
+             patch("time.sleep"):
+            main(["watch", "--cycles", "2", "--no-notify"])
+        captured = capsys.readouterr()
+        assert captured.out.count(
+            "skipped (the sync lock could not be created)"
+        ) == 2
+        # The reason, in full, where a person will see it: what failed,
+        # where, and what still works.
+        assert "Warning: the sync lock could not be created in" in captured.err
+        assert "read-only volume" in captured.err
+        assert "unattended run was skipped" in captured.err
+        assert "another sync is already running" not in captured.out
+        assert "2 skipped" in captured.err
+
+    def test_quiet_still_says_why(self, capsys, no_lock_files):
+        with patch.object(cli_module, "_client",
+                          return_value=_OfflineClient()), \
+             patch("time.sleep"):
+            main(["watch", "--cycles", "1", "--no-notify", "-q"])
+        captured = capsys.readouterr()
+        assert "skipped (the sync lock could not be created)" in captured.out
+        assert "Warning: the sync lock could not be created in" in captured.err
+
+    def test_json_carries_the_reason(self, capsys, no_lock_files):
+        with patch.object(cli_module, "_client",
+                          return_value=_OfflineClient()), \
+             patch("time.sleep"):
+            main(["--json", "watch", "--cycles", "1", "--no-notify"])
+        captured = capsys.readouterr()
+        doc = json.loads(captured.out.strip())
+        assert doc["outcome"] == "skipped"
+        assert doc["skipped_reason"] == "lock_unavailable"
+        assert doc["ok"] is True
+        assert "unattended run was skipped" in doc["warnings"][0]
 
 
 class TestCliSurface:

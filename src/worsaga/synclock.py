@@ -52,6 +52,14 @@ Mechanics, deliberately minimal:
 - Release deletes the file in a ``finally``, after checking the token. A
   process killed between acquire and release leaves the file behind; the
   liveness check (POSIX) or the TTL (Windows) is what cleans it up.
+- A lock file that **cannot be created** — the directory is missing and
+  cannot be made, or is read-only — is handled by who is asking. A sync a
+  person started warns and runs unlocked, exactly as Worsaga did before
+  the lock existed. A run nobody is watching (a ``watch`` cycle, the
+  scheduled auto-sync) is skipped with ``skipped_reason``
+  ``lock_unavailable`` instead: the directory is just as broken on the
+  next cycle and for the other unattended process, so "run unlocked"
+  there means overlapping on every cycle, which is what the lock is for.
 
 The lock guards *this machine*. Two machines syncing the same account into
 their own caches are independent by design.
@@ -131,6 +139,12 @@ def _process_is_gone(pid: int) -> bool:
     return False
 
 
+#: Why :meth:`SyncLock.acquire` returned False, as reported in a skipped
+#: sync's ``skipped_reason``.
+SKIPPED_BUSY = "sync_in_progress"
+SKIPPED_UNAVAILABLE = "lock_unavailable"
+
+
 class SyncLock:
     """An exclusive, interprocess lock over one site's sync.
 
@@ -138,6 +152,18 @@ class SyncLock:
     across processes: pass *path* to place the lock file yourself and
     *ttl_seconds* to set how long an unattended one may sit before it is
     treated as abandoned (see :mod:`worsaga.syncstate`).
+
+    *required* decides what happens when the lock file cannot be created
+    at all — a lock directory that is missing and cannot be made, is
+    read-only, or is not a directory. By default that is a warning and the
+    caller runs unlocked:
+    a person who typed ``worsaga sync`` should not be stopped by a broken
+    directory, and one extra sync started by hand is not the load this
+    lock exists to prevent. ``required=True`` is for runs nobody is
+    watching. There the broken directory is the same on every cycle, so
+    "run unlocked" means a watch loop and a scheduled sync overlapping
+    every time with nothing to stop them; :meth:`acquire` returns False
+    instead and :attr:`skipped_reason` says why.
     """
 
     def __init__(
@@ -147,36 +173,46 @@ class SyncLock:
         *,
         path: str | Path | None = None,
         ttl_seconds: int | None = None,
+        required: bool = False,
     ):
         self.site = str(site)
         self.path = Path(path) if path else lock_path(site, cache_path)
         self.ttl_seconds = (
             LOCK_TTL_SECONDS if ttl_seconds is None else int(ttl_seconds)
         )
+        self.required = bool(required)
         self.holder: dict[str, Any] | None = None
+        #: Why :meth:`acquire` last returned False: :data:`SKIPPED_BUSY`,
+        #: :data:`SKIPPED_UNAVAILABLE`, or ``None`` when it has not.
+        self.skipped_reason: str | None = None
         #: Proof of ownership. Nothing deletes a lock file carrying
         #: somebody else's token, so a process whose lock was recovered
         #: cannot delete the lock of whoever recovered it.
         self._token = secrets.token_hex(8)
         self._held = False
         self._unlocked = False
+        self._create_error: OSError | None = None
 
     @property
     def held(self) -> bool:
         return self._held
 
     def acquire(self) -> bool:
-        """Take the lock, recovering a stale one; False when it is busy.
+        """Take the lock, recovering a stale one; False when it is not had.
 
-        On failure :attr:`holder` describes the process that owns it (as
-        far as its lock file can be read), so the caller can say who is
-        already syncing instead of just refusing.
+        False means one of two things, told apart by
+        :attr:`skipped_reason`. The lock is busy: :attr:`holder` describes
+        the process that owns it (as far as its lock file can be read), so
+        the caller can say who is already syncing instead of just
+        refusing. Or the lock file could not be created and this lock is
+        *required*; :meth:`skip_message` words either one.
 
         Recovery never decides ownership — ``O_EXCL`` creation does. A
         stale file is removed (once, by whoever gets there first) and then
         every contender races to create; exactly one wins and the rest see
         ``FileExistsError`` and report a busy lock.
         """
+        self.skipped_reason = None
         outcome = self._create()
         if outcome != "exists":
             return self._settle(outcome)
@@ -184,7 +220,7 @@ class SyncLock:
         holder = self._read_holder()
         if not self._is_stale(holder):
             self.holder = holder
-            return False
+            return self._busy()
 
         logger.info(
             "Recovering an abandoned sync lock at %s (%s).",
@@ -192,7 +228,7 @@ class SyncLock:
         )
         if not self._remove_abandoned(holder):
             self.holder = self._read_holder() or holder
-            return False
+            return self._busy()
 
         outcome = self._create()
         if outcome != "exists":
@@ -200,7 +236,7 @@ class SyncLock:
         # Somebody else won the race for the freed lock. That is a busy
         # lock, not an error.
         self.holder = self._read_holder()
-        return False
+        return self._busy()
 
     def release(self) -> None:
         """Delete the lock file, if it is still ours.
@@ -251,12 +287,31 @@ class SyncLock:
         except OSError as exc:
             logger.debug("could not refresh the sync lock timestamp: %s", exc)
 
+    def _busy(self) -> bool:
+        self.skipped_reason = SKIPPED_BUSY
+        return False
+
     def _settle(self, outcome: str) -> bool:
         """Record the result of a create attempt that was not ``exists``."""
         if outcome == "created":
             self._held = True
-        else:  # "unavailable"
-            self._unlocked = True
+            return True
+        # "unavailable": the lock file could not be created at all.
+        if self.required:
+            logger.warning(
+                "could not create the sync lock at %s: %s. Not running "
+                "without it.", self.path, self._error_text(),
+            )
+            self.skipped_reason = SKIPPED_UNAVAILABLE
+            return False
+        # A directory that cannot be created or written is not a reason
+        # to refuse a sync somebody asked for; log it and run unlocked,
+        # exactly as Worsaga did before the lock existed.
+        logger.warning(
+            "could not create the sync lock at %s: %s. Running without it.",
+            self.path, self._error_text(),
+        )
+        self._unlocked = True
         return True
 
     def __enter__(self) -> bool:
@@ -267,14 +322,48 @@ class SyncLock:
         return False
 
     def busy_message(self) -> str:
-        """Return the one-line reason this lock could not be taken."""
+        """Return the one-line reason a busy lock could not be taken."""
         return (
             "another Worsaga sync is already running for this site "
             f"({self._describe(self.holder)}); this run was skipped so the "
             "two do not fetch everything twice"
         )
 
+    def unavailable_message(self) -> str:
+        """Return the one-line reason a required lock could not be created.
+
+        Names the directory and the error, because those are the two
+        things the person reading it can do something about, and says what
+        still works in the meantime.
+        """
+        return (
+            f"the sync lock could not be created in {self.path.parent} "
+            f"({self._error_text()}), so this unattended run was skipped "
+            "rather than risk overlapping another sync. Unattended syncs "
+            "resume once that directory exists and can be written to. A "
+            "'worsaga sync' you start yourself is not stopped by this: it "
+            "warns and runs without the lock"
+        )
+
+    def skip_message(self) -> str:
+        """Return the reason :meth:`acquire` returned False, either kind."""
+        if self.skipped_reason == SKIPPED_UNAVAILABLE:
+            return self.unavailable_message()
+        return self.busy_message()
+
     # ── internals ──────────────────────────────────────────────────
+
+    def _error_text(self) -> str:
+        """Why the lock file could not be created, without its path.
+
+        ``str()`` of an ``OSError`` repeats the file name, which every
+        message here already gives; the system's own wording is the part
+        worth reading.
+        """
+        error = self._create_error
+        if error is None:
+            return "unknown error"
+        return error.strerror or str(error)
 
     def _create(self) -> str:
         """Try to create the lock. ``created`` / ``exists`` / ``unavailable``."""
@@ -285,26 +374,32 @@ class SyncLock:
             "token": self._token,
         }, sort_keys=True) + "\n"
         try:
+            # On its own, so that a FileExistsError here is not read as
+            # "the lock exists": it means the directory's path is taken
+            # by something that is not a directory, and reporting that as
+            # another sync running would have every run skipped, for
+            # good, with nothing running at all.
             ensure_private_dir(self.path.parent)
+        except OSError as exc:
+            return self._unavailable(exc)
+        try:
             fd = open_new_private_file(self.path, mode=PRIVATE_FILE_MODE)
         except FileExistsError:
             return "exists"
         except OSError as exc:
-            # A directory that cannot be created or written is not a
-            # reason to refuse to sync; log it and run unlocked, exactly
-            # as Worsaga did before the lock existed.
-            logger.warning(
-                "could not create the sync lock at %s: %s. Running without "
-                "it.", self.path, exc,
-            )
-            self.holder = None
-            return "unavailable"
+            return self._unavailable(exc)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(payload)
         except OSError as exc:
             logger.debug("could not describe the sync lock holder: %s", exc)
         return "created"
+
+    def _unavailable(self, exc: OSError) -> str:
+        """Note why the lock file cannot be created; see :meth:`_settle`."""
+        self._create_error = exc
+        self.holder = None
+        return "unavailable"
 
     def _remove_abandoned(self, holder: dict[str, Any]) -> bool:
         """Delete the abandoned lock described by *holder*; False if not ours.
@@ -402,4 +497,10 @@ class SyncLock:
         return ", ".join(parts) or "owner unknown"
 
 
-__all__ = ["LOCK_TTL_SECONDS", "SyncLock", "lock_path"]
+__all__ = [
+    "LOCK_TTL_SECONDS",
+    "SKIPPED_BUSY",
+    "SKIPPED_UNAVAILABLE",
+    "SyncLock",
+    "lock_path",
+]

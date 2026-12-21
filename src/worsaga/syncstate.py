@@ -19,8 +19,12 @@ So each run records its outcome here:
   while it is open, a failure of any other class leaves it open and leaves
   the recorded class as the one that opened it. A timeout says nothing
   about whether a rejected token has been fixed.
-- ``skipped`` — another process held the sync lock. Neither a success nor
-  a failure: the counters are left exactly as they were.
+- ``skipped`` — the run did not go: another process held the sync lock,
+  or an unattended run could not create it at all. Neither a success nor
+  a failure: the counters are left exactly as they were. The reason is
+  kept (``skipped_reason``) until the next run that does go, because a
+  scheduled sync has nobody to tell at the time and ``worsaga auto-sync
+  status`` is where a person will look.
 
 Two of those classes open the **circuit**: unattended runs (watch cycles,
 the scheduled auto-sync) then stop before touching the network and say
@@ -100,7 +104,7 @@ from worsaga.client import (
 )
 from worsaga.config import default_state_dir
 from worsaga.secureio import write_private_file
-from worsaga.synclock import SyncLock
+from worsaga.synclock import SKIPPED_BUSY, SKIPPED_UNAVAILABLE, SyncLock
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +120,9 @@ OUTCOMES = ("success", "partial", "failed", "skipped")
 FAILURE_CLASSES = (
     "auth", "network", "rate_limited", "service_disabled", "other",
 )
+
+#: Why a run can be ``skipped``; anything else read from disk is dropped.
+SKIPPED_REASONS = (SKIPPED_BUSY, SKIPPED_UNAVAILABLE)
 
 #: The classes that stop unattended runs. Everything else is temporary by
 #: nature and worth retrying on the next cycle. ``service_disabled`` is
@@ -283,6 +290,9 @@ def _normalise(entry: Any) -> dict[str, Any]:
     if "circuit_open" in entry:
         clean["circuit_open"] = bool(entry.get("circuit_open"))
 
+    if entry.get("skipped_reason") in SKIPPED_REASONS:
+        clean["skipped_reason"] = entry["skipped_reason"]
+
     for field in ("last_run_at", "last_failure_at", "last_success_at"):
         stamp = _as_int(entry.get(field))
         if stamp is not None:
@@ -325,10 +335,15 @@ def record_outcome(
     outcome: str,
     *,
     failure_class: str | None = None,
+    skipped_reason: str | None = None,
     now: int | None = None,
     path: Path | None = None,
 ) -> dict[str, Any]:
     """Record one run's *outcome* for *site* and return the new state.
+
+    *skipped_reason* says why a ``skipped`` run did not go. It is kept
+    only while the latest outcome is ``skipped``: the next run that goes,
+    whatever comes of it, replaces it.
 
     The read and the write happen inside one critical section, so a run
     that was skipped (and therefore wrote *outside* the sync lock) can
@@ -346,6 +361,9 @@ def record_outcome(
         entry = dict(current)
         entry["last_outcome"] = outcome
         entry["last_run_at"] = timestamp
+        entry.pop("skipped_reason", None)
+        if outcome == "skipped" and skipped_reason in SKIPPED_REASONS:
+            entry["skipped_reason"] = skipped_reason
         if outcome in ("success", "partial"):
             entry["consecutive_failures"] = 0
             entry["failure_class"] = None
@@ -374,9 +392,9 @@ def record_outcome(
             if resolved in CIRCUIT_CLASSES or not already_open:
                 entry["failure_class"] = resolved
                 entry["circuit_open"] = resolved in CIRCUIT_CLASSES
-        # "skipped" leaves the counters alone: another process was
-        # syncing, which says nothing at all about whether this site is
-        # reachable, and must not clear a real failure streak either.
+        # "skipped" leaves the counters alone: the run did not go, which
+        # says nothing at all about whether this site is reachable, and
+        # must not clear a real failure streak or touch the circuit.
         return entry
 
     return _update_site(site, _mutate, path=path)
@@ -462,6 +480,7 @@ __all__ = [
     "CIRCUIT_REMEDY",
     "FAILURE_CLASSES",
     "OUTCOMES",
+    "SKIPPED_REASONS",
     "STATE_LOCK_TTL_SECONDS",
     "circuit_message",
     "circuit_state",

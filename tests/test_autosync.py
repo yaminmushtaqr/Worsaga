@@ -923,6 +923,60 @@ class TestCliSurface:
         assert "old" not in captured.out
         assert "metadata was invalidated" in captured.err
 
+    def test_status_explains_a_run_skipped_for_want_of_a_lock(self, capsys):
+        # A scheduled run has nobody to tell, so status is where the
+        # reason has to be found afterwards.
+        fake = {"platform": "windows", "method": "schtasks",
+                "installed": True, "state": "installed", "record": None,
+                "sync_state": {"last_outcome": "skipped",
+                               "skipped_reason": "lock_unavailable"}}
+        with patch("worsaga.cli.autosync_status", return_value=fake):
+            main(["auto-sync", "status"])
+        captured = capsys.readouterr()
+        assert "last outcome: skipped" in captured.out
+        assert "lock file could not be created" in captured.err
+        assert "worsaga config" in captured.err
+
+    def test_status_says_nothing_extra_for_an_ordinary_skip(self, capsys):
+        fake = {"platform": "windows", "method": "schtasks",
+                "installed": True, "state": "installed", "record": None,
+                "sync_state": {"last_outcome": "skipped",
+                               "skipped_reason": "sync_in_progress"}}
+        with patch("worsaga.cli.autosync_status", return_value=fake):
+            main(["auto-sync", "status"])
+        captured = capsys.readouterr()
+        assert "last outcome: skipped" in captured.out
+        assert "could not be created" not in captured.err
+
+    def test_status_reads_the_reason_a_real_skip_recorded(
+        self, windows, capsys, tmp_path, monkeypatch,
+    ):
+        from worsaga import synclock
+        from worsaga.sync import run_sync
+
+        class _Client:
+            base_url = "https://moodle.test.invalid"
+            is_demo = False
+
+            def get_courses(self):
+                raise AssertionError("a skipped run makes no request")
+
+        def _refuse(*args, **kwargs):
+            raise PermissionError("read-only volume")
+
+        with monkeypatch.context() as patcher:
+            patcher.setattr(synclock, "open_new_private_file", _refuse)
+            result = run_sync(
+                _Client(), cache_path=tmp_path / "cache.db", unattended=True,
+            )
+        assert result["outcome"] == "skipped"
+
+        with patch.object(autosync, "_run", return_value=_ok(_TASK_ROW)):
+            main(["auto-sync", "status"])
+        captured = capsys.readouterr()
+        assert "last outcome: skipped" in captured.out
+        assert "lock file could not be created" in captured.err
+
     def test_status_unknown_human(self, capsys):
         fake = {"platform": "windows", "method": "schtasks",
                 "installed": False, "state": "unknown", "record": None,

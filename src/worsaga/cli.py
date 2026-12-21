@@ -119,6 +119,7 @@ from worsaga.sections import (
     summarize_modules,
     week_not_found_message,
 )
+from worsaga.synclock import SKIPPED_UNAVAILABLE
 from worsaga.watch import DEFAULT_WATCH_INTERVAL, MIN_WATCH_INTERVAL, run_watch
 from worsaga.studypack import build_study_pack, write_study_pack
 from worsaga.summaries import build_weekly_summary, format_bullets
@@ -2020,6 +2021,12 @@ def _print_change_table(changes: list[dict]) -> None:
         )
 
 
+def _skip_detail(result: dict) -> str:
+    """Return why a skipped sync was skipped, in the sync's own words."""
+    warnings = result.get("warnings") or []
+    return str(warnings[0]) if warnings else "the sync lock was not available"
+
+
 def _fail_sync(result: dict) -> None:
     """Report a sync that fetched nothing and exit non-zero.
 
@@ -2099,6 +2106,12 @@ def cmd_sync(args: argparse.Namespace) -> None:
         return
 
     if outcome == "skipped":
+        if result.get("skipped_reason") == SKIPPED_UNAVAILABLE:
+            # Not "another sync is running": nothing is, and nothing will
+            # be until the directory is fixed. On stderr, because it is
+            # the one skip that needs somebody to do something.
+            print(f"Sync skipped: {_skip_detail(result)}.", file=sys.stderr)
+            return
         print(
             "Sync skipped: another Worsaga sync is already running for this "
             "site. Nothing was fetched twice."
@@ -2258,6 +2271,16 @@ def cmd_watch(args: argparse.Namespace) -> None:
             _backoff_note()
             return
         if result.get("outcome") == "skipped":
+            if result.get("skipped_reason") == SKIPPED_UNAVAILABLE:
+                # Said in full every cycle, quiet or not: it is the same
+                # broken directory each time, and it stays broken until
+                # somebody reads this.
+                print(
+                    f"[{stamp}] cycle {result['cycle']}: skipped (the sync "
+                    "lock could not be created)"
+                )
+                print(f"Warning: {_skip_detail(result)}.", file=sys.stderr)
+                return
             print(
                 f"[{stamp}] cycle {result['cycle']}: skipped (another sync "
                 "is already running)"
@@ -2335,6 +2358,21 @@ def cmd_autosync(args: argparse.Namespace) -> None:
         sync_state = result.get("sync_state") or {}
         if sync_state.get("last_outcome"):
             print(f"  last outcome: {sync_state['last_outcome']}")
+        if (
+            sync_state.get("last_outcome") == "skipped"
+            and sync_state.get("skipped_reason") == SKIPPED_UNAVAILABLE
+        ):
+            # A scheduled run has nobody to tell when it is skipped, so
+            # this is where a person finds out why nothing is arriving.
+            print(
+                "  The last unattended sync was skipped because its lock "
+                "file could not be created beside the local cache. "
+                "Unattended syncs stay skipped until that directory exists "
+                "and can be written to ('worsaga config' shows where the "
+                "cache is). A 'worsaga sync' you start yourself is not "
+                "stopped by this.",
+                file=sys.stderr,
+            )
         streak = int(sync_state.get("consecutive_failures") or 0)
         if streak:
             klass = sync_state.get("failure_class") or "other"
