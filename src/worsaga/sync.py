@@ -24,7 +24,8 @@ Correctness rules:
   outside the previous scope are adopted silently instead of being
   reported as spurious changes.
 - Items that disappear from Moodle are kept in the cache
-  (``last_seen_at`` stops advancing) — removal events are out of scope.
+  (``last_seen_at`` stops advancing) — removal events are out of scope —
+  but not for ever: see "Retention" below.
 - The diff/write phase runs inside a ``BEGIN IMMEDIATE`` transaction,
   so concurrent syncs serialize instead of recording duplicate events.
 - Every run reports an ``outcome``: ``success`` (every *selected*
@@ -39,7 +40,8 @@ Correctness rules:
   out of the outcome entirely, and have their cached rows, their category
   state, and their change history left exactly as they were — no
   tombstones, no "disappeared" events, no reset baseline. Re-enabling one
-  later resumes the diff from where it stopped.
+  later resumes the diff from where it stopped. The one exception is
+  the change history's retention window, which is about age alone.
 - One sync per *origin* at a time, enforced across processes by
   :mod:`worsaga.synclock`, so a ``watch`` loop and a scheduled run cannot
   fetch every course twice at once. Deliberately per origin and not per
@@ -72,6 +74,31 @@ disagree about them:
   earlier version already wrote is removed when the cache is opened —
   see :meth:`worsaga.cache.CacheStore._scrub_stored_feedback`.
 
+Retention
+---------
+Nothing a sync records is kept for ever by default. At the end of a run
+that synced anything, inside its write transaction and under its own
+account only, the cache drops (see :func:`resolve_retention` for the
+settings, and :meth:`worsaga.cache.CacheStore.prune_expired`):
+
+- recorded changes, and the record of past runs, older than
+  ``WORSAGA_RETAIN_CHANGES_DAYS`` (180);
+- items that disappeared from Moodle more than
+  ``WORSAGA_RETAIN_DISAPPEARED_DAYS`` (90) ago — only in a category this
+  run synced, and only for a course this run actually read, because the
+  diff reads every row of a category and a row of a course it did not
+  read has not disappeared. A digest of the key is kept one window more,
+  so an item that comes back is adopted, not announced as new;
+- courses the account is no longer enrolled in. A course missing from a
+  **complete** course list is marked at once, and hidden from
+  ``changes`` and ``search-text`` from then on; its rows, its recorded
+  changes and its indexed text go one disappeared-item window later,
+  unless ``WORSAGA_KEEP_UNENROLLED_COURSES`` keeps them. A course that
+  comes back before then is simply unmarked.
+
+``0`` keeps a kind for ever. A failed or skipped run prunes nothing, and
+``VACUUM`` is left to ``worsaga purge``.
+
 Shared by the CLI (``worsaga sync`` / ``worsaga changes``) and the MCP
 server (``sync_now`` / ``get_changes``). Tokens and authenticated URLs
 never reach the cache — see :mod:`worsaga.cache`.
@@ -92,9 +119,12 @@ from worsaga.cache import (
     StoreRefusedError,
     StoreUnreadableError,
     cache_path_for,
+    course_id_of,
+    course_matcher,
     default_cache_path,
     demo_cache_path,
     demo_routed_path,
+    forgotten_digest,
     sanitize_key,
     sanitize_payload,
     storable_text,
@@ -149,11 +179,100 @@ SYNC_CATEGORIES_ENV = "WORSAGA_SYNC_CATEGORIES"
 STORE_FEEDBACK_ENV = "WORSAGA_SYNC_STORE_FEEDBACK"
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSE_VALUES = frozenset({"0", "false", "no", "off"})
+
+#: How many days the change feed keeps a recorded change (and the record
+#: of past runs), and how many days an item that disappeared from Moodle
+#: is remembered. ``0`` keeps them for ever. Pruned at the end of every
+#: sync that synced anything; see :func:`resolve_retention`.
+RETAIN_CHANGES_ENV = "WORSAGA_RETAIN_CHANGES_DAYS"
+RETAIN_DISAPPEARED_ENV = "WORSAGA_RETAIN_DISAPPEARED_DAYS"
+DEFAULT_RETAIN_CHANGES_DAYS = 180
+DEFAULT_RETAIN_DISAPPEARED_DAYS = 90
+
+#: Opt in to keeping the cached data and indexed text of a course this
+#: account is no longer enrolled in. Off by default: such a course is
+#: hidden at once and deleted after the disappeared-item window.
+KEEP_UNENROLLED_ENV = "WORSAGA_KEEP_UNENROLLED_COURSES"
+
+#: A century. Anything longer is a typo, not a policy.
+_MAX_RETAIN_DAYS = 36500
 
 
 def _env_flag(name: str) -> bool:
     """Return whether environment variable *name* is set to a true value."""
     return os.environ.get(name, "").strip().lower() in _TRUE_VALUES
+
+
+def _retention_days(name: str, default: int) -> tuple[int | None, str, str | None]:
+    """Return ``(days, source, problem)`` for one retention variable.
+
+    *days* is None when the value cannot be used. The message names the
+    variable and not what it holds: whatever is in an environment
+    variable is the user's to read, not a tool result's to repeat.
+    """
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default, "default", None
+    try:
+        days = int(raw)
+    except ValueError:
+        days = -1
+    if not 0 <= days <= _MAX_RETAIN_DAYS:
+        return None, "environment", (
+            f"{name} is not a whole number of days between 0 and "
+            f"{_MAX_RETAIN_DAYS} (0 keeps everything)"
+        )
+    return days, "environment", None
+
+
+def resolve_retention() -> dict[str, Any]:
+    """Return the retention settings in effect.
+
+    ``changes_days`` and ``disappeared_days`` (``0`` = keep for ever),
+    ``keep_unenrolled``, where each came from (``sources``), and
+    ``problems``: one line per variable that is set to something that
+    cannot be used. A run with any problem prunes **nothing** and says
+    why. Reading a mistyped "keep for ever" as the default window would
+    delete what the user asked to keep, and there is no undoing that;
+    refusing the whole sync over it would stop the data being kept up to
+    date instead, which is not what the setting is about either.
+    """
+    changes, changes_from, changes_problem = _retention_days(
+        RETAIN_CHANGES_ENV, DEFAULT_RETAIN_CHANGES_DAYS,
+    )
+    disappeared, disappeared_from, disappeared_problem = _retention_days(
+        RETAIN_DISAPPEARED_ENV, DEFAULT_RETAIN_DISAPPEARED_DAYS,
+    )
+    keep_raw = os.environ.get(KEEP_UNENROLLED_ENV, "").strip().lower()
+    keep_problem = None
+    if keep_raw in _TRUE_VALUES:
+        keep, keep_from = True, "environment"
+    elif keep_raw in _FALSE_VALUES or not keep_raw:
+        keep, keep_from = False, "environment" if keep_raw else "default"
+    else:
+        # Treated as asked-to-keep until it is fixed: the run prunes
+        # nothing anyway, and this is the reading that deletes nothing.
+        keep, keep_from = True, "environment"
+        keep_problem = (
+            f"{KEEP_UNENROLLED_ENV} is not one of 1, true, yes, on, 0, "
+            "false, no, off"
+        )
+    return {
+        "changes_days": changes,
+        "disappeared_days": disappeared,
+        "keep_unenrolled": keep,
+        "sources": {
+            "changes_days": changes_from,
+            "disappeared_days": disappeared_from,
+            "keep_unenrolled": keep_from,
+        },
+        "problems": [
+            problem for problem in (
+                changes_problem, disappeared_problem, keep_problem,
+            ) if problem
+        ],
+    }
 
 
 def parse_sync_categories(value: str | Sequence[str]) -> tuple[str, ...]:
@@ -438,6 +557,68 @@ _CATEGORIES = {
         course_fn=lambda f: (f.get("course_id"), str(f.get("course_shortname", ""))),
     ),
 }
+
+
+def _course_of(category: str, payload: dict[str, Any]) -> tuple[Any, str]:
+    """Return ``(course id, short name)`` for a stored item of *category*.
+
+    A deadline carries no course id, only the short name; the store
+    matches such an item by that.
+    """
+    spec = _CATEGORIES.get(category)
+    if spec is None:
+        return None, ""
+    return spec.course_fn(payload)
+
+
+class _CourseListRecorder:
+    """The client as the collection sees it, keeping the course list it got.
+
+    The collection fetches the enrolled-course list once and does not
+    hand it back. The enrolment check needs that very list, not a
+    second request that might answer differently, so the one call is
+    watched instead: every other attribute is the client's own.
+    """
+
+    def __init__(self, client: Any) -> None:
+        self._client = client
+        #: The last list ``get_courses`` returned, or None if it never did.
+        self.courses: Any = None
+
+    def get_courses(self) -> Any:
+        courses = self._client.get_courses()
+        self.courses = courses
+        return courses
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._client, name)
+
+
+def complete_enrolment(courses: Any) -> dict[int, str] | None:
+    """Return a fetched course list as ``{id: short name}`` if it is whole.
+
+    None when it cannot be taken as the complete enrolment: not a list,
+    an entry that is not a course with a positive id, or no courses at
+    all. Every course missing from a list taken as complete is marked as
+    no longer enrolled, so the doubt goes to marking nothing. An empty
+    list is the one a real account can produce too (every course left
+    at once), but it is also what a reply that was not a list at all
+    looks like once the client has normalised it, and the two cannot be
+    told apart from here.
+    """
+    if not isinstance(courses, list) or not courses:
+        return None
+    enrolled: dict[int, str] = {}
+    for course in courses:
+        if not isinstance(course, dict):
+            return None
+        course_id = course.get("id")
+        if isinstance(course_id, bool) or not isinstance(course_id, int):
+            return None
+        if course_id <= 0:
+            return None
+        enrolled[course_id] = storable_text(str(course.get("shortname") or ""))
+    return enrolled
 
 
 def _safe_fetch(
@@ -901,8 +1082,18 @@ def run_sync(
     unattended: bool = False,
     categories: str | Sequence[str] | None = None,
     store_feedback: bool | None = None,
+    index_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Sync metadata into the local cache and return detected changes.
+
+    A run that synced anything ends by applying retention to this
+    account's rows (:func:`resolve_retention`) and by checking the
+    course list it fetched against what the cache holds: a course no
+    longer in a complete list is marked as unenrolled, in the cache and
+    in the search index at *index_path* (the default one when omitted)
+    if that already holds this account's documents. The result reports
+    both under ``retention`` and ``enrolment``, apart from ``changes``:
+    neither is something that happened on Moodle.
 
     ``on_progress`` (default silent) is forwarded to the per-course /
     per-forum snapshot fan-outs so callers can show live progress while the
@@ -1023,6 +1214,7 @@ def run_sync(
             heartbeat=None if lock is None else lock.touch,
             selected=selected,
             store_feedback=keep_feedback,
+            index_path=index_path,
         )
     finally:
         # Always, including on MoodleWriteAttemptError and KeyboardInterrupt:
@@ -1046,10 +1238,19 @@ def _run_sync_locked(
     heartbeat: Callable[[], None] | None = None,
     selected: Sequence[str] = SYNC_CATEGORIES,
     store_feedback: bool = False,
+    index_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Collect, diff, and write one sync run. The lock is already held."""
     warnings: list[str] = []
     failures: list[str] = []
+    policy = resolve_retention()
+    retention: dict[str, Any] = {
+        "changes_days": policy["changes_days"],
+        "disappeared_days": policy["disappeared_days"],
+        "keep_unenrolled": policy["keep_unenrolled"],
+        "applied": False,
+    }
+    enrolment: dict[str, Any] = {"checked": False}
 
     def _finish(result: dict[str, Any]) -> dict[str, Any]:
         """Attach the outcome, record it for later runs, and return it."""
@@ -1089,6 +1290,8 @@ def _run_sync_locked(
             "changes": [],
             "warnings": warnings,
             "cache_path": path,
+            "retention": retention,
+            "enrolment": enrolment,
             # Which of the two it was, for anything that reports this
             # run in its own words. Both write nothing and both are
             # "failed", but only one of them failed to *fetch*: a
@@ -1119,10 +1322,12 @@ def _run_sync_locked(
     if refusal is not None:
         return _refused(refusal, _resolved_cache_path(cache_path))
 
+    listed = _CourseListRecorder(client)
     snapshots, scopes, warnings, failures = _collect_snapshots(
-        client, lookahead_days=lookahead_days, on_progress=on_progress,
+        listed, lookahead_days=lookahead_days, on_progress=on_progress,
         heartbeat=heartbeat, categories=selected,
     )
+    enrolled = complete_enrolment(listed.courses)
 
     def _unattributed(path: str) -> dict[str, Any]:
         logger.warning(
@@ -1244,6 +1449,9 @@ def _run_sync_locked(
                 None if prior_coverage is None else set(prior_coverage)
             )
             prior = cache.get_items(scope, name)
+            # Items retention removed while they were gone from Moodle,
+            # by the digest of their key. One that is back is not new.
+            forgotten = cache.forgotten_keys(scope, name)
             new_count = updated_count = adopted_count = migrated_count = 0
 
             for raw_payload in snapshot:
@@ -1257,6 +1465,13 @@ def _run_sync_locked(
                 item_key = sanitize_key(spec.key_fn(payload))
                 fingerprint = spec.fingerprint(payload)
                 old = prior.get(item_key)
+                returning = False
+                if old is None and forgotten:
+                    digest = forgotten_digest(item_key)
+                    if digest in forgotten:
+                        forgotten.discard(digest)
+                        cache.drop_forgotten(scope, name, digest)
+                        returning = True
 
                 change: dict[str, Any] | None = None
                 if old is None and not baseline:
@@ -1265,7 +1480,15 @@ def _run_sync_locked(
                         or spec.scope_fn is None
                         or spec.scope_fn(payload) in prior_coverage_set
                     )
-                    if in_prior_coverage:
+                    if returning:
+                        # Seen by an earlier run, gone for longer than the
+                        # disappeared-item window, and back. What it was
+                        # like before is not kept, so nothing can be said
+                        # about how it changed; calling it new would be
+                        # wrong. It is taken in quietly, as an item of a
+                        # course the last run could not read is.
+                        adopted_count += 1
+                    elif in_prior_coverage:
                         new_count += 1
                         if spec.new_item_is_change(payload):
                             change = _build_change(
@@ -1360,8 +1583,24 @@ def _run_sync_locked(
                 "warnings": warnings,
                 "outcome": outcome,
             })
+            # Last, in the same transaction: every row the diff needed has
+            # been read by now, and a run that fails to commit prunes
+            # nothing either.
+            # Reported only once the commit has landed: a run whose write
+            # is rolled back removed nothing, whatever this worked out.
+            written["scope"] = scope
+            written["retention"], written["enrolment"] = _apply_retention(
+                cache, scope, now=started_at, policy=policy,
+                enrolled=enrolled, scopes=scopes,
+                synced=[
+                    name for name, stats in categories.items()
+                    if stats.get("synced")
+                ],
+            )
         cache.commit()
         return None
+
+    written: dict[str, Any] = {}
 
     ended: dict[str, Any] | None = None
     committed = False
@@ -1391,6 +1630,14 @@ def _run_sync_locked(
         )
     if ended is not None:
         return ended
+    if "retention" in written:
+        retention.update(written["retention"])
+        enrolment.update(written["enrolment"])
+        _update_index_enrolment(
+            client, site=site, scope=written["scope"], now=started_at,
+            policy=policy, enrolled=enrolled, index_path=index_path,
+            retention=retention, enrolment=enrolment, warnings=warnings,
+        )
 
     return _finish({
         "site": site,
@@ -1400,7 +1647,163 @@ def _run_sync_locked(
         "changes": changes,
         "warnings": warnings,
         "cache_path": str(opened.path),
+        "retention": retention,
+        "enrolment": enrolment,
     })
+
+
+def _apply_retention(
+    cache: CacheStore,
+    scope: str,
+    *,
+    now: int,
+    policy: dict[str, Any],
+    enrolled: dict[int, str] | None,
+    scopes: dict[str, list[Any] | None],
+    synced: list[str],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Check the enrolment and prune *scope*, inside the run's transaction.
+
+    Returns the ``retention`` and ``enrolment`` reports. Nothing is
+    pruned while a retention setting is unusable (see
+    :func:`resolve_retention`). Only the change history is pruned when
+    the course list this run fetched cannot be taken as complete
+    (:func:`complete_enrolment`): without it there is no telling which
+    courses were read, so no row can be called disappeared, and no
+    unenrolled course can be said to be still gone.
+    """
+    enrolment: dict[str, Any] = {"checked": False}
+    if enrolled is not None:
+        enrolment = {"checked": True, **cache.apply_enrolment(
+            scope, enrolled, now=now, course_of=_course_of,
+        )}
+    if policy["problems"]:
+        retention = {
+            "applied": False,
+            "reason": "; ".join(policy["problems"]) + ", so nothing was pruned",
+        }
+    else:
+        covered: dict[str, Callable[[int | None], bool]] = {}
+        if enrolled is not None:
+            for name in synced:
+                # Grades is read course by course and tolerates a course
+                # that fails; every other category fails whole, so what
+                # it covered is the course list itself.
+                coverage = scopes.get(name) if name == "grades" else None
+                ids = set(enrolled) if coverage is None else {
+                    course_id for course_id in (
+                        course_id_of(value) for value in coverage
+                    ) if course_id is not None
+                }
+                covered[name] = ids.__contains__
+        removed = cache.prune_expired(
+            scope, now=now,
+            changes_days=policy["changes_days"],
+            disappeared_days=(
+                policy["disappeared_days"] if enrolled is not None else 0
+            ),
+            keep_unenrolled=policy["keep_unenrolled"],
+            covered=covered, course_of=_course_of,
+        )
+        retention = {"applied": True, "removed": removed}
+    if enrolled is not None:
+        enrolment["no_longer_enrolled"] = _unenrolled_report(
+            cache.unenrolled_courses(scope), policy,
+        )
+        enrolment["deleted"] = (
+            retention.get("removed", {}).get("unenrolled_courses", [])
+        )
+    return retention, enrolment
+
+
+def _unenrolled_report(
+    marks: dict[int, dict[str, Any]], policy: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Describe each unenrolled course, with when retention will delete it."""
+    days = policy["disappeared_days"]
+    keep = policy["keep_unenrolled"] or not days or policy["problems"]
+    return [
+        {
+            "course_id": course_id,
+            "course_shortname": mark["shortname"],
+            "since": mark["since"],
+            "delete_after": None if keep else mark["since"] + days * 86400,
+        }
+        for course_id, mark in sorted(marks.items())
+    ]
+
+
+def _update_index_enrolment(
+    client: Any,
+    *,
+    site: str,
+    scope: str,
+    now: int,
+    policy: dict[str, Any],
+    enrolled: dict[int, str] | None,
+    index_path: str | Path | None,
+    retention: dict[str, Any],
+    enrolment: dict[str, Any],
+    warnings: list[str],
+) -> None:
+    """Carry this run's course list over to the search index, if it has one.
+
+    The index holds the course text itself, and it is rebuilt only when
+    somebody runs ``worsaga index``; a scheduled sync is what notices
+    that a course is gone. So the sync applies the same check to the
+    index (:meth:`worsaga.textindex.TextIndexStore.apply_enrolment`) — but
+    only to an index that exists and already holds this account's
+    documents: a sync does not create an index, or stamp one for an
+    account that never built it.
+
+    Never fails the run. What it says about a failure names no file and
+    quotes no store's sentence, because sync results are handed to MCP
+    hosts as they are.
+    """
+    if enrolled is None:
+        return
+    from worsaga.textindex import (
+        IndexFormatError,
+        TextIndexStore,
+        _resolved_index_path,
+        default_index_path,
+    )
+
+    resolved = _resolved_index_path(
+        index_path, demo=bool(getattr(client, "is_demo", False)),
+    )
+    path = Path(resolved) if resolved else default_index_path()
+    try:
+        if not path.is_file():
+            return
+        with TextIndexStore(path) as store:
+            if store.refuses_writes is not None:
+                return
+            if store.get_principal(scope) is None:
+                return
+            report = store.apply_enrolment(
+                scope, enrolled, now=now,
+                disappeared_days=(
+                    0 if policy["problems"] else policy["disappeared_days"]
+                ),
+                keep_unenrolled=policy["keep_unenrolled"],
+            )
+    except IndexFormatError as exc:
+        warnings.append(f"the search index was not updated: {exc}")
+        return
+    except Exception as exc:  # noqa: BLE001 - reported, never raised
+        logger.debug("could not update the search index's courses", exc_info=True)
+        warnings.append(
+            "the search index could not be opened to update which courses "
+            f"are still enrolled ({type(exc).__name__}); 'worsaga index' "
+            "will do it"
+        )
+        return
+    enrolment["index_checked"] = True
+    if retention.get("applied"):
+        retention.setdefault("removed", {})["index_documents"] = report[
+            "documents_removed"
+        ]
 
 
 #: What the cache phase of a sync can fail with that is the store's
@@ -1484,11 +1887,16 @@ def get_recent_changes(
     categories: tuple[str, ...] | frozenset[str] | None = None,
     limit: int = 500,
     principal: int | None = None,
+    include_unenrolled: bool = False,
 ) -> list[dict[str, Any]]:
     """Return change events recorded by previous syncs, newest first.
 
     ``since_ts`` (a Unix timestamp) takes precedence over ``since_days``
     so callers with sub-day windows are not rounded up to whole days.
+
+    Events about a course the account is no longer enrolled in are left
+    out unless *include_unenrolled*; see :func:`unenrolled_courses` for
+    the list, which is how a caller says what it left out.
 
     *categories*, when given, is every category the caller may be shown.
     It goes to the store, which never selects a row outside it, so an
@@ -1525,11 +1933,31 @@ def get_recent_changes(
         if scope is None:
             _warn_if_ambiguous(cache, site)
             return []
+        marks = {} if include_unenrolled else cache.unenrolled_courses(scope)
         events = cache.get_changes(
             scope, since_ts=int(since_ts), category=category,
             categories=categories, limit=limit,
+            hide=course_matcher(marks) if marks else None,
         )
     return [_without_feedback_text(event) for event in events]
+
+
+def unenrolled_courses(
+    site: str,
+    *,
+    cache_path: str | Path | None = None,
+    principal: int | None = None,
+) -> list[dict[str, Any]]:
+    """Return the courses the cache records this account has left.
+
+    Each with ``course_id``, ``course_shortname``, ``since`` and
+    ``delete_after`` (None while they are kept). The account is resolved
+    as :func:`get_recent_changes` resolves it, and nothing is fetched.
+    """
+    with CacheStore(cache_path_for(site, cache_path)) as cache:
+        scope = cache.read_scope(site, principal)
+        marks = {} if scope is None else cache.unenrolled_courses(scope)
+    return _unenrolled_report(marks, resolve_retention())
 
 
 def _warn_if_ambiguous(cache: CacheStore, site: str) -> None:
@@ -1564,20 +1992,28 @@ def last_sync_at(
 
 
 __all__ = [
+    "DEFAULT_RETAIN_CHANGES_DAYS",
+    "DEFAULT_RETAIN_DISAPPEARED_DAYS",
     "FEEDBACK_HASH_CHARS",
+    "KEEP_UNENROLLED_ENV",
+    "RETAIN_CHANGES_ENV",
+    "RETAIN_DISAPPEARED_ENV",
     "STORE_FEEDBACK_ENV",
     "SYNC_CATEGORIES",
     "SYNC_CATEGORIES_ENV",
     "SYNC_LOOKAHEAD_DAYS",
     "UNATTENDED_SYNC_CATEGORIES",
     "collect_snapshots",
+    "complete_enrolment",
     "default_cache_path",
     "feedback_hash",
     "get_recent_changes",
     "last_sync_at",
     "parse_sync_categories",
+    "resolve_retention",
     "resolve_store_feedback",
     "resolve_sync_categories",
     "run_sync",
     "sync_outcome",
+    "unenrolled_courses",
 ]

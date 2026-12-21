@@ -163,6 +163,26 @@ SCOPE_MIGRATION_VERSION = 1
 #: migration and the purge walk them.
 _SCOPED_TABLES = ("items", "changes", "category_syncs", "sync_runs")
 
+#: Meta key prefix for the courses an account is no longer enrolled in,
+#: one key per scope (the scope follows the prefix). The value is a JSON
+#: object mapping each course id, as text, to ``{"shortname", "since"}``.
+#: Shared with the search index, which keeps its own. See
+#: :meth:`CacheStore.apply_enrolment`.
+UNENROLLED_META_PREFIX = "unenrolled_courses:"
+
+#: Category prefix of what retention keeps of an item it removed: a digest
+#: of the item's key, filed under ``forgotten:<category>`` in ``items`` so
+#: that the diff, which reads one category at a time, never sees it as an
+#: item. See :meth:`CacheStore.prune_expired`.
+FORGOTTEN_CATEGORY_PREFIX = "forgotten:"
+
+#: Hex digits kept of a forgotten key's digest. Fewer than 32 on purpose:
+#: a run of 32 is what every scrub here takes for a credential.
+_FORGOTTEN_DIGEST_CHARS = 24
+
+#: Seconds in a retention day.
+_DAY = 86400
+
 #: What to tell a user whose rows were quarantined. Naming the command is
 #: the whole message: a pre-0.8.2 store has no account stamp anywhere, so
 #: every row in it is quarantined at once and the person sees an empty
@@ -1153,6 +1173,88 @@ def _replayable(detail: Any) -> dict[str, Any] | None:
     except (UnicodeEncodeError, RecursionError):
         return None
     return change
+
+
+def forgotten_digest(item_key: str | bytes) -> str:
+    """Return what retention keeps of an item key it removed.
+
+    A truncated SHA-256 of the key as stored, and nothing else of the
+    item: enough to recognise the key if the item comes back, not enough
+    to read a file name or a title out of.
+    """
+    raw = item_key if isinstance(item_key, bytes) else str(item_key).encode(
+        "utf-8", "surrogatepass",
+    )
+    return hashlib.sha256(raw).hexdigest()[:_FORGOTTEN_DIGEST_CHARS]
+
+
+def course_id_of(value: Any) -> int | None:
+    """Return *value* as a course id, or None when it is not one."""
+    if isinstance(value, bool):
+        return None
+    try:
+        course_id = int(value)
+    except (TypeError, ValueError):
+        return None
+    return course_id if course_id > 0 else None
+
+
+def parse_unenrolled(stored: Any) -> dict[int, dict[str, Any]]:
+    """Return a stored unenrolled-course record as ``{id: {shortname, since}}``.
+
+    An entry that does not have that shape is left out rather than
+    guessed at, and a value that is not a record at all is no courses.
+    Leaving a course out shows it again until the next sync marks it
+    afresh; it never deletes anything sooner than it was due.
+    """
+    decoded = _decoded(stored)
+    if not isinstance(decoded, dict):
+        return {}
+    marks: dict[int, dict[str, Any]] = {}
+    for key, value in decoded.items():
+        course_id = course_id_of(key)
+        if course_id is None or not isinstance(value, dict):
+            continue
+        since = value.get("since")
+        if isinstance(since, bool) or not isinstance(since, int):
+            continue
+        marks[course_id] = {
+            "shortname": str(value.get("shortname") or ""), "since": since,
+        }
+    return marks
+
+
+def encode_unenrolled(marks: dict[int, dict[str, Any]]) -> str:
+    """Return *marks* as they are stored (see :func:`parse_unenrolled`)."""
+    return json.dumps(sanitize_payload({
+        str(course_id): {
+            "shortname": storable_text(str(mark.get("shortname") or "")),
+            "since": int(mark["since"]),
+        }
+        for course_id, mark in sorted(marks.items())
+    }), sort_keys=True)
+
+
+def course_matcher(
+    marks: dict[int, dict[str, Any]],
+) -> Callable[[Any, Any], bool]:
+    """Return whether a ``(course_id, shortname)`` pair is one of *marks*.
+
+    By id wherever there is one. A deadline carries only its course's
+    short name, so a pair without an id is matched by that instead.
+    """
+    ids = set(marks)
+    shortnames = {
+        mark["shortname"] for mark in marks.values() if mark["shortname"]
+    }
+
+    def matches(course_id: Any, shortname: Any) -> bool:
+        known = course_id_of(course_id)
+        if known is not None:
+            return known in ids
+        return bool(shortname) and str(shortname) in shortnames
+
+    return matches
 
 
 def _stored_coverage(stored: Any) -> list[Any] | None:
@@ -2427,9 +2529,12 @@ class CacheStore:
                         f"DELETE FROM {table} WHERE site = ?", (key,),
                     )
                     removed += max(0, cursor.rowcount)
+                # The account's stamp, and its record of the courses it is
+                # no longer enrolled in: a course list is that account's
+                # data as much as its rows are.
                 self._conn.execute(
-                    "DELETE FROM meta WHERE key = ?",
-                    (principal_meta_key(key),),
+                    "DELETE FROM meta WHERE key IN (?, ?)",
+                    (principal_meta_key(key), UNENROLLED_META_PREFIX + key),
                 )
             self._conn.execute("COMMIT")
         except BaseException:
@@ -2470,10 +2575,11 @@ class CacheStore:
                     )
                     removed += max(0, cursor.rowcount)
                 # A stamp that names nobody (not a number) goes with the
-                # rows it failed to attribute.
+                # rows it failed to attribute, and so would any other
+                # record kept under the same key.
                 self._conn.execute(
-                    "DELETE FROM meta WHERE key = ?",
-                    (principal_meta_key(key),),
+                    "DELETE FROM meta WHERE key IN (?, ?)",
+                    (principal_meta_key(key), UNENROLLED_META_PREFIX + key),
                 )
             self._conn.execute("COMMIT")
         except BaseException:
@@ -2777,8 +2883,14 @@ class CacheStore:
         category: str | None = None,
         categories: tuple[str, ...] | frozenset[str] | None = None,
         limit: int = 500,
+        hide: Callable[[Any, Any], bool] | None = None,
     ) -> list[dict[str, Any]]:
         """Return recorded change events, newest first.
+
+        *hide*, when given, is asked about each event's course id and
+        short name (see :func:`course_matcher`), and an event it answers
+        yes for is left out the way an undecodable one is: before it can
+        take a place in *limit*.
 
         *categories*, when given, is the complete set of categories the
         caller may be shown, and it is part of the query rather than a
@@ -2843,6 +2955,10 @@ class CacheStore:
                 if not isinstance(change, dict):
                     logger.debug("skipped a recorded change that is not an event")
                     continue
+                if hide is not None and hide(
+                    change.get("course_id"), change.get("course_shortname"),
+                ):
+                    continue
                 change["category"] = row_category
                 change["item_key"] = sanitize_key(item_key)
                 results.append(change)
@@ -2880,3 +2996,296 @@ class CacheStore:
             "SELECT MAX(finished_at) FROM sync_runs WHERE site = ?", (scope,)
         ).fetchone()
         return int(row[0]) if row and row[0] is not None else None
+
+    # ── Enrolment and retention ───────────────────────────────────
+    #
+    # Everything below works under one scope and is called by the sync
+    # inside its own write transaction, after the diff, so the rows it
+    # removes are never ones that run still had to read. Legacy keys are
+    # never named here: quarantined rows go only through the purge.
+
+    @_reads
+    def unenrolled_courses(self, scope: str) -> dict[int, dict[str, Any]]:
+        """Return the courses *scope*'s account is no longer enrolled in.
+
+        ``{course_id: {"shortname", "since"}}``, *since* being when a sync
+        first found the course missing from a complete course list.
+        """
+        row = self._conn.execute(
+            "SELECT value FROM meta WHERE key = ?",
+            (UNENROLLED_META_PREFIX + scope,),
+        ).fetchone()
+        return {} if row is None else parse_unenrolled(row[0])
+
+    def _set_unenrolled(
+        self, scope: str, marks: dict[int, dict[str, Any]],
+    ) -> None:
+        key = UNENROLLED_META_PREFIX + scope
+        if marks:
+            self._set_meta(key, encode_unenrolled(marks))
+        else:
+            self._conn.execute("DELETE FROM meta WHERE key = ?", (key,))
+
+    def _item_courses(
+        self,
+        scope: str,
+        course_of: Callable[[str, dict[str, Any]], tuple[Any, Any]],
+        *,
+        seen_before: int | None = None,
+    ) -> list[tuple[int, str, bytes, int | None, str]]:
+        """Return ``(rowid, category, key, course id, short name)`` per item.
+
+        Every item row under *scope*, or only those last seen before
+        *seen_before*; never what retention keeps of a forgotten one.
+        The key and the payload are read as bytes, for the reason
+        :meth:`get_changes` gives, and the row is named by its rowid: a
+        key that is not text could not be bound back to find it. A row
+        whose payload will not decode belongs to no known course.
+        """
+        query = (
+            "SELECT rowid, category, CAST(item_key AS BLOB),"
+            " CAST(payload AS BLOB) FROM items WHERE site = ?"
+            " AND substr(category, 1, ?) != ?"
+        )
+        params: list[Any] = [
+            scope, len(FORGOTTEN_CATEGORY_PREFIX), FORGOTTEN_CATEGORY_PREFIX,
+        ]
+        if seen_before is not None:
+            query += " AND last_seen_at < ?"
+            params.append(int(seen_before))
+        found = []
+        for rowid, category, key, payload in self._conn.execute(query, params):
+            course_id, shortname = None, ""
+            try:
+                decoded = _decoded(bytes(payload).decode("utf-8"))
+            except (TypeError, UnicodeDecodeError):
+                decoded = None
+            if isinstance(decoded, dict):
+                try:
+                    course_id, shortname = course_of(str(category), decoded)
+                except (AttributeError, KeyError, TypeError, ValueError):
+                    course_id, shortname = None, ""
+            found.append((
+                int(rowid), str(category), bytes(key or b""),
+                course_id_of(course_id), str(shortname or ""),
+            ))
+        return found
+
+    @_mutates
+    def apply_enrolment(
+        self,
+        scope: str,
+        enrolled: dict[int, str],
+        *,
+        now: int,
+        course_of: Callable[[str, dict[str, Any]], tuple[Any, Any]],
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Mark the courses that left *enrolled*, and unmark those back in it.
+
+        *enrolled* is a **complete** course list (``{id: short name}``)
+        the caller has just fetched; a partial or failed one must never
+        reach here, because every course it leaves out is marked. A
+        course is known to this store when an item row names it; one
+        that is not in *enrolled* is marked as of *now*, and one already
+        marked keeps the time it was first found missing. A marked course
+        that is enrolled again is unmarked: its rows were never moved or
+        copied, so it is restored as it was, not filed a second time.
+
+        Returns ``{"unenrolled": [...], "restored": [...]}``, the courses
+        this call marked and unmarked.
+        """
+        marks = self.unenrolled_courses(scope)
+        restored = [
+            {"course_id": course_id,
+             "course_shortname": enrolled[course_id] or marks[course_id]["shortname"]}
+            for course_id in sorted(marks) if course_id in enrolled
+        ]
+        for course in restored:
+            del marks[course["course_id"]]
+        known: dict[int, str] = {}
+        for _, _, _, course_id, shortname in self._item_courses(scope, course_of):
+            if course_id is not None and not known.get(course_id):
+                known[course_id] = shortname
+        lost = []
+        for course_id in sorted(known):
+            if course_id in enrolled or course_id in marks:
+                continue
+            marks[course_id] = {"shortname": known[course_id], "since": int(now)}
+            lost.append({
+                "course_id": course_id, "course_shortname": known[course_id],
+                "since": int(now),
+            })
+        if lost or restored:
+            self._set_unenrolled(scope, marks)
+        return {"unenrolled": lost, "restored": restored}
+
+    @_reads
+    def forgotten_keys(self, scope: str, category: str) -> set[str]:
+        """Return the digests retention kept of *category*'s removed items."""
+        return {
+            str(row[0]) for row in self._conn.execute(
+                "SELECT item_key FROM items WHERE site = ? AND category = ?",
+                (scope, FORGOTTEN_CATEGORY_PREFIX + category),
+            ).fetchall()
+        }
+
+    @_mutates
+    def drop_forgotten(self, scope: str, category: str, digest: str) -> None:
+        """Forget that an item was forgotten: it is back."""
+        self._conn.execute(
+            "DELETE FROM items WHERE site = ? AND category = ? AND item_key = ?",
+            (scope, FORGOTTEN_CATEGORY_PREFIX + category, digest),
+        )
+
+    def _forget(
+        self, scope: str, rows: list[tuple[int, str, bytes]], now: int,
+    ) -> int:
+        """Replace each item row with the digest of its key; return the count.
+
+        The payload, the fingerprint and the key itself go. What stays is
+        the digest under ``forgotten:<category>`` with *now* as its
+        time, which :meth:`prune_expired` removes one window later. Until
+        then a sync that meets the key again adopts the item quietly
+        instead of announcing something the account has seen before as
+        new (see :func:`worsaga.sync.run_sync`).
+        """
+        for rowid, category, key in rows:
+            self._conn.execute(
+                "INSERT INTO items (site, category, item_key, fingerprint,"
+                " payload, first_seen_at, last_seen_at, updated_at)"
+                " VALUES (?, ?, ?, '', '{}', ?, ?, ?)"
+                " ON CONFLICT (site, category, item_key) DO UPDATE SET"
+                " last_seen_at = excluded.last_seen_at",
+                (
+                    scope, FORGOTTEN_CATEGORY_PREFIX + category,
+                    forgotten_digest(key), now, now, now,
+                ),
+            )
+            self._conn.execute("DELETE FROM items WHERE rowid = ?", (rowid,))
+        return len(rows)
+
+    def _delete_course_changes(
+        self, scope: str, matches: Callable[[Any, Any], bool],
+    ) -> int:
+        """Delete *scope*'s recorded changes about the courses *matches* names."""
+        doomed = []
+        for change_id, detail in self._conn.execute(
+            "SELECT id, CAST(detail AS BLOB) FROM changes WHERE site = ?",
+            (scope,),
+        ).fetchall():
+            change = _replayable(detail)
+            if change is not None and matches(
+                change.get("course_id"), change.get("course_shortname"),
+            ):
+                doomed.append((change_id,))
+        self._conn.executemany("DELETE FROM changes WHERE id = ?", doomed)
+        return len(doomed)
+
+    @_mutates
+    def prune_expired(
+        self,
+        scope: str,
+        *,
+        now: int,
+        changes_days: int,
+        disappeared_days: int,
+        keep_unenrolled: bool,
+        covered: dict[str, Callable[[int | None], bool]],
+        course_of: Callable[[str, dict[str, Any]], tuple[Any, Any]],
+    ) -> dict[str, Any]:
+        """Delete what has outlived its retention window under *scope*.
+
+        Three windows, each ``0`` for "keep for ever":
+
+        - **Recorded changes** older than *changes_days*, and the record of
+          runs older than that, except the newest run, which is what
+          "last synced" is read from. Neither is read by the diff.
+        - **Disappeared items**: rows of a category in *covered* — the
+          categories this run synced — last seen more than
+          *disappeared_days* ago, so not seen by this run either. That is
+          not enough on its own, because the diff reads every row of a
+          category, not only the current ones: a row of a course this run
+          did not read (a gradebook that failed, a course no longer in the
+          enrolment) has not disappeared, it was not looked at. *covered*
+          maps each category to whether a course id was read by this
+          run; an item that names no id (a deadline) was. Rows of a course
+          marked as unenrolled are left to the next rule.
+        - **Unenrolled courses** marked more than *disappeared_days* ago:
+          their items and their recorded changes, unless
+          *keep_unenrolled*. The mark goes with them.
+
+        A removed item leaves the digest of its key for one more
+        *disappeared_days* (:meth:`_forget`), so that, should it come
+        back, it is adopted rather than announced as new. Returns what
+        was removed, by kind.
+        """
+        removed: dict[str, Any] = {
+            "changes": 0, "sync_runs": 0, "disappeared_items": 0,
+            "forgotten_keys": 0, "unenrolled_items": 0,
+            "unenrolled_changes": 0, "unenrolled_courses": [],
+        }
+        now = int(now)
+        if disappeared_days > 0:
+            horizon = now - disappeared_days * _DAY
+            marks = self.unenrolled_courses(scope)
+            expired = {} if keep_unenrolled else {
+                course_id: mark for course_id, mark in marks.items()
+                if mark["since"] <= horizon
+            }
+            if expired:
+                gone = course_matcher(expired)
+                rows = [
+                    (rowid, category, key)
+                    for rowid, category, key, course_id, shortname
+                    in self._item_courses(scope, course_of)
+                    if gone(course_id, shortname)
+                ]
+                removed["unenrolled_items"] = self._forget(scope, rows, now)
+                removed["unenrolled_changes"] = self._delete_course_changes(
+                    scope, gone,
+                )
+                removed["unenrolled_courses"] = [
+                    {"course_id": course_id,
+                     "course_shortname": expired[course_id]["shortname"]}
+                    for course_id in sorted(expired)
+                ]
+                for course_id in expired:
+                    del marks[course_id]
+                self._set_unenrolled(scope, marks)
+            hidden = course_matcher(marks)
+            stale = []
+            for rowid, category, key, course_id, shortname in self._item_courses(
+                scope, course_of, seen_before=horizon,
+            ):
+                read = covered.get(category)
+                if read is None or hidden(course_id, shortname):
+                    continue
+                if course_id is None or read(course_id):
+                    stale.append((rowid, category, key))
+            removed["disappeared_items"] = self._forget(scope, stale, now)
+            # Digests written just now carry *now*, so a digest goes one
+            # window after the item it stands for did, never sooner.
+            cursor = self._conn.execute(
+                "DELETE FROM items WHERE site = ? AND substr(category, 1, ?) = ?"
+                " AND last_seen_at < ?",
+                (
+                    scope, len(FORGOTTEN_CATEGORY_PREFIX),
+                    FORGOTTEN_CATEGORY_PREFIX, horizon,
+                ),
+            )
+            removed["forgotten_keys"] = max(0, cursor.rowcount)
+        if changes_days > 0:
+            horizon = now - changes_days * _DAY
+            cursor = self._conn.execute(
+                "DELETE FROM changes WHERE site = ? AND detected_at < ?",
+                (scope, horizon),
+            )
+            removed["changes"] = max(0, cursor.rowcount)
+            cursor = self._conn.execute(
+                "DELETE FROM sync_runs WHERE site = ? AND finished_at < ?"
+                " AND id != (SELECT id FROM sync_runs WHERE site = ?"
+                " ORDER BY finished_at DESC, id DESC LIMIT 1)",
+                (scope, horizon, scope),
+            )
+            removed["sync_runs"] = max(0, cursor.rowcount)
+        return removed

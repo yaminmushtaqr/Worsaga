@@ -68,6 +68,7 @@ from typing import TYPE_CHECKING, Any, Callable
 import platformdirs
 
 from worsaga.cache import (
+    UNENROLLED_META_PREFIX,
     StoreUnreadableError,
     _abandon,
     _attributable_legacy_keys,
@@ -82,8 +83,11 @@ from worsaga.cache import (
     _read_snapshot,
     _reads,
     _statements,
+    course_id_of,
     demo_routed_path,
     demo_sibling,
+    encode_unenrolled,
+    parse_unenrolled,
     sanitize_key,
     sanitize_payload,
     unreadable_remedy,
@@ -115,7 +119,12 @@ from worsaga.principal import (
 from worsaga.principal import (
     bind_principal as _bind_principal,
 )
-from worsaga.sync import CourseContentsError, course_sections
+from worsaga.sync import (
+    CourseContentsError,
+    complete_enrolment,
+    course_sections,
+    resolve_retention,
+)
 from worsaga.syncstate import classify_failure, worst_failure_class
 
 if TYPE_CHECKING:
@@ -250,6 +259,7 @@ class IndexUnreadableError(TextIndexError):
     :class:`worsaga.cache.StoreUnreadableError`: nothing is known about
     the file, so nothing is written to it.
     """
+
 
 class IndexFormatError(TextIndexError):
     """Raised when this SQLite cannot read the index's full-text tables.
@@ -955,10 +965,11 @@ class TextIndexStore:
                         (key,),
                     )
                 self._conn.execute(
-                    "DELETE FROM meta WHERE key IN (?, ?)",
+                    "DELETE FROM meta WHERE key IN (?, ?, ?)",
                     (
                         principal_meta_key(key),
                         f"{REBUILT_COURSES_META_PREFIX}{key}",
+                        f"{UNENROLLED_META_PREFIX}{key}",
                     ),
                 )
             self._conn.execute("COMMIT")
@@ -1009,10 +1020,11 @@ class TextIndexStore:
                     "DELETE FROM documents WHERE site = ?", (key,),
                 )
                 self._conn.execute(
-                    "DELETE FROM meta WHERE key IN (?, ?)",
+                    "DELETE FROM meta WHERE key IN (?, ?, ?)",
                     (
                         principal_meta_key(key),
                         f"{REBUILT_COURSES_META_PREFIX}{key}",
+                        f"{UNENROLLED_META_PREFIX}{key}",
                     ),
                 )
             self._conn.execute("COMMIT")
@@ -1411,6 +1423,7 @@ class TextIndexStore:
         course_id: int | None = None,
         course_shortname: str | None = None,
         limit: int = 20,
+        exclude_course_ids: tuple[int, ...] = (),
     ) -> list[dict[str, Any]]:
         """Return best-matching pages for *query*, most relevant first.
 
@@ -1421,37 +1434,25 @@ class TextIndexStore:
         A ``None`` *scope* means the caller could not work out whose
         documents to search, and the answer is no hits — never every
         account's hits, which is what leaving the filter off would do.
+        Documents of the courses in *exclude_course_ids* are not searched.
         """
         match = fts_match_expression(query)
         if not match or scope is None:
             return []
+        where, params = self._match_filter(
+            match, scope, course_id, course_shortname,
+            exclude=exclude_course_ids,
+        )
         sql = (
             "SELECT d.course_id, d.course_shortname, d.section_name,"
             " d.module_name, d.file_name, d.file_type, d.view_url,"
             " pages.page, snippet(pages, 0, '[', ']', ' ... ', 12),"
             " bm25(pages)"
-            " FROM pages JOIN documents d ON d.id = pages.doc_id"
-            " WHERE pages MATCH ? AND d.site = ?"
+            f" FROM pages JOIN documents d ON d.id = pages.doc_id{where}"
+            " ORDER BY bm25(pages) LIMIT ?"
         )
-        params: list[Any] = [match, scope]
-        if course_id is not None:
-            sql += " AND d.course_id = ?"
-            params.append(int(course_id))
-        if course_shortname:
-            sql += " AND lower(d.course_shortname) = lower(?)"
-            params.append(course_shortname)
-        sql += " ORDER BY bm25(pages) LIMIT ?"
         params.append(max(1, int(limit)))
-        try:
-            rows = self._conn.execute(sql, params).fetchall()
-        except sqlite3.OperationalError as exc:
-            if _is_fts_format_error(exc):
-                raise IndexFormatError(_fts_format_message()) from exc
-            if self.refuses_writes is not None and _is_missing_schema(exc):
-                raise TextIndexError(
-                    self._unreadable_refusal.format(path=self.path)
-                ) from exc
-            raise TextIndexError(f"search failed: {exc}") from exc
+        rows = self._run_search(sql, params)
         return [
             {
                 "course_id": row[0],
@@ -1469,6 +1470,192 @@ class TextIndexStore:
             }
             for row in rows
         ]
+
+    def count_matches(
+        self,
+        scope: str | None,
+        query: str,
+        course_ids: tuple[int, ...],
+        *,
+        course_id: int | None = None,
+        course_shortname: str | None = None,
+    ) -> int:
+        """Count the pages matching *query* in the courses *course_ids*.
+
+        What a search that left those courses out did not show, so that
+        it can say so.
+        """
+        match = fts_match_expression(query)
+        if not match or scope is None or not course_ids:
+            return 0
+        where, params = self._match_filter(
+            match, scope, course_id, course_shortname,
+        )
+        where += f" AND d.course_id IN ({', '.join('?' for _ in course_ids)})"
+        params.extend(int(value) for value in course_ids)
+        rows = self._run_search(
+            "SELECT COUNT(*) FROM pages JOIN documents d"
+            f" ON d.id = pages.doc_id{where}", params,
+        )
+        return int(rows[0][0]) if rows else 0
+
+    @staticmethod
+    def _match_filter(
+        match: str,
+        scope: str,
+        course_id: int | None,
+        course_shortname: str | None,
+        *,
+        exclude: tuple[int, ...] = (),
+    ) -> tuple[str, list[Any]]:
+        """Return the WHERE clause and parameters every search shares."""
+        where = " WHERE pages MATCH ? AND d.site = ?"
+        params: list[Any] = [match, scope]
+        if course_id is not None:
+            where += " AND d.course_id = ?"
+            params.append(int(course_id))
+        if course_shortname:
+            where += " AND lower(d.course_shortname) = lower(?)"
+            params.append(course_shortname)
+        if exclude:
+            where += f" AND d.course_id NOT IN ({', '.join('?' for _ in exclude)})"
+            params.extend(int(value) for value in exclude)
+        return where, params
+
+    def _run_search(self, sql: str, params: list[Any]) -> list[Any]:
+        """Run a full-text query, turning SQLite's refusals into the index's."""
+        try:
+            return self._conn.execute(sql, params).fetchall()
+        except sqlite3.OperationalError as exc:
+            if _is_fts_format_error(exc):
+                raise IndexFormatError(_fts_format_message()) from exc
+            if self.refuses_writes is not None and _is_missing_schema(exc):
+                raise TextIndexError(
+                    self._unreadable_refusal.format(path=self.path)
+                ) from exc
+            raise TextIndexError(f"search failed: {exc}") from exc
+
+    # ── Enrolment ─────────────────────────────────────────────────
+
+    @_reads
+    def unenrolled_courses(self, scope: str | None) -> dict[int, dict[str, Any]]:
+        """Return the courses *scope*'s account is no longer enrolled in.
+
+        The index's own record, in the cache's shape
+        (:meth:`worsaga.cache.CacheStore.unenrolled_courses`).
+        """
+        if scope is None:
+            return {}
+        row = self._conn.execute(
+            "SELECT value FROM meta WHERE key = ?",
+            (f"{UNENROLLED_META_PREFIX}{scope}",),
+        ).fetchone()
+        return {} if row is None else parse_unenrolled(row[0])
+
+    @_mutates
+    def apply_enrolment(
+        self,
+        scope: str,
+        enrolled: dict[int, str],
+        *,
+        now: int,
+        disappeared_days: int,
+        keep_unenrolled: bool,
+    ) -> dict[str, Any]:
+        """Mark and unmark courses against a complete course list, and expire.
+
+        The index's :meth:`worsaga.cache.CacheStore.apply_enrolment`, with
+        the expiry in the same transaction: a course this index holds
+        documents (or a failure record) for that *enrolled* leaves out is
+        marked as of *now*, a marked course back in it is unmarked, and a
+        course marked more than *disappeared_days* ago (``0`` = never)
+        loses its documents, their pages and its failure records, unless
+        *keep_unenrolled*. *enrolled* must be complete; see
+        :func:`worsaga.sync.complete_enrolment`.
+
+        Returns ``unenrolled``, ``restored`` and ``deleted`` (courses) and
+        ``documents_removed``.
+        """
+        now = int(now)
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            marks = self.unenrolled_courses(scope)
+            restored = [
+                {"course_id": course_id,
+                 "course_shortname": enrolled[course_id] or marks[course_id]["shortname"]}
+                for course_id in sorted(marks) if course_id in enrolled
+            ]
+            for course in restored:
+                del marks[course["course_id"]]
+            known: dict[int, str] = {}
+            for course_id, shortname in self._conn.execute(
+                "SELECT DISTINCT course_id, course_shortname FROM documents"
+                " WHERE site = ?", (scope,),
+            ).fetchall():
+                if course_id_of(course_id) is not None and not known.get(course_id):
+                    known[int(course_id)] = str(shortname or "")
+            if self._has_table("extraction_failures"):
+                for (course_id,) in self._conn.execute(
+                    "SELECT DISTINCT course_id FROM extraction_failures"
+                    " WHERE site = ?", (scope,),
+                ).fetchall():
+                    if course_id_of(course_id) is not None:
+                        known.setdefault(int(course_id), "")
+            lost = []
+            for course_id in sorted(known):
+                if course_id in enrolled or course_id in marks:
+                    continue
+                marks[course_id] = {"shortname": known[course_id], "since": now}
+                lost.append({
+                    "course_id": course_id,
+                    "course_shortname": known[course_id], "since": now,
+                })
+            deleted: list[dict[str, Any]] = []
+            documents_removed = 0
+            if disappeared_days > 0 and not keep_unenrolled:
+                horizon = now - disappeared_days * 86400
+                for course_id in sorted(marks):
+                    if marks[course_id]["since"] > horizon:
+                        continue
+                    documents_removed += self._conn.execute(
+                        "SELECT COUNT(*) FROM documents"
+                        " WHERE site = ? AND course_id = ?", (scope, course_id),
+                    ).fetchone()[0]
+                    self._conn.execute(
+                        "DELETE FROM pages WHERE doc_id IN (SELECT id FROM"
+                        " documents WHERE site = ? AND course_id = ?)",
+                        (scope, course_id),
+                    )
+                    self._conn.execute(
+                        "DELETE FROM documents WHERE site = ? AND course_id = ?",
+                        (scope, course_id),
+                    )
+                    if self._has_table("extraction_failures"):
+                        self._conn.execute(
+                            "DELETE FROM extraction_failures"
+                            " WHERE site = ? AND course_id = ?",
+                            (scope, course_id),
+                        )
+                    deleted.append({
+                        "course_id": course_id,
+                        "course_shortname": marks[course_id]["shortname"],
+                    })
+                for course in deleted:
+                    del marks[course["course_id"]]
+            if lost or restored or deleted:
+                key = f"{UNENROLLED_META_PREFIX}{scope}"
+                if marks:
+                    self._set_meta(key, encode_unenrolled(marks))
+                else:
+                    self._conn.execute("DELETE FROM meta WHERE key = ?", (key,))
+            self._conn.execute("COMMIT")
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+        return {
+            "unenrolled": lost, "restored": restored, "deleted": deleted,
+            "documents_removed": int(documents_removed),
+        }
 
     # ── Stats ─────────────────────────────────────────────────────
 
@@ -1716,6 +1903,7 @@ def build_text_index(
     failures: list[str] = []
     covered: list[dict[str, Any]] = []
     courses: list[dict[str, Any]] = []
+    enrolment: dict[str, Any] = {"checked": False}
 
     def _summary(stats: dict[str, Any], resolved_path: str) -> dict[str, Any]:
         """Return the result, from wherever the build got to."""
@@ -1751,6 +1939,9 @@ def build_text_index(
             "pages_indexed": pages_indexed,
             "budget_exhausted": budget_exhausted,
             "index": stats,
+            # Which courses this account has left, and what retention
+            # removed of them; not something indexed or found on Moodle.
+            "enrolment": enrolment,
             "warnings": warnings,
             "index_path": resolved_path,
         }
@@ -1867,6 +2058,20 @@ def build_text_index(
                 # written under now, before anything is looked up or
                 # reconciled by it.
                 store.scrub_keys(scope)
+                # The course list above is the whole enrolment, whatever
+                # course this build was asked for, so it says which of
+                # the courses indexed here this account has left.
+                whole = complete_enrolment(enrolled)
+                if whole is not None:
+                    policy = resolve_retention()
+                    enrolment = {"checked": True, **store.apply_enrolment(
+                        scope, whole, now=started_at,
+                        disappeared_days=(
+                            0 if policy["problems"]
+                            else policy["disappeared_days"]
+                        ),
+                        keep_unenrolled=policy["keep_unenrolled"],
+                    )}
         fetches = 0
         for course in courses:
             cid = course["id"]
@@ -2078,11 +2283,18 @@ def search_text_index(
     limit: int = 20,
     index_path: str | Path | None = None,
     principal: int | None = None,
+    include_unenrolled: bool = False,
 ) -> dict[str, Any]:
     """Search the local index (no network) and return hits plus coverage.
 
     The ``index`` stats let callers distinguish "no match" from "nothing
     indexed yet" and prompt for a ``worsaga index`` run.
+
+    Courses the account is no longer enrolled in are not searched unless
+    *include_unenrolled*. The result names them (``unenrolled_courses``)
+    and counts the matching pages that were left out (``hits_hidden``),
+    so a course that seems to have vanished from the results can be
+    explained rather than wondered about.
 
     *principal* is the verified user id when the calling process already
     knows one (see :func:`worsaga.principal.known_principal`), and it
@@ -2112,11 +2324,18 @@ def search_text_index(
                 "index' (which authenticates) to search as that account.",
                 store.path, site,
             )
+        marks = store.unenrolled_courses(scope)
+        hidden = () if include_unenrolled else tuple(sorted(marks))
         hits = store.search(
             scope, query,
             course_id=course_id,
             course_shortname=course_shortname,
             limit=limit,
+            exclude_course_ids=hidden,
+        )
+        hits_hidden = store.count_matches(
+            scope, query, hidden,
+            course_id=course_id, course_shortname=course_shortname,
         )
         stats = store.stats(scope)
         resolved_path = str(store.path)
@@ -2124,6 +2343,12 @@ def search_text_index(
         "site": site,
         "query": query,
         "hits": hits,
+        "hits_hidden": hits_hidden,
+        "unenrolled_courses": [
+            {"course_id": course_id, "course_shortname": mark["shortname"],
+             "since": mark["since"]}
+            for course_id, mark in sorted(marks.items())
+        ],
         "index": stats,
         "index_path": resolved_path,
     })
