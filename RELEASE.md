@@ -211,6 +211,14 @@ from git history.
 4. Commit the release.
 5. Tag with `vX.Y.Z` only after all checks pass.
 
+`uv.lock` records the project's own version, so step 1 leaves the lock out
+of step with `pyproject.toml` until it is regenerated. Run `uv lock` after
+changing the version and commit the lock with the release. CI installs with
+`uv sync --locked`, which stops on a lock that is out of step rather than
+re-resolving it, so a release commit that forgets this fails every test job
+instead of being tested against something other than what the lock says.
+The same goes for any change to a dependency range.
+
 Published versions and release tags are immutable. Never move or reuse a tag
 after its distributions reach PyPI: PyPI will not replace a filename that has
 already been published. If history or release contents must change, increment

@@ -9,18 +9,51 @@ on:
 permissions:
   contents: read
 
+# How the jobs below get their dependencies.
+#
+# Everything that gates a change installs what uv.lock pins, with a pinned
+# uv. A fresh resolution on every run means a release upstream can turn an
+# unrelated change red, or -- worse -- quietly change what was tested. The
+# install is `uv sync --locked`, and the flag matters: --locked stops with
+# an error when uv.lock no longer matches pyproject.toml, while --frozen
+# installs the stale lock without a word and plain `uv sync` rewrites it.
+#
+# `uv run` re-syncs the environment before it runs anything, so every
+# `uv run` here says --no-sync: the environment was put together by the
+# step before it, on purpose, and is not to be put back.
+#
+# One job, latest-dependencies, resolves afresh, so that upstream breakage
+# is still noticed early and in a place that says what it is.
+#
+# The uv version is written out in each job that installs it. The action
+# checks the download against a checksum that ships inside the action, so
+# the commit the action is pinned to also pins the uv binary, and
+# require-checksums refuses a version it has no such checksum for.
+# Dependabot keeps the action's pin current; the uv version itself is
+# raised by hand, in this file and in dependency-audit.yml together.
+
 jobs:
   lint:
     runs-on: ubuntu-latest
+    env:
+      UV_PYTHON: "3.12"
+      UV_PYTHON_DOWNLOADS: never
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12"
-      - name: Install ruff
-        run: python -m pip install --upgrade pip ruff
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.12"
+          require-checksums: true
+          enable-cache: false
+      - name: Install the ruff that uv.lock pins
+        run: uv sync --locked --extra dev
       - name: Run ruff
-        run: python -m ruff check src tests
+        run: uv run --no-sync python -m ruff check src tests
 
   version-consistency:
     runs-on: ubuntu-latest
@@ -146,41 +179,96 @@ jobs:
           - os: windows-latest
             python-version: "3.12"
     runs-on: ${{ matrix.os }}
+    env:
+      # The interpreter setup-python installed, and no other: without
+      # these uv may pick a different Python it finds on the runner, or
+      # download one, and the matrix would be testing something else.
+      UV_PYTHON: ${{ matrix.python-version }}
+      UV_PYTHON_DOWNLOADS: never
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install package with dev extras
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e ".[dev,mcp,yaml]"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.12"
+          require-checksums: true
+          enable-cache: false
+      - name: Install exactly what uv.lock pins
+        run: uv sync --locked --all-extras
       - name: Run pytest
-        run: python -m pytest -q
+        run: uv run --no-sync python -m pytest -q
 
   mcp-compat:
     # mcp 2.0 dropped mcp.server.fastmcp, which the MCP server imports, so
-    # the extra is pinned to >=1.28,<2. Test both ends of that window: the
-    # declared floor and whatever the range currently resolves to.
+    # the extra is pinned to >=1.28,<2. The lock holds one release from
+    # that window and the test job runs it; latest-dependencies runs the
+    # newest. This job holds the other end, the declared floor, which
+    # neither of those would ever install. Another release can be held the
+    # same way by adding it to the list.
+    #
+    # Everything else stays as the lock has it. uv changes mcp, and with
+    # it only what that release of mcp cannot work with, and `uv pip
+    # check` then confirms the environment is one mcp's own requirements
+    # accept.
     strategy:
       fail-fast: false
       matrix:
-        mcp-spec: ["mcp==1.28.*", "mcp>=1.28,<2"]
+        mcp-spec: ["mcp==1.28.*"]
     runs-on: ubuntu-latest
+    env:
+      UV_PYTHON: "3.12"
+      UV_PYTHON_DOWNLOADS: never
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12"
-      - name: Install package with the selected mcp release
-        # One resolve, so the floor job also gets the transitive
-        # dependencies mcp 1.28 asks for rather than a newer release's.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.12"
+          require-checksums: true
+          enable-cache: false
+      - name: Install what uv.lock pins, then the selected mcp release
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e ".[dev,mcp,yaml]" "${{ matrix.mcp-spec }}"
+          uv sync --locked --all-extras
+          uv pip install "${{ matrix.mcp-spec }}"
+          uv pip check
       - name: Report resolved mcp version
         run: |
-          python -c "from importlib.metadata import version; print('mcp', version('mcp'))"
+          uv run --no-sync python -c "from importlib.metadata import version; print('mcp', version('mcp'))"
+      - name: Run pytest
+        run: uv run --no-sync python -m pytest -q
+
+  latest-dependencies:
+    # The one job that does not install from uv.lock. It asks pip for the
+    # newest versions the ranges in pyproject.toml allow, which is what
+    # somebody installing Worsaga today gets, so that a release upstream
+    # that breaks it is seen here first.
+    #
+    # When this job is the only one failing, the change under test is not
+    # the cause: something upstream moved. It is not a check to require
+    # before merging.
+    name: Latest dependency versions (not from uv.lock)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: Install the newest versions the declared ranges allow
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev,mcp,yaml]"
+      - name: Report what was resolved
+        run: python -m pip freeze --exclude-editable
       - name: Run pytest
         run: python -m pytest -q
 

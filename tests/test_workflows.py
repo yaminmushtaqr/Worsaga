@@ -749,6 +749,115 @@ def _optional_dependencies() -> str:
     ).group(1)
 
 
+class TestWhatTheJobsInstall:
+    def test_the_tests_run_on_what_the_lock_pins(self):
+        commands = _commands("ci.yml", "test")
+        installs = [
+            line for line in commands if re.search(r"\buv sync\b|install", line)
+        ]
+
+        assert installs == ["uv sync --locked --all-extras"]
+        assert "uv run --no-sync python -m pytest -q" in commands
+
+    def test_they_still_run_on_every_system_and_python_they_did(self):
+        around = _around_the_steps("ci.yml", "test")
+        matrix = " ".join(
+            scalar for path, scalar in around if path[:2] == ("strategy", "matrix")
+        )
+
+        assert set(re.findall(r"\d\.\d+", matrix)) == {"3.10", "3.12", "3.14"}
+        assert set(re.findall(r"\w+-latest", matrix)) == {
+            "ubuntu-latest", "macos-latest", "windows-latest",
+        }
+        # uv would otherwise choose an interpreter for itself, and the
+        # matrix would name one Python and test another.
+        assert (("env", "UV_PYTHON"), "${{ matrix.python-version }}") in around
+        assert (("env", "UV_PYTHON_DOWNLOADS"), "never") in around
+
+    @pytest.mark.parametrize("name", _ALL)
+    def test_a_lock_out_of_step_with_pyproject_is_an_error_not_a_reinstall(
+        self, name,
+    ):
+        """--locked stops; --frozen installs the stale lock; neither rewrites.
+
+        And `uv run` re-syncs before it runs, so without --no-sync it
+        would put back whatever the step before it had arranged.
+        """
+        for job in _jobs(name):
+            for line in _commands(name, job):
+                if re.search(r"\buv (sync|export|audit)\b", line):
+                    assert "--locked" in line and "--frozen" not in line, line
+                if re.search(r"\buv run\b", line):
+                    assert "--no-sync" in line, line
+
+    def test_one_job_and_only_one_resolves_afresh(self):
+        """pip, pointed at the project or at what was built from it.
+
+        Held to the lock by --constraint, that is an install of known
+        versions. Without it, it is whatever was released this morning,
+        and exactly one job is meant to find that out.
+        """
+        afresh = {
+            job
+            for job in _jobs("ci.yml")
+            for line in _commands("ci.yml", job)
+            if re.search(r"(?<!uv )pip install\b.*(-e |\.\[|dist/)", line)
+            and "--constraint" not in line
+        }
+
+        assert afresh == {"latest-dependencies"}
+        named = dict(_around_the_steps("ci.yml", "latest-dependencies"))[("name",)]
+        assert "Latest" in named and "not from uv.lock" in named
+
+    def test_uv_is_one_version_everywhere_and_checked_when_it_is_fetched(self):
+        setups = [
+            step
+            for name in _ALL
+            for steps in _jobs(name).values()
+            for step in steps
+            if "astral-sh/setup-uv@" in step.get(("uses",), "")
+        ]
+        versions = {step.get(("with", "version"), "") for step in setups}
+
+        assert len(setups) >= 4
+        assert len(versions) == 1
+        assert re.fullmatch(r"\d+\.\d+\.\d+", versions.pop())
+        for step in setups:
+            assert step.get(("with", "require-checksums")) == "true"
+
+    def test_every_job_that_runs_uv_installs_it_first(self):
+        for name in _ALL:
+            for job, steps in _jobs(name).items():
+                if any(re.search(r"\buv ", line) for line in _commands(name, job)):
+                    assert any(
+                        "astral-sh/setup-uv@" in step.get(("uses",), "")
+                        for step in steps
+                    ), (name, job)
+
+    def test_the_declared_mcp_floor_is_one_of_the_releases_held(self):
+        """The floor is a promise in pyproject.toml that nothing else installs."""
+        floor = re.search(
+            r'^mcp = \["mcp>=([\d.]+),<', _optional_dependencies(), re.M,
+        ).group(1)
+        around = dict(_around_the_steps("ci.yml", "mcp-compat"))
+        commands = _commands("ci.yml", "mcp-compat")
+
+        assert f'"mcp=={floor}.*"' in around[("strategy", "matrix", "mcp-spec")]
+        assert commands[:3] == [
+            "uv sync --locked --all-extras",
+            'uv pip install "${{ matrix.mcp-spec }}"',
+            "uv pip check",
+        ]
+
+
+class TestTheLintJob:
+    def test_ruff_is_the_one_the_lock_pins(self):
+        assert _commands("ci.yml", "lint") == [
+            "uv sync --locked --extra dev",
+            "uv run --no-sync python -m ruff check src tests",
+        ]
+
+
 def _find_bash() -> str | None:
     """A bash that can read this checkout at the path Python knows it by.
 
