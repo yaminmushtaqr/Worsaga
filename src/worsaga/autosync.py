@@ -866,6 +866,24 @@ def install_autosync(
         if not dry_run:
             if not _prepare_record():
                 return result
+            first_install = not plist_path.exists()
+
+            def _launchd_failure(message: str) -> None:
+                # launchd loads every agent in that folder at login, so a
+                # plist a failed first install left there would start a
+                # job the install said it did not register.
+                if first_install:
+                    try:
+                        plist_path.unlink(missing_ok=True)
+                    except OSError as exc:
+                        left = (
+                            f"the agent file written for it could not be "
+                            f"removed ({exc}): launchd loads it at the next "
+                            f"login unless {plist_path} is deleted"
+                        )
+                        message = f"{message}; {left}" if message else left
+                _mark_scheduler_failure(message)
+
             try:
                 plist_path.parent.mkdir(parents=True, exist_ok=True)
                 plist_path.write_text(plist, encoding="utf-8")
@@ -874,10 +892,10 @@ def install_autosync(
                 _run(["launchctl", "unload", str(plist_path)])
                 proc = _run(["launchctl", "load", "-w", str(plist_path)])
             except (OSError, subprocess.TimeoutExpired) as exc:
-                _mark_scheduler_failure(str(exc))
+                _launchd_failure(str(exc))
                 return result
             if proc.returncode != 0:
-                _mark_scheduler_failure((proc.stderr or proc.stdout).strip())
+                _launchd_failure((proc.stderr or proc.stdout).strip())
                 return result
 
     else:

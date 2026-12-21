@@ -759,6 +759,71 @@ class TestInstallMacos:
         assert "&lt;odd&gt;&amp;name" in content
 
 
+class TestAMacosInstallLaunchdRefused:
+    """launchd loads every agent in LaunchAgents at login.
+
+    A first install whose load failed reported that nothing was
+    installed and left its plist there, so the job started at the next
+    login anyway, with no record of it.
+    """
+
+    @pytest.fixture
+    def plist(self, macos, tmp_path, monkeypatch):
+        path = tmp_path / "LaunchAgents" / "com.worsaga.autosync.plist"
+        monkeypatch.setattr(autosync, "_macos_plist_path", lambda: path)
+        return path
+
+    @staticmethod
+    def _install(load):
+        def run(argv, **kwargs):
+            if argv[:2] == ["launchctl", "load"]:
+                return load()
+            # The unload ahead of it fails on a first install.
+            return _fail("Could not find specified service")
+
+        with patch.object(autosync, "_run", side_effect=run):
+            return install_autosync(30)
+
+    @staticmethod
+    def _timed_out():
+        raise subprocess.TimeoutExpired(["launchctl", "load"], 30)
+
+    @pytest.mark.parametrize("ending", ["refused", "timed out"])
+    def test_a_first_install_leaves_no_agent_behind(self, plist, ending):
+        load = (
+            (lambda: _fail("Load failed: 5: Input/output error"))
+            if ending == "refused" else self._timed_out
+        )
+        result = self._install(load)
+        assert result["installed"] is False
+        assert result["error"]
+        assert not plist.exists()
+
+    def test_a_reinstall_leaves_the_agent_file_where_it_was(self, plist):
+        plist.parent.mkdir(parents=True)
+        plist.write_text("<plist/>", encoding="utf-8")
+        result = self._install(lambda: _fail("Load failed: 5: Input/output error"))
+        assert result["installed"] is False
+        assert plist.exists()
+
+    def test_an_agent_file_that_will_not_go_is_reported(
+        self, plist, monkeypatch,
+    ):
+        real_unlink = type(plist).unlink
+
+        def _unlink(path, *args, **kwargs):
+            if path == plist:
+                raise PermissionError(13, "Permission denied")
+            return real_unlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(type(plist), "unlink", _unlink)
+        result = self._install(lambda: _fail("Load failed: 5: Input/output error"))
+        assert result["installed"] is False
+        assert "Input/output error" in result["error"]
+        assert "launchd loads it at the next login" in result["error"]
+        assert str(plist) in result["error"]
+
+
 class TestInstallLinux:
     def test_no_systemd_is_structured_error(self, linux):
         with patch.object(autosync.shutil, "which", return_value=None):
