@@ -633,6 +633,42 @@ class TestThePublishingWorkflow:
         assert _script(conditional)[0] == 'tag_version="${GITHUB_REF_NAME#v}"'
         assert build.index(conditional) < built
 
+    @pytest.mark.parametrize(
+        ("tag", "passes"),
+        [
+            pytest.param("v{}", True, id="the-package-version"),
+            pytest.param("v{}.1", False, id="a-version-that-starts-the-same"),
+            pytest.param("v0.0.1", False, id="another-version"),
+        ],
+    )
+    def test_the_tag_check_lets_through_only_the_package_version(
+        self, bash, tmp_path, tag, passes,
+    ):
+        """The conditional step is run, on a tag that names the version
+        pyproject.toml declares and on tags that do not.
+
+        Read rather than run, all there is to see is that the step starts
+        by taking the version out of the tag. It would start that way with
+        the comparison after it gone, or with its failing exit gone, and
+        every tag would then publish whatever version the files say.
+        """
+        tomllib = pytest.importorskip("tomllib")
+        version = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["project"]["version"]
+        (step,) = [step for step in _jobs("publish.yml")["build"] if ("if",) in step]
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        shutil.copy(PYPROJECT, workspace / "pyproject.toml")
+
+        result = _run_step(
+            bash, step[("run",)], tmp_path, workspace,
+            {"GITHUB_REF_NAME": tag.format(version)},
+            python=f'exec "{Path(sys.executable).as_posix()}" "$@"\n',
+        )
+
+        assert (result.returncode == 0) is passes, result.stderr
+        if not passes:
+            assert f"does not match pyproject version {version}" in result.stderr
+
     @pytest.mark.parametrize("job", ["build", "publish"])
     @pytest.mark.parametrize(
         ("change", "passes"),
@@ -1639,14 +1675,51 @@ class TestWhatTheJobsInstall:
         for step in setups:
             assert step.get(("with", "require-checksums")) == "true"
 
+    @staticmethod
+    def _uv_order(steps) -> tuple[int | None, int | None]:
+        """The first step of a job that runs uv, and the first that installs it."""
+        runs = [
+            index for index, step in enumerate(steps)
+            if any(re.search(r"\buv ", line) for line in _script(step))
+        ]
+        setups = [
+            index for index, step in enumerate(steps)
+            if "astral-sh/setup-uv@" in step.get(("uses",), "")
+        ]
+        return min(runs, default=None), min(setups, default=None)
+
     def test_every_job_that_runs_uv_installs_it_first(self):
+        """In an earlier step than the first one that runs it.
+
+        A setup step somewhere in the job is not enough: one that comes
+        after the first uv command leaves that command to whatever uv the
+        runner image happens to carry, at whatever version, or to none.
+        """
+        checked = set()
         for name in _ALL:
             for job, steps in _jobs(name).items():
-                if any(re.search(r"\buv ", line) for line in _commands(name, job)):
-                    assert any(
-                        "astral-sh/setup-uv@" in step.get(("uses",), "")
-                        for step in steps
-                    ), (name, job)
+                ran, installed = self._uv_order(steps)
+                if ran is None:
+                    continue
+                checked.add((name, job))
+                assert installed is not None and installed < ran, (name, job)
+
+        # Not a check that found nothing to hold to it.
+        assert {
+            ("ci.yml", "test"), ("ci.yml", "package-smoke"), ("publish.yml", "build"),
+        } <= checked
+
+    def test_a_job_that_installs_uv_after_running_it_is_caught(self):
+        steps = _jobs("ci.yml")["test"]
+        ran, installed = self._uv_order(steps)
+        assert installed is not None and installed < ran
+
+        setup = steps[installed]
+        ran, installed = self._uv_order(
+            [step for step in steps if step is not setup] + [setup]
+        )
+
+        assert installed is not None and ran < installed
 
     def test_the_declared_mcp_floor_is_one_of_the_releases_held(self):
         """The floor is a promise in pyproject.toml that nothing else installs.
