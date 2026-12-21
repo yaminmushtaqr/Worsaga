@@ -1770,3 +1770,84 @@ class TestTheCommandLineTellsAtTheFirstRead:
         self._run("digest")
         assert capsys.readouterr().err.count(self.NOTICE) == 1
         assert "discussions" in client.calls
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ("forums", "CS210"),
+            ("forum", "latest", "CS210"),
+            ("updates", "CS210"),
+            ("updates", "--since", "last week"),
+            ("inbox", "--since", "last week"),
+        ],
+        ids=" ".join,
+    )
+    def test_a_command_refused_before_its_read_leaves_it_owed(
+        self, client, capsys, argv,
+    ):
+        # A course this account is not in, or a window that is not one.
+        assert self._run(*argv) == 1
+        assert self.NOTICE not in capsys.readouterr().err
+        assert notices.notice_shown(SITE) is False
+        assert "discussions" not in client.calls
+
+    @pytest.mark.parametrize("argv", [("notifications",), ("inbox",)], ids=" ".join)
+    def test_an_account_that_cannot_be_had_leaves_it_owed(
+        self, client, capsys, argv,
+    ):
+        # Asked for by user id, which this site would not give.
+        assert self._run(*argv) == 1
+        assert self.NOTICE not in capsys.readouterr().err
+        assert notices.notice_shown(SITE) is False
+
+    def test_a_course_without_forums_leaves_it_owed(self, client, capsys):
+        client.forums_listed = []
+        for argv in (("forum", "latest", "ECON101"), ("updates",)):
+            assert self._run(*argv) == 0
+        assert self.NOTICE not in capsys.readouterr().err
+        assert notices.notice_shown(SITE) is False
+
+    @pytest.mark.parametrize(
+        "argv",
+        [("forums", "ECON101"), ("forum", "latest", "ECON101"), ("updates",)],
+        ids=" ".join,
+    )
+    def test_a_read_shows_it_once(self, client, capsys, argv):
+        assert self._run(*argv) == 0
+        assert capsys.readouterr().err.count(self.NOTICE) == 1
+        assert notices.notice_shown(SITE) is True
+        self._run(*argv)
+        assert self.NOTICE not in capsys.readouterr().err
+
+    @pytest.mark.parametrize(
+        "argv, request_made",
+        [(("notifications",), "notifications"), (("inbox",), "messages")],
+        ids=["notifications", "inbox"],
+    )
+    def test_an_account_read_shows_it_once(
+        self, monkeypatch, capsys, argv, request_made,
+    ):
+        from worsaga import cli
+
+        client = _ReachableAccount()
+        monkeypatch.setattr(cli, "_client", lambda args: client)
+        assert self._run(*argv) == 0
+        assert capsys.readouterr().err.count(self.NOTICE) == 1
+        assert client.calls == ["userid", request_made]
+
+
+class _ReachableAccount(_LiveClient):
+    """A site that says who this is, with nothing in its inbox."""
+
+    @property
+    def userid(self):
+        self.calls.append("userid")
+        return 7
+
+    def get_popup_notifications(self, unread_only=False):
+        self.calls.append("notifications")
+        return {"notifications": []}
+
+    def get_messages(self, since_time=None):
+        self.calls.append("messages")
+        return {"messages": []}

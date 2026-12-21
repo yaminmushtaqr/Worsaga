@@ -2281,10 +2281,30 @@ def cmd_assignments(args: argparse.Namespace) -> None:
         )
 
 
+def _reading_other_peoples_writing(
+    args: argparse.Namespace, client: MoodleClient, *, by_account: bool = False,
+) -> None:
+    """Show the notice now: the command's request for others' writing is next.
+
+    For the commands that make one such request, once everything before
+    it is settled: their arguments, the course, and, *by_account*, the
+    account. Notifications and messages are asked for by user id, which a
+    real client looks up by a request of its own that can fail. A command
+    that fails on any of those reads nothing, and the notice, spent when
+    shown, is still owed. The MCP server's tools do the same.
+    """
+    if by_account:
+        # A client with no such lookup has nothing to settle.
+        getattr(client, "userid", None)
+    _before_protected_read(args, client)()
+
+
 def cmd_forums(args: argparse.Namespace) -> None:
     client = _client(args)
-    _announce_third_party(args, client)
     course_id = _resolve_course_id(client, args.course)
+    # The forum list is this command's one request, and what it reads is
+    # the forums' names and the descriptions their authors wrote.
+    _reading_other_peoples_writing(args, client)
     forums = get_course_forums_data(client, course_id)
     if _emit_data(args, forums):
         return
@@ -2305,12 +2325,16 @@ def cmd_forums(args: argparse.Namespace) -> None:
 
 
 def cmd_forum(args: argparse.Namespace) -> None:
-    client = _client(args)
-    _announce_third_party(args, client)
-    course_id = _resolve_course_id(client, args.course)
     if args.action != "latest":
         raise ValueError(f"unknown forum action: {args.action}")
-    discussions = get_forum_discussions_data(client, course_id)
+    client = _client(args)
+    course_id = _resolve_course_id(client, args.course)
+    # Told at the first request for a forum's discussions, which a course
+    # without forums never makes.
+    discussions = get_forum_discussions_data(
+        _SaysSoBeforeForumPosts(client, _before_protected_read(args, client)),
+        course_id,
+    )
     if _emit_data(args, discussions):
         return
     if not discussions:
@@ -2332,12 +2356,14 @@ def cmd_forum(args: argparse.Namespace) -> None:
 
 
 def cmd_updates(args: argparse.Namespace) -> None:
-    client = _client(args)
-    _announce_third_party(args, client)
-    course_id = _resolve_course_id(client, args.course) if args.course else None
     since_days = _since_to_days(args.since, default_days=7)
+    client = _client(args)
+    course_id = _resolve_course_id(client, args.course) if args.course else None
+    # Told at the first request for a forum's discussions: the course list
+    # and the forums come first, and either can fail or come back empty.
     updates = get_latest_updates_data(
-        client, course_id=course_id, since_days=since_days,
+        _SaysSoBeforeForumPosts(client, _before_protected_read(args, client)),
+        course_id=course_id, since_days=since_days,
         on_progress=_progress_reporter(args),
     )
     if _emit_data(args, updates):
@@ -2361,7 +2387,7 @@ def cmd_updates(args: argparse.Namespace) -> None:
 
 def cmd_notifications(args: argparse.Namespace) -> None:
     client = _client(args)
-    _announce_third_party(args, client)
+    _reading_other_peoples_writing(args, client, by_account=True)
     notifications = get_notifications_data(
         client,
         unread_only=getattr(args, "unread_only", False),
@@ -2385,9 +2411,9 @@ def cmd_notifications(args: argparse.Namespace) -> None:
 
 
 def cmd_inbox(args: argparse.Namespace) -> None:
-    client = _client(args)
-    _announce_third_party(args, client)
     since_days = _since_to_days(args.since, default_days=0) if args.since else None
+    client = _client(args)
+    _reading_other_peoples_writing(args, client, by_account=True)
     messages = get_messages_data(client, since_days=since_days)
     if _emit_data(args, messages):
         return
