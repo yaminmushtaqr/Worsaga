@@ -6,31 +6,41 @@ anger, the publish workflow, which is the worst possible place to discover
 a defect in it — so every mode is driven here, through bash, against a
 throwaway git work tree and a synthetic ``dist/``.
 
-The fixtures are not real distributions. The script only reads each
-archive's member list, unpacks it and greps what comes out, so a one-member
-tar.gz and a one-member zip exercise every path that matters, including the
-failure paths a real build never produces: a truncated archive, a member
-that is a link or is listed twice, a ``dist/`` still holding an earlier
-version's files, and a ``dist/`` holding something that is neither.
+The fixtures are not real distributions. The script checks that each
+archive is laid out the way a build lays one out, reads its member list,
+unpacks it and greps what comes out, so a one-member tar.gz and a
+one-member zip exercise every path that matters, including the failure
+paths a real build never produces: a truncated archive, bytes that belong
+to no member, a member that is a link or is listed twice, a ``dist/`` still
+holding an earlier version's files, and a ``dist/`` holding something that
+is neither.
 
 The work tree starts empty and each test tracks only what it needs. The
 artifact tests track nothing at all, so the tracked-file scans find nothing
 and the artifact handling is the only variable; the tracked-file tests plant
-one file and read the finding it produces.
+a few files and read the findings they produce.
+
+A run costs about a second, most of it starting processes, so a test plants
+everything one kind of scan should find and reads all of it from one run.
+Cases get a run of their own where one failure would hide another.
 """
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import io
 import os
 import shutil
 import stat
+import struct
 import subprocess
+import sys
 import tarfile
 import tempfile
 import warnings
 import zipfile
+import zlib
 from pathlib import Path
 
 import pytest
@@ -71,7 +81,9 @@ def _find_bash() -> str | None:
 
 
 BASH = _find_bash() if SCRIPT.exists() else None
-_MISSING = [name for name in ("git", "python") if shutil.which(name) is None]
+_MISSING = [name for name in ("git",) if shutil.which(name) is None]
+if shutil.which("python") is None and shutil.which("python3") is None:
+    _MISSING.append("python")
 
 if not SCRIPT.exists():
     # scripts/ is deliberately not part of the sdist, so the suite has to
@@ -91,9 +103,18 @@ PASSED = "Public release audit passed."
 # A string of the shape the audit calls a credential: 32 lowercase hex
 # characters. Assembled from pieces because the audit reads every tracked
 # file, this one included, and a literal here would be a finding against
-# the repository itself.
+# the repository itself. The same goes for every other fixture below that
+# has one of the shapes being scanned for.
 CREDENTIAL = "".join(["dead", "beef"] * 4)
 CREDENTIAL_LINE = f"auth_token = {CREDENTIAL}\n"
+# Not a hex run, so nothing about hashes can be what excuses it.
+TOKEN_LINE = "api" + "_token = Zq8Lm2Xw9Kp4\n"
+PASSWORD = "pass" + "word = hunter2abc"
+# The shape of a commit an action is pinned to.
+PIN = CREDENTIAL + "dead" + "beef"
+# A hostname of the shape the audit looks for, at a domain nobody has.
+HOSTNAME = "moodle." + "fixture-only" + ".edu"
+HOME = "/home/" + "someone" + "/"
 
 # Phrases the two prose patterns look for. Assembled for the same reason,
 # and used to pin the text/binary split from both sides: they must be
@@ -102,6 +123,10 @@ PROSE = "Prop" + "rietary. Obtain it with a deploy" + " key.\n"
 
 # Wide encodings, with a byte-order mark ("utf-16", "utf-32") and without.
 WIDE = ("utf-16", "utf-16-le", "utf-16-be", "utf-32", "utf-32-le", "utf-32-be")
+
+POSIX_NAMES = pytest.mark.skipif(
+    os.name == "nt", reason="a file cannot be given this name on Windows",
+)
 
 
 def _can_symlink() -> bool:
@@ -125,15 +150,17 @@ SYMLINKS = _can_symlink() if not _REASON else False
 
 def _worktree(tmp_path: Path) -> Path:
     """Return an empty git work tree to run the script in."""
+    worktree = tmp_path / "tree"
     subprocess.run(
-        ["git", "init", "--quiet", str(tmp_path)], check=True, capture_output=True,
+        ["git", "init", "--quiet", str(worktree)], check=True, capture_output=True,
     )
-    return tmp_path
+    return worktree
 
 
 def _track(worktree: Path, name: str, payload: bytes) -> Path:
     """Write *payload* to *name* and stage it, so git ls-files reports it."""
     path = worktree / name
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(payload)
     subprocess.run(
         ["git", "add", "--", name], cwd=worktree, check=True, capture_output=True,
@@ -146,14 +173,50 @@ def _binary(payload: str = "") -> bytes:
     return b"\x89BLOB\r\n\x00\x00" + payload.encode() + b"\x00\xff\xfe"
 
 
-def _run(worktree: Path, *args: str, env: dict[str, str] | None = None):
+def _run(
+    cwd: Path,
+    *args: str,
+    env: dict[str, str] | None = None,
+    shims: Path | None = None,
+):
+    """Run the audit in *cwd*, as a CI job would: with nothing on stdin.
+
+    *shims* is a directory of stand-in commands to put ahead of the real
+    ones. It is put there from inside bash, because the bash found on
+    Windows puts its own tools ahead of whatever PATH it was handed.
+    """
+    command = [str(BASH), SCRIPT.as_posix(), *args]
+    if shims is not None:
+        command = [
+            str(BASH), "-c",
+            'shims=$(cd "$1" && pwd) || exit 99; shift; '
+            'PATH="$shims:$PATH" exec bash "$@"',
+            "bash", shims.as_posix(), *command[1:],
+        ]
     return subprocess.run(
-        [str(BASH), SCRIPT.as_posix(), *args],
-        cwd=worktree,
+        command,
+        cwd=cwd,
         capture_output=True,
         text=True,
+        stdin=subprocess.DEVNULL,
         env={**os.environ, **env} if env else None,
     )
+
+
+def _shims(tmp_path: Path, **commands: str) -> Path:
+    """Return a directory holding a stand-in for each named command.
+
+    This is how a tool is made to fail half way: there is no other way to
+    ask what the audit does when `find` stops on a read error, or when the
+    interpreter dies, than to hand it one that does.
+    """
+    directory = tmp_path / "shims"
+    directory.mkdir(parents=True)
+    for name, body in commands.items():
+        path = directory / name
+        path.write_text("#!/bin/sh\n" + body, encoding="utf-8", newline="\n")
+        path.chmod(0o755)
+    return directory
 
 
 def _printed(result) -> str:
@@ -164,36 +227,6 @@ def _printed(result) -> str:
 def _dist(worktree: Path) -> Path:
     path = worktree / "dist"
     path.mkdir(exist_ok=True)
-    return path
-
-
-def _sdist(
-    dist: Path,
-    name: str = "demo-1.0.tar.gz",
-    extra: tuple[str, bytes] | None = None,
-) -> Path:
-    path = dist / name
-    files = [("demo-1.0/PKG-INFO", b"Name: demo\n")]
-    if extra is not None:
-        files.append(extra)
-    with tarfile.open(path, "w:gz") as archive:
-        for member_name, data in files:
-            member = tarfile.TarInfo(member_name)
-            member.size = len(data)
-            archive.addfile(member, io.BytesIO(data))
-    return path
-
-
-def _wheel(
-    dist: Path,
-    name: str = "demo-1.0-py3-none-any.whl",
-    extra: tuple[str, bytes] | None = None,
-) -> Path:
-    path = dist / name
-    with zipfile.ZipFile(path, "w") as archive:
-        archive.writestr("demo/__init__.py", "VERSION = '1.0'\n")
-        if extra is not None:
-            archive.writestr(extra[0], extra[1])
     return path
 
 
@@ -213,12 +246,57 @@ def _member(
 PKG_INFO = ("demo-1.0/PKG-INFO", b"Name: demo\n")
 
 
+def _tar(*members: tuple[tarfile.TarInfo, bytes]) -> bytes:
+    """A tar stream holding exactly *members*, in that order."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:") as archive:
+        for info, data in members:
+            # Whatever the member claims to be: a directory that is given
+            # bytes is written with them.
+            archive.addfile(info, io.BytesIO(data) if data else None)
+    return buffer.getvalue()
+
+
+def _gzipped(stream: bytes, name: str = "demo-1.0.tar") -> bytes:
+    """*stream* as one gzip member, named in its header as a build names it."""
+    buffer = io.BytesIO()
+    with gzip.GzipFile(filename=name, mode="wb", fileobj=buffer, mtime=0) as sink:
+        sink.write(stream)
+    return buffer.getvalue()
+
+
+def _sdist_from(dist: Path, raw: bytes, name: str = "demo-1.0.tar.gz") -> Path:
+    path = dist / name
+    path.write_bytes(raw)
+    return path
+
+
 def _sdist_of(dist: Path, *members: tuple[tarfile.TarInfo, bytes]) -> Path:
     """Write an sdist holding exactly *members*, in that order."""
-    path = dist / "demo-1.0.tar.gz"
-    with tarfile.open(path, "w:gz") as archive:
-        for info, data in members:
-            archive.addfile(info, io.BytesIO(data) if info.isreg() else None)
+    return _sdist_from(dist, _gzipped(_tar(*members)))
+
+
+def _sdist(
+    dist: Path,
+    name: str = "demo-1.0.tar.gz",
+    extra: tuple[str, bytes] | None = None,
+) -> Path:
+    members = [_member(*PKG_INFO)]
+    if extra is not None:
+        members.append(_member(*extra))
+    return _sdist_from(dist, _gzipped(_tar(*members)), name)
+
+
+def _wheel(
+    dist: Path,
+    name: str = "demo-1.0-py3-none-any.whl",
+    extra: tuple[str, bytes] | None = None,
+) -> Path:
+    path = dist / name
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("demo/__init__.py", "VERSION = '1.0'\n")
+        if extra is not None:
+            archive.writestr(extra[0], extra[1])
     return path
 
 
@@ -243,8 +321,61 @@ def _wheel_of(dist: Path, *entries: tuple[str, bytes, int | None]) -> Path:
     return path
 
 
+def _deflated(data: bytes) -> bytes:
+    squeeze = zlib.compressobj(9, zlib.DEFLATED, -15)
+    return squeeze.compress(data) + squeeze.flush()
+
+
+def _zip(
+    entries: list[tuple[str, bytes, dict]],
+    *,
+    before: bytes = b"",
+    between: bytes = b"",
+    comment: bytes = b"",
+) -> bytes:
+    """A zip file written by hand, so it can say what no writer would.
+
+    Each entry is (name, the bytes stored for it, what its records claim).
+    The claims default to the truth about a stored entry; any of method,
+    crc, size, extra and comment can be given instead. *between* follows
+    every entry, the last one included.
+    """
+    out = bytearray(before)
+    directory = bytearray()
+    for name, stored, claims in entries:
+        raw = name.encode()
+        extra = claims.get("extra", b"")
+        note = claims.get("comment", b"")
+        described = struct.pack(
+            "<3H3L2H",
+            claims.get("method", zipfile.ZIP_STORED), 0, 0,
+            claims.get("crc", zlib.crc32(stored)),
+            len(stored), claims.get("size", len(stored)),
+            len(raw), len(extra),
+        )
+        directory += struct.pack("<4s3H", b"PK\x01\x02", 20, 20, 0) + described
+        directory += struct.pack("<3H2L", len(note), 0, 0, 0, len(out))
+        directory += raw + extra + note
+        out += struct.pack("<4s2H", b"PK\x03\x04", 20, 0) + described
+        out += raw + extra + stored + between
+    out += directory + struct.pack(
+        "<4s4H2LH", b"PK\x05\x06", 0, 0, len(entries), len(entries),
+        len(directory), len(out), len(comment),
+    )
+    return bytes(out + comment)
+
+
+def _wheel_from(dist: Path, raw: bytes) -> Path:
+    path = dist / "demo-1.0-py3-none-any.whl"
+    path.write_bytes(raw)
+    return path
+
+
 INIT_PY = ("demo/__init__.py", b"VERSION = '1.0'\n", None)
-REFUSED = "holds what a distribution must not"
+INIT = ("demo/__init__.py", b"VERSION = '1.0'\n", {})
+REFUSED_SDIST = "AUDIT FAIL: the sdist holds what a distribution must not"
+REFUSED_WHEEL = "AUDIT FAIL: the wheel holds what a distribution must not"
+NOT_SHOWN = "     (not shown: this line holds one of the shapes being scanned for)"
 
 
 def _truncate(path: Path) -> None:
@@ -256,7 +387,12 @@ class TestDistOnly:
     def test_passes_over_the_artifacts_already_there(self, tmp_path):
         worktree = _worktree(tmp_path)
         dist = _dist(worktree)
-        sdist, wheel = _sdist(dist), _wheel(dist)
+        # Built as on Linux or macOS, where a tar header records who made
+        # it. That is published with the sdist, so the run says so; it is
+        # not a finding, or no release built by a CI account could pass.
+        info, data = _member(*PKG_INFO)
+        info.uname, info.gname = "builder", "staff"
+        sdist, wheel = _sdist_of(dist, (info, data)), _wheel(dist)
         before = (sdist.read_bytes(), wheel.read_bytes())
 
         result = _run(worktree, "--dist-only")
@@ -269,6 +405,12 @@ class TestDistOnly:
         for payload in before:
             assert hashlib.sha256(payload).hexdigest() in result.stdout
         assert (sdist.read_bytes(), wheel.read_bytes()) == before
+        lines = result.stdout.splitlines()
+        noted = lines.index(
+            "-- account names recorded in the sdist's tar headers, and "
+            "published with it:"
+        )
+        assert lines[noted + 1:noted + 3] == ["     builder", "     staff"]
 
     def test_fails_without_a_dist_directory(self, tmp_path):
         result = _run(_worktree(tmp_path), "--dist-only")
@@ -287,16 +429,42 @@ class TestDistOnly:
         assert "expected exactly one sdist and one wheel" in result.stderr
         assert PASSED not in result.stdout
 
+    def test_a_listing_of_dist_that_stopped_half_way_is_not_a_short_directory(
+        self, tmp_path,
+    ):
+        """The inventory's own failure used to be thrown away.
+
+        So a listing that stopped after the two distributions counted as a
+        directory holding exactly those two, and whatever else was in it
+        was never looked at and never mentioned.
+        """
+        worktree = _worktree(tmp_path)
+        dist = _dist(worktree)
+        _sdist(dist)
+        _wheel(dist)
+        (dist / "leftover.zip").write_bytes(b"from an earlier release\n")
+        shims = _shims(
+            tmp_path,
+            find='if [ "$1" = dist ]; then\n'
+            "    printf 'dist/demo-1.0.tar.gz\\0dist/demo-1.0-py3-none-any.whl\\0'\n"
+            "    exit 1\n"
+            "fi\n"
+            'exec /usr/bin/find "$@"\n',
+        )
+
+        result = _run(worktree, "--dist-only", shims=shims)
+
+        assert result.returncode == 1
+        assert "AUDIT FAIL: could not list everything in dist/" in result.stderr
+        assert PASSED not in result.stdout
+
 
 def _empty_sdist(dist: Path) -> None:
-    tarfile.open(dist / "demo-1.0.tar.gz", "w:gz").close()
+    _sdist_of(dist)
 
 
 def _sdist_of_directories(dist: Path) -> None:
-    member = tarfile.TarInfo("demo-1.0/src")
-    member.type = tarfile.DIRTYPE
-    with tarfile.open(dist / "demo-1.0.tar.gz", "w:gz") as archive:
-        archive.addfile(member)
+    _sdist_of(dist, _member("demo-1.0/src", kind=tarfile.DIRTYPE))
 
 
 def _empty_wheel(dist: Path) -> None:
@@ -320,13 +488,13 @@ class TestEmptyArtifacts:
     @pytest.mark.parametrize(
         ("plant", "other", "named"),
         [
-            pytest.param(_empty_sdist, _wheel, ".tar.gz", id="empty-sdist"),
+            pytest.param(_empty_sdist, _wheel, "sdist", id="empty-sdist"),
             pytest.param(
-                _sdist_of_directories, _wheel, ".tar.gz", id="directories-only-sdist",
+                _sdist_of_directories, _wheel, "sdist", id="directories-only-sdist",
             ),
-            pytest.param(_empty_wheel, _sdist, ".whl", id="empty-wheel"),
+            pytest.param(_empty_wheel, _sdist, "wheel", id="empty-wheel"),
             pytest.param(
-                _wheel_of_directories, _sdist, ".whl", id="directories-only-wheel",
+                _wheel_of_directories, _sdist, "wheel", id="directories-only-wheel",
             ),
         ],
     )
@@ -341,7 +509,7 @@ class TestEmptyArtifacts:
         result = _run(worktree, "--dist-only", "--manifest", "digests.txt")
 
         assert result.returncode == 1
-        assert f"{named} unpacked to no files at all" in result.stderr
+        assert f"the {named} unpacked to no files at all" in result.stderr
         assert not (worktree / "digests.txt").exists()
         assert PASSED not in result.stdout
 
@@ -354,30 +522,34 @@ class TestUnreadableArtifacts:
     having inspected none of what it is about to publish.
     """
 
-    def test_truncated_sdist_fails(self, tmp_path):
+    def test_truncated_archives_fail(self, tmp_path):
         worktree = _worktree(tmp_path)
         dist = _dist(worktree)
-        sdist = _sdist(dist)
-        _wheel(dist)
-        _truncate(sdist)
+        _truncate(_sdist(dist))
+        _truncate(_wheel(dist))
 
         result = _run(worktree, "--dist-only")
 
         assert result.returncode == 1
-        assert "could not extract" in result.stderr
+        assert "AUDIT FAIL: could not extract the sdist" in result.stderr
+        assert "AUDIT FAIL: could not extract the wheel" in result.stderr
         assert PASSED not in result.stdout
 
-    def test_truncated_wheel_fails(self, tmp_path):
+    def test_a_member_whose_bytes_are_damaged_fails(self, tmp_path):
+        """The list reads cleanly; the member does not match its checksum."""
         worktree = _worktree(tmp_path)
         dist = _dist(worktree)
         _sdist(dist)
-        wheel = _wheel(dist)
-        _truncate(wheel)
+        marker = b"VERSION = '1.0'\n"
+        wheel = _wheel_of(dist, INIT_PY)
+        raw = wheel.read_bytes()
+        assert raw.count(marker) == 1
+        wheel.write_bytes(raw.replace(marker, marker.replace(b"1.0", b"9.9")))
 
         result = _run(worktree, "--dist-only")
 
         assert result.returncode == 1
-        assert "could not extract" in result.stderr
+        assert "AUDIT FAIL: could not extract the wheel" in result.stderr
         assert PASSED not in result.stdout
 
 
@@ -390,36 +562,197 @@ class TestTrackedFileScan:
     was discarded, so the file was never scanned and the audit passed.
     """
 
-    def test_a_name_with_a_space_is_scanned_like_any_other(self, tmp_path):
+    def test_a_name_the_shell_could_misread_is_scanned_like_any_other(
+        self, tmp_path,
+    ):
+        """A space splits a word; a lone dash means "read standard input".
+
+        grep takes an operand of "-" as stdin even after "--", so a
+        tracked file of that name was never opened. In a CI job stdin is
+        empty, and an empty stdin has no credential in it.
+        """
         worktree = _worktree(tmp_path)
-        _track(worktree, "private notes.txt", CREDENTIAL_LINE.encode())
-        _track(worktree, "plainfile.txt", CREDENTIAL_LINE.encode())
+        for name in ("private notes.txt", "plainfile.txt", "-", "-e"):
+            _track(worktree, name, CREDENTIAL_LINE.encode())
 
         result = _run(worktree, "--no-build")
 
         assert result.returncode == 1
         assert "credential-shaped string in tracked files" in result.stderr
-        # The plainly named file was always caught; the spaced one is the
-        # regression, and both must be reported from the same scan.
-        assert "plainfile.txt" in result.stderr
-        assert "private notes.txt" in result.stderr
+        lines = result.stderr.splitlines()
+        for name in ("private notes.txt", "plainfile.txt", "-", "-e"):
+            assert f"     {name}:1" in lines
         assert PASSED not in result.stdout
 
-    def test_a_tracked_file_that_cannot_be_read_fails(self, tmp_path):
-        """A file the audit cannot open is a finding, not an absence.
+    def test_only_the_whole_repository_is_audited(self, tmp_path):
+        """From a subdirectory, git lists that subtree and nothing else.
 
-        Tracked and then removed from the work tree: git still lists it,
-        and the scan has nothing to read. Swallowing that error is how an
-        unscannable file reads exactly like a clean one.
+        The audit then read the subtree, found it clean and said so,
+        without a word about the rest of the repository.
         """
         worktree = _worktree(tmp_path)
-        _track(worktree, "vanished.txt", b"ordinary\n").unlink()
+        _track(worktree, "notes.txt", CREDENTIAL_LINE.encode())
+        _track(worktree, "docs/guide.md", b"ordinary\n")
+
+        result = _run(worktree / "docs", "--no-build")
+
+        assert result.returncode == 1
+        assert "run this from the top of the repository" in result.stderr
+        assert PASSED not in result.stdout
+
+    def test_no_scan_runs_over_lists_that_were_never_written(self, tmp_path):
+        """If the files cannot be sorted into lists, that is the finding.
+
+        The scans used to carry on regardless, over list files that did
+        not exist. A missing list reads as an empty one, an empty list is
+        a clean scan, and the shell's complaint about each one put the
+        path of the temporary directory into the log.
+        """
+        worktree = _worktree(tmp_path)
+        _track(worktree, "notes.txt", CREDENTIAL_LINE.encode())
+        shims = _shims(
+            tmp_path,
+            python='case "$1" in */classify.py) exit 9 ;; esac\n'
+            f'exec "{Path(sys.executable).as_posix()}" "$@"\n',
+        )
+
+        result = _run(worktree, "--no-build", shims=shims)
+
+        assert result.returncode == 1
+        assert result.stderr.splitlines() == [
+            "AUDIT FAIL: could not read and list every tracked file",
+            "Public release audit FAILED with 1 finding(s).",
+        ]
+
+    @POSIX_NAMES
+    def test_a_name_that_is_not_text_is_still_read(self, tmp_path):
+        """A file name is bytes, and need not be valid in any encoding.
+
+        Writing such a name into a list as text stopped the program that
+        sorts the files, half way through its lists.
+        """
+        worktree = _worktree(tmp_path)
+        _track(worktree, "plain.txt", CREDENTIAL_LINE.encode())
+        name = b"caf\xe9-" + CREDENTIAL.encode() + b".txt"
+        Path(os.fsdecode(os.path.join(os.fsencode(worktree), name))).write_bytes(
+            b"ordinary\n"
+        )
+        subprocess.run(
+            [b"git", b"add", b"--", name], cwd=worktree, check=True,
+            capture_output=True,
+        )
 
         result = _run(worktree, "--no-build")
 
         assert result.returncode == 1
-        assert "cannot read vanished.txt" in result.stderr
+        assert "Traceback" not in result.stderr
+        lines = result.stderr.splitlines()
+        assert "AUDIT FAIL: credential-shaped string in a tracked name" in lines
+        assert "AUDIT FAIL: credential-shaped string in tracked files" in lines
+        assert "     plain.txt:1" in lines
+        assert "could not read" not in result.stderr
+        assert CREDENTIAL not in _printed(result)
+
+    @POSIX_NAMES
+    def test_a_line_break_in_a_name_does_not_shift_the_names_after_it(
+        self, tmp_path,
+    ):
+        """Names are reported by their position in git's own listing.
+
+        A name with a line break in it took two lines of the audit's list,
+        so every name after it was reported one place too far down.
+        """
+        worktree = _worktree(tmp_path)
+        _track(worktree, "a\nb.txt", b"ordinary\n")
+        _track(worktree, f"z-{CREDENTIAL}.py", b"ordinary\n")
+
+        result = _run(worktree, "--no-build")
+
+        assert result.returncode == 1
+        lines = result.stderr.splitlines()
+        assert (
+            "     entry 1 has a line break in its name and cannot be "
+            "reported by line"
+        ) in lines
+        assert "AUDIT FAIL: could not read and list every tracked file" in lines
+        assert any(line.startswith("     tracked name 2 ") for line in lines)
+        assert CREDENTIAL not in _printed(result)
+
+
+class TestExceptions:
+    """An exception excuses one value, not the line it happens to be on.
+
+    The audit lets a few things through on purpose: an example hostname, a
+    placeholder home directory, the commit an action is pinned to, the
+    hashes in a lock file. Each used to be tested against the whole
+    matching line, so an example hostname excused a real one written
+    beside it, and a pinned action excused a password in the comment
+    after it. The exception for lock files was also applied to names, so
+    a path that merely ended in a lock file's name was excused whatever
+    else was in it.
+    """
+
+    def test_a_value_beside_an_excused_one_is_still_found(self, tmp_path):
+        worktree = _worktree(tmp_path)
+        _track(
+            worktree, "hosts.md",
+            f"see moodle.example.edu and {HOSTNAME} for details\n".encode(),
+        )
+        _track(
+            worktree, "paths.md",
+            f"/home/user/project or {HOME}project\n".encode(),
+        )
+        _track(
+            worktree, "ci.yml",
+            (
+                f"      - uses: actions/checkout@{PIN}  # {PASSWORD}\n"
+                # Straight after the pin, with one space between them.
+                f"      - uses: actions/checkout@{PIN} {CREDENTIAL}\n"
+                # A longer run of hex after the @ is not a commit.
+                f"      - uses: actions/checkout@{PIN}{CREDENTIAL}\n"
+            ).encode(),
+        )
+        _track(
+            worktree, "uv.lock",
+            (TOKEN_LINE + f'hash = "sha256:{CREDENTIAL * 2}"\n').encode(),
+        )
+        _track(worktree, f"vendor/{CREDENTIAL}/uv.lock", b"ordinary\n")
+
+        result = _run(worktree, "--no-build")
+
+        assert result.returncode == 1
+        lines = result.stderr.splitlines()
+        for label, places in [
+            ("non-example Moodle hostname in tracked files", ["hosts.md:1"]),
+            ("local absolute path in tracked files", ["paths.md:1"]),
+            (
+                "credential-shaped string in tracked files",
+                ["ci.yml:1", "ci.yml:2", "ci.yml:3", "uv.lock:1"],
+            ),
+        ]:
+            start = lines.index(f"AUDIT FAIL: {label}")
+            found = lines[start - len(places):start]
+            assert found == [f"     {place}" for place in places]
+        assert "AUDIT FAIL: credential-shaped string in a tracked name" in lines
         assert PASSED not in result.stdout
+
+    def test_the_excused_values_are_still_excused(self, tmp_path):
+        """The other side: on their own, none of them is a finding."""
+        worktree = _worktree(tmp_path)
+        _track(worktree, "hosts.md", b"see moodle.example.edu for details\n")
+        _track(worktree, "paths.md", b"/home/user/project and /Users/user/x\n")
+        _track(
+            worktree, "ci.yml",
+            f"      - uses: actions/checkout@{PIN}  # v7\n".encode(),
+        )
+        _track(
+            worktree, "uv.lock", f'hash = "sha256:{CREDENTIAL * 2}"\n'.encode(),
+        )
+
+        result = _run(worktree, "--no-build")
+
+        assert result.returncode == 0, result.stderr
+        assert PASSED in result.stdout
 
 
 class TestBinaryFiles:
@@ -430,39 +763,42 @@ class TestBinaryFiles:
     extreme: the licence and distribution patterns look for ordinary
     English, which a blob can carry innocently, and a false positive here
     is a release that cannot ship. Both halves of that trade-off are
-    asserted -- the leak shapes are caught, and an innocent blob passes.
+    asserted -- the leak shapes are caught (among the findings checked in
+    TestFindingsDoNotRepeatWhatTheyFound), and an innocent blob passes.
     """
-
-    def test_a_credential_in_a_tracked_binary_file_is_caught(self, tmp_path):
-        worktree = _worktree(tmp_path)
-        _track(worktree, "blob.bin", _binary(CREDENTIAL_LINE))
-
-        result = _run(worktree, "--no-build")
-
-        assert result.returncode == 1
-        assert "credential-shaped string in a tracked binary file" in result.stderr
-        assert "blob.bin" in result.stderr
-        assert PASSED not in result.stdout
 
     def test_an_innocent_tracked_binary_file_still_passes(self, tmp_path):
         """No false positive, and the file is named rather than skipped.
 
-        The payload carries both phrases the prose patterns look for.
-        That is the point: those patterns are deliberately not applied to
+        The payloads carry both phrases the prose patterns look for. That
+        is the point: those patterns are deliberately not applied to
         opaque bytes, and a fixture of harmless filler would pass whether
         or not that stayed true. This fails the moment someone widens the
-        binary scan to the full set.
+        binary scan to the full set -- or widens it for a file that only
+        opens like wide text: the second file has a byte-order mark and
+        one byte too many, so it is scanned for the leak shapes as far as
+        it decodes, and for nothing else.
         """
         worktree = _worktree(tmp_path)
         _track(worktree, "screenshot.bin", _binary(PROSE))
+        _track(
+            worktree, "marked.bin",
+            b"\xff\xfe" + PROSE.encode("utf-16-le") + b"\x0a",
+        )
 
         result = _run(worktree, "--no-build")
 
         assert result.returncode == 0, result.stderr
         assert PASSED in result.stdout
-        assert "read as binary in tracked files" in result.stdout
-        assert "screenshot.bin" in result.stdout
-        assert "decoded as wide text" not in result.stdout
+        lines = result.stdout.splitlines()
+        listed = lines.index("-- read as binary in tracked files (leak shapes only):")
+        assert lines[listed + 1:listed + 3] == [
+            "     marked.bin", "     screenshot.bin",
+        ]
+        assert (
+            "     marked.bin (utf-16-le, not cleanly: leak shapes only)" in lines
+        )
+        assert not any("screenshot.bin (" in line for line in lines)
 
     def test_the_same_prose_in_a_text_file_is_caught(self, tmp_path):
         """The other side of the split: in text, the prose patterns fire."""
@@ -486,48 +822,79 @@ class TestWideEncodings:
     PowerShell redirection writes UTF-16 by default.
     """
 
-    @pytest.mark.parametrize("codec", WIDE)
-    def test_a_credential_survives_the_encoding(self, tmp_path, codec):
-        worktree = _worktree(tmp_path)
-        _track(worktree, "notes.txt", CREDENTIAL_LINE.encode(codec))
-
-        result = _run(worktree, "--no-build")
-
-        assert result.returncode == 1
-        assert "credential-shaped string in a wide-encoded tracked file" \
-            in result.stderr
-        assert "     notes.txt:1" in result.stderr.splitlines()
-        assert CREDENTIAL not in _printed(result)
-        assert "decoded as wide text" in result.stdout
-        assert "notes.txt" in result.stdout
-        assert PASSED not in result.stdout
-
-    def test_decoded_text_gets_the_prose_patterns_too(self, tmp_path):
+    def test_a_credential_survives_every_encoding(self, tmp_path):
         """Decoded wide text is text, so it is held to the full set.
 
-        This is what separates it from the binary path, where those two
-        patterns are deliberately not applied.
+        That is what separates it from the binary path, where the two
+        prose patterns are deliberately not applied.
         """
         worktree = _worktree(tmp_path)
+        for codec in WIDE:
+            _track(worktree, f"notes-{codec}.txt", CREDENTIAL_LINE.encode(codec))
         _track(worktree, "licence.txt", PROSE.encode("utf-16"))
 
         result = _run(worktree, "--no-build")
 
         assert result.returncode == 1
-        assert "closed licence language in a wide-encoded tracked file" \
-            in result.stderr
+        lines = result.stderr.splitlines()
+        assert (
+            "AUDIT FAIL: credential-shaped string in a wide-encoded tracked file"
+            in lines
+        )
+        assert (
+            "AUDIT FAIL: closed licence language in a wide-encoded tracked file"
+            in lines
+        )
+        assert "     licence.txt:1" in lines
+        assert "-- decoded as wide text and scanned in tracked files:" \
+            in result.stdout.splitlines()
+        for codec in WIDE:
+            assert f"     notes-{codec}.txt:1" in lines
+            assert f"notes-{codec}.txt (" in result.stdout
+        assert CREDENTIAL not in _printed(result)
         assert PASSED not in result.stdout
 
-    def test_a_wide_artifact_member_is_decoded_too(self, tmp_path):
-        worktree = _worktree(tmp_path)
-        dist = _dist(worktree)
-        _sdist(dist)
-        _wheel(dist, extra=("demo/notes.txt", CREDENTIAL_LINE.encode("utf-16")))
+    def test_wide_text_that_is_not_quite_right_is_still_scanned(self, tmp_path):
+        """Deciding a file is prose is strict; looking for a token is not.
 
-        result = _run(worktree, "--dist-only")
+        A wide file with one byte too many does not decode, and one with
+        too much in it that is not printable is not taken for text. Either
+        way it used to be scanned only as bytes, where a NUL sits between
+        every two characters of anything written in it.
+        """
+        worktree = _worktree(tmp_path)
+        # Marked, and cut off mid-character. The letter after the token is
+        # one whose own bytes read as an ASCII letter, so taking the NULs
+        # out does not uncover this one: it has to be decoded.
+        _track(
+            worktree, "marked.txt",
+            b"\xff\xfe" + (CREDENTIAL + "\u0141\n").encode("utf-16-le") + b"\x0a",
+        )
+        # Marked, whole, and mostly control characters.
+        _track(
+            worktree, "noisy.txt",
+            b"\xff\xfe" + (CREDENTIAL_LINE + "\x01" * 60).encode("utf-16-le"),
+        )
+        # No mark and an odd length: nothing says what this is.
+        _track(
+            worktree, "unmarked.txt", CREDENTIAL_LINE.encode("utf-16-le") + b"\x0a",
+        )
+
+        result = _run(worktree, "--no-build")
 
         assert result.returncode == 1
-        assert "credential-shaped string in a wide-encoded file" in result.stderr
+        lines = result.stderr.splitlines()
+        decoded = lines.index(
+            "AUDIT FAIL: credential-shaped string in a wide-encoded tracked file"
+        )
+        assert lines[decoded - 2:decoded] == ["     marked.txt:1", "     noisy.txt:1"]
+        stripped = lines.index(
+            "AUDIT FAIL: credential-shaped string in a tracked binary file, "
+            "read without its NUL bytes"
+        )
+        assert lines[stripped - 2:stripped] == ["     noisy.txt", "     unmarked.txt"]
+        assert "     marked.txt" not in lines
+        assert CREDENTIAL not in _printed(result)
         assert PASSED not in result.stdout
 
 
@@ -540,73 +907,45 @@ class TestNamesAndLinks:
     leaves unexamined the one string git and an archive actually carry.
     """
 
-    def test_a_credential_in_a_tracked_name_is_caught(self, tmp_path):
-        worktree = _worktree(tmp_path)
-        (worktree / "src").mkdir()
-        _track(worktree, f"src/{CREDENTIAL}.py", b"nothing to see here\n")
-
-        result = _run(worktree, "--no-build")
-
-        assert result.returncode == 1
-        assert "credential-shaped string in a tracked name or link target" \
-            in result.stderr
-        assert PASSED not in result.stdout
-
     @pytest.mark.skipif(not SYMLINKS, reason="cannot create symbolic links here")
-    def test_a_credential_in_a_tracked_link_target_is_caught(self, tmp_path):
+    def test_a_tracked_link_is_read_as_a_name_and_as_a_target(self, tmp_path):
         """The link text is what git stores, so it is what must be read.
 
-        The target it points at is an ordinary file with nothing in it;
-        following the link reads that and reports the repository clean.
+        The file the first link points at is really there, with nothing
+        in it worth finding: following the link reads that, and reports
+        the repository clean. The second link has a name that must not be
+        tracked. Its name and target used to be scanned as one string,
+        "name -> target", and a name with something written after it no
+        longer ends the way the rule for names expects.
         """
         worktree = _worktree(tmp_path)
-        _track(worktree, "ordinary.txt", b"harmless\n")
+        (worktree / f"{CREDENTIAL}.txt").write_bytes(b"harmless\n")
+        _track(worktree, "settings", b"harmless\n")
         os.symlink(f"{CREDENTIAL}.txt", worktree / "alias.txt")
+        os.symlink("settings", worktree / ".env")
         subprocess.run(
-            ["git", "add", "--", "alias.txt"],
+            ["git", "add", "--", "alias.txt", ".env"],
             cwd=worktree, check=True, capture_output=True,
         )
 
         result = _run(worktree, "--no-build")
 
         assert result.returncode == 1
-        assert "credential-shaped string in a tracked name or link target" \
-            in result.stderr
-        # The target is the match, so the link is given by its position
-        # in git's listing and its line is withheld from the list of links.
-        assert "tracked name 1 " in result.stderr
+        lines = result.stderr.splitlines()
+        target = lines.index(
+            "AUDIT FAIL: credential-shaped string in a tracked link target"
+        )
+        assert lines[target - 1] == (
+            "     the target of a tracked link (not shown: the target is the match)"
+        )
+        named = lines.index("AUDIT FAIL: private/local file tracked in git")
+        assert lines[named - 1] == "     .env"
+        # Shown in the list of links, except the one whose target is the
+        # match.
+        assert "     .env -> settings" in result.stdout.splitlines()
         assert "alias.txt -> " not in _printed(result)
         assert CREDENTIAL not in _printed(result)
         assert PASSED not in result.stdout
-
-    def test_a_credential_in_an_artifact_member_name_is_caught(self, tmp_path):
-        worktree = _worktree(tmp_path)
-        dist = _dist(worktree)
-        _sdist(dist)
-        _wheel(dist, extra=(f"demo/{CREDENTIAL}.py", b"nothing to see here\n"))
-
-        result = _run(worktree, "--dist-only")
-
-        assert result.returncode == 1
-        assert "credential-shaped string in a name or link target inside" \
-            in result.stderr
-        assert PASSED not in result.stdout
-
-    def test_a_credential_in_a_binary_artifact_member_is_caught(self, tmp_path):
-        worktree = _worktree(tmp_path)
-        dist = _dist(worktree)
-        _sdist(dist)
-        _wheel(dist, extra=("demo/blob.bin", _binary(CREDENTIAL_LINE)))
-
-        result = _run(worktree, "--dist-only")
-
-        assert result.returncode == 1
-        assert "credential-shaped string in a binary file" in result.stderr
-        assert "blob.bin" in result.stderr
-        assert PASSED not in result.stdout
-
-
-NOT_SHOWN = "     (not shown: this line holds one of the shapes being scanned for)"
 
 
 class TestFindingsDoNotRepeatWhatTheyFound:
@@ -631,38 +970,42 @@ class TestFindingsDoNotRepeatWhatTheyFound:
             .encode(),
         )
         _track(worktree, "blob.bin", _binary(CREDENTIAL_LINE))
-        _track(worktree, "wide.txt", CREDENTIAL_LINE.encode("utf-16"))
         # As a name: of a file, of one that cannot be read (so the name
         # is in an error message), and of one whose name is refused for
         # its ending (so it is in a list of names).
         _track(worktree, f"{CREDENTIAL}.py", b"nothing to see here\n")
         _track(worktree, f"{CREDENTIAL}.txt", b"ordinary\n").unlink()
         _track(worktree, f"{CREDENTIAL}.secret", b"ordinary\n")
+        # And a file that cannot be read whose name is nothing special.
+        _track(worktree, "vanished.txt", b"ordinary\n").unlink()
 
         result = _run(worktree, "--no-build")
 
         assert result.returncode == 1
         lines = result.stderr.splitlines()
-        for label, place in [
-            ("credential-shaped string in tracked files", "     notes.txt:2"),
-            ("credential-shaped string in a tracked binary file", "     blob.bin"),
-            (
-                "credential-shaped string in a wide-encoded tracked file",
-                "     wide.txt:1",
-            ),
+        for label, above in [
+            ("credential-shaped string in tracked files", ["     notes.txt:2"]),
+            ("credential-shaped string in a tracked binary file", ["     blob.bin"]),
             # git lists blob.bin first and then the three named for the
             # credential, so they are names 2, 3 and 4.
             (
-                "credential-shaped string in a tracked name or link target",
-                "     tracked name 2 (not shown: the name is the match; "
-                "see it with: git ls-files | sed -n '2p')",
+                "credential-shaped string in a tracked name",
+                [
+                    f"     tracked name {place} (not shown: the name is the "
+                    f"match; see it with: git ls-files | sed -n '{place}p')"
+                    for place in (2, 3, 4)
+                ],
             ),
-            ("could not read every tracked file", NOT_SHOWN),
-            ("private/local file tracked in git", NOT_SHOWN),
+            # Each of the two lists of names withholds its own line: one
+            # line that is not shown must not be able to stand for both.
+            (
+                "could not read and list every tracked file",
+                [NOT_SHOWN, "     cannot read vanished.txt: not a regular file"],
+            ),
+            ("private/local file tracked in git", [NOT_SHOWN]),
         ]:
-            assert f"AUDIT FAIL: {label}" in lines
-            assert place in lines
-        assert sum(line.startswith("     tracked name ") for line in lines) == 3
+            at = lines.index(f"AUDIT FAIL: {label}")
+            assert lines[at - len(above):at] == above
         assert CREDENTIAL not in _printed(result)
         # Nor the rest of the line it sat on.
         assert "RIGHTWORDS" not in _printed(result)
@@ -671,11 +1014,19 @@ class TestFindingsDoNotRepeatWhatTheyFound:
     def test_artifact_findings_give_the_place_and_not_the_secret(self, tmp_path):
         worktree = _worktree(tmp_path)
         dist = _dist(worktree)
-        _sdist(dist, extra=("demo-1.0/notes.txt", CREDENTIAL_LINE.encode()))
+        _sdist_of(
+            dist,
+            _member(*PKG_INFO),
+            _member("demo-1.0/notes.txt", CREDENTIAL_LINE.encode()),
+            # A directory is never unpacked as a file, so its name has to
+            # be read from the archive's own list.
+            _member(f"demo-1.0/{CREDENTIAL}", kind=tarfile.DIRTYPE),
+        )
         _wheel_of(
             dist,
             INIT_PY,
             ("demo/blob.bin", _binary(CREDENTIAL_LINE), None),
+            ("demo/wide.txt", CREDENTIAL_LINE.encode("utf-16"), None),
             (f"demo/{CREDENTIAL}.py", b"nothing to see here\n", None),
         )
 
@@ -696,8 +1047,16 @@ class TestFindingsDoNotRepeatWhatTheyFound:
                 "     wheel/demo/blob.bin",
             ),
             (
-                "credential-shaped string in a name or link target inside "
-                "the built artifact",
+                "credential-shaped string in a wide-encoded file inside the "
+                "built artifact",
+                "     wheel/demo/wide.txt:1",
+            ),
+            (
+                "credential-shaped string in a name inside the built artifact",
+                "     a name inside the sdist (not shown: the name is the match)",
+            ),
+            (
+                "credential-shaped string in a name inside the built artifact",
                 "     a name inside the wheel (not shown: the name is the match)",
             ),
         ]:
@@ -706,9 +1065,12 @@ class TestFindingsDoNotRepeatWhatTheyFound:
         assert CREDENTIAL not in _printed(result)
         assert PASSED not in result.stdout
 
-    def test_an_entry_in_dist_named_for_a_secret_is_not_listed_by_name(
-        self, tmp_path,
-    ):
+    def test_a_name_in_dist_that_holds_a_secret_is_not_printed(self, tmp_path):
+        """Not as a leftover, and not as the distribution itself.
+
+        The names of the two distributions are published as they are, and
+        printed beside their digests, so they are checked before either.
+        """
         worktree = _worktree(tmp_path)
         dist = _dist(worktree)
         _sdist(dist)
@@ -722,9 +1084,61 @@ class TestFindingsDoNotRepeatWhatTheyFound:
         assert NOT_SHOWN in result.stderr.splitlines()
         assert CREDENTIAL not in _printed(result)
 
-    @pytest.mark.skipif(
-        os.name == "nt", reason="a file name cannot hold a colon on Windows",
-    )
+        (dist / f"{CREDENTIAL}.zip").unlink()
+        (dist / "demo-1.0.tar.gz").rename(dist / f"demo-{CREDENTIAL}.tar.gz")
+
+        result = _run(worktree, "--dist-only", "--manifest", "digests.txt")
+
+        assert result.returncode == 1
+        assert (
+            "AUDIT FAIL: a distribution's own file name holds one of the "
+            "shapes being scanned for (not shown)"
+        ) in result.stderr.splitlines()
+        assert CREDENTIAL not in _printed(result)
+        assert not (worktree / "digests.txt").exists()
+
+    def test_nothing_is_shown_if_it_cannot_be_checked_first(self, tmp_path):
+        """A name is printed only after it has been looked at.
+
+        Part of the look was a pipeline whose failure nothing noticed.
+        When it failed, no line was marked as holding anything, and every
+        line was printed as it stood. So first a tool that pipeline used
+        is broken, and the name must still be withheld; then the search
+        itself is broken, and nothing at all may be shown.
+        """
+        worktree = _worktree(tmp_path)
+        dist = _dist(worktree)
+        _sdist(dist)
+        _wheel(dist)
+        (dist / f"{CREDENTIAL}.zip").write_bytes(b"not an archive\n")
+        unchecked = (
+            "     (not shown: these lines could not be checked for what they hold)"
+        )
+
+        result = _run(
+            worktree, "--dist-only", shims=_shims(tmp_path / "one", cut="exit 1\n"),
+        )
+
+        assert result.returncode == 1
+        assert "expected exactly one sdist and one wheel" in result.stderr
+        assert CREDENTIAL not in _printed(result)
+        assert NOT_SHOWN in result.stderr.splitlines()
+
+        result = _run(
+            worktree, "--dist-only",
+            shims=_shims(
+                tmp_path / "two",
+                grep='case "$*" in *show.in*) exit 2 ;; esac\n'
+                'exec /usr/bin/grep "$@"\n',
+            ),
+        )
+
+        assert result.returncode == 1
+        assert CREDENTIAL not in _printed(result)
+        assert unchecked in result.stderr.splitlines()
+        assert NOT_SHOWN not in result.stderr.splitlines()
+
+    @POSIX_NAMES
     def test_a_colon_in_the_file_name_does_not_let_the_line_through(
         self, tmp_path,
     ):
@@ -781,16 +1195,18 @@ class TestBytesBesideACredential:
     def test_a_hex_run_inside_a_longer_word_is_still_not_a_token(self, tmp_path):
         """The ends are ASCII word boundaries, exactly as they were.
 
-        Thirty-two hex characters in the middle of a longer identifier or
-        an encoded blob are not a token, and flagging them would stop a
-        release over nothing.
+        Thirty-two hex characters at the start, the end or the middle of
+        a longer identifier are not a token, and flagging them would stop
+        a release over nothing. Each line has an ordinary edge on one
+        side -- the start or the end of the line -- so that the other
+        side is the only thing keeping it from matching.
         """
         worktree = _worktree(tmp_path)
         _track(
             worktree, "notes.md",
             "".join(
                 f"{before}{CREDENTIAL}{after}\n"
-                for before, after in [("Z", "Z"), ("_", "_"), ("9g", "g9")]
+                for before, after in [("Z", ""), ("", "Z"), ("_", ""), ("", "_")]
             ).encode(),
         )
 
@@ -844,14 +1260,40 @@ class TestWhatAnArchiveMayHold:
         assert result.returncode == 1
         lines = result.stderr.splitlines()
         for name, (_, _, what) in odd.items():
-            assert f"     demo-1.0/{name}: {what}, not a regular file" in lines
-        assert f"AUDIT FAIL: dist/demo-1.0.tar.gz {REFUSED}" in lines
+            assert f"     demo-1.0/{name}: {what}, not a plain file" in lines
+        assert REFUSED_SDIST in lines
         # A link's target is never printed, and a member's name is shown
         # as carefully as any other name.
         assert NOT_SHOWN in lines
         assert CREDENTIAL not in _printed(result)
         assert not (worktree / "digests.txt").exists()
         assert PASSED not in result.stdout
+
+    def test_nothing_is_unpacked_from_an_archive_that_is_refused(self, tmp_path):
+        """Not the members that are fine, and not before the refusal.
+
+        The file beside the link holds a credential. Had anything been
+        written out before the list was judged, that file would be on
+        disk, and the scan of what was unpacked would report it.
+        """
+        worktree = _worktree(tmp_path)
+        dist = _dist(worktree)
+        _sdist_of(
+            dist,
+            _member(*PKG_INFO),
+            _member("demo-1.0/notes.txt", CREDENTIAL_LINE.encode()),
+            _member("demo-1.0/alias", kind=tarfile.SYMTYPE, linkname="notes.txt"),
+        )
+        _wheel(dist)
+
+        result = _run(worktree, "--dist-only")
+
+        assert result.returncode == 1
+        assert result.stderr.splitlines() == [
+            "     demo-1.0/alias: a symbolic link, not a plain file",
+            REFUSED_SDIST,
+            "Public release audit FAILED with 1 finding(s).",
+        ]
 
     def test_wheel_members_that_are_not_files_are_refused(self, tmp_path):
         """Unpacking a wheel wrote a link entry out as an ordinary file.
@@ -881,10 +1323,9 @@ class TestWhatAnArchiveMayHold:
         assert result.returncode == 1
         lines = result.stderr.splitlines()
         for name, (_, what) in odd.items():
-            assert f"     demo/{name}: {what}, not a regular file" in lines
-        assert "     demo/data/: a directory entry that carries data, " \
-            "not a regular file" in lines
-        assert f"AUDIT FAIL: dist/demo-1.0-py3-none-any.whl {REFUSED}" in lines
+            assert f"     demo/{name}: {what}, not a plain file" in lines
+        assert "     demo/data/: a directory entry that carries data" in lines
+        assert REFUSED_WHEEL in lines
         assert CREDENTIAL not in _printed(result)
         assert not (worktree / "digests.txt").exists()
         assert PASSED not in result.stdout
@@ -933,17 +1374,21 @@ class TestWhatAnArchiveMayHold:
                 f"     {where}/readme.txt: the same name as another member "
                 "but for letter case"
             ) in lines
-        assert f"AUDIT FAIL: dist/demo-1.0.tar.gz {REFUSED}" in lines
-        assert f"AUDIT FAIL: dist/demo-1.0-py3-none-any.whl {REFUSED}" in lines
+        assert REFUSED_SDIST in lines
+        assert REFUSED_WHEEL in lines
         assert CREDENTIAL not in _printed(result)
         assert PASSED not in result.stdout
 
-    def test_a_path_that_leaves_the_archive_is_refused(self, tmp_path):
+    def test_a_name_that_is_not_a_path_inside_the_archive_is_refused(
+        self, tmp_path,
+    ):
         worktree = _worktree(tmp_path)
         dist = _dist(worktree)
         leaving = {
             "/srv/notes.txt": "an absolute path",
             "D:/notes.txt": "an absolute path",
+            # The same two again, behind a part that means "here".
+            "./D:/aside.txt": "an absolute path",
             "demo/../../notes.txt": "a path that climbs out with ..",
             "demo\\..\\..\\aside.txt": "a path that climbs out with ..",
         }
@@ -951,21 +1396,29 @@ class TestWhatAnArchiveMayHold:
             dist,
             _member(*PKG_INFO),
             *(_member(name, b"harmless\n") for name in leaving),
+            # What is read back for a directory called "/" is no name.
+            _member("/", kind=tarfile.DIRTYPE),
+            _member("demo-1.0/two\nlines.txt", b"harmless\n"),
         )
-        _wheel_of(dist, INIT_PY, *((name, b"harmless\n", None) for name in leaving))
+        # The part of this name after the NUL is dropped by whatever
+        # unpacks it, and published all the same.
+        hidden = ("demo/a.py\0" + CREDENTIAL, b"harmless\n", {})
+        _wheel_from(
+            dist, _zip([INIT, *((name, b"harmless\n", {}) for name in leaving), hidden]),
+        )
 
         result = _run(worktree, "--dist-only")
 
         assert result.returncode == 1
         lines = result.stderr.splitlines()
         for name, complaint in leaving.items():
-            # Once for each archive. Writing a zip on Windows turns a
-            # backslash into a slash, so that name may arrive either way.
-            shown = {f"     {name}: {complaint}"}
-            shown.add(next(iter(shown)).replace("\\", "/"))
-            assert sum(line in shown for line in lines) == 2, (name, lines)
-        assert f"AUDIT FAIL: dist/demo-1.0.tar.gz {REFUSED}" in lines
-        assert f"AUDIT FAIL: dist/demo-1.0-py3-none-any.whl {REFUSED}" in lines
+            # Once for each archive.
+            assert lines.count(f"     {name}: {complaint}") == 2, (name, lines)
+        assert "     a member with no name at all" in lines
+        assert lines.count("     a member whose name holds a NUL or a line break") == 2
+        assert REFUSED_SDIST in lines
+        assert REFUSED_WHEEL in lines
+        assert CREDENTIAL not in _printed(result)
         assert PASSED not in result.stdout
 
     def test_the_archive_root_listed_as_a_directory_is_not_a_problem(
@@ -996,6 +1449,11 @@ class TestWhatAnArchiveMayHold:
         member is unpacked and its credential is found, or it did not
         arrive under its own name and that is the finding; what must not
         happen is a pass.
+
+        Which of the two happens is fixed by the platform, so each is
+        asserted where it happens. Nothing that gets past the checks on
+        the member list fails to arrive on a file system that keeps names
+        as it is given them, so there the comparison has nothing to say.
         """
         worktree = _worktree(tmp_path)
         dist = _dist(worktree)
@@ -1007,43 +1465,258 @@ class TestWhatAnArchiveMayHold:
         result = _run(worktree, "--dist-only", "--manifest", "digests.txt")
 
         assert result.returncode == 1
+        lines = result.stderr.splitlines()
+        if os.name == "nt":
+            assert (
+                "     what is on disk is not what the archive lists: 1 "
+                "member(s) did not arrive under their own names and 1 "
+                "file(s) are there unlisted"
+            ) in lines
+            assert REFUSED_WHEEL in lines
+        else:
+            assert "AUDIT FAIL: credential-shaped string in built artifact" in lines
+            assert REFUSED_WHEEL not in lines
         assert not (worktree / "digests.txt").exists()
         assert CREDENTIAL not in _printed(result)
         assert PASSED not in result.stdout
 
-    def test_a_member_whose_bytes_are_damaged_fails(self, tmp_path):
-        """The list reads cleanly; the member does not match its checksum."""
+
+def _second_compressed_stream() -> bytes:
+    hidden = _tar(_member("demo-1.0/notes.txt", CREDENTIAL_LINE.encode()))
+    return _gzipped(_tar(_member(*PKG_INFO))) + _gzipped(hidden)
+
+
+def _second_archive_after_the_end() -> bytes:
+    hidden = _tar(_member("demo-1.0/notes.txt", CREDENTIAL_LINE.encode()))
+    return _gzipped(_tar(_member(*PKG_INFO)) + hidden)
+
+
+def _gzip_comment() -> bytes:
+    raw = _gzipped(_tar(_member(*PKG_INFO)))
+    named = raw.index(b"\0", 10) + 1
+    return (
+        raw[:3] + bytes([raw[3] | 0x10]) + raw[4:named]
+        + CREDENTIAL.encode() + b"\0" + raw[named:]
+    )
+
+
+def _damaged_checksum() -> bytes:
+    raw = _gzipped(_tar(_member(*PKG_INFO)))
+    return raw[:-8] + bytes(byte ^ 0xFF for byte in raw[-8:-4]) + raw[-4:]
+
+
+class TestBytesThatAreNotAMember:
+    """Everything in a distribution is published; only members were read.
+
+    The audit unpacks an archive and scans what lands on disk. Anything
+    else in the file -- a second stream after the first, a comment, an
+    extension record, bytes between two entries or past the end of one --
+    was uploaded without being looked at. A build writes none of those, so
+    an archive that has one is refused, and what is left over in an sdist
+    once its members' bodies are set aside is scanned as it stands.
+    """
+
+    @pytest.mark.parametrize(
+        ("build", "said"),
+        [
+            pytest.param(
+                _second_compressed_stream,
+                "     bytes follow the one compressed stream an sdist is",
+                id="second-compressed-stream",
+            ),
+            pytest.param(
+                _second_archive_after_the_end,
+                "     its tar stream does not end where its member list does: "
+                "something other than padding follows the last member read",
+                id="second-archive-after-the-end-marker",
+            ),
+            pytest.param(
+                _gzip_comment,
+                "     its gzip header carries fields a build does not write",
+                id="comment-in-the-gzip-header",
+            ),
+            # The stream reads to its end and only then fails to add up:
+            # a reader that stops at the tar's end marker never gets there.
+            pytest.param(
+                _damaged_checksum, "     not unpacked: error", id="damaged-checksum",
+            ),
+        ],
+    )
+    def test_an_sdist_is_one_stream_holding_one_archive(self, tmp_path, build, said):
         worktree = _worktree(tmp_path)
         dist = _dist(worktree)
-        _sdist(dist)
-        marker = b"VERSION = '1.0'\n"
-        wheel = _wheel_of(dist, INIT_PY)
-        raw = wheel.read_bytes()
-        assert raw.count(marker) == 1
-        wheel.write_bytes(raw.replace(marker, marker.replace(b"1.0", b"9.9")))
+        _sdist_from(dist, build())
+        _wheel(dist)
+
+        result = _run(worktree, "--dist-only", "--manifest", "digests.txt")
+
+        assert result.returncode == 1
+        lines = result.stderr.splitlines()
+        assert said in lines
+        assert (REFUSED_SDIST in lines) != (
+            "AUDIT FAIL: could not extract the sdist" in lines
+        )
+        assert CREDENTIAL not in _printed(result)
+        assert not (worktree / "digests.txt").exists()
+        assert PASSED not in result.stdout
+
+    def test_an_sdist_member_is_a_plain_file_and_nothing_more(self, tmp_path):
+        worktree = _worktree(tmp_path)
+        dist = _dist(worktree)
+        noted = _member("demo-1.0/noted.txt", b"harmless\n")
+        noted[0].pax_headers = {"comment": "left here by hand"}
+        _sdist_of(
+            dist,
+            _member(*PKG_INFO),
+            noted,
+            # A directory with a body. The reader does not skip it, takes
+            # it for the next header, cannot make sense of it and stops
+            # there without a word -- so the member after it is not in
+            # the list at all.
+            _member("demo-1.0/data", CREDENTIAL_LINE.encode(), kind=tarfile.DIRTYPE),
+            _member("demo-1.0/later.txt", CREDENTIAL_LINE.encode()),
+        )
+        _wheel(dist)
 
         result = _run(worktree, "--dist-only")
 
         assert result.returncode == 1
-        assert "could not extract dist/demo-1.0-py3-none-any.whl" in result.stderr
+        lines = result.stderr.splitlines()
+        refused = lines.index(REFUSED_SDIST)
+        assert lines[refused - 3:refused] == [
+            "     its tar stream does not end where its member list does: "
+            "something other than padding follows the last member read",
+            "     demo-1.0/noted.txt: under an extended header a build does "
+            "not write, not a plain file",
+            "     demo-1.0/data: a directory that carries data, not a plain file",
+        ]
+        assert CREDENTIAL not in _printed(result)
         assert PASSED not in result.stdout
 
+    def test_what_an_sdist_holds_outside_its_members_is_scanned(self, tmp_path):
+        """A plain archive in every respect, so only the scan can object.
 
-def _plant_alternate_archive(dist: Path) -> None:
-    with zipfile.ZipFile(dist / "demo-1.0-extra.zip", "w") as archive:
-        archive.writestr("leak.txt", CREDENTIAL_LINE)
+        The gzip header names the file that was compressed. A tar header
+        has a field for a link's target whatever kind of member it
+        describes, and for an ordinary file nothing reads it.
+        """
+        worktree = _worktree(tmp_path)
+        dist = _dist(worktree)
+        stream = _tar(
+            _member(*PKG_INFO),
+            _member("demo-1.0/notes.txt", b"harmless\n", linkname=CREDENTIAL),
+        )
+        _sdist_from(dist, _gzipped(stream, name=f"{CREDENTIAL}.tar"))
+        _wheel(dist)
 
+        result = _run(worktree, "--dist-only")
 
-def _plant_egg(dist: Path) -> None:
-    (dist / "demo-1.0-py3.10.egg").write_bytes(b"not a wheel\n")
+        assert result.returncode == 1
+        assert result.stderr.splitlines() == [
+            "     sdist.gzip-header",
+            "     sdist.tar-outside-members",
+            "AUDIT FAIL: credential-shaped string in the sdist's bytes "
+            "outside its members",
+            "Public release audit FAILED with 1 finding(s).",
+        ]
+        assert CREDENTIAL not in _printed(result)
 
+    def test_a_wheel_entry_is_exactly_what_its_records_say(self, tmp_path):
+        """A reader stops at the size it was told and looks no further."""
+        worktree = _worktree(tmp_path)
+        dist = _dist(worktree)
+        _sdist(dist)
+        plain = b"harmless\n"
+        honest = {"method": zipfile.ZIP_DEFLATED, "crc": zlib.crc32(plain), "size": 9}
+        _wheel_from(
+            dist,
+            _zip([
+                INIT,
+                # More in the compressed bytes than the stream that ends
+                # inside them.
+                (
+                    "demo/padded.py",
+                    _deflated(plain) + CREDENTIAL_LINE.encode(),
+                    honest,
+                ),
+                # A stream that goes on past the length it declares.
+                (
+                    "demo/short.py",
+                    _deflated(plain + CREDENTIAL_LINE.encode()),
+                    honest,
+                ),
+                ("demo/noted.py", plain, {"comment": CREDENTIAL.encode()}),
+                (
+                    "demo/extra.py", plain,
+                    {"extra": struct.pack("<HH", 0xCAFE, 32) + CREDENTIAL.encode()},
+                ),
+            ]),
+        )
 
-def _plant_directory(dist: Path) -> None:
-    (dist / "leftover").mkdir()
+        result = _run(worktree, "--dist-only", "--manifest", "digests.txt")
 
+        assert result.returncode == 1
+        lines = result.stderr.splitlines()
+        for name in ("padded", "short"):
+            assert (
+                f"     demo/{name}.py: its compressed bytes do not end where "
+                "its record says"
+            ) in lines
+        for name in ("noted", "extra"):
+            assert (
+                f"     demo/{name}.py: its two records disagree, or carry a "
+                "comment, an extra field or a flag that a build does not write"
+            ) in lines
+        assert REFUSED_WHEEL in lines
+        assert CREDENTIAL not in _printed(result)
+        assert not (worktree / "digests.txt").exists()
+        assert PASSED not in result.stdout
 
-def _plant_hidden_file(dist: Path) -> None:
-    (dist / ".build-notes").write_text("anything at all\n")
+    @pytest.mark.parametrize(
+        ("build", "said"),
+        [
+            pytest.param(
+                lambda: _zip([INIT], before=CREDENTIAL_LINE.encode()),
+                "     demo/__init__.py: it does not start where the entry "
+                "before it ends",
+                id="before-the-first-entry",
+            ),
+            pytest.param(
+                lambda: _zip(
+                    [INIT, ("demo/other.py", b"harmless\n", {})],
+                    between=CREDENTIAL_LINE.encode(),
+                ),
+                "     demo/other.py: it does not start where the entry "
+                "before it ends",
+                id="between-two-entries",
+            ),
+            pytest.param(
+                lambda: _zip([INIT]) + CREDENTIAL_LINE.encode(),
+                "     its directory does not start where the last entry ends, "
+                "or something follows the end record",
+                id="after-the-end-record",
+            ),
+            pytest.param(
+                lambda: _zip([INIT], comment=CREDENTIAL.encode()),
+                "     the archive carries a comment",
+                id="archive-comment",
+            ),
+        ],
+    )
+    def test_a_wheel_is_its_entries_end_to_end(self, tmp_path, build, said):
+        worktree = _worktree(tmp_path)
+        dist = _dist(worktree)
+        _sdist(dist)
+        _wheel_from(dist, build())
+
+        result = _run(worktree, "--dist-only")
+
+        assert result.returncode == 1
+        lines = result.stderr.splitlines()
+        assert said in lines
+        assert REFUSED_WHEEL in lines
+        assert CREDENTIAL not in _printed(result)
+        assert PASSED not in result.stdout
 
 
 class TestUnexpectedArtifactSet:
@@ -1053,100 +1726,75 @@ class TestUnexpectedArtifactSet:
     and `twine upload dist/*` on the manual path publishes it.
     """
 
-    @pytest.mark.parametrize(
-        "plant",
-        [
-            pytest.param(_plant_alternate_archive, id="alternate-format"),
-            pytest.param(_plant_egg, id="egg"),
-            pytest.param(_plant_directory, id="directory"),
-            pytest.param(_plant_hidden_file, id="hidden-file"),
-        ],
-    )
-    def test_anything_other_than_the_expected_pair_fails(self, tmp_path, plant):
+    def test_anything_other_than_the_expected_pair_fails(self, tmp_path):
         """Counting only *.tar.gz and *.whl leaves the rest invisible.
 
         Invisible to the count, the digests, the extraction and the
-        scans -- but not to `upload-artifact path: dist/` or to
-        `twine upload dist/*`, both of which take the whole directory.
+        scans -- but not to `twine upload dist/*`, nor to anything else
+        that takes the whole directory. Four kinds of leftover, and the
+        count says each one was seen.
         """
         worktree = _worktree(tmp_path)
         dist = _dist(worktree)
         _sdist(dist)
         _wheel(dist)
-        plant(dist)
+        with zipfile.ZipFile(dist / "demo-1.0-extra.zip", "w") as archive:
+            archive.writestr("leak.txt", CREDENTIAL_LINE)
+        (dist / "demo-1.0-py3.10.egg").write_bytes(b"not a wheel\n")
+        (dist / "leftover").mkdir()
+        (dist / ".build-notes").write_text("anything at all\n")
 
         result = _run(worktree, "--dist-only")
 
         assert result.returncode == 1
         assert "1 sdist(s) and 1 wheel(s)" in result.stderr
-        assert "1 entr(ies) that are neither" in result.stderr
+        assert "4 entr(ies) that are neither" in result.stderr
         assert "expected exactly one sdist and one wheel" in result.stderr
         assert PASSED not in result.stdout
 
-    @pytest.mark.parametrize("hidden", ["sdist", "wheel"])
-    def test_a_dot_named_archive_does_not_stand_in_for_the_real_one(
-        self, tmp_path, hidden,
-    ):
+    def test_a_dot_named_archive_does_not_stand_in_for_a_real_one(self, tmp_path):
         """It was counted as the distribution and then never opened.
 
         The count matched a dot-named archive by its ending, and the scan
         looked for its archives with a glob, which skips a name that starts
-        with a dot. So this dist/ counted as one sdist and one wheel, the
-        hidden one was hashed into the manifest, and the audit passed
-        having read only the other -- which is why the fixture carries a
-        credential: nothing would have seen it.
+        with a dot. So this dist/ counted as one sdist and one wheel, both
+        were hashed into the manifest, and the audit passed having opened
+        neither -- which is why the fixtures carry a credential: nothing
+        would have seen it.
         """
         worktree = _worktree(tmp_path)
         dist = _dist(worktree)
-        if hidden == "sdist":
-            _sdist(
-                dist, ".demo-1.0.tar.gz",
-                extra=("demo-1.0/notes.txt", CREDENTIAL_LINE.encode()),
-            )
-            _wheel(dist)
-            expected = "0 sdist(s) and 1 wheel(s)"
-        else:
-            _sdist(dist)
-            _wheel(
-                dist, ".demo-1.0-py3-none-any.whl",
-                extra=("demo/notes.txt", CREDENTIAL_LINE.encode()),
-            )
-            expected = "1 sdist(s) and 0 wheel(s)"
+        _sdist(
+            dist, ".demo-1.0.tar.gz",
+            extra=("demo-1.0/notes.txt", CREDENTIAL_LINE.encode()),
+        )
+        _wheel(
+            dist, ".demo-1.0-py3-none-any.whl",
+            extra=("demo/notes.txt", CREDENTIAL_LINE.encode()),
+        )
 
         result = _run(worktree, "--dist-only", "--manifest", "digests.txt")
 
         assert result.returncode == 1
-        assert expected in result.stderr
-        assert "1 entr(ies) that are neither" in result.stderr
+        assert "0 sdist(s) and 0 wheel(s)" in result.stderr
+        assert "2 entr(ies) that are neither" in result.stderr
         assert "expected exactly one sdist and one wheel" in result.stderr
         assert not (worktree / "digests.txt").exists()
         assert PASSED not in result.stdout
 
-    def test_second_wheel_fails(self, tmp_path):
+    def test_a_second_sdist_or_wheel_fails(self, tmp_path):
         worktree = _worktree(tmp_path)
         dist = _dist(worktree)
         _sdist(dist)
+        _sdist(dist, "demo-0.9.tar.gz")
         _wheel(dist)
         _wheel(dist, "demo-0.9-py3-none-any.whl")
 
         result = _run(worktree, "--dist-only")
 
         assert result.returncode == 1
-        assert "1 sdist(s) and 2 wheel(s)" in result.stderr
+        assert "2 sdist(s) and 2 wheel(s)" in result.stderr
         assert "expected exactly one sdist and one wheel" in result.stderr
-        assert PASSED not in result.stdout
-
-    def test_second_sdist_fails(self, tmp_path):
-        worktree = _worktree(tmp_path)
-        dist = _dist(worktree)
-        _sdist(dist)
-        _sdist(dist, "demo-0.9.tar.gz")
-        _wheel(dist)
-
-        result = _run(worktree, "--dist-only")
-
-        assert result.returncode == 1
-        assert "2 sdist(s) and 1 wheel(s)" in result.stderr
         assert PASSED not in result.stdout
 
 
@@ -1183,6 +1831,23 @@ class TestOtherModes:
         assert "Building artifacts" in result.stdout
         assert "python -m build failed" in result.stderr
         assert not sdist.exists() and not wheel.exists()
+
+
+def _another_way_in(link: Path, directory: Path) -> bool:
+    """Make *link* a second path to *directory*; say whether that worked."""
+    try:
+        os.symlink(directory, link, target_is_directory=True)
+        return True
+    except (OSError, NotImplementedError):
+        pass
+    if os.name != "nt":
+        return False
+    # A junction needs no privilege, and is a second path all the same.
+    made = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(directory)],
+        capture_output=True,
+    )
+    return made.returncode == 0
 
 
 class TestDigestManifest:
@@ -1253,12 +1918,59 @@ class TestDigestManifest:
         assert "must not write inside dist/" in result.stderr
         assert not (dist / "digests.txt").exists()
 
+    def test_a_manifest_inside_dist_by_another_path_is_one_too(self, tmp_path):
+        """Where a path leads is what counts, not how it is spelled."""
+        worktree = _worktree(tmp_path)
+        dist = _dist(worktree)
+        _sdist(dist)
+        _wheel(dist)
+        if not _another_way_in(worktree / "elsewhere", dist):
+            pytest.skip("cannot make a second path to a directory here")
+
+        result = _run(
+            worktree, "--dist-only", "--manifest", "elsewhere/digests.txt",
+        )
+
+        assert result.returncode == 2
+        assert "must not write inside dist/" in result.stderr
+        assert not (dist / "digests.txt").exists()
+
+    def test_nothing_is_removed_when_the_manifest_path_cannot_be_judged(
+        self, tmp_path,
+    ):
+        """Whatever is at the manifest's path is deleted before the run.
+
+        So "is that path inside dist/" has to be answered first, and it
+        was asked of a program whose every failure read as "no": with the
+        interpreter missing or broken, the path was taken to be outside
+        and the file at it was removed. Here that file is the sdist.
+        """
+        worktree = _worktree(tmp_path)
+        dist = _dist(worktree)
+        sdist = _sdist(dist)
+        _wheel(dist)
+        before = sdist.read_bytes()
+        shims = _shims(tmp_path, python="exit 7\n", python3="exit 7\n")
+
+        result = _run(
+            worktree, "--dist-only", "--manifest", "dist/demo-1.0.tar.gz",
+            shims=shims,
+        )
+
+        assert sdist.exists() and sdist.read_bytes() == before
+        assert result.returncode == 1
+        assert "could not tell whether the manifest path is inside dist/" \
+            in result.stderr
+        assert "Scanning tracked files" not in result.stdout
+
     def test_a_manifest_with_no_artifact_scan_is_a_usage_error(self, tmp_path):
-        result = _run(_worktree(tmp_path), "--no-build", "--manifest", "digests.txt")
+        worktree = _worktree(tmp_path)
+
+        result = _run(worktree, "--no-build", "--manifest", "digests.txt")
 
         assert result.returncode == 2
         assert "nothing to record" in result.stderr
-        assert not (tmp_path / "digests.txt").exists()
+        assert not (worktree / "digests.txt").exists()
 
     def test_a_manifest_without_a_path_is_a_usage_error(self, tmp_path):
         result = _run(_worktree(tmp_path), "--dist-only", "--manifest")

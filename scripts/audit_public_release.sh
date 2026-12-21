@@ -21,7 +21,14 @@
 #                   dist/ to PATH, in sha256sum's own format
 #
 # The two mode options are mutually exclusive, the tracked-file scans run
-# in every mode, and --manifest needs a mode that scans artifacts.
+# in every mode, and --manifest needs a mode that scans artifacts. Run it
+# from the top of the repository, with git and python (or python3) on PATH.
+#
+# The rule throughout: whatever this cannot read, or cannot make sense of,
+# fails the audit. It is here to stop a maintainer publishing a private
+# string by accident, so it does not try to understand every way a file can
+# be put together; it asks for the plain shapes this project's own build
+# and git produce and refuses the rest.
 #
 # --dist-only exists so a publishing pipeline can build once and audit the
 # files it is about to upload. Building inside the audit means the audit can
@@ -48,6 +55,12 @@
 # whole directory. A name that starts with a dot is always "anything else",
 # whatever it ends in: the tools that take dist/* never see it, so it is not
 # one of the two distributions being published.
+#
+# Each of the two must also be nothing but its members: one compressed
+# stream holding one tar archive, or zip entries laid end to end, with no
+# comment, extension record or stray bytes anywhere. The scans read what
+# unpacks, so anything in the file that does not unpack would be published
+# unread (see unpack.py below).
 
 set -u
 
@@ -113,9 +126,40 @@ if [ -n "$MANIFEST" ] && [ "$ARTIFACT_MODE" = none ]; then
 fi
 
 # The tracked-file scans are built on git ls-files; outside a work tree
-# they would scan nothing and the audit would pass vacuously.
-if ! git rev-parse --is-inside-work-tree > /dev/null 2>&1; then
-    echo "AUDIT FAIL: not inside a git work tree; tracked-file scans cannot run." >&2
+# they would scan nothing and the audit would pass vacuously. The answer is
+# read, not just the exit status: inside the .git directory the command
+# succeeds and says "false".
+#
+# And it has to be the top of the work tree. git ls-files lists what is
+# under the current directory, so from a subdirectory the audit would read
+# that subtree, report it clean and say nothing about the rest of the
+# repository. The second line of the answer is the path from the top down
+# to here, which is empty at the top.
+case "$(git rev-parse --is-inside-work-tree --show-prefix 2> /dev/null)" in
+    true) ;;
+    true*)
+        echo "AUDIT FAIL: run this from the top of the repository;" \
+            "from a subdirectory only that subtree would be scanned." >&2
+        exit 1
+        ;;
+    *)
+        echo "AUDIT FAIL: not inside a git work tree; tracked-file scans cannot run." >&2
+        exit 1
+        ;;
+esac
+
+# One interpreter, found once. Where only python3 exists, a bare "python"
+# is "command not found" -- and a check written as "if python ...; then
+# refuse" reads a missing interpreter as permission to carry on.
+PYTHON=""
+for candidate in python python3; do
+    if command -v "$candidate" > /dev/null 2>&1; then
+        PYTHON="$candidate"
+        break
+    fi
+done
+if [ -z "$PYTHON" ]; then
+    echo "AUDIT FAIL: neither python nor python3 is on PATH." >&2
     exit 1
 fi
 
@@ -124,29 +168,57 @@ if [ -n "$MANIFEST" ]; then
     # long before the manifest is written -- so a manifest written into it
     # would be a third entry that no check ever saw and that every upload
     # of the whole directory would take.
-    if python - "$MANIFEST" <<'PY'
+    #
+    # "Inside" has an exit status of its own, and any status that is
+    # neither answer stops the run before anything is removed: the next
+    # thing done with this path is deleting whatever is at it. Places are
+    # compared by identity where they exist, so a different spelling of
+    # dist/ on a volume that ignores case, or a link to it, is still dist/.
+    "$PYTHON" - "$MANIFEST" <<'PY'
 import os
 import sys
 
-manifest = os.path.realpath(sys.argv[1])
-dist = os.path.realpath("dist")
-try:
-    inside = os.path.commonpath([manifest, dist]) == dist
-except ValueError:  # different drives: certainly not inside
-    inside = False
-sys.exit(0 if inside else 1)
+manifest = os.path.abspath(sys.argv[1])
+dist = os.path.abspath("dist")
+
+
+def same_place(path):
+    if os.path.normcase(path) == os.path.normcase(dist):
+        return True
+    try:
+        return os.path.samefile(path, dist)
+    except OSError:  # one of the two does not exist
+        return False
+
+
+inside = False
+probe = manifest
+while True:
+    if same_place(probe):
+        inside = True
+        break
+    parent = os.path.dirname(probe)
+    if parent == probe:
+        break
+    probe = parent
+sys.exit(3 if inside else 0)
 PY
-    then
+    status=$?
+    if [ "$status" -eq 3 ]; then
         echo "$USAGE" >&2
         echo "  --manifest must not write inside dist/" >&2
         exit 2
+    elif [ "$status" -ne 0 ]; then
+        echo "AUDIT FAIL: could not tell whether the manifest path is inside" \
+            "dist/; nothing was removed." >&2
+        exit 1
     fi
     # Cleared before any work, not left for the end. A run that fails
     # exits without writing one, and an earlier run's file sitting there
     # would be picked up by whatever verifies "the" manifest next -- which
     # is the whole point of the file, so a stale one is worse than none.
     if [ -e "$MANIFEST" ] && ! rm -f "$MANIFEST"; then
-        echo "AUDIT FAIL: could not clear the earlier manifest at $MANIFEST" >&2
+        echo "AUDIT FAIL: could not clear the earlier manifest." >&2
         exit 1
     fi
 fi
@@ -157,6 +229,8 @@ if [ -z "$WORK" ] || [ ! -d "$WORK" ]; then
     exit 1
 fi
 trap 'rm -rf "$WORK"' EXIT
+# Absolute, whatever TMPDIR was: the helpers below change directory.
+WORK=$(cd "$WORK" && pwd)
 
 FAILURES=0
 
@@ -172,13 +246,22 @@ PAT_PRIVATE_DIST='git\+ssh[:]//|deploy[ -]key|private (Git|GitHub|package index|
 # explicit "audit-allow" marker (generic filtering heuristics) are skipped.
 PAT_CLOSED='[Pp]roprietar[y]|closed[-]source|LicenseRef[-]'
 ALLOW_MARKED='audit[-]allow'
-# Real-looking Moodle hostnames; example domains are filtered per scan.
+#
+# The exceptions below this point are for the three leak shapes, and each
+# one excuses a matched value, never the line it is on. They are applied to
+# records of the form "file:line:match", where the match is the text the
+# pattern matched and nothing else, and each is anchored to the end of the
+# record. An exception that read the whole line let a harmless value excuse
+# a harmful one beside it: an example hostname next to a real one, or a
+# pinned action's commit next to a password in a comment.
+#
+# Real-looking Moodle hostnames; example domains are excused.
 PAT_MOODLE_HOST='moodle[.][a-z0-9-]+[.](ac[.][a-z]+|edu[a-z.]*|org|com|net)'
-ALLOW_EXAMPLE_HOST='moodle[.]example[.]'
+ALLOW_EXAMPLE_HOST=':moodle[.]example[.][a-z0-9.-]+$'
 # Local absolute paths that identify a developer machine; the generic
-# placeholder username "user" is allowed (used in test fixtures/docs).
+# placeholder username "user" is excused (used in test fixtures/docs).
 PAT_LOCAL_PATH='[A-Z]:\\+Users\\+[A-Za-z]|/home/[a-z]+/|/Users/[a-z]+/'
-ALLOW_PLACEHOLDER_PATH='/home/user/|/Users/user/'
+ALLOW_PLACEHOLDER_PATH=':(/home/user/|/Users/user/)$'
 # Obvious credential shapes: long hex tokens, key markers, inline secrets.
 # The two ends of the hex run are spelled out rather than written as a word
 # boundary. What a word boundary makes of a byte above 0x7f differs between
@@ -187,9 +270,22 @@ ALLOW_PLACEHOLDER_PATH='/home/user/|/Users/user/'
 # while "not an ASCII letter, digit or underscore" means the same thing to
 # every one of them.
 PAT_CREDENTIALS='(^|[^A-Za-z0-9_])[a-f0-9]{32,}($|[^A-Za-z0-9_])|BEGIN (RSA|OPENSSH|EC|DSA) PRIVATE KEY|(api|access|auth)[_-]?token["'"'"']?[[:space:]]*[:=][[:space:]]*["'"'"']?[A-Za-z0-9]{8,}|password[[:space:]]*=[[:space:]]*[A-Za-z0-9]{6,}'
-# Files where long hashes are expected and not credentials, plus GitHub
-# Actions pinned by full commit SHA ("uses: owner/repo@<40-hex>").
-HASH_FILE_ALLOW='(^|/)(uv[.]lock|poetry[.]lock|package-lock[.]json|.*[.]dist-info/RECORD)([:,]|$)|uses:[[:space:]]+[^[:space:]]+@[a-f0-9]{40}'
+# A GitHub Action pinned by full commit ("uses: owner/repo@<40-hex>") is a
+# long hex run that is meant to be there. It is matched as one value, pin
+# and all, so that it can be excused as that value: scanning for it first
+# keeps the commit from being reported as a bare hex run, and leaves
+# anything else on the line to be matched, and reported, in its own right.
+# It runs to the end of the hex and takes nothing after it -- a match that
+# swallowed the next character would swallow the left edge of a token
+# written straight after the pin -- and the exception below then asks for
+# forty characters exactly, so a longer run is not a commit and not excused.
+PAT_PINNED_ACTION='uses:[[:space:]]+[^[:space:]]+@[a-f0-9]{40,}'
+# Excused credential shapes, in file contents only: a pinned action, and a
+# bare hex run in a file whose business is hashes. A token assignment in a
+# lock file is not a hash, and neither exception is ever applied to a name
+# or a link target -- a path that merely ends in "uv.lock" proves nothing
+# about a hex run earlier in it.
+ALLOW_HASHES='(^|/)(uv[.]lock|poetry[.]lock|package-lock[.]json|[^/:]*[.]dist-info/RECORD):[0-9]+:[^A-Za-z0-9_]?[a-f0-9]{32,}[^A-Za-z0-9_]?$|:[0-9]+:uses:[[:space:]]+[^[:space:]@]+@[a-f0-9]{40}$'
 # Every shape whose match is itself the thing that must not be published.
 # The two prose patterns are not here: a phrase about licensing is not a
 # secret, and it is not what a file name is made of.
@@ -241,17 +337,24 @@ PRIVATE_FILE_NAMES='newplan[.]md|oldplan[.]md|plan-private[.]md|notes-private|se
 # none of the patterns could match, because between every two characters of
 # the credential sat a byte that is not in any of them. Files whose bytes
 # are wide text are therefore decoded and the decoded text is scanned with
-# the full pattern set, in addition to the raw bytes. Detection is
-# deliberately strict, by BOM or by the NUL cadence plus a decode that has
-# to come out printable, because wide text gets the prose patterns and
-# mistaking a compressed blob for text is the false positive that stops a
-# release.
+# the full pattern set, in addition to the raw bytes. Deciding that a file
+# is prose is deliberately strict, by BOM or by the NUL cadence plus a
+# decode that has to come out printable, because wide text gets the prose
+# patterns and mistaking a compressed blob for text is the false positive
+# that stops a release.
+#
+# The leak shapes do not wait on that decision. Every file with a NUL byte
+# is scanned for them a second time with its NUL bytes removed, and a file
+# that opens with a byte-order mark is decoded and scanned for them however
+# badly it decodes. A wide file with one byte too many, or too much in it
+# that is not printable, is still a file somebody may have pasted a token
+# into.
 #
 # Names are scanned as well as contents. A credential can be the file name,
 # or the target of a symbolic link -- and a link's target is all git stores
 # and all an artifact ships, so following it reads a file that was never
-# the thing to look at. Links are recorded as "path -> target" and their
-# targets scanned; they are not followed. Anything in an artifact that is
+# the thing to look at. A link's name and its target are scanned as two
+# separate strings; the link is not followed. Anything in an artifact that is
 # not a regular file is a finding rather than a silent skip, which is what
 # `find -type f` used to make it -- and it is found in the archive's own
 # member list, before anything is unpacked, because what a link turns into
@@ -279,12 +382,17 @@ PRIVATE_FILE_NAMES='newplan[.]md|oldplan[.]md|plan-private[.]md|notes-private|se
 #   .binary   NUL list of files that are opaque bytes, for the leak shapes
 #   .decoded  NUL list of UTF-16/32 files decoded into .decoded.d/, which
 #             get the full pattern set because they are text
-#   .paths    one line per entry, in the order given: the path, or
-#             "path -> target" for a symbolic link, for scanning names and
-#             link targets
+#   .salvaged NUL list of files that carry a byte-order mark but do not
+#             decode cleanly, decoded into .decoded.d/ as far as they go,
+#             for the leak shapes
+#   .stripped NUL list of the same opaque files copied into .stripped.d/
+#             with every NUL byte removed, for the leak shapes again
+#   .paths    one line per entry, in the order given: its name, for
+#             scanning names
+#   .targets  one line per symbolic link: its target, which is scanned
+#             and never followed
 #   .wide     one line per decoded file, naming the encoding found
-#   .links    one line per symbolic link, as "path -> target": the
-#             target is scanned, the link is never followed
+#   .links    one line per symbolic link, as "path -> target", for display
 #
 # Every path in every list is relative: to <root>, or to .decoded.d/ for
 # the decoded copies. The scans change into that directory to read them.
@@ -293,9 +401,9 @@ PRIVATE_FILE_NAMES='newplan[.]md|oldplan[.]md|plan-private[.]md|notes-private|se
 # Windows runner -- one of the shapes being scanned for, so it would be
 # withheld from the very message it was meant to locate.
 #
-# Every regular file is read in full; a file that cannot be read is
-# reported and makes this exit non-zero, so it fails the audit instead of
-# dropping out of the scan.
+# Every regular file is read in full; a file that cannot be read, or whose
+# name cannot be listed on a line of its own, is reported and makes this
+# exit 4, so it fails the audit instead of dropping out of the scan.
 #
 # Done in Python, and with <root> passed as an argument rather than baked
 # into the paths on stdin, because this also runs on Windows: there a POSIX
@@ -352,11 +460,25 @@ def decoded(blob, codec):
 
 
 def wide_text(blob):
-    """Return (codec, text) if *blob* is UTF-16/32, else None."""
+    """Return (codec, text, whether it reads as prose), or None.
+
+    A byte-order mark is the file saying what it is, so a file that has
+    one is always decoded and its text always scanned for the leak shapes
+    -- with replacement characters where it does not decode, and without
+    a trailing unit that was cut short. One stray byte at the end used to
+    be enough to have the whole file scanned only as bytes that could not
+    match. Whether the text is clean enough for the prose patterns is the
+    separate, strict question.
+    """
     for mark, codec in BOMS:
         if blob.startswith(mark):
-            text = decoded(blob[len(mark):], codec)
-            return (codec, text) if text is not None else None
+            body = blob[len(mark):]
+            text = decoded(body, codec)
+            if text is not None:
+                return codec, text, True
+            width = 4 if "32" in codec else 2
+            body = body[:len(body) - len(body) % width]
+            return codec, body.decode(codec, errors="replace"), False
     for codec, width, padding in CADENCES:
         units = len(blob) // width
         if units < 8 or len(blob) % width:
@@ -370,40 +492,66 @@ def wide_text(blob):
             continue
         text = decoded(blob, codec)
         if text is not None:
-            return codec, text
+            return codec, text, True
     return None
 
 
 text = []
 binary = []
 decoded_files = []
+salvaged = []
+stripped = []
 paths = []
+targets = []
 wide = []
 links = []
 errors = []
 
+
+def line(value):
+    """*value* as one line of a list that is read a line at a time."""
+    return value.replace("\r", "?").replace("\n", "?")
+
+
 os.chdir(root)
 for entry in entries:
-    relative = os.fsdecode(entry)
+    try:
+        relative = os.fsdecode(entry)
+    except UnicodeDecodeError:
+        # Only where the file system's names are Unicode to begin with: a
+        # name that is not UTF-8 cannot be a file there.
+        paths.append("?")
+        errors.append(f"entry {len(paths)} has a name that cannot be read here")
+        continue
     if relative.startswith("./"):
         relative = relative[2:]
+    # One line per entry, whatever happens to it below, so a position in
+    # .paths is a position in the list that was handed in.
+    paths.append(line(relative))
+    if relative != line(relative):
+        # The lists of names are read a line at a time, so this one would
+        # be read as two names that do not exist. The name is not printed:
+        # there is no telling what the second line of it would say.
+        errors.append(
+            f"entry {len(paths)} has a line break in its name and cannot be "
+            "reported by line"
+        )
+        continue
 
     # A link is its target, and the target string is the whole of what git
     # stores and what an archive ships. Reading through it would scan some
-    # other file instead and leave the link itself unexamined.
+    # other file instead and leave the link itself unexamined. The name
+    # and the target are kept apart: glued together, a link called ".env"
+    # stopped ending in ".env" as far as the name rules could tell.
     if os.path.islink(relative):
         try:
             target = os.readlink(relative)
         except OSError as error:
             errors.append(f"cannot read the link {relative}: {error}")
-            # Still one line, so a position in .paths stays a position in
-            # the list that was handed in.
-            paths.append(relative)
             continue
-        paths.append(f"{relative} -> {target}")
-        links.append(f"{relative} -> {target}")
+        targets.append(line(target))
+        links.append(line(f"{relative} -> {target}"))
         continue
-    paths.append(relative)
     # Anything left that is not a regular file cannot be scanned, and an
     # entry that was listed but never read must fail rather than pass.
     if not os.path.isfile(relative):
@@ -419,80 +567,141 @@ for entry in entries:
         text.append(os.fsencode(relative))
         continue
     binary.append(os.fsencode(relative))
+    # The same bytes with every NUL taken out, for the leak shapes. That is
+    # what wide text is to a byte scan -- ASCII with NULs between the
+    # letters -- and it asks nothing of the file: no byte-order mark, no
+    # even length, no share of it that has to be printable. The decoding
+    # below declines an unmarked file for any of those reasons, and a file
+    # it declined used to be scanned only as bytes that could not match.
+    copy = f"{prefix}.stripped.d/{relative}"
+    os.makedirs(os.path.dirname(copy) or ".", exist_ok=True)
+    with open(copy, "wb") as handle:
+        handle.write(blob.replace(b"\0", b""))
+    stripped.append(os.fsencode(relative))
     found = wide_text(blob)
     if found is None:
         continue
-    codec, content = found
+    codec, content, prose = found
     copy = f"{decoded_root}/{relative}"
     os.makedirs(os.path.dirname(copy) or ".", exist_ok=True)
     with open(copy, "w", encoding="utf-8", newline="") as handle:
         handle.write(content)
-    decoded_files.append(os.fsencode(relative))
-    wide.append(f"{relative} ({codec})")
+    if prose:
+        decoded_files.append(os.fsencode(relative))
+        wide.append(f"{relative} ({codec})")
+    else:
+        salvaged.append(os.fsencode(relative))
+        wide.append(f"{relative} ({codec}, not cleanly: leak shapes only)")
 
 for name, group in (
     ("text", text), ("binary", binary), ("decoded", decoded_files),
+    ("salvaged", salvaged), ("stripped", stripped),
 ):
     with open(f"{prefix}.{name}", "wb") as handle:
         for path in group:
             handle.write(path + b"\0")
+# A name need not be valid UTF-8. It was read as bytes and is written back
+# as the same bytes, which is all a byte scan needs of it.
 for name, lines in (
-    ("paths", paths), ("wide", wide), ("links", links),
+    ("paths", paths), ("targets", targets), ("wide", wide), ("links", links),
 ):
-    with open(f"{prefix}.{name}", "w", encoding="utf-8", newline="\n") as handle:
-        for line in lines:
-            handle.write(line + "\n")
+    with open(
+        f"{prefix}.{name}", "w", encoding="utf-8",
+        errors="surrogateescape", newline="\n",
+    ) as handle:
+        for entry in lines:
+            handle.write(entry + "\n")
+
 for message in errors:
     print(message, file=sys.stderr)
-sys.exit(1 if errors else 0)
+# 4, not 1: the lists are written and the scans can run over them. Any
+# other failure is this program dying before it wrote them.
+sys.exit(4 if errors else 0)
 PY
 
-# Unpack one distribution into a directory of its own -- after reading
-# its member list and refusing anything a distribution has no business
-# holding. Nothing is written until the whole list has been accepted.
+# Unpack one distribution into a directory of its own -- after checking
+# that it is the plain thing a build writes, and nothing more.
 #
-# What is refused, and why each one is a member the scans would not see:
+# The audit reads a distribution through its members: it unpacks them and
+# scans what lands on disk. So anything in the file that is not a member's
+# body, and any member that does not land as itself, is published without
+# being read. This does not try to parse every such thing. It requires the
+# shape `python -m build` produces, refuses the rest, and hands the bytes
+# of an sdist that are not a member's body to the leak-shape scan as well,
+# which reads headers, padding and extension records without having to
+# understand them.
 #
-#   - A symbolic or hard link, a device, a FIFO: anything that is not a
-#     regular file or a directory. A link is a name for some other file,
-#     and unpacking it is where the platforms part company. One tar
-#     creates the link; another, where links need a privilege, copies the
-#     target in its place or stops because the target does not exist; and
-#     unpacking a wheel turns a link entry into an ordinary file holding
-#     the target's path. Whether the audit reported the link, scanned a
-#     stand-in, or failed for an unrelated-looking reason depended on the
-#     machine. Read from the member list, the answer is the same
-#     everywhere, and it is the list an installer reads.
+# An sdist must be one gzip member -- nothing after it, no header fields
+# but the file name a build writes -- holding one tar stream that ends in
+# its end marker and zero padding. A second stream after the first, or
+# members after a header the reader gave up on, would otherwise never be
+# listed at all.
+#
+# A wheel must be local records laid end to end from the first byte, then
+# the central directory, then the end record, and nothing else: no archive
+# or entry comment, no extra field, nothing before, between or after. Each
+# entry's two records must agree, and its compressed bytes must end where
+# they say and inflate to the length they say -- a reader that stops at
+# the declared size never sees what was stored past it.
+#
+# A member must be a regular file or an empty directory, under a relative
+# path of its own, with no extended header beyond the few a plain file
+# needs:
+#
+#   - A symbolic or hard link, a device, a FIFO, a sparse file: unpacking
+#     one is where the platforms part company. One tar creates a link;
+#     another, where links need a privilege, copies the target in its
+#     place or stops because the target does not exist; and unpacking a
+#     wheel turns a link entry into an ordinary file holding the target's
+#     path. Read from the member list the answer is the same everywhere.
 #   - A name listed twice, or two names that differ only in letter case.
 #     The later one overwrites the earlier -- for the second kind, on any
 #     file system that ignores case -- so the earlier member is in the
 #     archive, is not on disk, and is never scanned.
-#   - An absolute path, or one that climbs out with "..": it would be
-#     written, if at all, somewhere the scans do not look.
+#   - An absolute path, a drive, or a path that climbs out with "..".
+#   - A name with a NUL or a line break in it, which is cut short or split
+#     by whatever reads it next.
 #
-# Then every member is written with a create-only open, so two members
-# cannot land on one file whatever the file system makes of their names,
-# and the files on disk are compared with the names in the list. A member
-# that did not arrive under its own name -- a file system that could not
-# hold the name, or held it as something else -- fails the audit, because
-# the scans below read the disk and would otherwise pass over it.
+# Nothing is written until all of that has passed. Then every member is
+# written with a create-only open, so two members cannot land on one file
+# whatever the file system makes of their names, and the files on disk are
+# compared with the names in the list. A member that did not arrive under
+# its own name fails the audit, because the scans read the disk.
+#
+# Besides the unpacked files it leaves, for the caller to scan:
+#   <raw>/    the sdist's gzip header, and its tar stream with the
+#             members' bodies blanked out. There is no such file for a
+#             wheel: once the layout above has passed, every byte of one
+#             is a member's body, a member's name, or a fixed field too
+#             short to hold anything.
+#   <notes>/  every member name exactly as the archive spells it,
+#             directories included, and the account names in tar headers
 #
 # Exit status: 0 unpacked, 3 refused for what the archive holds, anything
 # else could not be read. A complaint names the member and never a link's
 # target; the caller shows each line through show_safely.
 cat > "$WORK/unpack.py" <<'PY'
-import gzip
+import io
 import os
 import shutil
 import stat
+import struct
 import sys
 import tarfile
 import zipfile
+import zlib
 
-kind, archive, destination = sys.argv[1], sys.argv[2], sys.argv[3]
+kind, archive, destination, raw, notes = sys.argv[1:6]
 
 REFUSED = 3
 NOT_A_FILE = "a member that is neither a file nor a directory"
+# The extended-header records a tar writer needs for a plain file: a long
+# or non-ASCII name, a large size, a precise time, an owner. Anything else
+# is a place for free text that no reader shows.
+PAX_KEYS = {
+    "path", "linkpath", "size", "mtime", "atime", "ctime",
+    "uid", "gid", "uname", "gname",
+}
 TAR_KINDS = {
     tarfile.SYMTYPE: "a symbolic link",
     tarfile.LNKTYPE: "a hard link",
@@ -506,6 +715,8 @@ ZIP_KINDS = {
     stat.S_IFBLK: "a block device",
     stat.S_IFIFO: "a FIFO",
 }
+LOCAL_RECORD = struct.Struct("<4s5H3L2H")
+END_RECORD = struct.Struct("<4s4H2LH")
 
 
 def stop(status, lines):
@@ -514,15 +725,122 @@ def stop(status, lines):
     sys.exit(status)
 
 
-def tar_members(handle):
-    """Yield (name, what is wrong with its kind, is a file, how to read it)."""
+def keep(name, blob):
+    with open(os.path.join(raw, name), "wb") as sink:
+        sink.write(blob)
+
+
+def tar_stream(blob):
+    """Return the one tar stream in *blob*, a gzip file of the plain kind."""
+    if blob[:3] != b"\x1f\x8b\x08":
+        raise ValueError("not gzip")
+    # Bit 3 is the original file name, which the tar writer always sets.
+    # The comment and extra fields are places for text that no build fills.
+    if blob[3] & ~0x08:
+        stop(REFUSED, ["its gzip header carries fields a build does not write"])
+    body = blob.index(b"\0", 10) + 1 if blob[3] & 0x08 else 10
+    keep("sdist.gzip-header", blob[:body])
+    inflater = zlib.decompressobj(wbits=31)
+    stream = inflater.decompress(blob) + inflater.flush()
+    if not inflater.eof:
+        raise EOFError("the compressed stream is cut short")
+    if inflater.unused_data:
+        stop(REFUSED, ["bytes follow the one compressed stream an sdist is"])
+    return stream
+
+
+def tar_members(handle, outside):
+    """Yield (name, what is wrong with its kind, is a file, how to read it).
+
+    *outside* is the tar stream, and each file's body is blanked out of it
+    as the file is listed: what is left is everything the scans of the
+    unpacked files will not read.
+    """
+    owners = set()
     for member in handle.getmembers():
-        if member.type in (tarfile.REGTYPE, tarfile.AREGTYPE):
+        owners.update((member.uname, member.gname))
+        if member.sparse is not None:
+            yield member.name, "a sparse file", False, None
+        elif set(member.pax_headers) - PAX_KEYS:
+            wrong = "under an extended header a build does not write"
+            yield member.name, wrong, False, None
+        elif member.type in (tarfile.REGTYPE, tarfile.AREGTYPE):
+            outside[member.offset_data:member.offset_data + member.size] = bytes(
+                member.size
+            )
             yield member.name, None, True, lambda m=member: handle.extractfile(m)
         elif member.type == tarfile.DIRTYPE:
-            yield member.name, None, False, None
+            wrong = "a directory that carries data" if member.size else None
+            yield member.name, wrong, False, None
         else:
             yield member.name, TAR_KINDS.get(member.type, NOT_A_FILE), False, None
+    with open(os.path.join(notes, "sdist.owners"), "w", encoding="utf-8",
+              errors="backslashreplace", newline="\n") as sink:
+        for owner in sorted(owners - {""}):
+            sink.write(owner.replace("\n", "?") + "\n")
+
+
+def zip_layout(handle, blob):
+    """Return what is wrong with where the wheel's bytes are, if anything."""
+    if handle.comment:
+        return ["the archive carries a comment"]
+    problems = []
+    position = 0
+    entries = sorted(handle.infolist(), key=lambda info: info.header_offset)
+    for info in entries:
+        name = info.orig_filename
+        if info.header_offset != position:
+            return problems + [
+                f"{name}: it does not start where the entry before it ends"
+            ]
+        (mark, _, flags, method, _, _, checksum, packed, size, name_length,
+         extra_length) = LOCAL_RECORD.unpack_from(blob, position)
+        body = position + LOCAL_RECORD.size + name_length + extra_length
+        spelled = blob[position + LOCAL_RECORD.size:body - extra_length].decode(
+            "utf-8" if flags & 0x800 else "cp437"
+        )
+        if (
+            mark != b"PK\x03\x04" or flags & ~0x800 or flags != info.flag_bits
+            or extra_length or info.extra or info.comment or spelled != name
+            or method != info.compress_type
+            or (checksum, packed, size)
+            != (info.CRC, info.compress_size, info.file_size)
+        ):
+            problems.append(
+                f"{name}: its two records disagree, or carry a comment, an "
+                "extra field or a flag that a build does not write"
+            )
+        elif info.is_dir() and (packed or size):
+            problems.append(f"{name}: a directory entry that carries data")
+        elif method == zipfile.ZIP_STORED:
+            if packed != size:
+                problems.append(f"{name}: stored at a length it does not declare")
+        elif method == zipfile.ZIP_DEFLATED:
+            # Inflated to the stream's own end, not to the declared size:
+            # the reader that unpacks stops at the size it was told.
+            inflater = zlib.decompressobj(-15)
+            plain = inflater.decompress(blob[body:body + packed]) + inflater.flush()
+            if (not inflater.eof or inflater.unused_data or len(plain) != size
+                    or zlib.crc32(plain) != checksum):
+                problems.append(
+                    f"{name}: its compressed bytes do not end where its record says"
+                )
+        else:
+            problems.append(f"{name}: a compression a wheel build does not use")
+        position = body + packed
+    end = len(blob) - END_RECORD.size
+    if end < position:
+        return problems + ["the end record is missing or overlaps the entries"]
+    mark, _, _, _, count, directory_size, directory, comment = END_RECORD.unpack_from(
+        blob, end
+    )
+    if (mark != b"PK\x05\x06" or comment or count != len(entries)
+            or directory != position or directory + directory_size != end):
+        problems.append(
+            "its directory does not start where the last entry ends, or "
+            "something follows the end record"
+        )
+    return problems
 
 
 def zip_members(handle):
@@ -531,42 +849,54 @@ def zip_members(handle):
         # the archive was written on one, and that is where a link entry
         # says it is a link. Zero means no type was recorded.
         recorded = stat.S_IFMT(info.external_attr >> 16)
+        name = info.orig_filename
         if info.is_dir():
             wrong = None if recorded in (0, stat.S_IFDIR) else NOT_A_FILE
-            if info.file_size:
-                # Unpacking makes the directory and drops the bytes.
-                wrong = "a directory entry that carries data"
-            yield info.filename, wrong, False, None
+            yield name, wrong, False, None
         elif recorded in (0, stat.S_IFREG):
-            yield info.filename, None, True, lambda i=info: handle.open(i)
+            yield name, None, True, lambda i=info: handle.open(i)
         else:
-            yield info.filename, ZIP_KINDS.get(recorded, NOT_A_FILE), False, None
+            yield name, ZIP_KINDS.get(recorded, NOT_A_FILE), False, None
 
 
-def unpack(members):
-    problems = []
+def unpack(members, problems=()):
+    problems = list(problems)
     files = []
     exact = set()
     folded = set()
+    spelled = []
     for name, wrong, is_file, reader in members:
+        if "\0" in name or "\r" in name or "\n" in name:
+            # Cut short, or split in two, by whatever reads it next. It
+            # is not printed and not scanned as a name: refused instead.
+            problems.append("a member whose name holds a NUL or a line break")
+            continue
+        if not name:
+            # What the reader makes of a directory called "/".
+            problems.append("a member with no name at all")
+            continue
         # Both separators, on every platform: a backslash is a separator
         # to the file system this may be unpacked on next.
-        parts = [part for part in name.replace("\\", "/").split("/")
-                 if part not in ("", ".")]
+        plain = name.replace("\\", "/")
+        parts = [part for part in plain.split("/") if part not in ("", ".")]
         key = "/".join(parts)
+        # As the archive spells it, and as it will be unpacked if that is
+        # not the same thing: both are names somebody will read.
+        spelled.extend([name] if key in ("", name) else [name, key])
         if wrong:
-            problems.append(f"{name}: {wrong}, not a regular file")
+            problems.append(f"{name}: {wrong}, not a plain file")
+        if plain.startswith("/") or (
+            parts and parts[0][1:2] == ":" and parts[0][0].isalpha()
+        ):
+            problems.append(f"{name}: an absolute path")
+            continue
         if not parts:
             # The archive's own root, listed as a directory, is nothing
             # to unpack. A file there has no name to be written under.
             if is_file:
                 problems.append(f"{name}: a file with no name")
             continue
-        if name.startswith(("/", "\\")) or (
-            name[1:2] == ":" and name[0].isalpha()
-        ):
-            problems.append(f"{name}: an absolute path")
-        elif ".." in parts:
+        if ".." in parts:
             problems.append(f"{name}: a path that climbs out with ..")
         elif key in exact:
             problems.append(f"{name}: listed more than once")
@@ -578,6 +908,13 @@ def unpack(members):
         folded.add(key.casefold())
         if is_file:
             files.append((key, reader))
+    # Every name, directories included, for the caller's scan of names: a
+    # directory is never written out as a file, so its name would
+    # otherwise be published without being read.
+    with open(os.path.join(notes, f"{kind}.names"), "w", encoding="utf-8",
+              errors="backslashreplace", newline="\n") as sink:
+        for name in spelled:
+            sink.write(f"{kind}/{name}\n")
     if problems:
         stop(REFUSED, problems)
 
@@ -597,24 +934,36 @@ def unpack(members):
     listed = {key for key, _ in files}
     if arrived != listed:
         stop(REFUSED, [
-            f"{len(listed - arrived)} member(s) did not arrive on disk under "
-            "their own names, so the scans would not have read them"
+            f"what is on disk is not what the archive lists: {len(listed - arrived)} "
+            f"member(s) did not arrive under their own names and "
+            f"{len(arrived - listed)} file(s) are there unlisted"
         ])
 
 
 try:
-    os.makedirs(destination, exist_ok=True)
+    for directory in (destination, raw, notes):
+        os.makedirs(directory, exist_ok=True)
+    with open(archive, "rb") as source:
+        blob = source.read()
     if kind == "sdist":
-        # Read to the end first: the tar reader stops at the end-of-archive
-        # marker, before the checksum that says the stream arrived whole.
-        with gzip.open(archive) as stream:
-            while stream.read(1 << 20):
-                pass
-        with tarfile.open(archive, "r:gz") as handle:
-            unpack(tar_members(handle))
+        stream = tar_stream(blob)
+        outside = bytearray(stream)
+        with tarfile.open(fileobj=io.BytesIO(stream), mode="r:") as handle:
+            members = list(tar_members(handle, outside))
+            keep("sdist.tar-outside-members", outside)
+            # The reader stops, without complaint, at the end marker or at
+            # the first header it cannot make sense of. Either way, all
+            # that may follow where it stopped is the zero padding.
+            ending = []
+            if len(stream) % 512 or any(stream[handle.offset:]):
+                ending.append(
+                    "its tar stream does not end where its member list does: "
+                    "something other than padding follows the last member read"
+                )
+            unpack(members, ending)
     else:
-        with zipfile.ZipFile(archive) as handle:
-            unpack(zip_members(handle))
+        with zipfile.ZipFile(io.BytesIO(blob)) as handle:
+            unpack(zip_members(handle), zip_layout(handle, blob))
 except FileExistsError:
     stop(REFUSED, ["two members unpack to one file on this file system"])
 except Exception as error:
@@ -632,17 +981,27 @@ PY
 # Cutting out just the matched part leaves whatever the pattern did not
 # reach -- the rest of a token that has a hyphen in it, say -- and the part
 # of a secret a pattern happens not to match is still part of the secret.
+#
+# If the check itself cannot be made, nothing is shown. There is no
+# pipeline in here whose failure could go unnoticed and leave every line
+# looking safe to print.
 show_safely() {
     local hits number line status
-    cat > "$WORK/show.in"
-    [ -s "$WORK/show.in" ] || return 0
-    grep -naE -- "$PAT_LEAK_SHAPES" "$WORK/show.in" > "$WORK/show.hit" 2> /dev/null
-    status=$?
-    if [ "$status" -gt 1 ]; then
+    if ! cat > "$WORK/show.in"; then
         echo "     (not shown: these lines could not be checked for what they hold)"
         return 0
     fi
-    hits=" $(cut -d: -f1 "$WORK/show.hit" | tr '\n' ' ')"
+    [ -s "$WORK/show.in" ] || return 0
+    grep -naE -- "$PAT_LEAK_SHAPES" "$WORK/show.in" > "$WORK/show.hit" 2> /dev/null
+    status=$?
+    if [ "$status" -gt 1 ] || [ ! -f "$WORK/show.hit" ]; then
+        echo "     (not shown: these lines could not be checked for what they hold)"
+        return 0
+    fi
+    hits=" "
+    while IFS=: read -r number line; do
+        hits="$hits$number "
+    done < "$WORK/show.hit"
     number=0
     while IFS= read -r line || [ -n "$line" ]; do
         number=$((number + 1))
@@ -657,74 +1016,82 @@ show_safely() {
     done < "$WORK/show.in"
 }
 
+# Sort the paths on stdin into the lists the scans read. The status says
+# whether those lists exist: 0, or 4 when some file could not be read. On
+# anything else the program died first, and the caller must not go on to
+# scan lists that were never written -- a missing list reads as an empty
+# one, and an empty list is a clean scan.
 classify_paths() {
     local status
-    python "$WORK/classify.py" "$1" "$2" 2> "$WORK/classify.err"
+    "$PYTHON" "$WORK/classify.py" "$1" "$2" 2> "$WORK/classify.err"
     status=$?
     # Its complaints name files, so they are shown the same careful way.
     show_safely < "$WORK/classify.err" >&2
     return "$status"
 }
 
-# Fill LIST_PATHS from the NUL-delimited list file "$1".
+# Fill LIST_PATHS from the NUL-delimited list file "$1", each path with
+# "./" in front of it. grep reads an operand of "-" as standard input even
+# after "--", so a tracked file of that name was never opened: grep read
+# the empty stdin of a CI job instead and reported no match.
 read_list() {
     LIST_PATHS=()
+    [ -f "$1" ] || return 1
     while IFS= read -r -d '' entry; do
-        LIST_PATHS+=("$entry")
+        LIST_PATHS+=("./$entry")
     done < "$1"
 }
 
-# Reduce the matches in "$WORK/scan.out" to the ones the allow-list does
-# not excuse, in "$WORK/scan.hit". The allow-list reads the whole matching
-# line, exactly as grep printed it; that line is filtered and counted here
-# and goes no further.
+# Reduce the matches in "$WORK/scan.out" to the ones the exception does
+# not excuse, and name the file that holds them in SCAN_HITS. What the
+# exception reads is filtered and counted here and goes no further.
 # Args: <label> <allow-regex, or empty>
 keep_unallowed() {
     local status
-    if [ -z "$2" ]; then
-        cp "$WORK/scan.out" "$WORK/scan.hit"
-        return 0
-    fi
+    SCAN_HITS="$WORK/scan.out"
+    [ -n "$2" ] || return 0
+    SCAN_HITS="$WORK/scan.hit"
     grep -vaE -- "$2" "$WORK/scan.out" > "$WORK/scan.hit" 2> "$WORK/scan.err"
     status=$?
     if [ "$status" -gt 1 ] || [ -s "$WORK/scan.err" ]; then
         : > "$WORK/scan.hit"
-        fail "could not apply the allow-list for: $1"
+        fail "could not apply the exceptions for: $1"
     fi
 }
 
 # Grep helper over a classified list.
-# Args: <root> <lines|bytes> <list-file> <label> <extended-regex> [<allow-regex>]
+# Args: <root> <prose|text|bytes> <list-file> <label> <extended-regex> [<allow-regex>]
 #
-# "lines" is for text: a finding is reported as file:line. "bytes" is for
-# files that carry a NUL byte, where a line means nothing; -o holds each
-# match to the bytes that matched, so the allow-list judges those and not
-# whatever else lies between two newlines of a blob, and a finding is
-# reported as the file.
+# "prose" is for the two patterns that look for ordinary English: the
+# whole matching line is what the exception reads, because the exception
+# is a marker somebody put on that line. "text" and "bytes" are for the
+# leak shapes, and use -o so that each match is a record of its own and an
+# exception can excuse that value alone. A finding in text is reported as
+# file:line; in a file that carries a NUL byte, where a line means
+# nothing, as the file.
 scan_list() {
     local root="$1" shape="$2" list="$3" label="$4" pattern="$5" allow="${6:-}"
-    local flags where total offset status hidden
-    if [ "$shape" = lines ]; then
-        flags=-nHEa
-        where='s/^([^:]+:[0-9]+):.*$/\1/p'
-    else
-        flags=-oHEa
-        where='s/^([^:]+):.*$/\1/p'
+    local flags=-onHEa where='s/^[.]\/([^:]+:[0-9]+):.*$/\1/p'
+    local total offset status hidden
+    [ "$shape" != prose ] || flags=-nHEa
+    [ "$shape" != bytes ] || where='s/^[.]\/([^:]+):.*$/\1/p'
+    if ! read_list "$list"; then
+        fail "could not read the list of files to scan for: $label"
+        return 0
     fi
-    read_list "$list"
     total=${#LIST_PATHS[@]}
     [ "$total" -gt 0 ] || return 0
     # A hundred paths at a time. One grep over every path is simpler, but
     # an artifact carries a few hundred members and Windows refuses a
     # command line past about 32k characters -- and the entire point of
     # this function is that the scan actually runs. -H is why a batch of
-    # one still prints the file name, so the allow-lists below see the
-    # same shape of line however the batches fall.
+    # one still prints the file name, so the exceptions see the same
+    # shape of record however the batches fall.
     : > "$WORK/scan.out"
     offset=0
     while [ "$offset" -lt "$total" ]; do
         batch=("${LIST_PATHS[@]:offset:100}")
-        (cd "$root" && grep "$flags" -- "$pattern" "${batch[@]}") \
+        (cd "$root" && grep "$flags" -- "$pattern" "${batch[@]}" < /dev/null) \
             >> "$WORK/scan.out" 2> "$WORK/scan.err"
         status=$?
         # grep exits 0 on a match and 1 on none. Anything else, or
@@ -739,13 +1106,13 @@ scan_list() {
         offset=$((offset + 100))
     done
     keep_unallowed "$label" "$allow"
-    [ -s "$WORK/scan.hit" ] || return 0
-    # The place only. A line that does not come apart as file:line prints
-    # nothing rather than itself: the one way to get such a line is a
-    # colon in the file name, and printing it whole would print the text
-    # after it.
-    sed -n -E "$where" "$WORK/scan.hit" > "$WORK/scan.where"
-    hidden=$(($(wc -l < "$WORK/scan.hit") - $(wc -l < "$WORK/scan.where")))
+    [ -s "$SCAN_HITS" ] || return 0
+    # The place only. A record that does not come apart as file:line
+    # prints nothing rather than itself: the one way to get such a record
+    # is a colon in the file name, and printing it whole would print the
+    # text after it.
+    sed -n -E "$where" "$SCAN_HITS" > "$WORK/scan.where"
+    hidden=$(($(wc -l < "$SCAN_HITS") - $(wc -l < "$WORK/scan.where")))
     uniq "$WORK/scan.where" | show_safely >&2
     if [ "$hidden" -gt 0 ]; then
         echo "     (and $hidden more, in a file whose name cannot be told" \
@@ -754,17 +1121,22 @@ scan_list() {
     fail "$label"
 }
 
-# The same patterns over the names themselves, and over link targets.
-# Args: <list-prefix> <tracked|artifact> <label> <extended-regex> [<allow-regex>]
+# The same patterns over the names themselves, or over link targets.
+# Args: <list-file> <tracked|target|artifact> <label> <extended-regex> [<allow-regex>]
 #
 # A name that matches is the match, so it is not printed. It is given by
 # where it is instead: for a tracked file its position in git's own
 # listing, which anybody with the checkout can turn back into the name,
 # and for an artifact member the archive it came out of.
 scan_names() {
-    local prefix="$1" kind="$2" label="$3" pattern="$4" allow="${5:-}"
-    local status hit name
-    grep -naE -- "$pattern" "$prefix.paths" > "$WORK/scan.out" 2> "$WORK/scan.err"
+    local list="$1" kind="$2" label="$3" pattern="$4" allow="${5:-}"
+    local status hit shown="" where
+    if [ ! -f "$list" ]; then
+        fail "could not read the list of names to scan for: $label"
+        return 0
+    fi
+    [ -s "$list" ] || return 0
+    grep -onaE -- "$pattern" "$list" > "$WORK/scan.out" 2> "$WORK/scan.err"
     status=$?
     if [ "$status" -gt 1 ] || [ -s "$WORK/scan.err" ]; then
         show_safely < "$WORK/scan.err" >&2
@@ -772,31 +1144,47 @@ scan_names() {
         return 0
     fi
     keep_unallowed "$label" "$allow"
-    [ -s "$WORK/scan.hit" ] || return 0
+    [ -s "$SCAN_HITS" ] || return 0
     while IFS= read -r hit; do
-        if [ "$kind" = tracked ]; then
-            echo "     tracked name ${hit%%:*} (not shown: the name is the match;" \
-                "see it with: git ls-files | sed -n '${hit%%:*}p')" >&2
-        else
-            name=${hit#*:}
-            case "$name" in
-                sdist/*) name="the sdist" ;;
-                wheel/*) name="the wheel" ;;
-                *) name="an artifact" ;;
-            esac
-            echo "     a name inside $name (not shown: the name is the match)" >&2
-        fi
-    done < "$WORK/scan.hit"
+        hit=${hit%%:*}
+        # One line for a name, however many times the pattern matched it.
+        case "$shown" in *" $hit "*) continue ;; esac
+        shown="$shown $hit "
+        case "$kind" in
+            tracked)
+                echo "     tracked name $hit (not shown: the name is the match;" \
+                    "see it with: git ls-files | sed -n '${hit}p')" >&2
+                ;;
+            target)
+                echo "     the target of a tracked link (not shown: the target" \
+                    "is the match)" >&2
+                ;;
+            *)
+                where=$(sed -n "${hit}p" "$list")
+                case "$where" in
+                    sdist/*) where="the sdist" ;;
+                    wheel/*) where="the wheel" ;;
+                    *) where="an artifact" ;;
+                esac
+                echo "     a name inside $where (not shown: the name is the match)" >&2
+                ;;
+        esac
+    done < "$SCAN_HITS"
     fail "$label"
 }
 
-# Fail if any name the audit read matches a pattern that is about names
+# Fail if any name in the list matches a pattern that is about names
 # alone. These are names that must not be there, not secrets, so they are
 # printed -- through show_safely, like every other name.
-# Args: <list-prefix> <extended-regex> <label>
+# Args: <list-file> <extended-regex> <label>
 refuse_names() {
     local status
-    grep -aE -- "$2" "$1.paths" > "$WORK/names.hit" 2> "$WORK/scan.err"
+    if [ ! -f "$1" ]; then
+        fail "could not read the list of names to check for: $3"
+        return 0
+    fi
+    [ -s "$1" ] || return 0
+    grep -aE -- "$2" "$1" > "$WORK/names.hit" 2> "$WORK/scan.err"
     status=$?
     if [ "$status" -gt 1 ] || [ -s "$WORK/scan.err" ]; then
         show_safely < "$WORK/scan.err" >&2
@@ -809,59 +1197,61 @@ refuse_names() {
     fi
 }
 
+# The three leak shapes over one list of files.
+# Args: <root> <text|bytes> <list-file> <where, for labels>
+scan_leaks() {
+    scan_list "$1" "$2" "$3" "non-example Moodle hostname in $4" \
+        "$PAT_MOODLE_HOST" "$ALLOW_EXAMPLE_HOST"
+    scan_list "$1" "$2" "$3" "local absolute path in $4" \
+        "$PAT_LOCAL_PATH" "$ALLOW_PLACEHOLDER_PATH"
+    scan_list "$1" "$2" "$3" "credential-shaped string in $4" \
+        "$PAT_PINNED_ACTION|$PAT_CREDENTIALS" "$ALLOW_HASHES"
+}
+
 # The full pattern set over one list of text files.
 # Args: <root> <list-file> <where, for labels>
 scan_full() {
-    scan_list "$1" lines "$2" "non-public distribution language in $3" \
+    scan_list "$1" prose "$2" "non-public distribution language in $3" \
         "$PAT_PRIVATE_DIST"
-    scan_list "$1" lines "$2" "closed licence language in $3" \
+    scan_list "$1" prose "$2" "closed licence language in $3" \
         "$PAT_CLOSED" "$ALLOW_MARKED"
-    scan_list "$1" lines "$2" "non-example Moodle hostname in $3" \
-        "$PAT_MOODLE_HOST" "$ALLOW_EXAMPLE_HOST"
-    scan_list "$1" lines "$2" "local absolute path in $3" \
-        "$PAT_LOCAL_PATH" "$ALLOW_PLACEHOLDER_PATH"
-    scan_list "$1" lines "$2" "credential-shaped string in $3" \
-        "$PAT_CREDENTIALS" "$HASH_FILE_ALLOW"
+    scan_leaks "$1" text "$2" "$3"
 }
 
-# Run every scan over one classified set. The name checks read the same
-# lists as the content scans, so a single enumeration feeds both and a file
-# that could not be read has already failed the audit by the time either of
-# them runs.
-# Args: <list-prefix> <root> <tracked|artifact> <where> <where, binary>
-#       <where, decoded> <where, names>
-scan_classified() {
-    local prefix="$1" root="$2" kind="$3"
-    scan_full "$root" "$prefix.text" "$4"
+# The three leak shapes over one list of names. The hash exception is not
+# offered: it is about what a lock file contains, not what a path is called.
+# Args: <list-file> <tracked|target|artifact> <where, for labels>
+scan_name_leaks() {
+    scan_names "$1" "$2" "non-example Moodle hostname in $3" \
+        "$PAT_MOODLE_HOST" "$ALLOW_EXAMPLE_HOST"
+    scan_names "$1" "$2" "local absolute path in $3" \
+        "$PAT_LOCAL_PATH" "$ALLOW_PLACEHOLDER_PATH"
+    scan_names "$1" "$2" "credential-shaped string in $3" "$PAT_CREDENTIALS"
+}
 
-    # The leak shapes only: what is applied to opaque bytes, and below to
-    # the names and link targets. No prose, because neither is prose.
+# Run every content scan over one classified set.
+# Args: <list-prefix> <root> <where> <where, binary> <where, decoded>
+scan_classified() {
+    local prefix="$1" root="$2"
+    scan_full "$root" "$prefix.text" "$3"
+
+    # The leak shapes only, for opaque bytes: they are not prose. Twice
+    # over -- as they are, and with every NUL byte taken out, which is how
+    # wide text reads to a byte scan whatever else is wrong with it.
     if [ -s "$prefix.binary" ]; then
-        echo "-- read as binary in $4 (leak shapes only):"
+        echo "-- read as binary in $3 (leak shapes only):"
         tr '\0' '\n' < "$prefix.binary" | show_safely
     fi
-    scan_list "$root" bytes "$prefix.binary" \
-        "non-example Moodle hostname in $5" \
-        "$PAT_MOODLE_HOST" "$ALLOW_EXAMPLE_HOST"
-    scan_list "$root" bytes "$prefix.binary" "local absolute path in $5" \
-        "$PAT_LOCAL_PATH" "$ALLOW_PLACEHOLDER_PATH"
-    scan_list "$root" bytes "$prefix.binary" "credential-shaped string in $5" \
-        "$PAT_CREDENTIALS" "$HASH_FILE_ALLOW"
+    scan_leaks "$root" bytes "$prefix.binary" "$4"
+    scan_leaks "$prefix.stripped.d" bytes "$prefix.stripped" \
+        "$4, read without its NUL bytes"
 
     if [ -s "$prefix.wide" ]; then
-        echo "-- decoded as wide text and scanned in full in $4:"
+        echo "-- decoded as wide text and scanned in $3:"
         show_safely < "$prefix.wide"
     fi
-    scan_full "$prefix.decoded.d" "$prefix.decoded" "$6"
-
-    # Names and link targets: a path is not prose, and the two prose
-    # patterns would fire on an ordinary word in a filename.
-    scan_names "$prefix" "$kind" "non-example Moodle hostname in $7" \
-        "$PAT_MOODLE_HOST" "$ALLOW_EXAMPLE_HOST"
-    scan_names "$prefix" "$kind" "local absolute path in $7" \
-        "$PAT_LOCAL_PATH" "$ALLOW_PLACEHOLDER_PATH"
-    scan_names "$prefix" "$kind" "credential-shaped string in $7" \
-        "$PAT_CREDENTIALS" "$HASH_FILE_ALLOW"
+    scan_full "$prefix.decoded.d" "$prefix.decoded" "$5"
+    scan_leaks "$prefix.decoded.d" text "$prefix.salvaged" "$5"
 }
 
 # Print the sha256 of every file in a directory, in sha256sum's format, so
@@ -873,7 +1263,7 @@ scan_classified() {
 # differently on Linux and macOS, and Python is already required here for
 # the build and for unpacking.
 artifact_digests() {
-    python - "$1" <<'PY'
+    "$PYTHON" - "$1" <<'PY'
 import hashlib
 import pathlib
 import sys
@@ -901,22 +1291,25 @@ holds_files() {
     [ -n "$(find "$1" ! -type d | head -n 1)" ]
 }
 
-# Unpack one archive into a directory of its own, or fail the audit.
+# Unpack one archive into a directory of its own, or fail the audit. The
+# archive is named by its kind, not its path: by now its file name has been
+# checked, but a failure is no place to repeat a path all the same.
 # Args: <sdist|wheel> <archive> <directory>
 unpack_artifact() {
     local status
-    python "$WORK/unpack.py" "$1" "$2" "$3" > /dev/null 2> "$WORK/unpack.err"
+    "$PYTHON" "$WORK/unpack.py" "$1" "$2" "$3" "$WORK/raw" "$WORK/notes" \
+        > /dev/null 2> "$WORK/unpack.err"
     status=$?
     show_safely < "$WORK/unpack.err" >&2
     if [ "$status" -eq 3 ]; then
-        fail "$2 holds what a distribution must not"
+        fail "the $1 holds what a distribution must not"
     elif [ "$status" -ne 0 ]; then
         # An extraction that fails must fail the audit. Left unchecked,
         # the content scans run over an empty directory and the run
         # reports "audit passed" having inspected nothing.
-        fail "could not extract $2"
+        fail "could not extract the $1"
     elif ! holds_files "$3"; then
-        fail "$2 unpacked to no files at all"
+        fail "the $1 unpacked to no files at all"
     fi
 }
 
@@ -924,25 +1317,32 @@ echo "== Scanning tracked files =="
 
 if ! git ls-files -z > "$WORK/tracked.raw"; then
     fail "could not list the tracked files"
-fi
-if ! classify_paths . "$WORK/tracked" < "$WORK/tracked.raw"; then
-    fail "could not read every tracked file"
-fi
+else
+    classify_paths . "$WORK/tracked" < "$WORK/tracked.raw"
+    classified=$?
+    if [ "$classified" -ne 0 ]; then
+        fail "could not read and list every tracked file"
+    fi
+    if [ "$classified" -eq 0 ] || [ "$classified" -eq 4 ]; then
+        scan_classified "$WORK/tracked" . "tracked files" \
+            "a tracked binary file" "a wide-encoded tracked file"
+        # Names and link targets: a path is not prose, and the two prose
+        # patterns would fire on an ordinary word in a filename.
+        scan_name_leaks "$WORK/tracked.paths" tracked "a tracked name"
+        scan_name_leaks "$WORK/tracked.targets" target "a tracked link target"
 
-scan_classified "$WORK/tracked" . tracked "tracked files" \
-    "a tracked binary file" "a wide-encoded tracked file" \
-    "a tracked name or link target"
+        # Tracked links are reported, not refused. A repository may
+        # legitimately track one; what matters is that its target string
+        # was scanned above rather than followed to some other file.
+        if [ -s "$WORK/tracked.links" ]; then
+            echo "-- tracked links, scanned as their target text and not followed:"
+            show_safely < "$WORK/tracked.links"
+        fi
 
-# Tracked links are reported, not refused. A repository may legitimately
-# track one; what matters is that its target string was scanned above
-# rather than followed to some other file.
-if [ -s "$WORK/tracked.links" ]; then
-    echo "-- tracked links, scanned as their target text and not followed:"
-    show_safely < "$WORK/tracked.links"
+        refuse_names "$WORK/tracked.paths" "$PRIVATE_FILE_NAMES" \
+            "private/local file tracked in git"
+    fi
 fi
-
-refuse_names "$WORK/tracked" "$PRIVATE_FILE_NAMES" \
-    "private/local file tracked in git"
 
 # ── Artifact scan ───────────────────────────────────────────────────
 if [ "$ARTIFACT_MODE" != "none" ]; then
@@ -950,7 +1350,7 @@ if [ "$ARTIFACT_MODE" != "none" ]; then
     if [ "$ARTIFACT_MODE" = "build" ]; then
         echo "== Building artifacts =="
         rm -rf dist
-        if ! python -m build > /dev/null 2>&1; then
+        if ! "$PYTHON" -m build > /dev/null 2>&1; then
             fail "python -m build failed"
             artifacts_ready=0
         fi
@@ -964,11 +1364,10 @@ if [ "$ARTIFACT_MODE" != "none" ]; then
     # Counted before anything is extracted or scanned, and over every
     # top-level entry rather than over *.tar.gz and *.whl. Counting only
     # the two expected shapes leaves every other entry invisible to the
-    # count, the digests, the extraction and the scans, while the upload
-    # still takes it: `twine upload dist/*` and an upload of the whole
-    # directory both ship an archive in a third format that nothing here
-    # ever opened. Symlinks are refused for the same reason -- what is
-    # audited would not have to be what is read at upload time.
+    # count, the digests, the extraction and the scans, while something
+    # that uploads the directory may still take it. Symlinks are refused
+    # for the same reason -- what is audited would not have to be what is
+    # read at upload time.
     #
     # The two paths found here are the ones unpacked and scanned below. They
     # used to be found a second time, by a dist/*.tar.gz and a dist/*.whl
@@ -977,6 +1376,14 @@ if [ "$ARTIFACT_MODE" != "none" ]; then
     # manifest, and then never opened, so the audit passed having read one
     # distribution and vouched for two. One enumeration cannot disagree
     # with itself, and a dot-named entry is refused rather than adopted.
+    #
+    # The listing goes to a file first so that its exit status is seen: a
+    # listing that stopped half way is not a short directory.
+    if [ "$artifacts_ready" -eq 1 ] \
+        && ! find dist -mindepth 1 -maxdepth 1 -print0 > "$WORK/dist.raw"; then
+        fail "could not list everything in dist/"
+        artifacts_ready=0
+    fi
     if [ "$artifacts_ready" -eq 1 ]; then
         sdist_count=0
         wheel_count=0
@@ -1002,7 +1409,7 @@ if [ "$ARTIFACT_MODE" != "none" ]; then
             fi
             other_count=$((other_count + 1))
             others="$others$entry"$'\n'
-        done < <(find dist -mindepth 1 -maxdepth 1 -print0)
+        done < "$WORK/dist.raw"
         if [ "$sdist_count" -ne 1 ] || [ "$wheel_count" -ne 1 ] \
             || [ "$other_count" -ne 0 ]; then
             echo "dist/ holds $sdist_count sdist(s) and $wheel_count wheel(s)," \
@@ -1014,9 +1421,19 @@ if [ "$ARTIFACT_MODE" != "none" ]; then
             artifacts_ready=0
         fi
     fi
+    # The two file names are published as they are, and the digest listing
+    # below prints them. They are checked before either happens.
+    if [ "$artifacts_ready" -eq 1 ]; then
+        printf '%s\n' "${sdist##*/}" "${wheel##*/}" > "$WORK/dist.names"
+        grep -aE -- "$PAT_LEAK_SHAPES" "$WORK/dist.names" > /dev/null 2>&1
+        if [ "$?" -ne 1 ]; then
+            fail "a distribution's own file name holds one of the shapes being scanned for (not shown)"
+            artifacts_ready=0
+        fi
+    fi
     if [ "$artifacts_ready" -eq 1 ]; then
         ARTIFACT_DIR="$WORK/artifacts"
-        mkdir -p "$ARTIFACT_DIR"
+        mkdir -p "$ARTIFACT_DIR" "$WORK/raw" "$WORK/notes"
 
         echo "== Artifact digests (sha256) =="
         # An artifact that cannot even be read is a finding: the scans
@@ -1033,38 +1450,72 @@ if [ "$ARTIFACT_MODE" != "none" ]; then
         unpack_artifact sdist "$sdist" "$ARTIFACT_DIR/sdist"
         unpack_artifact wheel "$wheel" "$ARTIFACT_DIR/wheel"
 
+        # A local build on Linux or macOS writes the builder's account and
+        # group names into every tar header, and they are published with
+        # the sdist. Shown rather than refused: the build that matters runs
+        # as the CI runner's account, which identifies nobody, and failing
+        # on it would fail every release.
+        if [ -s "$WORK/notes/sdist.owners" ]; then
+            echo "-- account names recorded in the sdist's tar headers, and published with it:"
+            show_safely < "$WORK/notes/sdist.owners"
+        fi
+
         # Everything that is not a directory, not just regular files:
         # `-type f` drops symbolic links and every other member kind on
         # the floor, and a member that is not scanned is the fail-open
         # this section exists to close.
         if ! (cd "$ARTIFACT_DIR" && find . ! -type d -print0) > "$WORK/artifact.raw"; then
             fail "could not enumerate the files unpacked from the artifacts"
-        fi
-        if ! classify_paths "$ARTIFACT_DIR" "$WORK/artifact" < "$WORK/artifact.raw"; then
-            fail "could not read every file unpacked from the artifacts"
+        else
+            classify_paths "$ARTIFACT_DIR" "$WORK/artifact" < "$WORK/artifact.raw"
+            classified=$?
+            if [ "$classified" -ne 0 ]; then
+                fail "could not read and list every file unpacked from the artifacts"
+            fi
+            if [ "$classified" -eq 0 ] || [ "$classified" -eq 4 ]; then
+                # A distribution should hold regular files and nothing
+                # else. The unpacking refuses a link from the member list
+                # before it writes anything; this asks the same question of
+                # what is actually on disk.
+                if [ -s "$WORK/artifact.links" ]; then
+                    show_safely < "$WORK/artifact.links" >&2
+                    fail "symbolic link inside built artifact, which is not a regular file"
+                fi
+                scan_classified "$WORK/artifact" "$ARTIFACT_DIR" "built artifact" \
+                    "a binary file inside the built artifact" \
+                    "a wide-encoded file inside the built artifact"
+            fi
         fi
 
-        # A distribution should hold regular files and nothing else. A
-        # link, or anything else that cannot simply be read, is a member
-        # the content scans above did not open. The unpacking refuses one
-        # from the member list before it writes anything; this asks the
-        # same question of what is actually on disk.
-        if [ -s "$WORK/artifact.links" ]; then
-            show_safely < "$WORK/artifact.links" >&2
-            fail "symbolic link inside built artifact, which is not a regular file"
-        fi
-
-        refuse_names "$WORK/artifact" "$PRIVATE_FILE_NAMES" \
+        # Names, from the archives' own lists rather than from the disk:
+        # every member as its archive spells it, directories included.
+        : > "$WORK/member.paths"
+        for kind in sdist wheel; do
+            if [ -f "$WORK/notes/$kind.names" ] \
+                && ! cat "$WORK/notes/$kind.names" >> "$WORK/member.paths"; then
+                fail "could not read the member names of the $kind"
+            fi
+        done
+        scan_name_leaks "$WORK/member.paths" artifact \
+            "a name inside the built artifact"
+        refuse_names "$WORK/member.paths" "$PRIVATE_FILE_NAMES" \
             "private/local file shipped inside built artifact"
         # Shell scripts (like this audit) must not ship in artifacts.
-        refuse_names "$WORK/artifact" '[.]sh$' \
+        refuse_names "$WORK/member.paths" '[.]sh$' \
             "shell script shipped inside built artifact"
 
-        scan_classified "$WORK/artifact" "$ARTIFACT_DIR" artifact \
-            "built artifact" \
-            "a binary file inside the built artifact" \
-            "a wide-encoded file inside the built artifact" \
-            "a name or link target inside the built artifact"
+        # And the bytes of the sdist that are not a member's body: its
+        # gzip header, and its tar stream with the bodies blanked out. The
+        # bodies were read above, where a finding has a file and a line to
+        # point at. This reads the rest -- header fields, padding,
+        # extension records -- for the leak shapes, without needing to
+        # know what each of them is.
+        : > "$WORK/raw.list"
+        for name in sdist.gzip-header sdist.tar-outside-members; do
+            [ ! -f "$WORK/raw/$name" ] || printf '%s\0' "$name" >> "$WORK/raw.list"
+        done
+        scan_leaks "$WORK/raw" bytes "$WORK/raw.list" \
+            "the sdist's bytes outside its members"
     fi
 fi
 
