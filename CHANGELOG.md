@@ -2,6 +2,229 @@
 
 All notable changes to Worsaga are documented in this file.
 
+## 0.9.0 (unreleased)
+
+A security and data-handling release. It adds a way to see and delete
+everything Worsaga keeps (`worsaga purge`, `worsaga logout`), optional
+storage of the token in the operating system's credential store, per-account
+local stores, retention limits, and a long series of fixes that keep the
+token, other people's text and terminal control sequences out of what
+Worsaga prints, stores and returns to an agent.
+
+### Upgrading from 0.8.2
+
+Read this first; most of it happens once, on the first run.
+
+- **Local stores are now kept per account.** Every row in the sync cache and
+  the search index is keyed by the Moodle site *and* the account that
+  fetched it (the user id the site reports). A store written by 0.8.2
+  records its account, so its rows are adopted without any visible change.
+  A store from an older version may not, and then its rows are
+  **quarantined**: kept in the file, ignored by every query, and removed only
+  by `worsaga purge --cache --index --quarantined --yes`. Your change history
+  and search results then go quiet; the one-line notice on the first run says
+  which store. `worsaga index` rebuilds the search results in full; `worsaga
+  sync` starts a fresh baseline (nothing is reported on that run, and changes
+  are reported again from the next one).
+- **Sync now forgets old records.** Recorded changes are pruned after 180
+  days and items that disappeared from Moodle after 90 days
+  (`WORSAGA_RETAIN_CHANGES_DAYS`, `WORSAGA_RETAIN_DISAPPEARED_DAYS`; `0`
+  keeps them for ever). An item that comes back is not announced as new.
+  A course you are no longer enrolled in is hidden from `changes` and
+  `search-text` (`--include-unenrolled` shows it) and its local copy is
+  deleted after 90 days unless `WORSAGA_KEEP_UNENROLLED_COURSES=1`.
+- **Feedback digests are keyed.** The digest a sync keeps of grade feedback
+  (to notice a change without keeping the words) is now an HMAC under a
+  per-install key kept with your configuration, so a copy of the cache alone
+  no longer lets anyone test guesses of your feedback against it. The first
+  sync that collects grades creates the key (`feedback.key` in the config
+  directory, or an entry beside the token in the credential store) and the
+  older digests are converted in place, so nothing is reported as changed.
+  Two items with identical feedback still have equal digests.
+- **One-time "updated" reports.** Worsaga now removes terminal control
+  sequences and invisible direction-override characters from Moodle's text,
+  and reads HTML entities and tags in the right order. A grade or forum
+  discussion whose compared text held one of those characters, or a written
+  `&lt;` / `&gt;`, is reported once as updated on the first sync after
+  upgrading although Moodle did not change it.
+- **Demo mode has stores of its own.** `--demo sync` writes `cache-demo.db`
+  beside the real cache (and the index likewise), so demo data never mixes
+  with yours. `--demo config` and `--demo doctor` read nothing of your
+  configuration and no longer list your stores; `--demo setup` is refused.
+- **MCP result shapes.** `get_notifications` now returns
+  `{"notifications": [...]}`, with `"withheld": {"count", "reason"}` when
+  forum notifications are left out by the capability profile. `sync_now`,
+  `build_search_index` and `search_text` no longer return `cache_path` /
+  `index_path`, and no MCP result or error carries a local path or another
+  account's id. A failed MCP session now ends with a redacted
+  `RuntimeError` ("the MCP server stopped: ...").
+- **`worsaga update --json`** gains `install_method`, `installer`,
+  `environment`, `python`, `upgrade_options` (a list of `{label, command}`)
+  and `upgrade_advice`; `upgrade_command` is `null` when the install method
+  cannot be established.
+
+### Added
+
+- **`worsaga purge`.** Lists everything Worsaga keeps on this machine and
+  deletes nothing by default. With a selection (`--cache`, `--index`,
+  `--downloads`, `--state`, `--config`) and `--yes` it deletes exactly what
+  the listing named, for the current account (`--all-accounts`,
+  `--quarantined` widen it). The token goes only with `--config`; a
+  `--output` directory you chose and a scheduled auto-sync are never
+  touched. It refuses, exiting 1, anything it cannot show is what the
+  listing named: a downloads directory in a place it should not be (home,
+  the working directory, a git repository, a root or mount point), a
+  database that is not Worsaga's, overrides that point two stores at one
+  file, a symbolic link or Windows junction, a lock it cannot take, a write
+  in progress. Each target is looked at again as it is about to change, and
+  one that is no longer what the preview listed is left alone and reported.
+- **`worsaga logout`** (and `purge --config`) removes the stored token, from
+  the credential store and/or the config file, keeps the site address, and
+  prints where to revoke the token on the site itself. It refuses rather
+  than deletes a config that is a link or does not parse, reports a
+  credential-store entry it could not find or remove instead of claiming
+  success, and refuses when a copy of the token would stay elsewhere in the
+  config.
+- **Optional credential-store storage: the `secure` extra.** With
+  `pip install "worsaga[secure]"`, `worsaga setup` keeps the token in the
+  operating system's credential store (Windows Credential Manager, macOS
+  Keychain, Secret Service / KWallet) under an entry named for the site and
+  account, and records only that entry in the config. Without it, setup says
+  plainly that the token is stored in plain text, names the file, and says
+  how to change that. `--save-to keyring|file` chooses; `setup
+  --move-to-keyring` moves an existing token. An extra that is installed but
+  unusable (a broken install, a backend that only stores plain text or is
+  not recommended, a read-only first backend in a chain) makes setup ask or
+  stop rather than silently fall back. Setup and moves never delete the
+  token an entry held before until the new one is in place, put it back on
+  failure or Ctrl+C, and keep Windows entries from vanishing at sign-out.
+- **`worsaga config` and `worsaga doctor` list every stored location**, with
+  whether it exists, its size, the variable that moves it and the command
+  that removes it, where the token is kept (and a warning about two copies),
+  and the retention settings; one broken location no longer costs the rest
+  of the answer.
+- **MCP tool annotations.** The server reports Worsaga's version at
+  initialize; every tool is annotated read-only / destructive / idempotent,
+  and each one that returns Moodle content says so.
+- **`WORSAGA_MCP_RISKY_DOWNLOADS=allow`.** Without it, the MCP server
+  refuses, for an agent, course files that act when opened: programs,
+  installers, scripts (including `.py` and `.js`), shortcuts, macro-enabled
+  Office files and disk images, by name or declared type. Summary,
+  study-pack and index tools skip them with a warning; `worsaga download`
+  prints a caution line. Nothing in Worsaga opens a file it saved.
+- The systemd timer adds up to five minutes of random delay per run.
+
+### Changed
+
+- **Files Worsaga creates on Windows are private from creation:** config,
+  cache, index, state records and downloads get an access list naming only
+  you, SYSTEM and Administrators, with a warning where that cannot be
+  applied (and a one-time warning when the cache or index sits in an
+  existing folder that would leave SQLite's journal readable by others).
+- **A stored token is only sent to its own site.** With the token in the
+  credential store, a `--url` or `WORSAGA_URL` naming another site is
+  refused before the store is read. A token in a plain-text config goes to
+  the address written in that same file.
+- **The MCP capability rule.** `get_changes` replays only the categories the
+  profile includes (forum events need `forums`); `sync_now` collects forum
+  discussions only when `forums` is enabled as well as `sync`, and reports a
+  withheld category by name; `get_digest` fills its forum, notification and
+  message sections only with those capabilities. The third-party notice is
+  shown at the first read of other people's writing, never before.
+- **`worsaga update`** gives advice for how this copy was actually installed
+  (pip, a user install, pipx, a uv tool, a virtual environment), and only
+  what it can establish; a uv tool install is claimed only when uv's own
+  record names Worsaga.
+- **Unattended runs.** A request waiting for its rate-limit slot honours a
+  cooldown Moodle, or another Worsaga process, asks for while it waits. A
+  scheduled or `watch` sync that cannot take its lock is skipped with the
+  reason (a manual `sync` warns and runs). The credential circuit stays open
+  through unrelated failures and only a sync that works closes it. `watch`
+  no longer fetches the course list to announce a cycle, exits 1 when every
+  cycle failed, and re-reads saved credentials before each cycle. Auto-sync
+  schedules the Python that installed it (`status` flags older entries), and
+  its previews are written for the shell they name.
+- `notifications --unread-only` and the MCP messages tool say that their
+  filters are applied locally over the newest 100 (Moodle has no
+  server-side filter for these).
+- YAML and MCP install hints point at `worsaga update`.
+
+### Fixed
+
+- **Stores.** A store that cannot be read is refused and left untouched
+  instead of being initialised over; one interrupted mid-write recovers on
+  the next run; a store whose folder is a file is reported as unreadable on
+  every OS. A sync whose index cannot be placed no longer fails after the
+  cache committed. A search index built with a newer SQLite says how to
+  rebuild it, and `purge --index --yes` can remove it. Config files are read
+  as UTF-8, including with a byte-order mark.
+- **Indexing.** An unparseable file counts as failed, keeps its previous
+  copy, and is not downloaded again until the file or Worsaga changes;
+  page-by-page failures and extractor crashes count as failed files; a
+  malformed contents reply is a failed course; names with invalid Unicode no
+  longer abort; searching no longer writes to the index. `extract` no longer
+  downloads a file it cannot read.
+- **Sync.** A malformed forum-listing reply fails the forums category
+  instead of recording "no forums"; an assignment listed under one course but
+  naming another is left out; sync results stay encodable when a warning
+  quotes text that cannot be encoded; a lock whose record could not be
+  written is removed instead of blocking syncs for two hours.
+- **Downloads.** A download that ends before its announced length is fetched
+  again; files with very long names download on Windows; file URLs with a
+  space in a query value download again; `--match` finds a file by the name
+  shown on the course page.
+- **Streams.** The CLI and the MCP server run when started without a
+  standard error stream (for example under `pythonw.exe`), and nothing meant
+  for stderr lands in stdout (a `--json` answer, or the MCP protocol).
+  `watch --json` / `--yaml` cycles are well-formed.
+- `worsaga changes` returns the requested number of readable events even
+  when unreadable rows sit on top, and counts every change it holds back.
+- Course short codes are shown and matched one way everywhere; codes that
+  differ only in whitespace are ambiguous.
+
+### Security
+
+- **The token in text.** Redirects are judged one by one (a host that is not
+  plain ASCII or not a canonical address is refused; a cross-host redirect
+  carrying a token is refused); an HTTP error no longer carries the
+  response's headers, body or URL; configuration errors and `repr()` no
+  longer quote a token; shortened token flags (`--tok=...`) and a token
+  pasted after an unrelated option are redacted; a token hidden behind
+  percent-escapes in a course file's name or link never reaches listings,
+  change records, the search index, saved file names or study packs; a
+  token pasted into `--url` or a hand-edited site address is not printed.
+  Values are redacted before they are stripped or shortened, so neither can
+  expose part of a token; log records are cleaned before interpolation.
+  Each command and each MCP session registers its secrets and log filters
+  under its own ownership and gives back exactly what it installed.
+- **Terminal control sequences and text-reordering characters** are removed
+  from everything printed, every MCP result and error, log records, exit and
+  interrupt messages; `--json` / `--yaml` output is never rewritten after
+  rendering, and dictionary keys are cleaned too.
+- **Study packs are passive Markdown**: names escaped, page text fenced, no
+  HTML, embeds or links from course content, through every redaction pass.
+- **Credential-store backends** that log while Worsaga reads them cannot
+  print the token.
+
+### Repository and CI (not part of the package)
+
+- CI installs exactly what `uv.lock` pins and fails when the lock is out of
+  step; one labelled job tests the newest releases of every extra; a weekly
+  vulnerability audit, Dependabot, CodeQL and dependency review run. The
+  lock now includes `keyring` and moves anyio, certifi, cryptography, idna,
+  mcp (1.30.0), pydantic-settings, pyjwt, python-multipart and starlette past
+  known advisories.
+- A secret scan runs on every pushed branch and tag and on every pull
+  request, reads what merge commits add and files a `.gitattributes` in the
+  change would hide, refuses scanner settings that arrive with the change,
+  and fails when it could not read every commit.
+- The release audit refuses an sdist or wheel holding anything beyond its
+  members and fails wherever it could not read; the publishing workflow
+  stores the digest manifest straight after the audit, runs its tests on
+  what `uv.lock` pins, and keeps no git credentials in its clone. Package
+  smoke tests check the built metadata against `pyproject.toml` (markers
+  included) and run the MCP server from the built wheel and sdist.
+
 ## 0.8.2 (2026-08-06)
 
 ### Changed

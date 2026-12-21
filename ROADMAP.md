@@ -51,6 +51,24 @@ Version `0.8.0` established:
   previews of every scheduler change and evidence-based state checks.
 - Tokens and authenticated URLs stay out of the index and the exports.
 
+## Next: 0.9.0 (on the main branch, not yet released)
+
+Security and data handling; see the 0.9.0 entry in `CHANGELOG.md`.
+
+- `worsaga purge` lists everything Worsaga keeps on the machine and deletes
+  only what it is told to; `worsaga logout` removes the stored token.
+- Optional storage of the token in the operating system's credential store
+  (the `secure` extra), with plain-text storage stated plainly when it is
+  not used.
+- Local stores kept per account, with retention limits for recorded
+  changes, disappeared items and courses no longer enrolled in.
+- Keyed feedback digests, private file permissions on Windows from
+  creation, and the token, other people's text and terminal control
+  sequences kept out of everything Worsaga prints, stores or returns to an
+  agent.
+- An MCP capability rule applied to every tool, and course files that act
+  when opened refused to an agent unless the user allows them.
+
 ## Later: optional AI workflows
 
 - Optional local study assistant workflows over cached data.
