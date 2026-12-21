@@ -2441,6 +2441,59 @@ class TestWhatAHostIsToldAboutWhereFilesGo:
         assert _names_no_local_path(shown, downloads, tmp_path)
 
     @pytest.mark.parametrize("tool", sorted(CALLS))
+    def test_an_absolute_output_dir_inside_the_downloads_folder_is_refused(
+        self, server_with, tmp_path, tool,
+    ):
+        # Documented as relative only; one that happens to point inside
+        # is refused as well, so the rule a host reads is the rule.
+        from test_mcp_server import _names_no_local_path
+
+        server = server_with("materials")
+        downloads = tmp_path / "downloads"
+        inside = downloads / "week3"
+        inside.mkdir(parents=True)
+        arguments, _ = self.CALLS[tool]
+        answer, shown = self._call(
+            server, tool, {**arguments, "output_dir": str(inside)}, downloads,
+        )
+        assert answer["error_code"] == "invalid_output_dir"
+        assert _names_no_local_path(shown, downloads, tmp_path)
+        assert list(inside.iterdir()) == []
+
+    @pytest.mark.parametrize("tool", sorted(CALLS))
+    @pytest.mark.parametrize("looping", ["output_dir", "downloads"])
+    def test_a_symlink_loop_on_an_older_python_names_no_folder(
+        self, server_with, tmp_path, tool, looping,
+    ):
+        """Python 3.10 to 3.12 raise RuntimeError on a symlink loop.
+
+        That is what ``Path.resolve`` does there, with the path in the
+        message, and it is neither of the errors a refused folder was
+        caught as: the host got the SDK's error, path and all.
+        """
+        from pathlib import Path
+
+        from test_mcp_server import _names_no_local_path
+
+        server = server_with("materials")
+        downloads = tmp_path / ("loop" if looping == "downloads" else "downloads")
+        real_resolve = Path.resolve
+
+        def _resolve(path, *args, **kwargs):
+            if "loop" in path.parts:
+                raise RuntimeError(f"Symlink loop from {str(path)!r}")
+            return real_resolve(path, *args, **kwargs)
+
+        arguments, _ = self.CALLS[tool]
+        output_dir = "loop" if looping == "output_dir" else "week3"
+        with patch.object(Path, "resolve", _resolve):
+            answer, shown = self._call(
+                server, tool, {**arguments, "output_dir": output_dir}, downloads,
+            )
+        assert answer["error_code"] == "invalid_output_dir"
+        assert _names_no_local_path(shown, downloads, tmp_path)
+
+    @pytest.mark.parametrize("tool", sorted(CALLS))
     def test_a_saved_file_is_still_named(self, server_with, tmp_path, tool):
         from pathlib import Path
 
@@ -2526,6 +2579,38 @@ class TestACourseArgumentAsAHostSendsIt:
         assert "list_courses" in answer["error"]
         assert "with match" not in answer["error"]
         assert "AA101_" not in answer["error"]
+
+    @pytest.mark.parametrize(
+        "tool, arguments",
+        [("extract_material", {"course_id": "NOPE", "week": "3"}),
+         ("build_search_index", {"course_id": "NOPE"}),
+         ("extract_material", {"course_id": "NOPE" * 20_000, "week": "3"})],
+        ids=["extract_material", "build_search_index", "a code of any length"],
+    )
+    def test_a_course_that_matches_none_is_bounded_like_a_result(
+        self, server_with, tool, arguments,
+    ):
+        # The terminal's answer lists every enrolled code; here that was
+        # past the bound for an account with hundreds of long ones.
+        from test_mcp_server import _FakeClient, call_through_a_client
+
+        server = server_with("materials,index")
+        courses = [
+            {"id": 1000 + n, "shortname": f"AA101_{n:04d}_" + "x" * 150,
+             "fullname": "Readings"}
+            for n in range(900)
+        ]
+        with patch.object(
+            server, "_get_client", return_value=_FakeClient(courses=courses),
+        ):
+            received = call_through_a_client(server, tool, arguments)
+        answer = received.structuredContent
+        assert answer["error_code"] == "course_not_found"
+        sent = sum(len(block.text) for block in received.content)
+        assert sent <= 1000
+        assert "list_courses" in answer["error"]
+        assert "AA101_" not in answer["error"]
+        assert "'NOPE" in answer["error"]
 
     def test_a_small_ambiguity_lists_every_course(self):
         from test_mcp_server import _FakeClient

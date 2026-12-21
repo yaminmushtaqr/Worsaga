@@ -920,6 +920,33 @@ class TestDefaultDownloadsDir:
         monkeypatch.setenv("WORSAGA_DOWNLOADS_DIR", "   ")
         assert default_downloads_dir().name == "downloads"
 
+    @pytest.mark.parametrize("override", [True, False], ids=["override", "default"])
+    def test_a_symlink_loop_on_an_older_python_is_left_unresolved(
+        self, tmp_path, monkeypatch, override,
+    ):
+        # Python 3.10 to 3.12 raise RuntimeError where 3.13 raises
+        # nothing; the name is still a usable answer, as after an OSError.
+        import platformdirs
+
+        target = tmp_path / "loop"
+        if override:
+            monkeypatch.setenv("WORSAGA_DOWNLOADS_DIR", str(target))
+        else:
+            monkeypatch.delenv("WORSAGA_DOWNLOADS_DIR", raising=False)
+            monkeypatch.setattr(
+                platformdirs, "user_data_dir", lambda *a, **k: str(target),
+            )
+        real_resolve = Path.resolve
+
+        def _resolve(path, *args, **kwargs):
+            if "loop" in path.parts:
+                raise RuntimeError(f"Symlink loop from {str(path)!r}")
+            return real_resolve(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "resolve", _resolve)
+        found = default_downloads_dir()
+        assert found == (target if override else target / "downloads")
+
 
 class TestStoreOverridesMustBeAbsolute:
     """One policy for every variable that moves a store.

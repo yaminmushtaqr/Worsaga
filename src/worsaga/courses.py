@@ -10,7 +10,8 @@ The two failure modes are raised as exceptions so each surface can present
 them in its own idiom — the CLI as a human ``Error:`` line, the MCP tools
 as a structured ``{"error", "error_code"}`` dict:
 
-- :class:`CourseResolutionError` — no enrolled course matched the query.
+- :class:`CourseResolutionError` — no enrolled course matched the query
+  (:class:`CourseNotMatchedError` when a short code matched none).
 - :class:`CourseAmbiguousError` — a prefix matched more than one course
   (a subclass of :class:`CourseResolutionError`, carrying the matched
   course dicts as ``candidates`` for a structured candidate list).
@@ -63,6 +64,20 @@ def numeric_course_id(raw: object) -> int | None:
 
 class CourseResolutionError(ValueError):
     """Raised when a course identifier cannot be resolved to one course."""
+
+
+class CourseNotMatchedError(CourseResolutionError):
+    """Raised when a course short code matches no enrolled course.
+
+    Its message lists every enrolled course's code, which is what a
+    person at a terminal wants next. A surface that bounds what it sends
+    says something shorter: the list grows with the enrolment. *query*
+    is the code as a listing shows it.
+    """
+
+    def __init__(self, query: str, message: str):
+        self.query = query
+        super().__init__(message)
 
 
 class CourseAmbiguousError(CourseResolutionError):
@@ -233,7 +248,8 @@ def resolve_course_id(
         raise CourseAmbiguousError(text, prefix_matches)
 
     available = ", ".join(sorted(_shown_code(c) or "?" for c in courses))
-    raise CourseResolutionError(
+    raise CourseNotMatchedError(
+        shown_query,
         f"no enrolled course matching '{shown_query}'.\n"
         f"Available short-codes: {available}"
     )

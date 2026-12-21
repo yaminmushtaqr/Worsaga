@@ -189,10 +189,13 @@ def _resolved(directory: Path) -> Path:
     ``resolve()`` reaches the filesystem and can fail on a path the OS
     declines to inspect. An unresolved absolute path is still a usable
     answer, and this is a directory name, not a security boundary.
+    Python 3.10 to 3.12 raise RuntimeError, with the path in it, for a
+    symbolic link that leads back to itself; later versions raise
+    nothing there. It is the same answer either way.
     """
     try:
         return directory.resolve()
-    except OSError:
+    except (OSError, RuntimeError):
         return directory
 
 

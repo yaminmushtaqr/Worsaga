@@ -168,6 +168,7 @@ from worsaga.config import (
 from worsaga.controls import strip_control_sequences
 from worsaga.courses import (
     CourseAmbiguousError,
+    CourseNotMatchedError,
     CourseResolutionError,
     numeric_course_id,
     resolve_course_id,
@@ -207,6 +208,7 @@ from worsaga.materials import (
     strip_file_urls,
 )
 from worsaga.models import as_int, course_record, plain_text
+from worsaga.output import truncate_cell
 from worsaga.sections import (
     WeekNotFoundError,
     section_names,
@@ -1202,6 +1204,32 @@ def _course_ambiguous(exc: CourseAmbiguousError) -> dict[str, Any]:
     )
 
 
+#: How much of a course code that matched nothing an error repeats.
+_QUOTED_CODE_CHARS = 80
+
+
+def _course_unresolved(exc: CourseResolutionError) -> dict[str, Any]:
+    """Return the structured error for a course argument that names none.
+
+    A code that matches no course is answered without the list of every
+    enrolled code the command line gives, as an ambiguous one is: for an
+    account with hundreds of courses that list alone went past the
+    response bound. The code is repeated cut to a fixed length, since it
+    is whatever the caller sent. list_courses lists them all.
+    """
+    if isinstance(exc, CourseNotMatchedError):
+        return {
+            "error": (
+                "No enrolled course matches "
+                f"'{truncate_cell(exc.query, _QUOTED_CODE_CHARS)}'. "
+                "list_courses lists every course with its id and short "
+                "code; pass one of those as course_id."
+            ),
+            "error_code": "course_not_found",
+        }
+    return {"error": str(exc), "error_code": "course_not_found"}
+
+
 def _resolve_course_arg(
     client: MoodleClient, course_id: int | str | None,
 ) -> tuple[int | None, dict[str, Any] | None]:
@@ -1229,7 +1257,7 @@ def _resolve_course_arg(
     except CourseAmbiguousError as exc:
         return None, _course_ambiguous(exc)
     except CourseResolutionError as exc:
-        return None, {"error": str(exc), "error_code": "course_not_found"}
+        return None, _course_unresolved(exc)
 
 
 def _numeric_course_id(course_id: int | str | None) -> int | None:
@@ -2070,15 +2098,23 @@ def _destination(output_dir: str) -> Path | dict[str, Any]:
 
     Inside Worsaga's own downloads directory always: an absolute path, a
     path that climbs out, and one the system cannot make sense of are
-    refused alike, in words that name no folder.
+    refused alike, in words that name no folder. An absolute path is
+    refused before it is looked at, even one that leads inside, because
+    the argument is documented as relative and a host reads that rule;
+    so is a path with a drive or a root and no more, which joining would
+    put somewhere else on the same disk.
     """
     downloads_root = default_downloads_dir()
     if not output_dir:
         return downloads_root
+    if Path(output_dir).anchor:
+        return {"error": _INVALID_OUTPUT_DIR, "error_code": "invalid_output_dir"}
     try:
         candidate = (downloads_root / output_dir).resolve()
         inside = candidate.is_relative_to(downloads_root.resolve())
-    except (OSError, ValueError):
+    except (OSError, RuntimeError, ValueError):
+        # RuntimeError: a symbolic link that leads back to itself, on
+        # Python 3.10 to 3.12, said with its path.
         inside = False
     if not inside:
         return {"error": _INVALID_OUTPUT_DIR, "error_code": "invalid_output_dir"}
@@ -2956,7 +2992,7 @@ def build_search_index(
     except CourseAmbiguousError as exc:
         return _course_ambiguous(exc)
     except CourseResolutionError as exc:
-        return {"error": str(exc), "error_code": "course_not_found"}
+        return _course_unresolved(exc)
     except PrincipalMismatchError:
         return _store_problem("index", "other_account")
     except TextIndexError as exc:
