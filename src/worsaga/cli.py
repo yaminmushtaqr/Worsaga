@@ -1665,7 +1665,7 @@ def _with_interpreter(
         return f"{before}{python}{after}", []
     options = []
     quoted = "'" + re.sub(
-        "['\u2018\u2019\u201a\u201b]", lambda quote: quote.group() * 2, python,
+        r"['\u2018\u2019\u201a\u201b]", lambda quote: quote.group() * 2, python,
     ) + "'"
     options.append({
         "label": "in PowerShell",
