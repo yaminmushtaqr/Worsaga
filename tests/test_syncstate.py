@@ -941,6 +941,60 @@ class TestAStateFileThatCannotBeUsed:
         )
         assert result["outcome"] == "success"
 
+    @pytest.mark.parametrize("below", ["", "deeper"])
+    def test_a_file_where_its_folder_should_be_is_a_problem(
+        self, tmp_path, monkeypatch, below,
+    ):
+        blocker = tmp_path / "a-file"
+        blocker.write_text("x", encoding="utf-8")
+        state_dir = blocker / below if below else blocker
+        monkeypatch.setenv("WORSAGA_STATE_DIR", str(state_dir))
+
+        problem = syncstate.state_problem()
+
+        assert problem is not None
+        assert "not a folder but a file" in problem
+        assert blocker.read_text(encoding="utf-8") == "x"
+
+    @pytest.mark.parametrize("error", [
+        NotADirectoryError(20, "Not a directory"),
+        FileNotFoundError(2, "The system cannot find the path specified"),
+    ], ids=["posix", "windows"])
+    def test_each_system_s_way_of_saying_so_reads_the_same(
+        self, tmp_path, monkeypatch, error,
+    ):
+        """What each system raises for a path through a file, either here."""
+        blocker = tmp_path / "a-file"
+        blocker.write_text("x", encoding="utf-8")
+        monkeypatch.setenv("WORSAGA_STATE_DIR", str(blocker))
+        path = syncstate.sync_state_path()
+
+        def opening(file, *args, **kwargs):
+            if str(file) == str(path):
+                raise error
+            return open(file, *args, **kwargs)
+
+        monkeypatch.setattr(syncstate, "open", opening, raising=False)
+        problem = syncstate.state_problem()
+        monkeypatch.delattr(syncstate, "open")
+
+        assert problem is not None
+        assert "not a folder but a file" in problem
+
+    def test_a_state_folder_not_made_yet_is_no_reason_to_stop(
+        self, tmp_path, monkeypatch,
+    ):
+        """Guards the guard: the first sync on a machine finds no folder."""
+        monkeypatch.setenv(
+            "WORSAGA_STATE_DIR", str(tmp_path / "not-yet" / "made"),
+        )
+        assert syncstate.state_problem() is None
+        result = run_sync(
+            _FakeClient(), cache_path=tmp_path / "cache.db", unattended=True,
+        )
+        assert result["outcome"] == "success"
+        assert read_site_state(SITE)["last_outcome"] == "success"
+
     def test_a_watch_cycle_is_refused_the_same_way(self, tmp_path):
         from worsaga.watch import run_watch
 
@@ -1670,19 +1724,28 @@ class TestARejectionIsRecordedWhateverTheCacheDoes:
         assert state["last_outcome"] == "success"
         assert state["consecutive_failures"] == 0
 
+    @pytest.mark.parametrize("cache_beside_state", [True, False],
+                             ids=["shared-directory", "separate-cache"])
     def test_a_broken_state_directory_too_still_ends_in_an_outcome(
-        self, tmp_path, monkeypatch,
+        self, tmp_path, monkeypatch, cache_beside_state,
     ):
-        # The default layout: cache, lock and sync state in one directory.
+        # Shared is the default layout: cache, lock and sync state in one
+        # directory. Separate is a cache that can still be written, which
+        # must not let an unattended run go where nothing can be recorded.
         blocker = tmp_path / "not-a-directory"
         blocker.write_text("x", encoding="utf-8")
         monkeypatch.setenv("WORSAGA_STATE_DIR", str(blocker))
-        client = _CountingClient()
-        result = run_sync(
-            client, cache_path=blocker / "cache.db", unattended=True,
+        cache_path = (
+            blocker / "cache.db" if cache_beside_state
+            else tmp_path / "cache" / "cache.db"
         )
-        assert result["outcome"] == "skipped"
+        client = _CountingClient()
+        result = run_sync(client, cache_path=cache_path, unattended=True)
+        assert result["outcome"] == "failed"
+        assert result["state_unreadable"] is True
         assert client.course_fetches == 0
+        assert "not a folder but a file" in result["warnings"][0]
+        assert not cache_path.exists()
         # Nowhere to record it, which is why status cannot show it.
         assert read_site_state(SITE) == {}
 

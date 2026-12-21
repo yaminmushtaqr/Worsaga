@@ -112,6 +112,7 @@ import urllib.error
 from pathlib import Path
 from typing import Any
 
+from worsaga.cache import _refuse_a_path_through_a_file
 from worsaga.client import (
     DownloadError,
     MoodleRateLimitedError,
@@ -273,12 +274,22 @@ def _load_sites(path: Path) -> dict[str, Any]:
     Nothing is recorded when there is no file, or a file holding nothing
     at all. One that could not be read, or that is not the record this
     writes, raises :class:`_Unreadable` saying which: what it holds is
-    not known, which is not the same as there being nothing.
+    not known, which is not the same as there being nothing. So does a
+    path that runs through a file instead of a folder, where nothing can
+    ever be recorded.
     """
     try:
         with open(path, encoding="utf-8") as handle:
             text = handle.read()
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
+        # A folder not made yet, or one whose name a file has taken:
+        # POSIX tells the two apart and Windows does not, so they are
+        # told apart here, the same way on both.
+        try:
+            _refuse_a_path_through_a_file(path)
+        except OSError as exc:
+            reason = getattr(exc, "strerror", None) or str(exc)
+            raise _Unreadable(f"could not be read ({reason})") from None
         return {}
     except (OSError, ValueError) as exc:
         reason = getattr(exc, "strerror", None) or type(exc).__name__
