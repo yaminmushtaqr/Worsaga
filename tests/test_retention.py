@@ -705,6 +705,77 @@ class TestIndexEnrolment:
             assert store.unenrolled_courses(OTHER_SCOPE) == {}
 
 
+class TestCommandLine:
+    def test_config_shows_the_retention_in_effect(self, capsys, monkeypatch):
+        monkeypatch.setenv(RETAIN_DISAPPEARED_ENV, "30")
+        from worsaga.cli import main
+
+        main(["config"])
+        out = capsys.readouterr().out
+        assert "Retention (applied at the end of each sync" in out
+        assert f"180 days (default; {RETAIN_CHANGES_ENV}" in out
+        assert f"30 days (environment; {RETAIN_DISAPPEARED_ENV}" in out
+        assert f"{KEEP_UNENROLLED_ENV}=1 keeps them" in out
+
+    def test_config_json_carries_the_settings(self, capsys, monkeypatch):
+        monkeypatch.setenv(KEEP_UNENROLLED_ENV, "on")
+        from worsaga.cli import main
+
+        main(["config", "--json"])
+        retention = json.loads(capsys.readouterr().out)["retention"]
+        assert retention["changes_days"] == 180
+        assert retention["keep_unenrolled"] is True
+        assert retention["variables"]["keep_unenrolled"] == KEEP_UNENROLLED_ENV
+
+    def test_an_unusable_value_is_shown_as_a_problem(self, capsys, monkeypatch):
+        monkeypatch.setenv(RETAIN_CHANGES_ENV, "soon")
+        from worsaga.cli import main
+
+        main(["--demo", "doctor"])
+        out = capsys.readouterr().out
+        assert "recorded changes:    not usable" in out
+        assert "nothing is pruned until it is fixed" in out
+
+    def test_a_course_left_is_said_once_then_hidden_until_asked_for(
+        self, capsys, monkeypatch,
+    ):
+        from worsaga.cli import main
+        from worsaga.demo import DemoMoodleClient
+
+        main(["--demo", "sync"])
+        contents = DemoMoodleClient.get_course_contents
+
+        def with_a_new_file(self, course_id):
+            sections = contents(self, course_id)
+            if int(course_id) == 101:
+                sections[0]["modules"].append(_module(101, 99901, "econ-extra.txt"))
+            return sections
+
+        monkeypatch.setattr(DemoMoodleClient, "get_course_contents", with_a_new_file)
+        main(["--demo", "sync"])
+        courses = DemoMoodleClient.get_courses
+        monkeypatch.setattr(
+            DemoMoodleClient, "get_courses",
+            lambda self: [c for c in courses(self) if c["id"] != 101],
+        )
+        capsys.readouterr()
+        main(["--demo", "sync"])
+        out = capsys.readouterr().out
+        assert "ECON101 is no longer among your enrolled courses" in out
+        assert f"set {KEEP_UNENROLLED_ENV}=1 to keep it" in out
+        main(["--demo", "sync"])
+        assert "no longer among" not in capsys.readouterr().out
+
+        main(["--demo", "changes", "--since", "3650d"])
+        shown = capsys.readouterr()
+        assert "econ-extra.txt" not in shown.out
+        assert "1 more from courses you are no longer enrolled in (ECON101)" in shown.err
+        main(["--demo", "changes", "--since", "3650d", "--include-unenrolled"])
+        shown = capsys.readouterr()
+        assert "econ-extra.txt" in shown.out
+        assert "no longer enrolled" not in shown.err
+
+
 def _break_fts_format(index_path):
     """Give the index's full-text tables a format this SQLite does not know.
 

@@ -162,13 +162,18 @@ from worsaga.textindex import (
     search_text_index,
 )
 from worsaga.sync import (
+    KEEP_UNENROLLED_ENV,
+    RETAIN_CHANGES_ENV,
+    RETAIN_DISAPPEARED_ENV,
     SYNC_CATEGORIES,
     SYNC_LOOKAHEAD_DAYS,
     UNATTENDED_SYNC_CATEGORIES,
     get_recent_changes,
     parse_sync_categories,
+    resolve_retention,
     resolve_sync_categories,
     run_sync,
+    unenrolled_courses,
 )
 from worsaga.messages import get_messages as get_messages_data
 from worsaga.messages import get_notifications as get_notifications_data
@@ -664,6 +669,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "--limit", type=_non_negative_int, default=20,
         help="Maximum hits to show (default: 20)",
     )
+    st.add_argument(
+        "--include-unenrolled", action="store_true",
+        help=(
+            "Also search courses you are no longer enrolled in, while "
+            "their text is still kept (see 'worsaga config')"
+        ),
+    )
 
     sk = sub.add_parser(
         "study-pack", parents=[_shared],
@@ -767,6 +779,13 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         choices=list(SYNC_CATEGORIES),
         help="Only show changes from one category",
+    )
+    ch.add_argument(
+        "--include-unenrolled", action="store_true",
+        help=(
+            "Also show changes from courses you are no longer enrolled "
+            "in, while they are still kept (see 'worsaga config')"
+        ),
     )
 
     wt = sub.add_parser(
@@ -2685,6 +2704,7 @@ def cmd_search_text(args: argparse.Namespace) -> None:
         # Only an identity this process already verified; asking for one
         # would turn 'search-text' into a networked command.
         principal=known_principal(client),
+        include_unenrolled=bool(getattr(args, "include_unenrolled", False)),
     )
 
     if _emit_data(args, result):
@@ -2699,6 +2719,7 @@ def cmd_search_text(args: argparse.Namespace) -> None:
             )
         else:
             print(f"No matches for '{args.query}'.")
+        _note_unenrolled(result.get("unenrolled_courses"), result.get("hits_hidden"))
         return
 
     print(f"{len(hits)} match(es) for '{args.query}':\n")
@@ -2714,6 +2735,27 @@ def cmd_search_text(args: argparse.Namespace) -> None:
         print(location)
         snippet = " ".join(str(hit.get("snippet", "")).split())
         print(f"  {snippet}\n")
+    _note_unenrolled(result.get("unenrolled_courses"), result.get("hits_hidden"))
+
+
+def _note_unenrolled(courses: list | None, hidden: int | None) -> None:
+    """Say that matches or changes from courses the user has left were held back.
+
+    Only when something was: a course that has vanished from a listing
+    is worth a sentence, a course that would not have been in it anyway
+    is not.
+    """
+    if not courses or not hidden:
+        return
+    names = ", ".join(
+        str(course.get("course_shortname") or course.get("course_id"))
+        for course in courses
+    )
+    print(
+        f"{hidden} more from courses you are no longer enrolled in ({names}) "
+        "not shown; add --include-unenrolled to see them.",
+        file=sys.stderr,
+    )
 
 
 def cmd_study_pack(args: argparse.Namespace) -> None:
@@ -2907,7 +2949,10 @@ def cmd_sync(args: argparse.Namespace) -> None:
         if stats["updated"]:
             notes.append(f"{stats['updated']} updated")
         if stats["adopted"]:
-            notes.append(f"{stats['adopted']} adopted (newly visible course)")
+            notes.append(
+                f"{stats['adopted']} adopted (newly visible course, or "
+                "back after retention removed it)"
+            )
         if stats.get("migrated"):
             notes.append(
                 f"{stats['migrated']} re-fingerprinted (storage format "
@@ -2924,8 +2969,67 @@ def cmd_sync(args: argparse.Namespace) -> None:
         _print_change_table(changes)
     else:
         print("\nNo changes since the last sync.")
+    _print_sync_housekeeping(result)
     for warning in result["warnings"]:
         print(f"Warning: {warning}", file=sys.stderr)
+
+
+def _print_sync_housekeeping(result: dict) -> None:
+    """Say what a sync did to the local copy, apart from the changes.
+
+    Courses found missing from the enrolment, courses back in it, and
+    what retention removed. None of it happened on Moodle, so none of it
+    is printed as a change.
+    """
+    enrolment = result.get("enrolment") or {}
+    lines = []
+    for course in enrolment.get("restored") or []:
+        lines.append(
+            f"{course.get('course_shortname') or course.get('course_id')} is "
+            "back in your enrolments; what was kept of it is shown again."
+        )
+    # Said on the run that finds the course gone, not on every run after.
+    newly = {course.get("course_id") for course in enrolment.get("unenrolled") or []}
+    for course in enrolment.get("no_longer_enrolled") or []:
+        if course.get("course_id") not in newly:
+            continue
+        name = course.get("course_shortname") or course.get("course_id")
+        if course.get("delete_after"):
+            fate = (
+                "its local copy will be deleted after "
+                f"{_display_timestamp(course['delete_after'])} "
+                f"(set {KEEP_UNENROLLED_ENV}=1 to keep it)"
+            )
+        else:
+            fate = "its local copy is kept"
+        lines.append(
+            f"{name} is no longer among your enrolled courses: hidden from "
+            f"'changes' and 'search-text'; {fate}."
+        )
+    for course in enrolment.get("deleted") or []:
+        lines.append(
+            f"{course.get('course_shortname') or course.get('course_id')}: "
+            "the local copy of this course you left was deleted."
+        )
+    retention = result.get("retention") or {}
+    removed = retention.get("removed") or {}
+    counts = [
+        (removed.get("changes", 0), "recorded change(s)"),
+        (removed.get("disappeared_items", 0), "item(s) gone from Moodle"),
+        (removed.get("unenrolled_items", 0)
+         + removed.get("unenrolled_changes", 0), "row(s) of courses you left"),
+        (removed.get("index_documents", 0), "indexed file(s) of courses you left"),
+    ]
+    said = [f"{count} {what}" for count, what in counts if count]
+    if said:
+        lines.append(
+            "Retention removed " + ", ".join(said)
+            + " older than the configured windows ('worsaga config')."
+        )
+    if lines:
+        print()
+        for line in lines:
+            print(line)
 
 
 def cmd_changes(args: argparse.Namespace) -> None:
@@ -2937,6 +3041,8 @@ def cmd_changes(args: argparse.Namespace) -> None:
     since_ts = parse_since(args.since, now=int(_time.time()))
     if since_ts is None:
         since_ts = int(_time.time()) - 7 * 86400
+    include = bool(getattr(args, "include_unenrolled", False))
+    principal = known_principal(client)
     changes = get_recent_changes(
         client.base_url,
         since_ts=since_ts,
@@ -2944,18 +3050,30 @@ def cmd_changes(args: argparse.Namespace) -> None:
         # Only an identity this process already verified; asking for one
         # would turn 'changes' into a networked command. Offline that is
         # None, and the cache resolves the account from what it holds.
-        principal=known_principal(client),
+        principal=principal,
+        include_unenrolled=include,
     )
     if _emit_data(args, changes):
         return
+    left: list = []
+    hidden = 0
+    if not include:
+        left = unenrolled_courses(client.base_url, principal=principal)
+        if left:
+            hidden = len(get_recent_changes(
+                client.base_url, since_ts=since_ts, category=args.category,
+                principal=principal, include_unenrolled=True,
+            )) - len(changes)
     if not changes:
         label = f" in category '{args.category}'" if args.category else ""
         print(
             f"No changes recorded{label} in the requested window "
             f"(--since {args.since}). Run 'worsaga sync' to check for new ones."
         )
+        _note_unenrolled(left, hidden)
         return
     _print_change_table(changes)
+    _note_unenrolled(left, hidden)
 
 
 def _same_configuration(first, second) -> bool:
@@ -3477,6 +3595,59 @@ _LOCATIONS_HINT = (
 )
 
 
+def _retention_settings() -> dict:
+    """Return the retention settings in effect, with the variable for each."""
+    return {
+        **resolve_retention(),
+        "variables": {
+            "changes_days": RETAIN_CHANGES_ENV,
+            "disappeared_days": RETAIN_DISAPPEARED_ENV,
+            "keep_unenrolled": KEEP_UNENROLLED_ENV,
+        },
+    }
+
+
+def _print_retention(settings: dict) -> None:
+    """Print how long the sync cache and the index keep what they keep.
+
+    Shared by ``config`` and ``doctor``. Each line says the window, where
+    it came from, and the variable that changes it.
+    """
+    sources = settings["sources"]
+    names = settings["variables"]
+
+    def _window(key: str, what: str) -> str:
+        days = settings[key]
+        if days is None:
+            held = "not usable (see below)"
+        elif days == 0:
+            held = "kept for ever"
+        else:
+            held = f"{days} days"
+        return (
+            f"  {what:<20} {held} ({sources[key]}; {names[key]}, "
+            "0 keeps them for ever)"
+        )
+
+    print("Retention (applied at the end of each sync that synced something):")
+    print(_window("changes_days", "recorded changes:"))
+    print(_window("disappeared_days", "disappeared items:"))
+    if settings["keep_unenrolled"]:
+        left = "hidden, and kept"
+    elif not settings["disappeared_days"]:
+        left = "hidden, and kept while disappeared items are"
+    else:
+        left = (
+            "hidden at once, deleted after the disappeared-item window"
+        )
+    print(
+        f"  {'courses you left:':<20} {left} ({sources['keep_unenrolled']}; "
+        f"{names['keep_unenrolled']}=1 keeps them)"
+    )
+    for problem in settings["problems"]:
+        print(f"  problem: {problem}; nothing is pruned until it is fixed")
+
+
 def _print_token_report(report: dict) -> None:
     """Say where the token comes from — never what it is — and what to do."""
     print(f"Token: {report['where']}.")
@@ -3491,6 +3662,7 @@ def cmd_doctor(args: argparse.Namespace) -> None:
     locations = storage_locations(
         creds_path=getattr(args, "creds_path", None),
     )
+    retention = _retention_settings()
     if _demo_mode(args):
         info = DemoMoodleClient().site_info()
         if _emit_data(args, {
@@ -3500,6 +3672,7 @@ def cmd_doctor(args: argparse.Namespace) -> None:
                 "username": info["username"],
                 "sitename": info["sitename"],
                 "locations": locations,
+                "retention": retention,
             }):
             return
         print("OK (demo mode - fake data, no network)")
@@ -3507,6 +3680,8 @@ def cmd_doctor(args: argparse.Namespace) -> None:
         print(f"  Site:   {info['sitename']}")
         print()
         _print_locations(locations)
+        print()
+        _print_retention(retention)
         return
 
     # Where the token is kept, looked at in the store itself: a missing
@@ -3570,6 +3745,7 @@ def cmd_doctor(args: argparse.Namespace) -> None:
             "sitename": sitename,
             "token": token_report,
             "locations": locations,
+            "retention": retention,
         }):
         return
 
@@ -3584,6 +3760,8 @@ def cmd_doctor(args: argparse.Namespace) -> None:
     _print_token_report(token_report)
     print()
     _print_locations(locations)
+    print()
+    _print_retention(retention)
 
 
 def cmd_config(args: argparse.Namespace) -> None:
@@ -3622,6 +3800,7 @@ def cmd_config(args: argparse.Namespace) -> None:
     token_report = describe_token(
         token=getattr(args, "token", None), creds_path=creds_path,
     )
+    retention = _retention_settings()
 
     if _emit_data(args, {
             "config_path": str(found) if found else str(DEFAULT_CONFIG_PATH),
@@ -3634,6 +3813,7 @@ def cmd_config(args: argparse.Namespace) -> None:
             "os": os_name,
             "token": token_report,
             "locations": locations,
+            "retention": retention,
         }):
         return
 
@@ -3652,6 +3832,8 @@ def cmd_config(args: argparse.Namespace) -> None:
     _print_token_report(token_report)
     print()
     _print_locations(locations)
+    print()
+    _print_retention(retention)
     print(
         "\n'worsaga purge' lists what can be deleted; 'worsaga logout' "
         "removes the stored token."

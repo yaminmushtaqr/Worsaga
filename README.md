@@ -710,6 +710,41 @@ deleted, whatever shape it is in.
 A cache written by a *newer* Worsaga is left alone entirely — neither
 migration runs against a format this build cannot be sure it understands.
 
+### How long it is kept
+
+Nothing a sync records is kept for ever by default. At the end of every
+sync that synced something — never one that failed or was skipped — the
+cache drops, for the account that ran it and no other:
+
+| What | Kept for | Setting (`0` keeps it for ever) |
+|---|---|---|
+| Recorded changes (what `worsaga changes` replays) and the record of past runs (the newest run is always kept) | 180 days | `WORSAGA_RETAIN_CHANGES_DAYS` |
+| Items that disappeared from Moodle (a past deadline, a file that was removed) | 90 days after they were last seen | `WORSAGA_RETAIN_DISAPPEARED_DAYS` |
+| A course you are no longer enrolled in: its cached rows, its recorded changes and its indexed text | the disappeared-item window, counted from the sync that found it gone | `WORSAGA_KEEP_UNENROLLED_COURSES=1` keeps them |
+
+An item only counts as disappeared when this sync read its course and
+did not find it: a category you did not select, one whose fetch failed, or
+a gradebook that could not be read this time keeps its rows. When an item
+is removed, a short digest of its key (no name, no title, no date) is kept
+for one more window, so that if it comes back it is taken in quietly
+instead of being announced as new.
+
+A course missing from a **complete** course list is marked at once: from
+then on `worsaga changes` and `worsaga search-text` leave it out and say
+how many results they held back (`--include-unenrolled` shows them), and
+the sync that noticed says so and when its local copy will be deleted. A
+course list that failed, came back empty, or had an entry without a course
+id marks nothing. A course that comes back before the window ends is shown
+again exactly as it was; one that comes back later is synced afresh, with
+what it already holds taken in quietly. A sync also updates the search
+index this way, if the index already holds your documents.
+
+An unusable value (not a whole number of days, or a keep setting that is
+not `1`/`0`, `true`/`false`, `yes`/`no`, `on`/`off`) makes the sync prune
+nothing and say why. `worsaga config` and `worsaga doctor` print the
+windows in effect and where each came from. Pruning only deletes rows; the
+file is rebuilt to hand the space back (`VACUUM`) only by `worsaga purge`.
+
 `worsaga sync` exits **1** when it could not fetch a single category, so a
 script or a scheduled job can tell a working sync from one that silently
 reached nothing; a partial sync prints its warnings and exits 0. With
@@ -868,6 +903,10 @@ Moodle, a fingerprint of its listing, the Worsaga version and the time —
 none of its text. A download that failed, including one whose connection
 ended before the whole file arrived, leaves no such record and is tried
 again by the next build.
+
+A course you are no longer enrolled in is left out of `search-text`
+(`--include-unenrolled` searches it too) and deleted from the index after
+the disappeared-item window; see [How long it is kept](#how-long-it-is-kept).
 
 An index built where Python's SQLite is 3.42 or later cannot be read by an
 older SQLite: Worsaga turns on SQLite's secure deletion for the index, and
@@ -1131,9 +1170,9 @@ platform-native data directory and `CONFIG` for the config directory:
 |---|---|---|---|---|
 | Credentials | `CONFIG/config.json` | Moodle URL, user id, and the **web-service token** unless it is in the credential store | JSON, owner-only (`0600`; on Windows its own access list); the token in plain text when the `secure` extra is not installed | `worsaga logout` removes the token and keeps the URL; also reset the token in Moodle |
 | Token, with the `secure` extra | The operating system's credential store: service `worsaga:` plus sixteen hex characters from the site address, user `user id <n>` (`worsaga config` prints both) | The **web-service token** | Only when setup stored it there | `worsaga logout` (or `purge --config --yes`) |
-| Sync cache | `DATA/cache.db` (`WORSAGA_CACHE_PATH`) | Deadlines, file metadata, grades, forum discussion metadata, recorded change events | Forums excluded from unattended syncs; instructor feedback stored as presence + hash, never text, unless `--store-feedback` | `worsaga purge --cache --yes` |
+| Sync cache | `DATA/cache.db` (`WORSAGA_CACHE_PATH`) | Deadlines, file metadata, grades, forum discussion metadata, recorded change events, the courses you are no longer enrolled in, and a short digest of each item retention removed in the last window | Forums excluded from unattended syncs; instructor feedback stored as presence + hash, never text, unless `--store-feedback`; pruned after each sync (see [How long it is kept](#how-long-it-is-kept)) | `worsaga purge --cache --yes` |
 | Demo sync cache | `DATA/cache-demo.db` (always beside the sync cache) | Fabricated demo-mode rows only | Created, empty, by the first demo-mode command that reads the cache (a `--demo changes`, say), and filled by a `--demo` sync | `worsaga purge --cache --yes` |
-| Search index | `DATA/search.db` (`WORSAGA_INDEX_PATH`) | Extracted page text of your course materials (SQLite FTS5), each file's name and place in the course, and the name and place of each file whose text could not be extracted | Built only when you run `worsaga index` | `worsaga purge --index --yes` |
+| Search index | `DATA/search.db` (`WORSAGA_INDEX_PATH`) | Extracted page text of your course materials (SQLite FTS5), each file's name and place in the course, the name and place of each file whose text could not be extracted, and the courses you are no longer enrolled in | Built only when you run `worsaga index`; a course you left is deleted from it after the disappeared-item window | `worsaga purge --index --yes` |
 | Demo search index | `DATA/search-demo.db` (always beside the search index) | Fabricated demo-mode documents only | Created, empty, by the first demo-mode search, and filled by a `--demo` index | `worsaga purge --index --yes` |
 | Downloads | `DATA/downloads/` (`WORSAGA_DOWNLOADS_DIR`) | Course files you downloaded, and unfinished downloads (`*.part`) | Created on first download | `worsaga purge --downloads --yes` |
 | Study packs | `DATA/downloads/` unless `--output` says otherwise | A week's extracted material as Markdown | Written only when you ask for one | `worsaga purge --downloads --yes`; one written with `--output` outside the downloads directory is yours to delete |

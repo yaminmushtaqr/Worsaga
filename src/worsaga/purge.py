@@ -853,14 +853,15 @@ def storage_locations(
         ("cache", "Sync cache", cache_store.default_cache_path,
          "WORSAGA_CACHE_PATH",
          "deadlines, file metadata, grades, forum discussion metadata, "
-         "recorded changes", "worsaga purge --cache", True),
+         "recorded changes, the courses you have left; kept for the "
+         "retention windows below", "worsaga purge --cache", True),
         ("cache_demo", "Demo sync cache", cache_store.demo_cache_path,
          "WORSAGA_CACHE_PATH",
          "fabricated demo-mode rows only", "worsaga purge --cache", False),
         ("index", "Search index", textindex.default_index_path,
          "WORSAGA_INDEX_PATH",
-         "extracted page text of course materials",
-         "worsaga purge --index", False),
+         "extracted page text of course materials, and the courses you "
+         "have left", "worsaga purge --index", False),
         ("index_demo", "Demo search index", textindex.demo_index_path,
          "WORSAGA_INDEX_PATH",
          "fabricated demo-mode documents only", "worsaga purge --index",
