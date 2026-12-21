@@ -41,6 +41,10 @@ def test_render_yaml_requires_pyyaml_when_missing():
     # for that.
     assert "worsaga update" in str(raised.value)
     assert "pip install" not in str(raised.value)
+    # Only pip's command names the extras; pipx and uv tool add one their
+    # own way, and the message says how for each.
+    assert "pipx inject" in str(raised.value)
+    assert 'uv tool install "worsaga[mcp,yaml]"' in str(raised.value)
 
 
 def test_the_mcp_servers_install_hint_does_not_assume_pip():

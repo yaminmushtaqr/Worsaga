@@ -115,6 +115,13 @@ worthless.
   (the config file, the state records) or opens it (the cache and the
   index). Downloaded files already on disk, and the folders themselves,
   keep what they inherited.
+- **What redaction is for.** Worsaga removes the token, and anything shaped
+  like a credential, from what it prints, logs and returns, so that an
+  accidental reflection - Moodle echoing a link with the token in it, an
+  error message, a log line - never reaches a terminal, a log or an agent.
+  It does not try to defeat somebody who already holds the token and splits
+  it on purpose, around a control sequence in a course title, say: they
+  have nothing left to take.
 - Prefer the guided `worsaga setup` flow.
 - Do not paste `worsaga --json` output publicly if it includes course, grade,
   message, material, or internal Moodle information.

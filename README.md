@@ -309,9 +309,11 @@ worsaga --json deadlines
 ```
 
 YAML output is optional. It needs the `yaml` extra, added the way this copy
-of Worsaga was installed: `worsaga update` says which way that was and gives
-the command, which you run with `"worsaga[mcp,yaml]"` in place of
-`"worsaga[mcp]"`. Then:
+of Worsaga was installed, which `worsaga update` tells you. Installed with
+pip, run the command it gives with `"worsaga[mcp,yaml]"` in place of
+`"worsaga[mcp]"`. With pipx, inject PyYAML into the environment it names
+(`pipx inject worsaga pyyaml` for the usual one); with uv tool, install it
+again with the extra (`uv tool install "worsaga[mcp,yaml]"`). Then:
 
 ```
 worsaga --yaml courses
@@ -599,8 +601,11 @@ disk image (`.iso`, `.dmg`, ...). A file is judged by its name and by the
 type the site declares for it, and either is enough. `download_material`
 answers `error_code: "download_refused"` with the kind in `reason`, and
 `extract_material` refuses such a file the same way when it would otherwise
-read it. To allow them, set `WORSAGA_MCP_RISKY_DOWNLOADS=allow` in the
-server's `env`, next to `WORSAGA_MCP_CAPABILITIES`; no tool argument can.
+read it. `get_weekly_summary`, `export_study_pack` and `build_search_index`
+read a week's files too: they leave such a file unfetched, and a warning in
+the result names it. To allow them, set
+`WORSAGA_MCP_RISKY_DOWNLOADS=allow` in the server's `env`, next to
+`WORSAGA_MCP_CAPABILITIES`; no tool argument can.
 Archives, the older Office formats (`.doc`, `.xls`, `.ppt`), PDF, HTML and
 source code other than those scripts are not refused: opening one runs
 nothing by itself, or runs it in a viewer's own sandbox, and they are
@@ -671,10 +676,16 @@ gradebook that did not change, and an edit made across the upgrade is
 reported once.
 There is one exception from the version that began removing terminal
 control sequences and invisible direction-override characters from Moodle's
-text. A grade or forum item whose stored name, title or feedback held one
-of those characters is compared against the cleaned text, so it is reported
-once as updated on the first sync after upgrading although Moodle did not
-change it. Ordinary text is unaffected.
+text, and reading HTML entities and tags in the right order. A change is
+detected by comparing a few fields of each item: for a grade, the grade as
+shown, its percentage and status, and its feedback; for a forum discussion,
+its title and when it was last modified. A grade whose shown value or
+feedback, or a discussion whose title, held one of those characters - or a
+written angle bracket (`&lt;`, `&gt;`), which earlier versions could drop
+along with the text beside it - is compared against the corrected text, so
+it is reported once as updated on the first sync after upgrading although
+Moodle did not change it. A grade item's name is not one of those fields,
+so a name alone is never reported. Ordinary text is unaffected.
 A row the scrub did not reach — a cache shared with an older Worsaga, which
 rewrites fingerprints on its way past — is still recognised as an older
 shape and counted as `re-fingerprinted (storage format changed, not
@@ -1119,6 +1130,17 @@ That covers an unexpected crash as well. A traceback from an exception the
 CLI did not handle is formatted and filtered while the wrapped streams are
 still in place, rather than being printed by the interpreter after they have
 been put back, and the command still exits non-zero.
+
+The same boundary removes terminal control sequences and the invisible
+characters that reorder or hide text from everything it passes, since most
+of it was written by a course site; log records are cleaned the same way,
+for the handlers that write past the wrapped streams. Credentials are
+redacted both before and after that, so neither step can hide one from the
+other. `--json` and `--yaml` documents are cleaned string by string before
+they are rendered and then printed as rendered. All of this is there for
+the accident - a token reflected into an error, a link or a log line - and
+does not try to piece back together a token that somebody who already holds
+it has split on purpose around a control sequence.
 
 Reading changes nothing on Moodle, but read-only LMS data is still sensitive.
 Course materials, grades, messages, notifications, and Moodle URLs may all

@@ -33,11 +33,17 @@ def render_yaml(payload: Any) -> str:
     try:
         yaml = importlib.import_module("yaml")
     except ImportError as exc:
+        # The way to add an extra depends on what installed this copy, and
+        # only pip's upgrade command names the extras at all: `pipx upgrade`
+        # and `uv tool upgrade` take none, and some installations get no
+        # command from `worsaga update`.
         raise RuntimeError(
             "YAML output requires PyYAML, which the yaml extra installs. Run "
-            "`worsaga update` to see how this copy was installed and the "
-            'command that upgrades it, and run that command with "worsaga[mcp,yaml]" '
-            'in place of "worsaga[mcp]".'
+            "`worsaga update` to see how this copy was installed. If with "
+            'pip, run the command it gives with "worsaga[mcp,yaml]" in place '
+            'of "worsaga[mcp]"; if with pipx, run `pipx inject` with the name '
+            "of the environment it gives and pyyaml; if with uv tool, run "
+            '`uv tool install "worsaga[mcp,yaml]"`.'
         ) from exc
     return yaml.safe_dump(payload, sort_keys=False, allow_unicode=True).rstrip()
 
