@@ -405,13 +405,15 @@ class _Reach:
     (:func:`_withheld`). *owned_look* is what the store said about the
     entry for Worsaga's own config file (:func:`_store_look`), kept so
     that a logout's decision goes by the same answer instead of asking
-    again.
+    again; *external_look* the same for a credentials file in use that
+    keeps its token in the store.
     """
 
     def __init__(self) -> None:
         self.tokens: list[str] = []
         self.unread = False
         self.owned_look: dict[str, Any] | None = None
+        self.external_look: dict[str, Any] | None = None
 
     def add(self, token: object) -> None:
         if isinstance(token, str) and token.strip():
@@ -466,9 +468,8 @@ def _remember_stored_tokens(
                 reach.owned_look = _store_look(stored)
                 _remember_store_token(reach.owned_look, reach)
             elif look_in_store and config.points_to_store(stored):
-                _remember_store_token(
-                    _store_look(stored, already=reach.owned_look), reach,
-                )
+                reach.external_look = _store_look(stored, already=reach.owned_look)
+                _remember_store_token(reach.external_look, reach)
             continue
         try:
             text = Path(path).read_text(encoding="utf-8", errors="replace")
@@ -2810,9 +2811,23 @@ def _in_use_from_the_store(
     return in_use is not None and credstore.same_entry(in_use, entry)
 
 
+def _holds_nothing(look: dict[str, Any] | None) -> bool:
+    """Whether the store, asked about *look*'s entry, said there is no token.
+
+    It answered, and the entry was empty: not a store that could not be
+    reached or would not say, which may still hold one.
+    """
+    return (
+        look is not None and look["entry"] is not None
+        and look["status"] is not None and look["status"].ready
+        and look["failure"] is None and look["found"] is None
+    )
+
+
 def _revocation_site(
     *, url: str | None, external: Path | None, owned: Path | None,
     shadowed: Path, found: tuple[str, str] | None = None,
+    in_use_empty: bool = False,
 ) -> str:
     """The site whose Security keys page revokes the token at issue, or ``""``.
 
@@ -2830,11 +2845,16 @@ def _revocation_site(
     not say the token is there. That token is held for the file as much
     as one it names, and is revoked on the site its entry was made for
     (:func:`_entry_site`), or on none that can be named.
+
+    *in_use_empty* says that the file in use keeps its token in the
+    store, and the store, asked, has none in its entry (:func:`_holds_nothing`):
+    that file holds no token, whatever it says, and the token at issue is
+    another one. A store that could not say is no such answer.
     """
     named = url or os.environ.get("WORSAGA_URL", "")
     in_use = owned if owned is not None else external
     stored = (_read_stored(in_use) if in_use is not None else None) or {}
-    if _keeps_a_token(stored):
+    if _keeps_a_token(stored) and not (in_use_empty and not stored.get("token")):
         return _stored_for(stored, url)
     if owned is not None and found is not None:
         return _entry_site(found, stored, url)
@@ -2938,9 +2958,18 @@ def _logout_decision(
         look = _store_look(stored)
     store_action, store_problem, store_token = _store_preview(look)
     reach.add(store_token)
+    # What the store said for the file in use, when it was asked about
+    # that file as it still is: kept from the look the tokens were
+    # gathered by, not asked again.
+    theirs_look = reach.external_look
+    if theirs_look is not None and (
+        external is None or theirs_look["stored"] != _read_stored(external)
+    ):
+        theirs_look = None
     site = _revocation_site(
         url=url, external=external, owned=owned if owned_in_use else None,
         shadowed=owned, found=look["entry"] if store_token is not None else None,
+        in_use_empty=not owned_in_use and _holds_nothing(theirs_look),
     )
     if _withheld(site, reach):
         site = ""
@@ -2968,12 +2997,18 @@ def _logout_decision(
         # store still holds for it when the file no longer says so: the
         # look above found it, and nothing here removes it either -
         # unless the file in use keeps its token in that same entry,
-        # which is then the token in use, said where that file is.
-        in_file = _holds_token(owned)
+        # which is then the token in use, said where that file is. So
+        # is a pointer Worsaga's own file has to that entry: one token,
+        # not a second. A copy written in the file itself is still one.
+        shares_the_entry = _in_use_from_the_store(external, look["entry"])
+        in_file = _holds_token(owned) and not (
+            config.points_to_store(stored) and not stored.get("token")
+            and shares_the_entry
+        )
         in_store = (
             store_action["remove_token"]
             if store_action is not None and not config.points_to_store(stored)
-            and not _in_use_from_the_store(external, look["entry"])
+            and not shares_the_entry
             else None
         )
         shadowed = in_file or in_store is not None

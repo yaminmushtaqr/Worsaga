@@ -998,13 +998,17 @@ class TestWhatTheChecksFindIsNotPrinted:
         assert memory_store.entries == {}
         assert json.loads(out)["revoke_url"] == TOKEN_PAGE
 
+    @pytest.mark.parametrize(
+        "pointer", [{}, {"token_store": "keyring"}], ids=["unmarked", "pointing"],
+    )
     def test_one_entry_two_files_name_is_asked_for_once_and_described_once(
-        self, memory_store, monkeypatch, capsys, tmp_path,
+        self, memory_store, monkeypatch, capsys, tmp_path, pointer,
     ):
         """The file in use keeps its token in the entry Worsaga's own file
-        leads to as well. One entry, one question to the store, and it is
-        not then also called a token that is not in use."""
-        self._owned(monkeypatch, {"url": SITE, "userid": 42})
+        leads to as well, whether or not Worsaga's own says the token is
+        there. One entry, one question to the store, and it is not then
+        also called a token that is not in use."""
+        self._owned(monkeypatch, {"url": SITE, "userid": 42, **pointer})
         entry = credstore.entry_name(SITE, 42)
         memory_store.entries[entry] = self.TOKEN
         other = tmp_path / "other.json"
@@ -1024,6 +1028,53 @@ class TestWhatTheChecksFindIsNotPrinted:
         assert result["revoke_url"] == TOKEN_PAGE
         assert memory_store.entries == {entry: self.TOKEN}
         assert self.TOKEN not in out + err
+
+    def test_a_copy_written_in_worsagas_own_file_is_still_a_second_token(
+        self, memory_store, monkeypatch, capsys, tmp_path,
+    ):
+        """Guards the guard: a pointer to the shared entry is no second
+        token, a token written beside it is."""
+        copy = "fedcba9876543210" * 2
+        self._owned(monkeypatch, {
+            "url": SITE, "userid": 42, "token_store": "keyring", "token": copy,
+        })
+        entry = credstore.entry_name(SITE, 42)
+        memory_store.entries[entry] = self.TOKEN
+        other = tmp_path / "other.json"
+        other.write_text(json.dumps(
+            {"url": SITE, "userid": 42, "token_store": "keyring"},
+        ))
+
+        code, out, err = _run(
+            ["--creds-path", str(other), "--json", "logout"], capsys,
+        )
+
+        assert code == 1
+        assert "It is not the one in use, so it was left alone" in json.loads(out)["error"]
+        assert copy not in out + err
+
+    def test_the_only_token_found_is_revoked_where_it_was_stored(
+        self, memory_store, monkeypatch, capsys, tmp_path,
+    ):
+        """The file in use says its token is in the store, and the store,
+        asked, has nothing in that entry. The token logout found is the
+        one Worsaga's own file leads to, and that site is the one named,
+        not the site of a file that holds nothing."""
+        self._owned(monkeypatch, {"url": SITE, "userid": 42})
+        memory_store.entries[credstore.entry_name(SITE, 42)] = self.TOKEN
+        other = tmp_path / "other.json"
+        other.write_text(json.dumps({
+            "url": "https://other.test.invalid", "userid": 9,
+            "token_store": "keyring",
+        }))
+
+        code, out, _ = _run(
+            ["--creds-path", str(other), "--json", "logout"], capsys,
+        )
+
+        assert code == 1
+        assert json.loads(out)["revoke_url"] == TOKEN_PAGE
+        assert "other.test.invalid/user/managetoken.php" not in out
 
     @pytest.mark.parametrize(
         "argv",
