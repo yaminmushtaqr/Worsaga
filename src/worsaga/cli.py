@@ -2682,9 +2682,11 @@ def _select_week_material(
             if candidates:
                 print("\nAvailable materials:", file=sys.stderr)
                 for c in candidates:
+                    # Named as the line printed before a fetch names it: a
+                    # file name of spaces alone is called after its module.
+                    shown = material_display_name(c, fallback="material")
                     print(
-                        f"  [{c['index']}] {c['file_name'] or c['module_name']}"
-                        f"  ({c['section_name']})",
+                        f"  [{c['index']}] {shown}  ({c['section_name']})",
                         file=sys.stderr,
                     )
         sys.exit(1)

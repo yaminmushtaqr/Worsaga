@@ -1377,6 +1377,43 @@ class TestCmdDownloadExecution:
         for c in result["candidates"]:
             assert "file_url" not in c
 
+    @pytest.mark.parametrize("command", ["download", "extract"])
+    @pytest.mark.parametrize("blank", ["   ", "\t"], ids=repr)
+    def test_a_blank_file_name_is_listed_by_its_module(
+        self, tmp_path, capsys, command, blank,
+    ):
+        """Neither of two chosen: the list a person picks from calls a file
+        whose name is spaces alone after its module, as the line printed
+        before a fetch does, rather than printing the spaces."""
+        from worsaga.cli import main
+
+        client = self._mock_client()
+        client.get_course_contents.return_value = [{
+            "id": 101, "name": "Week 3", "section": 3,
+            "modules": [
+                {
+                    "id": 2010, "name": "Week Three.exe", "modname": "resource",
+                    "contents": [{**_make_file("x.pdf"), "filename": blank}],
+                },
+                {
+                    "id": 2011, "name": "Seminar Notes", "modname": "resource",
+                    "contents": [_make_file("week3_seminar.pdf")],
+                },
+            ],
+        }]
+        argv = [command, "42", "--week", "3"]
+        if command == "download":
+            argv += ["--output", str(tmp_path)]
+
+        with patch("worsaga.cli._client", return_value=client), \
+             pytest.raises(SystemExit) as exc_info:
+            main(argv)
+
+        assert exc_info.value.code == 1
+        err = capsys.readouterr().err
+        assert "  [0] Week Three.exe  (Week 3)\n" in err
+        assert "  [1] week3_seminar.pdf  (Week 3)\n" in err
+
     @patch("worsaga.cli._client")
     def test_download_by_index_json(self, mock_client_fn, tmp_path, capsys):
         client = self._mock_client()
