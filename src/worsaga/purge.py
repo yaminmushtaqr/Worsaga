@@ -2583,6 +2583,36 @@ def _revocation_site(
     return named or _site_text(stored)
 
 
+def _copy_left_behind(
+    stored: dict[str, Any], store_action: dict[str, Any] | None,
+) -> str | None:
+    """Why taking the token out would leave a copy of it in the file, or None.
+
+    A logout rewrites the file without its token and the note pointing to
+    the store, and keeps every other field: a copy of the token in one of
+    them (the site address, a field added by hand) would be reported
+    removed and printed by the next command. The tokens are the file's
+    own and, when the store holds one for this configuration, the
+    store's. Names the field, not the file.
+    """
+    tokens: list[object] = [stored.get("token")]
+    entry = _store_entry_of(stored)
+    if store_action is not None and entry is not None:
+        try:
+            tokens.append(credstore.read_token(*entry))
+        except credstore.CredentialStoreError:
+            pass
+    named = config.fields_holding_token(stored, tokens)
+    if not named:
+        return None
+    return (
+        f"the config file also holds the token in {config.described_fields(named)}, "
+        "and taking the token out would leave that copy where it is, so "
+        "nothing was removed. Take the token out of there yourself, then run "
+        "'worsaga logout' again."
+    )
+
+
 def _logout_decision(
     *, url: str | None = None, creds_path: str | Path | None = None,
 ) -> dict[str, Any]:
@@ -2676,6 +2706,10 @@ def _logout_decision(
     stored = _read_stored(owned) or {}
     holds = bool(stored.get("token"))
     store_action, store_problem = _store_preview(stored)
+    left_behind = _copy_left_behind(stored, store_action)
+    if left_behind is not None:
+        decision.update(refusal=left_behind, token_stored=True)
+        return decision
     decision["remove_token"] = holds
     decision["store_action"] = store_action
     decision["token_stored"] = (

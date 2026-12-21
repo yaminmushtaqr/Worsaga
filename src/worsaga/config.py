@@ -37,6 +37,7 @@ import json
 import os
 import stat
 import sys
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -624,6 +625,66 @@ def refuse_token_in_url(url: object, token: object) -> None:
             "example https://moodle.example.edu, and give the token "
             "separately."
         )
+
+
+#: The fields that go, or are rewritten, when the token is taken out of
+#: the config file: a copy of it in one of them does not stay behind.
+_TOKEN_FIELDS = frozenset({"token", TOKEN_STORE_FIELD, TOKEN_ENTRY_FIELD})
+
+
+def fields_holding_token(stored: dict, tokens: Iterable[object]) -> list[str]:
+    """Name each other field of a config file that holds one of *tokens*.
+
+    For a command about to take the token out of the file (``logout``,
+    ``setup --move-to-keyring``), which keeps every other field as it is:
+    a copy of the token pasted into one of them, the site address or a
+    field a hand edit added, would still be on disk, and printed by the
+    next command, after the token was reported gone. Every string at any
+    depth is looked at, names included, as written and under every
+    percent-decoding (:func:`_carries`), and a site address as it reads
+    once parsed too, which is how it is used. A field whose own name
+    holds the token is described without it.
+    """
+    secrets = [
+        token for token in tokens
+        if isinstance(token, str) and len(token.strip()) >= MIN_SECRET_LENGTH
+    ]
+    if not secrets:
+        return []
+
+    def carries(text: str) -> bool:
+        readings = [text]
+        if _usable_site(text):
+            readings.append(canonical_moodle_url(text))
+        return any(
+            _carries(reading, token) for reading in readings for token in secrets
+        )
+
+    def holds(value: object) -> bool:
+        if isinstance(value, str):
+            return carries(value)
+        if isinstance(value, dict):
+            return any(holds(key) or holds(item) for key, item in value.items())
+        if isinstance(value, (list, tuple)):
+            return any(holds(item) for item in value)
+        return False
+
+    named: list[str] = []
+    for key, value in stored.items():
+        if key in _TOKEN_FIELDS:
+            continue
+        if holds(key):
+            named.append("a field whose name holds it")
+        elif holds(value):
+            named.append(f'"{key}"')
+    return named
+
+
+def described_fields(named: list[str]) -> str:
+    """``the "url" field``, or ``the "url" and "notes" fields``."""
+    if len(named) == 1:
+        return named[0] if not named[0].startswith('"') else f"the {named[0]} field"
+    return "the fields " + ", ".join(named[:-1]) + f" and {named[-1]}"
 
 
 def _holds_stored_token(creds: dict) -> bool:
@@ -1423,6 +1484,14 @@ def move_token_to_store(path: Path | None = None) -> dict:
         raise ValueError(f"There is no token in {dest} to move.")
     remember_secret(token)
     refuse_token_in_url(stored.get("url"), token)
+    left = fields_holding_token(stored, [token])
+    if left:
+        raise ValueError(
+            f"The config file also holds the token in {described_fields(left)}, "
+            "and moving it would leave that copy in plain text, so nothing was "
+            "moved. Take the token out of there yourself, then run 'worsaga "
+            "setup --move-to-keyring' again."
+        )
     service, user = _entry_to_read(stored)
     result["service"], result["username"] = service, user
     if not status.ready:

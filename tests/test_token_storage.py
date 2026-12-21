@@ -1265,6 +1265,50 @@ class TestASiteAddressHoldingTheToken:
         assert not config_path.exists()
 
 
+class TestMovingLeavesNoCopyBehind:
+    """Moving takes out the token field and keeps the rest of the file."""
+
+    @pytest.mark.parametrize(
+        "extra",
+        [{"token_backup": FILE_TOKEN},
+         {"notes": [f"old one: {FILE_TOKEN.upper()}"]}],
+        ids=["added-field", "nested-any-case"],
+    )
+    def test_a_copy_in_another_field_moves_nothing(
+        self, memory_store, config_path, extra,
+    ):
+        _write(config_path, url=SITE, userid=42, token=FILE_TOKEN, **extra)
+        before = config_path.read_bytes()
+
+        with pytest.raises(ValueError) as caught:
+            config.move_token_to_store()
+
+        message = str(caught.value)
+        assert f'"{next(iter(extra))}"' in message
+        assert "nothing was moved" in message
+        assert not _gives_away(message, FILE_TOKEN)
+        assert str(config_path) not in message
+        assert memory_store.entries == {}
+        assert config_path.read_bytes() == before
+
+    def test_through_setup_it_is_said_and_nothing_changes(
+        self, memory_store, no_env_token, config_path, capsys,
+    ):
+        _write(
+            config_path, url=SITE, userid=42, token=FILE_TOKEN,
+            token_backup=FILE_TOKEN,
+        )
+        before = config_path.read_bytes()
+
+        code, out, err = _run(["setup", "--move-to-keyring"], capsys)
+
+        assert code != 0
+        assert '"token_backup"' in out + err
+        assert FILE_TOKEN not in out + err
+        assert memory_store.entries == {}
+        assert config_path.read_bytes() == before
+
+
 def _gives_away(text, secret):
     """Whether *text* holds *secret*, as written or under any decoding."""
     readings, settled = decoded_readings(text)

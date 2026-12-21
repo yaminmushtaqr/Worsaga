@@ -656,6 +656,88 @@ class TestTheTokenInTheCredentialStore:
         assert f"{SITE}/{REDACTED}/user/managetoken.php" in shown[2]
 
 
+class TestNoCopyIsLeftBehind:
+    """A logout that would leave the token in another field removes nothing.
+
+    The file is rewritten without its token and keeps every other field,
+    so a copy pasted into one of them was reported removed, and then
+    printed by the next command, which had nothing left to register it.
+    """
+
+    TOKEN = "0123456789abcdef" * 2
+
+    def _owned(self, monkeypatch, content):
+        monkeypatch.delenv("WORSAGA_TOKEN")
+        path = Path(config.DEFAULT_CONFIG_PATH)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(content, indent=2))
+        return path
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("url", f"{SITE}/{TOKEN}"),
+            # The first character escaped: the same token to anything
+            # that decodes the address.
+            ("url", f"{SITE}/%30{TOKEN[1:]}"),
+            ("token_backup", TOKEN),
+            ("notes", {"pasted": [f"keep {TOKEN.upper()} safe"]}),
+        ],
+        ids=["site-address", "percent-escaped", "added-field", "nested-any-case"],
+    )
+    @pytest.mark.parametrize("argv", [["--json", "logout"], ["purge", "--config", "--yes"]])
+    def test_a_copy_in_another_field_refuses_the_logout(
+        self, monkeypatch, capsys, argv, field, value,
+    ):
+        content = {"url": SITE, "token": self.TOKEN, "userid": 42, field: value}
+        path = self._owned(monkeypatch, content)
+        before = path.read_bytes()
+
+        code, out, err = _run(argv, capsys)
+
+        assert code != 0
+        assert path.read_bytes() == before
+        shown = (out + err).replace('\\"', '"')
+        assert f'"{field}"' in shown
+        assert "nothing was removed" in shown
+        assert self.TOKEN not in out + err
+        assert self.TOKEN.upper() not in out + err
+
+    def test_a_copy_of_the_stores_token_refuses_it_too(
+        self, memory_store, monkeypatch, capsys,
+    ):
+        service, user = credstore.entry_name(SITE, 42)
+        path = self._owned(monkeypatch, {
+            "url": SITE, "userid": 42, "token_store": "keyring",
+            "token_entry": {"service": service, "username": user},
+            "token_backup": self.TOKEN,
+        })
+        memory_store.entries[(service, user)] = self.TOKEN
+        before = path.read_bytes()
+
+        code, out, err = _run(["--json", "logout"], capsys)
+
+        assert code != 0
+        assert memory_store.entries == {(service, user): self.TOKEN}
+        assert path.read_bytes() == before
+        assert '"token_backup"' in out.replace('\\"', '"')
+        assert self.TOKEN not in out + err
+
+    def test_a_field_without_the_token_is_kept_as_ever(self, monkeypatch, capsys):
+        """Guards the guard: only a copy of the token stops a logout."""
+        path = self._owned(monkeypatch, {
+            "url": SITE, "token": self.TOKEN, "userid": 42,
+            "note": "set up for the spring term",
+        })
+
+        code, _, _ = _run(["logout"], capsys)
+
+        assert code == 0
+        assert json.loads(path.read_text()) == {
+            "url": SITE, "userid": 42, "note": "set up for the spring term",
+        }
+
+
 class TestDemoMode:
     def test_a_demo_logout_reaches_no_credentials(self, stored, capsys):
         before = stored.read_bytes()
