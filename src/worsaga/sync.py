@@ -464,6 +464,61 @@ def _safe_fetch(
         return None
 
 
+class CourseContentsError(ValueError):
+    """A course-contents reply that does not have the shape of one."""
+
+
+def course_sections(reply: Any) -> list[dict[str, Any]]:
+    """Return *reply* if it is shaped like a course's contents; raise if not.
+
+    What Moodle's ``core_course_get_contents`` returns is a list of
+    sections, each with a ``modules`` list, each module with — where it
+    has files — a ``contents`` list of file records. Moodle's own return
+    definition makes ``modules`` required and validates its replies
+    against it, so a section without one did not come from that function
+    intact; ``contents`` is left out for a module that has none, and a
+    file record's ``fileurl`` is optional. That is exactly what is
+    checked here and nothing more: containers are the containers they
+    should be, ``modules`` is there, and nothing is said about fields.
+
+    It matters because every reader of this reply walks it with
+    ``.get(..., [])`` and a loop, and a loop over the wrong kind of thing
+    — ``{}`` for the reply, a dict for ``modules`` — runs zero times
+    without complaint. The course then reads as empty: the index deleted
+    every document it held for it, and a sync recorded a files category
+    with nothing in it, so that every file was announced as new once the
+    real reply came back. An error page, a truncated body and a proxy's
+    placeholder all decode to shapes like that. A course that really is
+    empty (``[]``, or sections whose ``modules`` are ``[]``) still is.
+
+    Shared by the sync and the index build, so the two cannot disagree
+    about what a course's contents are.
+    """
+    if not isinstance(reply, list):
+        raise CourseContentsError("the reply was not a list of course sections")
+    for section in reply:
+        modules = section.get("modules") if isinstance(section, dict) else None
+        if not isinstance(modules, list):
+            raise CourseContentsError(
+                "the reply was not a list of course sections"
+            )
+        for module in modules:
+            if not isinstance(module, dict):
+                raise CourseContentsError(
+                    "a section's modules were not a list of modules"
+                )
+            if "contents" not in module:
+                continue
+            contents = module["contents"]
+            if not isinstance(contents, list) or not all(
+                isinstance(entry, dict) for entry in contents
+            ):
+                raise CourseContentsError(
+                    "a module's contents were not a list of files"
+                )
+    return reply
+
+
 def _fetch_file_metadata(
     client: MoodleClient,
     *,
@@ -487,7 +542,14 @@ def _fetch_file_metadata(
 
     def _fetch_course(course: dict[str, Any]) -> list[dict[str, Any]]:
         course_id = course.get("id")
-        sections = client.get_course_contents(course_id)
+        try:
+            sections = course_sections(client.get_course_contents(course_id))
+        except CourseContentsError as exc:
+            # Strict like every other failure here: the category is
+            # skipped, never recorded as a course with no files in it.
+            raise CourseContentsError(
+                f"{course.get('shortname') or course_id}: {exc}"
+            ) from None
         materials = strip_file_urls(
             extract_materials(sections, course_id, base_url=client.base_url)
         )

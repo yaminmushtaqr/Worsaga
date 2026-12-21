@@ -867,7 +867,40 @@ class TestAReplyThatIsNotACourseIsNotAnEmptyCourse:
         {}, None, "an error page", 7, [1, 2], ["section"],
         [{"modules": "not a list"}], [{"modules": [7]}],
         [{"modules": [{"contents": [7]}]}],
+        # Lists of the right things on the outside, and something a loop
+        # runs zero times over on the inside.
+        [{"modules": {}}], [{"modules": None}], [{"modules": ""}],
+        [{"modules": [{"contents": {}}]}],
+        [{"modules": [{"contents": None}]}],
+        [{"modules": [{"contents": "x"}]}],
+        # A section Moodle's own definition would not have let out.
+        [{}], [{"name": "Week 1"}],
+        [{"modules": []}, {"name": "Week 2"}],
     ]
+
+    WELL_FORMED = [
+        [], [{"modules": []}], [{"name": "Week 1", "modules": []}],
+        # A module with nothing to download has no ``contents`` at all.
+        [{"modules": [{"id": 5, "name": "Forum", "modname": "forum"}]}],
+        [{"modules": [{"id": 5, "contents": []}]}],
+        # ``fileurl`` is optional in a file record.
+        [{"modules": [{"id": 5, "name": "Page", "contents": [
+            {"type": "file", "filename": "notes.txt", "filesize": 3},
+        ]}]}],
+    ]
+
+    @pytest.mark.parametrize("reply", WELL_FORMED, ids=repr)
+    def test_a_course_with_nothing_to_index_is_still_reconciled(
+        self, index_path, reply,
+    ):
+        client = _MutableClient()
+        build_text_index(client, index_path=index_path)
+        client.get_course_contents = lambda course_id: reply
+        result = build_text_index(client, index_path=index_path)
+        assert result["outcome"] == "success"
+        assert result["courses_failed"] == 0
+        assert result["files_removed"] == 2
+        assert result["index"]["documents"] == 0
 
     @pytest.mark.parametrize("reply", MALFORMED, ids=repr)
     def test_nothing_indexed_for_the_course_is_removed(self, index_path, reply):

@@ -234,30 +234,101 @@ class TestRunSync:
         json.dumps(result)
 
 
-class TestAContentsReplyThatIsNotAList:
-    """The sync records what it sees and never reports a file as gone.
+class TestAContentsReplyThatIsNotACourse:
+    """A reply a loop runs zero times over is not a course with no files.
 
-    So a reply with nothing usable in it cannot announce a removal here
-    the way it could empty the search index. Pinned, because the day the
-    sync learns to report removals this stops being true.
+    ``{}`` where the list of sections belongs was recorded as a files
+    category that had synced and held nothing. On a first sync that is
+    the baseline, so every file was announced as new the moment the real
+    reply came back; on a later one it was a clean success.
     """
 
-    @pytest.mark.parametrize("reply", [{}, []])
-    def test_it_announces_nothing_and_keeps_what_was_cached(
+    MALFORMED = [
+        {}, None, "an error page", [1], [{}], [{"name": "Week 1"}],
+        [{"modules": {}}], [{"modules": [7]}],
+        [{"modules": [{"contents": {}}]}],
+        [{"modules": [{"contents": [7]}]}],
+    ]
+
+    #: Each with the number of files it lists. A module with nothing to
+    #: download has no ``contents`` at all, and a file record's
+    #: ``fileurl`` is optional.
+    WELL_FORMED = [
+        ([], 0), ([{"modules": []}], 0),
+        ([{"modules": [{"id": 5, "name": "Forum", "modname": "forum"}]}], 0),
+        ([{"modules": [{"id": 5, "name": "Page", "contents": [
+            {"type": "file", "filename": "notes.txt", "filesize": 3},
+        ]}]}], 1),
+    ]
+
+    @pytest.mark.parametrize("reply", MALFORMED, ids=repr)
+    def test_on_a_first_sync_it_sets_no_baseline(self, cache_path, reply):
+        client = _FakeClient()
+        real, client.contents = client.contents, reply
+
+        first = run_sync(client, cache_path=cache_path)
+
+        assert first["categories"]["files"]["synced"] is False
+        assert first["outcome"] == "partial"
+        # Named by course, so it is clear which reply it was.
+        assert [w for w in first["warnings"] if w.startswith("files: TEST101:")]
+        with CacheStore(cache_path) as cache:
+            assert cache.get_category_state(SCOPE, "files") is None
+            assert cache.get_items(SCOPE, "files") == {}
+
+        # The real reply is the baseline, so nothing in it is news.
+        client.contents = real
+        second = run_sync(client, cache_path=cache_path)
+        assert second["categories"]["files"]["synced"] is True
+        assert second["categories"]["files"]["baseline"] is True
+        assert second["changes"] == []
+        client.contents[0]["modules"][0]["contents"][0]["filesize"] = 999
+        third = run_sync(client, cache_path=cache_path)
+        assert [c["kind"] for c in third["changes"]] == ["file_updated"]
+
+    @pytest.mark.parametrize("reply", MALFORMED, ids=repr)
+    def test_on_a_later_sync_it_leaves_the_category_as_it_was(
         self, cache_path, reply,
     ):
         client = _FakeClient()
         run_sync(client, cache_path=cache_path)
+        with CacheStore(cache_path) as cache:
+            before = cache.get_category_state(SCOPE, "files")
         real, client.contents = client.contents, reply
 
         during = run_sync(client, cache_path=cache_path)
+        assert during["categories"]["files"]["synced"] is False
         assert during["changes"] == []
         with CacheStore(cache_path) as cache:
+            assert cache.get_category_state(SCOPE, "files") == before
             assert len(cache.get_items(SCOPE, "files")) == 1
 
         client.contents = real
         after = run_sync(client, cache_path=cache_path)
+        assert after["categories"]["files"]["synced"] is True
         assert after["changes"] == []
+
+    @pytest.mark.parametrize("reply, files", WELL_FORMED, ids=repr)
+    def test_a_course_with_little_in_it_still_syncs(
+        self, cache_path, reply, files,
+    ):
+        client = _FakeClient()
+        client.contents = reply
+        result = run_sync(client, cache_path=cache_path)
+        assert result["outcome"] == "success"
+        assert result["categories"]["files"]["synced"] is True
+        assert result["categories"]["files"]["items"] == files
+
+    def test_the_check_says_nothing_about_fields(self):
+        from worsaga.sync import CourseContentsError, course_sections
+
+        reply = _FakeClient().contents
+        assert course_sections(reply) is reply
+        for malformed in self.MALFORMED:
+            with pytest.raises(CourseContentsError):
+                course_sections(malformed)
+        for fine, _ in self.WELL_FORMED:
+            assert course_sections(fine) is fine
 
 
 class TestGetRecentChanges:

@@ -112,6 +112,7 @@ from worsaga.principal import (
 from worsaga.principal import (
     bind_principal as _bind_principal,
 )
+from worsaga.sync import CourseContentsError, course_sections
 from worsaga.syncstate import classify_failure, worst_failure_class
 
 if TYPE_CHECKING:
@@ -1631,14 +1632,19 @@ def build_text_index(
                 failures.append(classify_failure(exc))
                 courses_failed += 1
                 continue
-            # A reply that is not a list of sections is a fetch that
-            # failed, not a course with nothing in it. Read as empty, it
-            # had every document indexed for the course deleted as
-            # withdrawn — and, while a keying pass was waiting, the
-            # course recorded as rebuilt in full on top of that. A real
-            # empty list is still an empty course.
+            # A reply that is not shaped like a course's contents is a
+            # fetch that failed, not a course with nothing in it. Read
+            # as empty, it had every document indexed for the course
+            # deleted as withdrawn — and, while a keying pass was
+            # waiting, the course recorded as rebuilt in full on top of
+            # that. A real empty course is still an empty course; see
+            # :func:`worsaga.sync.course_sections`.
             materials = None
-            if _is_section_list(sections):
+            try:
+                course_sections(sections)
+            except CourseContentsError as exc:
+                logger.debug("course %s: %s", cid, exc)
+            else:
                 try:
                     if week is None:
                         materials = extract_materials(
