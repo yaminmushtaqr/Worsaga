@@ -1588,18 +1588,31 @@ def _not_its_own(
     ``documents`` in somebody's notes — is not Worsaga's, and neither is
     a view or a trigger, which Worsaga never creates. A full-text table
     whose columns this SQLite cannot read is known by its name, as its
-    shadow tables are; the tables beside it are still compared.
+    shadow tables are, but only beside the index's own table of
+    documents, shaped as Worsaga makes it: a full-text table called
+    ``pages`` is anybody's to make, and one whose columns cannot be read
+    was never compared with anything.
     """
     own = _own_columns(kind)
     strangers = [
         name for name, (otype, _) in objects.items()
         if otype != "table" or name not in own
     ]
+    documents = objects.get("documents")
+    indexed = (
+        kind == "index" and documents is not None
+        and documents == ("table", own.get("documents"))
+    )
+    unread = [
+        name for name, (otype, columns) in objects.items()
+        if otype == "table" and name in own and own[name] is not None
+        and columns is None and not indexed
+    ]
     misshapen = [
         name for name, (otype, columns) in objects.items()
         if otype == "table" and name in own
-        and own[name] is not None and columns != own[name]
-        and not (columns is None and kind == "index" and name == "pages")
+        and own[name] is not None and columns is not None
+        and columns != own[name]
     ]
     parts = []
     if strangers:
@@ -1612,7 +1625,31 @@ def _not_its_own(
             f"its {shown} {'table is' if one else 'tables are'} not shaped "
             f"like Worsaga's: {'it has' if one else 'they have'} other columns"
         )
+    if unread:
+        shown = ", ".join(unread[:5])
+        parts.append(
+            f"this SQLite cannot read its full-text table {shown}, and "
+            "nothing beside it is the search index's own table of documents"
+        )
     return "; ".join(parts) or None
+
+
+def _compared(
+    kind: str, objects: dict[str, tuple[str, frozenset[str] | None]],
+) -> bool:
+    """Whether a table that is Worsaga's own, column for column, is there.
+
+    Not the table of settings, which anybody's database may have, and not
+    one known by its name alone - what SQLite keeps behind a full-text
+    table, or a full-text table it cannot read. Without one, nothing in
+    the file shows it is a store, whatever it is called.
+    """
+    own = _own_columns(kind)
+    return any(
+        otype == "table" and name != "meta" and own.get(name) is not None
+        and columns == own[name]
+        for name, (otype, columns) in objects.items()
+    )
 
 
 def _survey(path: Path, kind: str) -> dict[str, Any]:
@@ -1688,6 +1725,14 @@ def _survey(path: Path, kind: str) -> dict[str, Any]:
                 "reason": "it holds none of the tables Worsaga keeps its "
                           "data in, only a table of settings, so it is not "
                           "known to be one of Worsaga's stores",
+            }
+        if not _compared(kind, objects):
+            return {
+                "state": "foreign",
+                "reason": "none of its tables is one Worsaga keeps its data "
+                          "in, column for column: what it holds is known by "
+                          "name alone, so it is not known to be one of "
+                          "Worsaga's stores",
             }
         if newer:
             return {

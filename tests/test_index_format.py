@@ -240,6 +240,77 @@ class TestTheAdvisedPurge:
         assert code == 0
         assert not broken.exists()
 
+    @pytest.mark.parametrize(
+        "beside",
+        [
+            (),
+            # A settings table shaped like the index's own, version and all.
+            (
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+                "INSERT INTO meta VALUES ('schema_version', '1')",
+            ),
+        ],
+        ids=["alone", "with-a-settings-table"],
+    )
+    def test_somebody_elses_full_text_database_is_not_taken_for_one(
+        self, tmp_path, monkeypatch, capsys, beside,
+    ):
+        """A full-text table named ``pages`` that this SQLite cannot read
+        says nothing about whose database it is.
+
+        Its columns cannot be read, so they were not compared, and a file
+        with nothing else of the index's in it was planned for deletion
+        as a whole.
+        """
+        other = tmp_path / "notes.db"
+        _raw(
+            other,
+            "CREATE VIRTUAL TABLE pages USING fts5(title, body)",
+            "INSERT INTO pages VALUES ('shopping', 'eggs and flour')",
+        )
+        _break_fts_format(other)
+        _raw(other, *beside)
+        self._refused_whole(other, monkeypatch, capsys)
+
+    def test_tables_known_by_their_names_alone_are_not_enough(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        """The tables SQLite keeps behind a full-text table are known by
+        name, not by their columns: on their own they identify nothing."""
+        other = tmp_path / "notes.db"
+        _raw(
+            other,
+            "CREATE TABLE pages_data (id INTEGER PRIMARY KEY, block BLOB)",
+            "CREATE TABLE pages_config (k PRIMARY KEY, v)",
+            "INSERT INTO pages_data VALUES (1, x'00')",
+        )
+        self._refused_whole(other, monkeypatch, capsys)
+
+    def test_an_unreadable_full_text_table_needs_the_documents_beside_it(
+        self, broken, monkeypatch, capsys,
+    ):
+        """Its other tables shaped like the index's, but not the one that
+        says whose documents these are: the full-text table is then a
+        stranger's name, as it is in any other database."""
+        _raw(broken, "DROP TABLE documents")
+
+        self._refused_whole(broken, monkeypatch, capsys)
+
+    def _refused_whole(self, other, monkeypatch, capsys):
+        """Every account and the unreadable rows asked for: nothing held back."""
+        monkeypatch.setenv("WORSAGA_INDEX_PATH", str(other))
+        before = other.read_bytes()
+
+        code, out = self._run(
+            ["purge", "--index", "--all-accounts", "--quarantined", "--yes"],
+            capsys,
+        )
+
+        assert code == 1
+        assert other.read_bytes() == before
+        assert "NOT REMOVED" in out
+        assert "one of Worsaga's stores" in out
+
 
 def test_the_command_line_says_it_and_exits_one(broken, monkeypatch, capsys):
     from worsaga import cli
