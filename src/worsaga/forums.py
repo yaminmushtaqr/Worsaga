@@ -130,11 +130,15 @@ def listed_forums(
 
     Any other entry is an inconsistent answer and is left out, with a
     warning. *strict* raises :class:`ForumListingError` instead, for a
-    snapshot that must not be taken from part of an answer.
+    snapshot that must not be taken from part of an answer. So does a
+    reply that holds no list of forums at all - ``{}``, a ``forums`` that
+    is not a list, or no listing whatever: that is not an account with no
+    forums, and a sync that took it for one recorded an empty baseline
+    and then announced every discussion as new.
     """
     requested = {cid for cid in map(_child_id, course_ids) if cid}
     payload = client.get_forums_by_courses(list(course_ids))
-    forums = payload.get("forums", []) if isinstance(payload, dict) else payload
+    forums = payload.get("forums") if isinstance(payload, dict) else payload
     vouched: list[dict[str, Any]] = []
     refused = 0
     if not isinstance(forums, list):

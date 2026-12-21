@@ -442,6 +442,32 @@ class TestEveryWarningCanBeSent:
         assert "pid 7\\ud800" in result["warnings"][0]
 
 
+class TestAForumListingThatIsNotOne:
+    """A reply with no list of forums in it is not an account with none.
+
+    ``{}``, or a reply the client could not read as a listing at all,
+    was taken for an empty one: the category synced with nothing in it,
+    and on a first sync that was the baseline, so every discussion was
+    announced as new once the real listing came back.
+    """
+
+    @pytest.mark.parametrize("reply", [{}, {"warnings": []}, {"forums": None}])
+    def test_the_category_fails_and_sets_no_baseline(self, cache_path, reply):
+        client = _FakeClient()
+        real, client.forums = client.forums, reply
+
+        during = run_sync(client, cache_path=cache_path)
+        assert during["categories"]["forums"]["synced"] is False
+        assert during["categories"]["forums"]["baseline"] is False
+        with CacheStore(cache_path) as cache:
+            assert cache.get_category_state(SCOPE, "forums") is None
+
+        client.forums = real
+        after = run_sync(client, cache_path=cache_path)
+        assert after["categories"]["forums"]["baseline"] is True
+        assert after["changes"] == []
+
+
 class TestGetRecentChanges:
     def test_returns_recorded_changes_with_filters(self, cache_path):
         client = _FakeClient()

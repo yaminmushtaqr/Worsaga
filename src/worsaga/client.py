@@ -2413,17 +2413,21 @@ class MoodleClient:
             raise
 
     def get_forums_by_courses(self, course_ids: list[int]) -> dict:
-        """Return forums for the given courses."""
+        """Return forums for the given courses.
+
+        Moodle answers with a list, which is returned under ``forums``.
+        Anything else is passed on as it came, never as an empty listing:
+        whether it is one is for :func:`worsaga.forums.listed_forums` to
+        judge, and ``null`` or a number is not.
+        """
         if not course_ids:
             return {"forums": []}
         self._require_enrolled(*course_ids)
         params = {f"courseids[{i}]": cid for i, cid in enumerate(course_ids)}
         result = self.call("mod_forum_get_forums_by_courses", **params)
-        if isinstance(result, list):
-            return {"forums": result}
         if isinstance(result, dict):
             return result
-        return {"forums": []}
+        return {"forums": result}
 
     def _get_forum_discussions(self, forum_id: int) -> dict:
         """Return discussions for a forum without marking it viewed.

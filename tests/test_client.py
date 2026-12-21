@@ -1107,6 +1107,17 @@ class TestClientConvenienceMethods:
              patch.object(client, "call", return_value=[forum]):
             assert client.get_forums_by_courses([10]) == {"forums": [forum]}
 
+    @pytest.mark.parametrize("reply", [None, 42, "error", True])
+    def test_a_reply_that_is_no_listing_is_not_an_empty_one(self, client, reply):
+        # Turned into an empty listing, it let a sync record an account
+        # with no forums.
+        from worsaga.forums import ForumListingError, listed_forums
+
+        with patch.object(client, "_require_enrolled"), \
+             patch.object(client, "call", return_value=reply):
+            with pytest.raises(ForumListingError):
+                listed_forums(client, [10], strict=True)
+
     def test_forum_discussions_wrapper_sends_only_the_forum_id(self, client):
         transport = _FakeTransport()
         with patch("worsaga.client._open_url", side_effect=transport):
