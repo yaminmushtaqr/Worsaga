@@ -17,6 +17,7 @@ from pathlib import PurePosixPath
 
 from worsaga.extraction import FILE_PRIORITY
 from worsaga.materials import listed_file_name
+from worsaga.redact import cut_to_leave
 
 
 # ── Errors ───────────────────────────────────────────────────────
@@ -392,16 +393,29 @@ def summarize_modules(modules: list[dict]) -> str:
 
     parts: list[str] = []
     if slides:
-        short = [s[:50] for s in slides[:3]]
+        short = [_overview_name(s) for s in slides[:3]]
         parts.append("Slides: " + ", ".join(short))
     if readings:
-        short = [r[:50] for r in readings[:3]]
+        short = [_overview_name(r) for r in readings[:3]]
         extra = len(readings) - 3
         label = "Readings: " + ", ".join(short)
         if extra > 0:
             label += f" (+{extra} more)"
         parts.append(label)
     if exercises:
-        parts.append("Exercises: " + ", ".join(e[:50] for e in exercises[:2]))
+        parts.append(
+            "Exercises: " + ", ".join(_overview_name(e) for e in exercises[:2])
+        )
 
     return " | ".join(parts) if parts else ""
+
+
+def _overview_name(name: str) -> str:
+    """Return a module's name shortened for the overview line.
+
+    Redacted before it is cut, never after
+    (:func:`worsaga.redact.cut_to_leave`). A registered secret is
+    recognised only whole, so a name cut first could end part-way
+    through one, and the rest of the way out would print that part.
+    """
+    return cut_to_leave(name, 50)

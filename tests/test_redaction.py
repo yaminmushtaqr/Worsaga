@@ -2960,3 +2960,110 @@ def test_a_rate_limit_error_stays_token_free(leaky_mcp):
         result = leaky_mcp.get_autosync_status()
     assert result["error_code"] == "rate_limited"
     assert SENTINEL not in result["error"]
+
+
+# ── A name cut for a column is redacted first ────────────────────
+
+
+def _longest_piece(text: str, secret: str = HEX_SENTINEL) -> int:
+    """The longest run of *secret*'s characters, in order, found in *text*."""
+    longest = 0
+    for start in range(len(secret)):
+        for end in range(len(secret), start + longest, -1):
+            if secret[start:end] in text:
+                longest = end - start
+                break
+    return longest
+
+
+def _secret_in_names_client():
+    """The demo site with the token in a module's name and an event's type.
+
+    Each sits where a line of human output cuts it. The module's name has
+    twenty characters before the token, so the summary's overview line
+    (fifty characters a name) and the search table (thirty) both end
+    inside it; the event's type is a column twelve wide.
+    """
+    from worsaga.demo import DemoMoodleClient
+
+    class _Client(DemoMoodleClient):
+        MODULE = "Week 3 slides, part " + HEX_SENTINEL
+
+        def get_course_contents(self, course_id):
+            sections = super().get_course_contents(course_id)
+            for section in sections:
+                if section.get("name", "").startswith("Week 3"):
+                    section["modules"].append({
+                        "id": 990031, "name": self.MODULE, "modname": "resource",
+                    })
+            return sections
+
+        def get_calendar_events(self, course_ids=None, timestart=None, timeend=None):
+            payload = super().get_calendar_events(course_ids, timestart, timeend)
+            payload["events"].append({
+                "id": 690, "courseid": 101, "name": "Week 3 problem class",
+                "description": "", "eventtype": HEX_SENTINEL,
+                "timestart": int(time.time()) + 86400, "timeduration": 0,
+            })
+            return payload
+
+    return _Client
+
+
+class TestACutColumnNeverShowsPartOfTheToken:
+    """The overview line, and the search, calendar and change tables.
+
+    Each cut a name to its width and left redaction to the way out, where
+    the stream recognises a secret only whole: what a cut kept of the
+    token was printed.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _site(self, monkeypatch):
+        from worsaga import cli
+
+        remember_secret(HEX_SENTINEL)
+        monkeypatch.setattr(cli, "DemoMoodleClient", _secret_in_names_client())
+
+    @staticmethod
+    def _printed(capsys, *argv: str) -> str:
+        from worsaga.cli import main
+
+        main(["--demo", *argv])
+        captured = capsys.readouterr()
+        return captured.out + captured.err
+
+    def test_the_summary_overview_line(self, capsys):
+        printed = self._printed(capsys, "summary", "ECON101", "--week", "3")
+        assert f"Week 3 slides, part {REDACTED}" in printed
+        assert _longest_piece(printed) < 6, printed
+
+    def test_the_search_table(self, capsys):
+        printed = self._printed(capsys, "search", "ECON101", "slides, part")
+        assert f"Week 3 slides, part {REDACTED}" in printed
+        assert _longest_piece(printed) < 6, printed
+
+    def test_the_calendar_table(self, capsys):
+        printed = self._printed(capsys, "calendar", "ECON101")
+        assert "Week 3 problem class" in printed
+        assert _longest_piece(printed) < 6, printed
+
+    def test_the_change_table(self, capsys, monkeypatch):
+        from worsaga import cli
+
+        change = {
+            "detected_at": int(time.time()), "kind": "new_file",
+            "course_shortname": HEX_SENTINEL, "title": "Week 3 slides",
+        }
+        monkeypatch.setattr(cli, "get_recent_changes", lambda *a, **k: [change])
+        printed = self._printed(capsys, "changes")
+        assert "Week 3 slides" in printed
+        assert _longest_piece(printed) < 6, printed
+
+    def test_an_ordinary_name_is_cut_where_it_always_was(self):
+        """Guards the guard: the overview line still keeps fifty characters."""
+        from worsaga.sections import summarize_modules
+
+        name = "Lecture slides " + "x" * 60
+        overview = summarize_modules([{"name": name, "modname": "resource"}])
+        assert overview == f"Slides: {name[:50]}"

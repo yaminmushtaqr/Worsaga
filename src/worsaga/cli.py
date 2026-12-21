@@ -2152,7 +2152,7 @@ def cmd_calendar(args: argparse.Namespace) -> None:
     for event in events:
         course = "" if event.get("course_id") is None else str(event["course_id"])
         print(
-            f"{event['start_str']:<22}  {event['event_type'][:12]:<12}  "
+            f"{event['start_str']:<22}  {truncate_cell(event['event_type'], 12):<12}  "
             f"{course:<8}  {event['name']}"
         )
 
@@ -2543,8 +2543,8 @@ def cmd_search(args: argparse.Namespace) -> None:
     print(f"{'-' * 30}  {'-' * 30}  {'-' * 12}")
     for r in results:
         print(
-            f"{r['section_name'][:30]:<30}  "
-            f"{r['module_name'][:30]:<30}  "
+            f"{truncate_cell(r['section_name'], 30):<30}  "
+            f"{truncate_cell(r['module_name'], 30):<30}  "
             f"{r['module_type']:<12}"
         )
 
@@ -2756,8 +2756,8 @@ def _print_change_table(changes: list[dict]) -> None:
         detected = _display_timestamp(change.get("detected_at"))
         print(
             f"{detected:<22}  "
-            f"{str(change.get('kind', ''))[:26]:<26}  "
-            f"{str(change.get('course_shortname', ''))[:12]:<12}  "
+            f"{truncate_cell(change.get('kind', ''), 26):<26}  "
+            f"{truncate_cell(change.get('course_shortname', ''), 12):<12}  "
             f"{change.get('title', '')}"
         )
 
