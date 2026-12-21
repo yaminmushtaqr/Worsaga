@@ -86,6 +86,15 @@ logger = logging.getLogger(__name__)
 #   :class:`MoodleClient` rather than part of its surface. Only this
 #   module's own wrapper method may reach it; the public :meth:`
 #   MoodleClient.call` refuses it like any un-allowlisted name.
+#
+#   That is also where a function belongs whose argument is the id of a
+#   *child* object — an assignment, a forum. Course ids are checked against
+#   the enrolment set (``course_params`` below); nothing equivalent exists
+#   for a child id, because deciding which course an assignment or forum
+#   belongs to takes a request of its own. So a caller-chosen child id
+#   never reaches such a function: its wrapper is private, and the public
+#   way in is a feature function that first lists the children of a course
+#   it has validated and uses only the ids that listing returned.
 # - ``params`` — the complete set of request parameter names Worsaga may
 #   send for that function, derived from the wrapper that calls it. Anything
 #   else is refused before the request is built, so no route through
@@ -185,7 +194,10 @@ ALLOWED_FUNCTION_POLICIES = {
     "mod_assign_get_submission_status": {
         "purpose": "read authenticated user's assignment submission status",
         "changes_user_state": False,
-        "exposed": True,
+        # Takes an assignment id that nothing here can bind to a course.
+        # Reached only through worsaga.assignments, which takes its ids
+        # from the course-scoped assignment listing.
+        "exposed": False,
         # Current Moodle also accepts an optional userid here. Worsaga never
         # sends one — omitting it means "the token's own user" — so it is
         # not in the policy and a caller cannot add it.
@@ -220,7 +232,10 @@ ALLOWED_FUNCTION_POLICIES = {
     "mod_forum_get_forum_discussions": {
         "purpose": "read forum discussion metadata without marking views",
         "changes_user_state": False,
-        "exposed": True,
+        # Takes a forum id that nothing here can bind to a course. Reached
+        # only through worsaga.forums and the sync's forum collection, which
+        # take their ids from the course-scoped forum listing.
+        "exposed": False,
         "params": frozenset({"forumid"}),
         "others_personal": True,
     },
@@ -2264,16 +2279,27 @@ class MoodleClient:
         params = {f"courseids[{i}]": cid for i, cid in enumerate(course_ids)}
         return self.call("mod_assign_get_assignments", **params)
 
-    def get_assignment_submission_status(self, assignment_id: int) -> dict:
+    def _get_assignment_submission_status(self, assignment_id: int) -> dict:
         """Return submission status for one assignment.
+
+        Private, and *assignment_id* is taken on trust: it is not checked
+        against anything here, because finding out which course an
+        assignment belongs to would cost a request of its own. It must be
+        an id a course-scoped listing returned
+        (:meth:`get_assignments_by_courses`). That is what
+        :func:`worsaga.assignments.get_assignments` does, and that function
+        and :func:`worsaga.assignments.get_assignment_status` are the public
+        way to this data. :meth:`call` refuses the function by name.
 
         Raises :class:`AssignmentNotFoundError` when Moodle reports the
         assignment id does not exist, so callers get a friendly,
         classifiable failure instead of raw DB wording.
         """
         try:
-            return self.call(
-                "mod_assign_get_submission_status", assignid=assignment_id,
+            return self._call(
+                "mod_assign_get_submission_status",
+                {"assignid": assignment_id},
+                internal=True,
             )
         except MoodleRequestError as exc:
             if _is_missing_record_error(exc):
@@ -2340,9 +2366,23 @@ class MoodleClient:
             return result
         return {"forums": []}
 
-    def get_forum_discussions(self, forum_id: int) -> dict:
-        """Return discussions for a forum without marking it viewed."""
-        return self.call("mod_forum_get_forum_discussions", forumid=forum_id)
+    def _get_forum_discussions(self, forum_id: int) -> dict:
+        """Return discussions for a forum without marking it viewed.
+
+        Private, and *forum_id* is taken on trust: it is not checked
+        against anything here, because finding out which course a forum
+        belongs to would cost a request of its own. It must be an id a
+        course-scoped listing returned (:meth:`get_forums_by_courses`).
+        :func:`worsaga.forums.get_forum_discussions` and
+        :func:`worsaga.forums.get_latest_updates` do exactly that and are
+        the public way to this data. :meth:`call` refuses the function by
+        name.
+        """
+        return self._call(
+            "mod_forum_get_forum_discussions",
+            {"forumid": forum_id},
+            internal=True,
+        )
 
     def get_popup_notifications(self, unread_only: bool = False) -> dict:
         """Return popup notifications without marking them read."""

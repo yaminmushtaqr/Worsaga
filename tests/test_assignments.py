@@ -115,7 +115,7 @@ class FakeAssignmentClient:
         assert course_ids == [1]
         return self.payload
 
-    def get_assignment_submission_status(self, assignment_id):
+    def _get_assignment_submission_status(self, assignment_id):
         return self.statuses[assignment_id]
 
 
@@ -127,7 +127,9 @@ def test_get_assignments_fetches_statuses():
 
 def test_get_assignments_degrades_when_status_missing():
     client = FakeAssignmentClient()
-    client.get_assignment_submission_status = Mock(side_effect=RuntimeError("no permission"))
+    client._get_assignment_submission_status = Mock(
+        side_effect=RuntimeError("no permission"),
+    )
     records = get_assignments(client, course_id=1, now=NOW)
     assert len(records) == 1
     assert records[0]["submitted"] is None
@@ -163,7 +165,7 @@ def test_assignment_outside_the_course_never_reaches_submission_status():
     """Child-object scope: only the course's own assignment ids are probed."""
     client = FakeAssignmentClient()
     seen = []
-    client.get_assignment_submission_status = lambda aid: (
+    client._get_assignment_submission_status = lambda aid: (
         seen.append(aid) or client.statuses.get(aid, {})
     )
     with pytest.raises(AssignmentNotFoundError):

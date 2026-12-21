@@ -72,13 +72,13 @@ class _FakeClient:
     def get_assignments_by_courses(self, course_ids):
         return self._assignment_payload
 
-    def get_assignment_submission_status(self, assignment_id):
+    def _get_assignment_submission_status(self, assignment_id):
         return self._assignment_status.get(assignment_id, {})
 
     def get_forums_by_courses(self, course_ids):
         return self._forums_payload
 
-    def get_forum_discussions(self, forum_id):
+    def _get_forum_discussions(self, forum_id):
         return self._discussions_payload
 
     def get_popup_notifications(self, unread_only=False):

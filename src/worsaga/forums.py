@@ -132,7 +132,9 @@ def get_forum_discussions(
     records: list[dict[str, Any]] = []
     for forum in forums:
         try:
-            payload = client.get_forum_discussions(forum["forum_id"])
+            # An id from this course's own forum listing, never a caller's:
+            # the client takes this one on trust.
+            payload = client._get_forum_discussions(forum["forum_id"])
         except MoodleWriteAttemptError:
             raise
         except Exception as exc:
@@ -220,7 +222,8 @@ def get_latest_updates(
     def _fetch_forum(forum: dict[str, Any]) -> list[dict[str, Any]]:
         cid = as_int(forum.get("course_id"), 0) or 0
         try:
-            payload = client.get_forum_discussions(forum["forum_id"])
+            # Likewise an id the course-scoped listing above returned.
+            payload = client._get_forum_discussions(forum["forum_id"])
         except MoodleWriteAttemptError:
             raise
         except Exception as exc:

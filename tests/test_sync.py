@@ -102,7 +102,7 @@ class _FakeClient:
             raise RuntimeError("forums are down")
         return self.forums
 
-    def get_forum_discussions(self, forum_id):
+    def _get_forum_discussions(self, forum_id):
         if self.fail_forums:
             raise RuntimeError("forums are down")
         return {"discussions": self.discussions.get(forum_id, [])}

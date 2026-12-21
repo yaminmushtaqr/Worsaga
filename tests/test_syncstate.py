@@ -75,7 +75,7 @@ class _FakeClient:
     def get_forums_by_courses(self, course_ids):
         return {"forums": []}
 
-    def get_forum_discussions(self, forum_id):
+    def _get_forum_discussions(self, forum_id):
         return {"discussions": []}
 
 

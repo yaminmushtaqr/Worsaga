@@ -1164,8 +1164,8 @@ def _inject(value, sentinel, key=None):
 #: Every read method whose response is woven with the sentinel.
 _LEAKY_METHODS = (
     "get_courses", "get_course_contents", "get_user_grade_items",
-    "get_assignments_by_courses", "get_assignment_submission_status",
-    "get_quizzes", "get_forums_by_courses", "get_forum_discussions",
+    "get_assignments_by_courses", "_get_assignment_submission_status",
+    "get_quizzes", "get_forums_by_courses", "_get_forum_discussions",
     "get_popup_notifications", "get_messages", "get_calendar_events",
     "get_action_events_by_timesort", "site_info",
 )

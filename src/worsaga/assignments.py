@@ -259,7 +259,11 @@ def get_assignments(
     def _fetch_status(assignment: dict[str, Any]) -> tuple[int, dict[str, Any] | None]:
         assignment_id = as_int(assignment.get("id"), 0) or 0
         try:
-            return assignment_id, client.get_assignment_submission_status(assignment_id)
+            # An id from the course-scoped listing above, never a caller's:
+            # the client takes this one on trust.
+            return assignment_id, client._get_assignment_submission_status(
+                assignment_id,
+            )
         except MoodleWriteAttemptError:
             raise
         except Exception as exc:

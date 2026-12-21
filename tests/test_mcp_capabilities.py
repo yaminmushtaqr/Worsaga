@@ -945,9 +945,9 @@ class _ForumWatcher:
         self.forum_reads += 1
         return super().get_forums_by_courses(course_ids)
 
-    def get_forum_discussions(self, forum_id):
+    def _get_forum_discussions(self, forum_id):
         self.forum_reads += 1
-        payload = super().get_forum_discussions(forum_id)
+        payload = super()._get_forum_discussions(forum_id)
         if self.extra_discussions:
             payload = {
                 "discussions": [

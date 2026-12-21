@@ -73,13 +73,13 @@ class FakeForumClient:
     def get_forums_by_courses(self, course_ids):
         return {"forums": [{"id": 5, "course": 1, "name": "Announcements"}]}
 
-    def get_forum_discussions(self, forum_id):
+    def _get_forum_discussions(self, forum_id):
         return {"discussions": [{"discussion": 9, "name": "Update", "timemodified": 1000}]}
 
 
 def test_get_forum_discussions_degrades_on_forum_failure():
     client = FakeForumClient()
-    client.get_forum_discussions = Mock(side_effect=RuntimeError("denied"))
+    client._get_forum_discussions = Mock(side_effect=RuntimeError("denied"))
     assert get_forum_discussions(client, 1) == []
 
 
@@ -91,7 +91,9 @@ def test_forum_outside_the_course_is_not_fabricated():
     in hand, so the id is now checked against it first.
     """
     client = FakeForumClient()
-    client.get_forum_discussions = Mock(side_effect=AssertionError("must not fetch"))
+    client._get_forum_discussions = Mock(
+        side_effect=AssertionError("must not fetch"),
+    )
     with pytest.raises(ForumNotFoundError) as exc_info:
         get_forum_discussions(client, 1, forum_id=6666)
     assert exc_info.value.forum_id == 6666

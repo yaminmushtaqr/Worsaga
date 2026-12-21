@@ -106,7 +106,7 @@ class _FakeClient:
             {"id": 6, "course": 101, "name": "Announcements", "type": "news"},
         ]}
 
-    def get_forum_discussions(self, forum_id):
+    def _get_forum_discussions(self, forum_id):
         self.calls.append("discussions")
         return {"discussions": [
             {"discussion": 301, "name": "Welcome", "userfullname": "Dr Fake",

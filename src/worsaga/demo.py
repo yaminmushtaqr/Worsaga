@@ -750,7 +750,7 @@ class DemoMoodleClient:
             if c["id"] in wanted
         ]}
 
-    def get_assignment_submission_status(self, assignment_id: int) -> dict:
+    def _get_assignment_submission_status(self, assignment_id: int) -> dict:
         return copy.deepcopy(
             self._data["submission_statuses"].get(int(assignment_id), {})
         )
@@ -782,7 +782,7 @@ class DemoMoodleClient:
             if f["course"] in wanted
         ]}
 
-    def get_forum_discussions(self, forum_id: int) -> dict:
+    def _get_forum_discussions(self, forum_id: int) -> dict:
         return {"discussions": copy.deepcopy(
             self._data["discussions"].get(int(forum_id), [])
         )}

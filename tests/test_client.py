@@ -7,6 +7,7 @@ import http.client
 import inspect
 import io
 import logging
+import re
 import ssl
 import threading
 import urllib.error
@@ -133,6 +134,33 @@ class _FakeTransport:
             if name == wsfunction:
                 return params
         raise AssertionError(f"no {wsfunction} request was made")
+
+
+#: What every request carries whatever it asks for.
+_ENVELOPE = frozenset({"wstoken", "moodlewsrestformat", "wsfunction"})
+
+
+def _feature_params(transport: _FakeTransport, wsfunction: str) -> dict:
+    """Return what the last *wsfunction* request sent, less the envelope."""
+    return {
+        key: value for key, value in transport.params_for(wsfunction).items()
+        if key not in _ENVELOPE
+    }
+
+
+class _RoutedTransport(_FakeTransport):
+    """A fake transport that answers each function with its own payload."""
+
+    def __init__(self, routes: dict, **kwargs):
+        super().__init__(**kwargs)
+        self.routes = routes
+
+    def __call__(self, req, timeout=30):
+        response = super().__call__(req, timeout)
+        wsfunction = self.calls[-1][0]
+        if wsfunction in self.routes:
+            return _FakeResponse(json.dumps(self.routes[wsfunction]).encode())
+        return response
 
 
 # ── Allowlist enforcement ──────────────────────────────────────────
@@ -318,10 +346,11 @@ class TestSelfScope:
     def test_identity_param_refused_on_unmapped_function_too(self, client):
         # mod_assign_get_submission_status takes an optional userid on
         # current Moodle. Worsaga never sends one, so naming *anyone* there
-        # is refused. This used to raise MoodleScopeError after verifying
-        # the caller's identity; the parameter policy now settles it first,
-        # as MoodleParameterError and with no request at all. Both are
-        # MoodleWriteAttemptError, so no orchestrator swallows either.
+        # is refused, with no request at all. The function is internal, so
+        # call() refuses it by name before it looks at a parameter; the
+        # parameter policy would refuse the userid on its own (see
+        # TestParameterPolicy). Either way it is MoodleWriteAttemptError,
+        # which no orchestrator swallows.
         transport = _FakeTransport()
         with patch("worsaga.client._open_url", side_effect=transport):
             with pytest.raises(MoodleWriteAttemptError, match="BLOCKED"):
@@ -556,8 +585,6 @@ class TestParameterPolicy:
 
     @pytest.mark.parametrize("wsfunction,params", [
         ("core_course_get_contents", {"courseid": 1, "options[0][name]": "x"}),
-        ("mod_forum_get_forum_discussions", {"forumid": 1, "sortby": "id"}),
-        ("mod_assign_get_submission_status", {"assignid": 1, "groupid": 3}),
         ("core_message_get_messages", {"limitnum": 5, "currentuserid": 9}),
     ])
     def test_unknown_parameter_refused_before_any_request(
@@ -568,6 +595,21 @@ class TestParameterPolicy:
                 client.call(wsfunction, **params)
         mock_urlopen.assert_not_called()
 
+    @pytest.mark.parametrize("wsfunction,params", [
+        ("mod_forum_get_forum_discussions", {"forumid": 1, "sortby": "id"}),
+        ("mod_assign_get_submission_status", {"assignid": 1, "groupid": 3}),
+    ])
+    def test_unknown_parameter_refused_on_the_internal_path_too(
+        self, client, wsfunction, params,
+    ):
+        # Not callable through call() at all, so the policy is exercised
+        # the way the client's own wrappers reach them: being internal
+        # exempts a function from nothing but the exposure rule.
+        with patch("worsaga.client._open_url") as mock_urlopen:
+            with pytest.raises(MoodleParameterError, match="not part of what Worsaga"):
+                client._call(wsfunction, params, internal=True)
+        mock_urlopen.assert_not_called()
+
     @pytest.mark.parametrize("value", [7, 99, "99"])
     def test_unlisted_identity_param_refused_with_no_network_at_all(
         self, client, value,
@@ -576,12 +618,15 @@ class TestParameterPolicy:
 
         Worsaga never sends a userid to ``mod_assign_get_submission_status``,
         so the refusal is structural and must not cost even the site-info
-        request that verifying an id would need.
+        request that verifying an id would need. Driven on the internal
+        path, the only one that reaches this function's parameter policy.
         """
         with patch("worsaga.client._open_url") as mock_urlopen:
             with pytest.raises(MoodleParameterError, match="BLOCKED"):
-                client.call(
-                    "mod_assign_get_submission_status", assignid=1, userid=value,
+                client._call(
+                    "mod_assign_get_submission_status",
+                    {"assignid": 1, "userid": value},
+                    internal=True,
                 )
         mock_urlopen.assert_not_called()
 
@@ -754,14 +799,186 @@ class TestEnrolmentScope:
         assert client.enrolled_course_ids() == frozenset()
 
 
+class TestChildObjectIds:
+    """An assignment or forum id is never a caller's to choose.
+
+    Course ids are checked against the enrolment set at the dispatcher.
+    Nothing equivalent exists for the id of an object *inside* a course:
+    telling which course an assignment or a forum belongs to takes a
+    request of its own. So the two functions that take such an id are
+    internal to the client, their wrappers are private, and the public way
+    in is a feature function that lists a validated course's children and
+    uses only the ids that listing returned.
+    """
+
+    CHILD_FUNCTIONS = [
+        ("mod_assign_get_submission_status", "assignid"),
+        ("mod_forum_get_forum_discussions", "forumid"),
+    ]
+    COURSES = [{"id": 10, "shortname": "ECON101"}]
+    FORUMS = [{"id": 5, "course": 10, "name": "Announcements"}]
+    DISCUSSIONS = {"discussions": [
+        {"discussion": 9, "name": "Update", "timemodified": 1000},
+    ]}
+    ASSIGNMENTS = {"courses": [{"id": 10, "assignments": [
+        {"id": 31, "course": 10, "name": "Essay", "duedate": 0},
+    ]}]}
+    SUBMITTED = {"lastattempt": {"submission": {"status": "submitted"}}}
+
+    def _forum_transport(self):
+        return _RoutedTransport({
+            "mod_forum_get_forums_by_courses": self.FORUMS,
+            "mod_forum_get_forum_discussions": self.DISCUSSIONS,
+        }, courses=self.COURSES)
+
+    def _assignment_transport(self):
+        return _RoutedTransport({
+            "mod_assign_get_assignments": self.ASSIGNMENTS,
+            "mod_assign_get_submission_status": self.SUBMITTED,
+        }, courses=self.COURSES)
+
+    @pytest.mark.parametrize("wsfunction,param", CHILD_FUNCTIONS)
+    def test_call_refuses_the_function_by_name(self, client, wsfunction, param):
+        with patch("worsaga.client._open_url") as mock_urlopen:
+            with pytest.raises(MoodleWriteAttemptError, match="internal to Worsaga"):
+                client.call(wsfunction, **{param: 5})
+        mock_urlopen.assert_not_called()
+
+    @pytest.mark.parametrize("name", [
+        "get_assignment_submission_status", "get_forum_discussions",
+    ])
+    def test_neither_client_offers_a_public_method_that_takes_one(self, name):
+        from worsaga.demo import DemoMoodleClient
+
+        assert not hasattr(MoodleClient, name)
+        # The demo client stands in for the real one on every surface, so
+        # a public method left behind there would be a path the real one
+        # does not have, and one the surfaces could come to depend on.
+        assert not hasattr(DemoMoodleClient, name)
+        assert callable(getattr(MoodleClient, f"_{name}"))
+        assert callable(getattr(DemoMoodleClient, f"_{name}"))
+
+    def test_no_exposed_function_takes_an_id_nothing_binds(self):
+        """The rule, checked against the whole allowlist.
+
+        A parameter that names an object by id is either a course id
+        checked against the enrolment set, or the identity parameter filled
+        in from the verified user. A function with any other is internal,
+        so a new allowlist entry that takes a child id and is left exposed
+        fails here.
+        """
+        for wsfunction, policy in ALLOWED_FUNCTION_POLICIES.items():
+            if not policy["exposed"]:
+                continue
+            bound = set(policy.get("course_params", ()))
+            bound.add(policy.get("injects"))
+            loose = {
+                name for name in policy["params"]
+                if re.search(r"ids?(\]|$)", name) and name not in bound
+            }
+            assert not loose, (wsfunction, loose)
+
+    def test_forum_discussions_are_reached_through_the_course(self, client):
+        from worsaga.forums import get_forum_discussions
+
+        transport = self._forum_transport()
+        with patch("worsaga.client._open_url", side_effect=transport):
+            records = get_forum_discussions(client, 10)
+        assert [record["discussion_id"] for record in records] == [9]
+        # The id that went out is the one the course's own listing returned.
+        assert _feature_params(transport, "mod_forum_get_forums_by_courses") == {
+            "courseids[0]": ["10"],
+        }
+        assert _feature_params(transport, "mod_forum_get_forum_discussions") == {
+            "forumid": ["5"],
+        }
+
+    def test_a_forum_the_course_does_not_list_is_never_asked_about(self, client):
+        from worsaga.client import ForumNotFoundError
+        from worsaga.forums import get_forum_discussions
+
+        transport = self._forum_transport()
+        with patch("worsaga.client._open_url", side_effect=transport):
+            with pytest.raises(ForumNotFoundError):
+                get_forum_discussions(client, 10, forum_id=6666)
+        assert "mod_forum_get_forum_discussions" not in transport.functions
+
+    def test_a_course_this_user_is_not_in_reaches_no_forum_function(self, client):
+        from worsaga.forums import get_forum_discussions
+
+        transport = self._forum_transport()
+        with patch("worsaga.client._open_url", side_effect=transport):
+            with pytest.raises(CourseNotFoundError):
+                get_forum_discussions(client, 77)
+        assert not [name for name in transport.functions if "forum" in name]
+
+    def test_recent_updates_are_reached_through_the_courses(self, client):
+        from worsaga.forums import get_latest_updates
+
+        transport = self._forum_transport()
+        with patch("worsaga.client._open_url", side_effect=transport), \
+             patch("worsaga.forums.time.time", return_value=1500):
+            updates = get_latest_updates(client)
+        assert [update["discussion_id"] for update in updates] == [9]
+        assert _feature_params(transport, "mod_forum_get_forum_discussions") == {
+            "forumid": ["5"],
+        }
+
+    def test_submission_status_is_reached_through_the_course(self, client):
+        from worsaga.assignments import get_assignments
+
+        transport = self._assignment_transport()
+        with patch("worsaga.client._open_url", side_effect=transport):
+            records = get_assignments(client, course_id=10)
+        assert [(r["id"], r["submitted"]) for r in records] == [(31, True)]
+        assert _feature_params(transport, "mod_assign_get_submission_status") == {
+            "assignid": ["31"],
+        }
+
+    def test_an_assignment_the_course_does_not_list_is_never_asked_about(
+        self, client,
+    ):
+        from worsaga.assignments import get_assignment_status
+
+        transport = self._assignment_transport()
+        with patch("worsaga.client._open_url", side_effect=transport):
+            with pytest.raises(AssignmentNotFoundError):
+                get_assignment_status(client, 10, 7401)
+        asked = [
+            params["assignid"] for name, params in transport.calls
+            if name == "mod_assign_get_submission_status"
+        ]
+        assert asked == [["31"]]
+
+    def test_the_sync_collects_forums_through_the_courses(self, client, tmp_path):
+        # The sync has its own forum collection. Run against the real
+        # client, so a method it calls that the client no longer has shows
+        # up here and not only against a hand-written double.
+        from worsaga.sync import run_sync
+
+        transport = self._forum_transport()
+        with patch("worsaga.client._open_url", side_effect=transport):
+            result = run_sync(
+                client, cache_path=tmp_path / "cache.db", categories="forums",
+            )
+        assert result["outcome"] == "success", result["warnings"]
+        assert result["categories"]["forums"]["items"] == 1
+        assert _feature_params(transport, "mod_forum_get_forum_discussions") == {
+            "forumid": ["5"],
+        }
+
+
 class TestClientConvenienceMethods:
-    def test_get_assignment_submission_status(self, client):
-        with patch.object(client, "call", return_value={}) as mock_call:
-            client.get_assignment_submission_status(10)
-        mock_call.assert_called_once_with(
-            "mod_assign_get_submission_status",
-            assignid=10,
-        )
+    def test_submission_status_wrapper_sends_only_the_assignment_id(self, client):
+        transport = _FakeTransport()
+        with patch("worsaga.client._open_url", side_effect=transport):
+            client._get_assignment_submission_status(10)
+        # One request, and no identity lookup ahead of it: the function is
+        # sent no user id, so there is none to verify.
+        assert transport.functions == ["mod_assign_get_submission_status"]
+        assert _feature_params(transport, "mod_assign_get_submission_status") == {
+            "assignid": ["10"],
+        }
 
     def test_mod_assign_get_grades_is_not_allowlisted(self, client):
         # Removed in 0.6.0: the response can include other students'
@@ -846,10 +1063,14 @@ class TestClientConvenienceMethods:
              patch.object(client, "call", return_value=[forum]):
             assert client.get_forums_by_courses([10]) == {"forums": [forum]}
 
-    def test_get_forum_discussions(self, client):
-        with patch.object(client, "call", return_value={}) as mock_call:
-            client.get_forum_discussions(5)
-        mock_call.assert_called_once_with("mod_forum_get_forum_discussions", forumid=5)
+    def test_forum_discussions_wrapper_sends_only_the_forum_id(self, client):
+        transport = _FakeTransport()
+        with patch("worsaga.client._open_url", side_effect=transport):
+            client._get_forum_discussions(5)
+        assert transport.functions == ["mod_forum_get_forum_discussions"]
+        assert _feature_params(transport, "mod_forum_get_forum_discussions") == {
+            "forumid": ["5"],
+        }
 
     def test_get_popup_notifications(self, client):
         # The mailbox owner is injected by call(), from the verified id.
@@ -1123,7 +1344,7 @@ class TestDomainNotFoundErrors:
         )
         with patch("worsaga.client._open_url", return_value=response):
             with pytest.raises(AssignmentNotFoundError) as exc_info:
-                client.get_assignment_submission_status(777)
+                client._get_assignment_submission_status(777)
         assert exc_info.value.assignment_id == 777
         # AssignmentNotFoundError stays a ValueError for backward compat.
         assert isinstance(exc_info.value, ValueError)

@@ -2556,7 +2556,7 @@ class TestProgressLabelHygiene:
                 {"id": 11, "course": 1, "name": "Group 1 &amp; 2 Blog", "duedate": 0},
             ]}],
         }
-        client.get_assignment_submission_status.return_value = {}
+        client._get_assignment_submission_status.return_value = {}
         labels = []
         get_assignments(
             client,
@@ -2575,7 +2575,7 @@ class TestProgressLabelHygiene:
         client.get_forums_by_courses.return_value = [
             {"id": 7, "course": 1, "name": "Announcements"},
         ]
-        client.get_forum_discussions.return_value = {"discussions": []}
+        client._get_forum_discussions.return_value = {"discussions": []}
         labels = []
         get_latest_updates(
             client,
