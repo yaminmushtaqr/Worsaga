@@ -10,6 +10,7 @@ All operations are read-only — no Moodle writes.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import tempfile
@@ -25,6 +26,7 @@ from worsaga.models import (
     course_module_record,
     course_section_record,
 )
+from worsaga.redact import decoded_readings, redact_server_text, redact_url
 from worsaga.secureio import ensure_private_dir, open_new_private_file
 
 if TYPE_CHECKING:
@@ -162,42 +164,94 @@ def _build_material(
     return record
 
 
+def _names_a_credential(name: str) -> bool:
+    """Whether a query parameter called *name* carries a credential.
+
+    The vocabulary :mod:`worsaga.redact` strips at every output boundary
+    — a name ending in ``token`` or ``sesskey`` — read at every depth of
+    percent-encoding, because ``%74oken`` is the same parameter to
+    whoever receives it. A name still changing when the reader stops is
+    counted as one.
+    """
+    readings, settled = decoded_readings(name, plus=True)
+    return not settled or any(
+        reading.strip().lower().endswith(("token", "sesskey"))
+        for reading in readings
+    )
+
+
+def _opaque_url_key(raw: str) -> str:
+    """Return a short stand-in for a URL no part of which can be kept.
+
+    Derived from the URL, so the same link always gets the same key and
+    two different links get different ones; not reversible, so the key
+    says nothing about what the link held.
+    """
+    digest = hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()
+    return f"~{digest[:16]}"
+
+
 def _token_free_url_key(url: str) -> str:
-    """Return a stable URL-derived key without Moodle token parameters.
+    """Return a stable URL-derived key that carries no credential parameter.
 
-    Normally the path and what is left of the query. A URL with neither —
-    a link to a bare site root, which is an ordinary thing for a "URL"
-    activity to point at — has to be keyed by something else, and that
-    something is the URL **cut at its first ``?`` or ``#``, with any
-    user-info removed**.
+    Normally the path and what is left of the query once every parameter
+    :func:`_names_a_credential` recognises has been dropped. An ordinary
+    link keeps exactly the key it has always had.
 
-    It used to be the URL as given, on the reasoning that there was
+    A URL with neither — a link to a bare site root, which is an ordinary
+    thing for a "URL" activity to point at — has to be keyed by something
+    else. It used to be the URL as given, on the reasoning that there was
     nothing in it to strip. But "no path, and no query once the token is
     dropped" is also exactly what ``https://host?token=…`` looks like, so
     the one case that fell back to the raw URL was the one whose whole
     content was the credential — and this key is stored, compared across
-    syncs, and replayed in change records. Rebuilding from the front of
-    the string keeps every key an ordinary root link ever had
-    (``https://example.org`` is still its own key, byte for byte) while
-    leaving the query, the fragment and the user-info no way in.
+    syncs, and replayed in change records.
+
+    So the raw URL is kept only when it is safe as it stands: no
+    user-info, and nothing the server-text scrub would touch. That is
+    every ordinary root link, a fragment and all, byte for byte.
+    Otherwise as much of the front of it as is safe is kept — the scheme
+    and host, when they are — followed by :func:`_opaque_url_key`, so two
+    links that differ only in what had to be left out are still two
+    links.
+
+    Never raises. This runs for every link in a course, and one a
+    lecturer mistyped must not end the listing for all of them; the
+    parser's own complaint is also the wrong thing to repeat, because it
+    can quote the authority it rejected. A link that cannot be read at all
+    gets the opaque key alone.
     """
     raw = str(url or "")
+    try:
+        return _url_key(raw)
+    except ValueError:
+        return _opaque_url_key(raw)
+
+
+def _url_key(raw: str) -> str:
+    """:func:`_token_free_url_key`, for a URL the parser accepts."""
     parsed = urllib.parse.urlparse(raw)
     query = urllib.parse.urlencode([
         (key, value)
         for key, value in urllib.parse.parse_qsl(
             parsed.query, keep_blank_values=True,
         )
-        if key.lower() not in {"token", "wstoken"}
+        if not _names_a_credential(key)
     ])
     key = urllib.parse.urlunparse(("", "", parsed.path, "", query, ""))
     if key:
         return key
-    front = re.split(r"[?#]", raw, maxsplit=1)[0]
-    scheme, separator, authority = front.partition("//")
-    if separator and "@" in authority:
-        front = f"{scheme}//{authority.rpartition('@')[2]}"
-    return front
+
+    whole = raw
+    if "@" in parsed.netloc:
+        whole = raw.replace(
+            parsed.netloc, parsed.netloc.rpartition("@")[2], 1,
+        )
+    front = re.split(r"[;?#]", whole, maxsplit=1)[0]
+    for kept in (whole, front, ""):
+        if redact_server_text(kept, withheld="") == kept:
+            break
+    return raw if kept == raw else f"{kept}{_opaque_url_key(raw)}"
 
 
 def _dedupe_location_key(file_info: dict) -> str:
@@ -416,7 +470,7 @@ def search_course_content(
                         "module_id": mod_id,
                         "module_name": mod_name,
                         "module_type": module.get("modname", ""),
-                        "module_url": module.get("url", ""),
+                        "module_url": redact_url(module.get("url", "")),
                     })
 
     return results
@@ -492,6 +546,40 @@ def _sanitize_filename(name: str, *, fallback: str = "download") -> str:
     if stem in _WINDOWS_RESERVED_STEMS:
         cleaned = f"_{cleaned}"
     return cleaned
+
+
+#: An extension plain enough to carry over when the rest of a name is
+#: withheld: a dot and a few letters or digits.
+_PLAIN_SUFFIX_RE = re.compile(r"\.[A-Za-z0-9]{1,10}")
+
+
+def _repeatable_file_name(file_name: str, *, fallback: str) -> str:
+    """Return a server-chosen file name that may be written and repeated.
+
+    The name of a course file is the server's to choose, and it becomes
+    two things here: the name of a file on disk, and a field of the
+    record handed back. A failure message already scrubs it; a download
+    that *worked* used it as it came, so a file named after the token was
+    saved under the token, and one hiding it behind percent-escapes went
+    out in the record past a boundary that reads literal spellings only.
+
+    A credential in the name as written is struck out in place, and the
+    rest of the name still says what it said. One that only shows when
+    the name is decoded costs the whole name, which becomes *fallback* —
+    with the extension carried over when it is a plain one, because the
+    extension is what picks the parser for the file's contents.
+    """
+    name = str(file_name or "")
+    cleaned = redact_server_text(name, withheld="")
+    if cleaned:
+        return cleaned
+    suffix = os.path.splitext(name)[1]
+    if not (
+        _PLAIN_SUFFIX_RE.fullmatch(suffix)
+        and redact_server_text(suffix, withheld="") == suffix
+    ):
+        suffix = ""
+    return f"{fallback}{suffix}"
 
 
 def _available_path(path: Path) -> Path:
@@ -685,6 +773,8 @@ def download_material(
     if not file_name:
         # URL-type modules may lack a filename
         file_name = _sanitize_filename(material.get("module_name", ""))
+    # Once, before the name becomes a path or a field of the result.
+    file_name = _repeatable_file_name(file_name, fallback="download")
 
     data = client.download_file(file_url)
     if data is None:
@@ -783,6 +873,8 @@ def extract_material_content(
         file_name = _sanitize_filename(
             material.get("module_name", ""), fallback="material",
         )
+    # Once, before the name reaches the extractor or the result.
+    file_name = _repeatable_file_name(file_name, fallback="material")
 
     data = client.download_file(file_url)
     if data is None:

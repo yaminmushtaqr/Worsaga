@@ -1,9 +1,11 @@
 """Tests for course content traversal and material discovery."""
 
+import re
 import urllib.parse
 
 import pytest
 
+from worsaga.config import MoodleConfig
 from worsaga.materials import (
     _sanitize_filename,
     _token_free_url_key,
@@ -394,11 +396,24 @@ class TestTokenFreeUrlKey:
         "/pluginfile.php/0/relative.pdf",
         "mailto:tutor@example.org",
         "",
+        # Root links that differ only past the host. Each is its own
+        # link, and was its own key.
+        "https://www.example.org#chapter1",
+        "https://www.example.org#chapter2",
+        "https://www.example.org#",
+        "https://www.example.org?",
+        "https://www.example.org;v=2",
+        "#top",
     ])
     def test_an_ordinary_url_keeps_the_key_it_always_had(self, url):
         assert _token_free_url_key(url) == _key_as_it_was(url)
 
-    @pytest.mark.parametrize("url,key", [
+    @pytest.fixture
+    def configured(self):
+        # What building a client does: the token becomes recognisable.
+        MoodleConfig(url="https://moodle.example.com", token=KEY_SECRET)
+
+    @pytest.mark.parametrize("url,front", [
         (f"https://www.example.org?token={KEY_SECRET}", "https://www.example.org"),
         (f"https://www.example.org?wstoken={KEY_SECRET}&token={KEY_SECRET}",
          "https://www.example.org"),
@@ -412,17 +427,142 @@ class TestTokenFreeUrlKey:
          "https://www.example.org:8443"),
         (f"?token={KEY_SECRET}", ""),
         (f"#{KEY_SECRET}", ""),
+        # Path parameters, which the parser sets aside from the path.
+        (f";token={KEY_SECRET}", ""),
+        (f"https://www.example.org;token={KEY_SECRET}", "https://www.example.org"),
+        (f"https://u;x:y@www.example.org;sesskey={KEY_SECRET}",
+         "https://www.example.org"),
+        # Names other than the two Moodle's own file URLs use.
+        (f"https://www.example.org?access_token={KEY_SECRET}",
+         "https://www.example.org"),
+        (f"https://www.example.org?sesskey={KEY_SECRET}", "https://www.example.org"),
+        (f"https://www.example.org?X-Api-Token={KEY_SECRET}",
+         "https://www.example.org"),
+        # And the same names behind percent-escapes.
+        (f"https://www.example.org?%74oken={KEY_SECRET}", "https://www.example.org"),
+        (f"https://www.example.org?%2574oken={KEY_SECRET}",
+         "https://www.example.org"),
+        (f"https://www.example.org?access_%2574oken={KEY_SECRET}",
+         "https://www.example.org"),
+        # A host that is the credential leaves nothing to keep at all.
+        (f"https://{KEY_SECRET}.example.org?token=x", ""),
     ])
-    def test_a_url_that_is_only_a_credential_is_not_its_own_key(self, url, key):
+    def test_a_url_that_is_only_a_credential_is_not_its_own_key(
+        self, configured, url, front,
+    ):
         """No path, and no query once the token is dropped.
 
         That described a bare site root — and equally a root with nothing
         on it *but* a token, which is the case the raw-URL fallback handed
-        back whole.
+        back whole. What stands in for it is as much of the front of the
+        link as is safe, and a tag derived from the whole of it.
         """
         assert KEY_SECRET in _key_as_it_was(url)        # the premise
+        key = _token_free_url_key(url)
+        assert re.fullmatch(re.escape(front) + r"~[0-9a-f]{16}", key), key
+        assert KEY_SECRET not in urllib.parse.unquote(urllib.parse.unquote(key))
+        assert _token_free_url_key(url) == key          # stable
+
+    def test_links_that_differ_only_in_what_was_left_out_stay_apart(
+        self, configured,
+    ):
+        """One key each, or one of them silently replaces the other."""
+        links = [
+            f"https://www.example.org?token={KEY_SECRET}",
+            f"https://www.example.org?token={KEY_SECRET}#top",
+            f"https://www.example.org?token={KEY_SECRET}#end",
+            f"https://www.example.org#access_token={KEY_SECRET}",
+            f"https://reader:{KEY_SECRET}@www.example.org",
+            f"https://writer:{KEY_SECRET}@www.example.org",
+            "https://www.example.org",
+            "https://www.example.org#chapter1",
+            "https://www.example.org#chapter2",
+        ]
+        assert len({_token_free_url_key(link) for link in links}) == len(links)
+
+    @pytest.mark.parametrize("url,key", [
+        (f"https://moodle.example.com/mod/url/view.php?id=5&access_token={KEY_SECRET}",
+         "/mod/url/view.php?id=5"),
+        (f"https://moodle.example.com/mod/url/view.php?sesskey={KEY_SECRET}&id=5",
+         "/mod/url/view.php?id=5"),
+        (f"https://moodle.example.com/mod/url/view.php?id=5&%2574oken={KEY_SECRET}",
+         "/mod/url/view.php?id=5"),
+        (f"https://moodle.example.com/mod/url/view.php?id=5&+wstoken={KEY_SECRET}",
+         "/mod/url/view.php?id=5"),
+        (f"https://moodle.example.com/a.pdf?X-Amz-Security-Token={KEY_SECRET}&v=2",
+         "/a.pdf?v=2"),
+        (f"https://moodle.example.com/a.pdf;token={KEY_SECRET}?v=2", "/a.pdf?v=2"),
+    ])
+    def test_a_credential_under_any_of_its_names_is_dropped_from_the_key(
+        self, url, key,
+    ):
+        """The names the output boundary strips, at any depth of escaping."""
+        assert KEY_SECRET in _key_as_it_was(url) or ";" in url   # the premise
         assert _token_free_url_key(url) == key
-        assert KEY_SECRET not in _token_free_url_key(url)
+
+    @pytest.mark.parametrize("url", [
+        "https://moodle.example.com/mod/url/view.php?id=5&tokens=3",
+        "https://moodle.example.com/mod/url/view.php?id=5&tokenise=1",
+        "https://moodle.example.com/mod/url/view.php?key=abc&session=9",
+    ])
+    def test_a_name_that_only_resembles_one_is_kept(self, url):
+        """Guards the guard."""
+        assert _token_free_url_key(url) == _key_as_it_was(url)
+
+    #: Links the standard library will not parse, or cannot re-encode. The
+    #: first is the one whose complaint quotes the authority, user-info
+    #: and all.
+    UNREADABLE = [
+        f"https://reader:{KEY_SECRET}@cdn\u2100example.invalid/f",
+        "http://[::1/notes",
+        "https://moodle.example.com/x?\ud800=1&id=2",
+        f"https://moodle.example.com/x?id=2&n\udcffme={KEY_SECRET}",
+    ]
+
+    @pytest.mark.parametrize("url", UNREADABLE)
+    def test_a_link_that_cannot_be_read_gets_an_opaque_key(self, url):
+        """Never an exception: one bad link is not the whole course's."""
+        key = _token_free_url_key(url)
+        assert re.fullmatch(r"~[0-9a-f]{16}", key), key
+        assert _token_free_url_key(url) == key
+
+    def test_unreadable_links_are_still_told_apart(self):
+        keys = {_token_free_url_key(url) for url in self.UNREADABLE}
+        assert len(keys) == len(self.UNREADABLE)
+
+    @pytest.mark.parametrize("url", [None, 0, 12, 3.5, ["a"], {"a": 1}, b"x"])
+    def test_a_value_that_is_not_text_is_keyed_without_complaint(self, url):
+        assert isinstance(_token_free_url_key(url), str)
+
+    def test_one_unreadable_link_does_not_end_the_listing(self):
+        """Through both builders, among links that are perfectly fine."""
+        sections = [{
+            "id": 300, "name": "General", "section": 0,
+            "modules": [
+                {
+                    "id": 3001, "name": "Mistyped link", "modname": "url",
+                    "url": self.UNREADABLE[0],
+                },
+                {
+                    "id": 3002, "name": "Handout", "modname": "resource",
+                    "contents": [{
+                        **_make_file("handout.pdf"),
+                        "fileurl": self.UNREADABLE[1],
+                    }],
+                },
+                {
+                    "id": 3003, "name": "Reading list", "modname": "url",
+                    "url": "https://www.example.org/reading",
+                },
+            ],
+        }]
+        materials = extract_materials(sections, COURSE_ID)
+        assert [m["module_id"] for m in materials] == [3001, 3002, 3003]
+        assert materials[2]["dedupe_key"] == "3003::/reading"
+        contents = build_course_contents(sections, COURSE_ID)
+        assert len(contents[0]["modules"]) == 3
+        for key in [m["dedupe_key"] for m in materials]:
+            assert KEY_SECRET not in key
 
     def test_no_stored_key_carries_the_token_of_a_root_link(self):
         """Through both builders, which is where the key is actually made."""
@@ -449,11 +589,13 @@ class TestTokenFreeUrlKey:
             for module in section["modules"]
             for file in module.get("files", [])
         ]
-        assert keys == [
-            "3001::https://www.example.org",
-            "3002:handout.pdf:https://files.example.org",
-            "3002:handout.pdf:https://files.example.org",
-        ]
+        assert len(keys) == 3
+        assert re.fullmatch(r"3001::https://www\.example\.org~[0-9a-f]{16}", keys[0])
+        assert re.fullmatch(
+            r"3002:handout\.pdf:https://files\.example\.org~[0-9a-f]{16}", keys[1],
+        )
+        assert keys[2] == keys[1]
+        assert KEY_SECRET not in "".join(keys)
 
     def test_two_root_links_in_one_module_still_get_two_keys(self):
         """Guards the guard: the fallback must still tell hosts apart."""
@@ -504,6 +646,34 @@ class TestGetSectionMaterials:
 
 
 class TestSearchCourseContent:
+    @pytest.mark.parametrize("url,shown", [
+        ("https://www.example.org/reading?week=2",
+         "https://www.example.org/reading?week=2"),
+        ("https://www.example.org/a%20b?next=%2Fmy%2F",
+         "https://www.example.org/a%20b?next=%2Fmy%2F"),
+        (f"https://moodle.example.com/mod/url/view.php?id=5&token={KEY_SECRET}",
+         "https://moodle.example.com/mod/url/view.php?id=5&token=***"),
+        (f"https://moodle.example.com/mod/url/view.php?id=5&%74oken={KEY_SECRET}",
+         ""),
+        ("https://moodle.example.com/mod/url/view.php?next="
+         + urllib.parse.quote(f"/x?wstoken={KEY_SECRET}", safe=""),
+         "https://moodle.example.com/mod/url/view.php?next=%2Fx%3Fwstoken%3D***"),
+        ("https://moodle.example.com/mod/url/view.php?next="
+         + urllib.parse.quote(
+             urllib.parse.quote(f"/x?ws%74oken={KEY_SECRET}", safe=""), safe="",
+         ), ""),
+    ])
+    def test_a_module_link_is_scrubbed_like_every_other_link_field(
+        self, url, shown,
+    ):
+        """Copied through as it came, while the other link fields were not."""
+        sections = [{
+            "id": 1, "name": "General", "section": 0,
+            "modules": [{"id": 9, "name": "Reading", "modname": "url", "url": url}],
+        }]
+        (result,) = search_course_content(sections, "reading")
+        assert result["module_url"] == shown
+
     def test_search_by_module_name(self):
         results = search_course_content(SAMPLE_SECTIONS, "Lecture Slides")
         assert len(results) == 2  # Week 1 + Week 2 both have "Lecture Slides"

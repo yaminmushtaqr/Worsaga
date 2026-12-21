@@ -535,6 +535,103 @@ class TestAFailureNeverQuotesATokenFromTheFileName:
         )
 
 
+class TestADownloadThatWorkedDoesNotRepeatTheNameEither:
+    """The same server-chosen name, on the path where nothing went wrong.
+
+    A failure message scrubbed it. A success used it as it came: for the
+    name of the file written to disk, and for the record handed back.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _configured(self):
+        MoodleConfig(url="https://moodle.example.com", token=NAME_TOKEN)
+
+    @staticmethod
+    def _client(data: bytes = b"not really a pdf"):
+        stand_in = MagicMock()
+        stand_in.download_file.return_value = data
+        return stand_in
+
+    @staticmethod
+    def _material(file_name: str) -> dict:
+        return {
+            "file_name": file_name,
+            "module_name": "Week 1 notes",
+            "file_url": "https://moodle.example.com/pluginfile.php/0/x.pdf",
+        }
+
+    @pytest.mark.parametrize("stem", ["{}", "notes-{}"])
+    @pytest.mark.parametrize("depth", range(12))
+    def test_no_file_is_saved_under_the_token(self, tmp_path, depth, stem):
+        name = stem.format(_escaped(NAME_TOKEN, depth)) + ".pdf"
+        result = download_material(
+            self._client(), self._material(name), output_dir=tmp_path,
+        )
+        saved = Path(result["local_path"])
+        assert saved.read_bytes() == b"not really a pdf"
+        # The extension is what the next tool picks a parser by.
+        assert saved.suffix == ".pdf" and result["file_name"].endswith(".pdf")
+        on_disk = os.listdir(tmp_path)
+        assert on_disk == [saved.name]
+        for surface in (saved.name, result["file_name"], json.dumps(result)):
+            assert not _gives_up(surface, NAME_TOKEN), surface
+            # Sanitising turns ``%`` into ``_``, which hides an escaped
+            # name from a decoder and from nobody else.
+            assert not _gives_up(surface.replace("_", "%"), NAME_TOKEN), surface
+
+    @pytest.mark.parametrize("depth", range(12))
+    def test_extracted_content_is_not_labelled_with_the_token(self, depth):
+        name = f"notes-{_escaped(NAME_TOKEN, depth)}.pdf"
+        result = extract_material_content(self._client(), self._material(name))
+        assert result["file_type"] == "pdf"
+        assert not _gives_up(json.dumps(result), NAME_TOKEN)
+
+    def test_a_token_written_out_plainly_is_struck_in_place(self, tmp_path):
+        result = download_material(
+            self._client(), self._material(f"notes-{NAME_TOKEN}-v2.pdf"),
+            output_dir=tmp_path,
+        )
+        assert result["file_name"] == "notes-***-v2.pdf"
+        assert Path(result["local_path"]).name == "notes-___-v2.pdf"
+
+    @pytest.mark.parametrize("name,kept", [
+        (f"{_escaped(NAME_TOKEN, 2)}.pdf", "download.pdf"),
+        (f"{_escaped(NAME_TOKEN, 2)}.PPTX", "download.PPTX"),
+        (f"{_escaped(NAME_TOKEN, 2)}", "download"),
+        (f"week1.{_escaped(NAME_TOKEN, 2)}", "download"),
+        (f"{_escaped(NAME_TOKEN, 2)}.tar gz", "download"),
+    ])
+    def test_a_withheld_name_keeps_only_a_plain_extension(
+        self, tmp_path, name, kept,
+    ):
+        result = download_material(
+            self._client(), self._material(name), output_dir=tmp_path,
+        )
+        assert result["file_name"] == kept
+        assert Path(result["local_path"]).name == kept
+
+    @pytest.mark.parametrize("name", [
+        "week1_slides.pdf", "100%25 revision (v2).pdf", "r%C3%A9sum%C3%A9.docx",
+        "C++ notes+answers.pdf",
+    ])
+    def test_an_ordinary_name_is_used_as_it_always_was(self, tmp_path, name):
+        """Guards the guard."""
+        result = download_material(
+            self._client(), self._material(name), output_dir=tmp_path,
+        )
+        assert result["file_name"] == name
+        assert Path(result["local_path"]).name == _sanitize_filename(name)
+
+    def test_a_module_name_standing_in_for_a_file_name_is_scrubbed_too(
+        self, tmp_path,
+    ):
+        material = self._material("")
+        material["module_name"] = f"Notes {NAME_TOKEN}"
+        result = download_material(self._client(), material, output_dir=tmp_path)
+        assert not _gives_up(result["file_name"], NAME_TOKEN)
+        assert not _gives_up(Path(result["local_path"]).name, NAME_TOKEN)
+
+
 # ── _sanitize_filename ──────────────────────────────────────────
 
 
