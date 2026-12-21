@@ -1164,6 +1164,131 @@ class TestSecondAccountMcp:
         assert "999" in result["error"]
 
 
+# ── A store this build cannot read answers in the tool's own shape ─────
+
+
+def _store_from_a_newer_worsaga(path):
+    """A store file holding a later format: a version marker and one table
+    this build has never heard of, and none of the tables it reads."""
+    import sqlite3
+
+    conn = sqlite3.connect(path, isolation_level=None)
+    try:
+        conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+        conn.execute("CREATE TABLE entries_v99 (id INTEGER PRIMARY KEY)")
+        conn.execute("INSERT INTO meta VALUES ('schema_version', '99')")
+    finally:
+        conn.close()
+
+
+def _file_digest(path):
+    import hashlib
+
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+class TestUnreadableStores:
+    """The default tools that open a store, on one a newer Worsaga wrote.
+
+    The stores raise their own refusal for that. Left to travel, it
+    reached the client as FastMCP's ``isError`` string, which an agent
+    cannot branch on and which is not what any other expected failure
+    here looks like.
+    """
+
+    def _assert_plain_refusal(self, error, path):
+        assert set(error) == {"error", "error_code"}
+        assert error["error_code"] in mcp_server.ERROR_CODES
+        message = error["error"]
+        assert "newer Worsaga" in message
+        assert "Traceback" not in message
+        # The one path in it is the store's own, which the message has
+        # always named so the user knows which file is meant. Nothing
+        # else in it is a path: no source file, no second location.
+        assert message.count(str(path)) == 1
+        rest = message.replace(str(path), "")
+        assert "/" not in rest and "\\" not in rest
+
+    def test_get_changes_reports_a_cache_it_cannot_read(
+        self, tmp_path, monkeypatch,
+    ):
+        path = tmp_path / "newer-cache.db"
+        _store_from_a_newer_worsaga(path)
+        monkeypatch.setenv("WORSAGA_CACHE_PATH", str(path))
+        digest = _file_digest(path)
+
+        with patch.object(mcp_server, "_get_client", return_value=_FakeClient()):
+            result = mcp_server.get_changes()
+
+        assert isinstance(result, list) and len(result) == 1
+        assert result[0]["error_code"] == "cache_unavailable"
+        self._assert_plain_refusal(result[0], path)
+        assert _file_digest(path) == digest
+
+    def test_the_refusal_is_a_result_through_the_real_call_path(
+        self, tmp_path, monkeypatch,
+    ):
+        """What a client receives: a tool result, not a tool failure."""
+        import asyncio
+
+        path = tmp_path / "newer-cache.db"
+        _store_from_a_newer_worsaga(path)
+        monkeypatch.setenv("WORSAGA_CACHE_PATH", str(path))
+
+        with patch.object(mcp_server, "_get_client", return_value=_FakeClient()):
+            result = asyncio.run(mcp_server.mcp.call_tool("get_changes", {}))
+
+        assert "cache_unavailable" in json.dumps(result, default=str)
+
+    def test_get_changes_still_replays_a_newer_cache_it_can_read(
+        self, tmp_path, monkeypatch,
+    ):
+        """Refusing writes is not refusing reads: the tables are all there."""
+        import sqlite3
+
+        from worsaga.cache import CacheStore
+        from worsaga.principal import scope_key
+
+        client = _demo()
+        path = tmp_path / "compatible-cache.db"
+        monkeypatch.setenv("WORSAGA_CACHE_PATH", str(path))
+        scope = scope_key(client.base_url, client.verified_userid)
+        with CacheStore(path) as store:
+            store.bind_principal(scope, client.verified_userid)
+            store.record_change(
+                scope, "files", "1:notes",
+                {"kind": "new_file", "title": "Week 2 notes"},
+                now=int(time.time()),
+            )
+        conn = sqlite3.connect(path, isolation_level=None)
+        try:
+            conn.execute(
+                "UPDATE meta SET value = '99' WHERE key = 'schema_version'",
+            )
+        finally:
+            conn.close()
+
+        with patch.object(mcp_server, "_get_client", return_value=client):
+            events = mcp_server.get_changes()
+
+        assert [event["title"] for event in events] == ["Week 2 notes"]
+
+    def test_search_text_reports_an_index_it_cannot_read(
+        self, tmp_path, monkeypatch,
+    ):
+        path = tmp_path / "newer-search.db"
+        _store_from_a_newer_worsaga(path)
+        monkeypatch.setenv("WORSAGA_INDEX_PATH", str(path))
+        digest = _file_digest(path)
+
+        with patch.object(mcp_server, "_get_client", return_value=_FakeClient()):
+            result = mcp_server.search_text("elasticity")
+
+        assert result["error_code"] == "index_unavailable"
+        self._assert_plain_refusal(result, path)
+        assert _file_digest(path) == digest
+
+
 # ── What the server says it is ─────────────────────────────────────────
 
 

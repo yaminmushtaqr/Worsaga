@@ -97,7 +97,7 @@ from mcp.types import ToolAnnotations
 from worsaga import __version__
 from worsaga.assignments import get_assignment_status as _get_assignment_status
 from worsaga.assignments import get_assignments as _get_assignments
-from worsaga.cache import CacheStore, sanitize_payload
+from worsaga.cache import CacheStore, StoreRefusedError, sanitize_payload
 from worsaga.calendar import get_calendar_events as _get_calendar_events
 from pathlib import Path
 
@@ -271,6 +271,9 @@ ERROR_CODES = (
     "invalid_categories",
     "invalid_output_dir",   # output_dir escaped the downloads directory
     "index_unavailable",    # local search index could not be opened
+    # the local sync cache was written by a newer Worsaga and does not
+    # hold what this one reads, so get_changes has nothing it can show
+    "cache_unavailable",
     # a local store (sync cache / search index) belongs to a different
     # Moodle account than the one this server is authenticated as
     "principal_mismatch",
@@ -1698,6 +1701,10 @@ def get_changes(
     is removed and the file is rebuilt. Neither ever adds course data
     this tool did not already have.
 
+    A cache written by a newer Worsaga than this one is left untouched;
+    if it does not hold what this version reads, the result is
+    ``{"error", "error_code": "cache_unavailable"}``.
+
     Parameters
     ----------
     since_days : int
@@ -1730,8 +1737,8 @@ def get_changes(
             # from what it holds.
             principal=known_principal(client),
         )
-    except ValueError as exc:
-        return [{"error": str(exc)}]
+    except StoreRefusedError as exc:
+        return [{"error": str(exc), "error_code": "cache_unavailable"}]
 
 
 @tool(
