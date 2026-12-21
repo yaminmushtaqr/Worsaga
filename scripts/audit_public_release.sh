@@ -482,6 +482,12 @@ import sys
 
 root, prefix = sys.argv[1], sys.argv[2]
 decoded_root = f"{prefix}.decoded.d"
+# A complaint about a file has the file's name in it, and goes out as the
+# bytes the name is. Left to itself the stream spells a byte that is not
+# valid text as an escape -- a backslash, a letter and four hex digits --
+# and those run on into a token written straight after them. That makes
+# one longer word, which is not a token, and the line is printed whole.
+sys.stderr.reconfigure(encoding="utf-8", errors="surrogateescape")
 entries = [entry for entry in sys.stdin.buffer.read().split(b"\0") if entry]
 
 # Byte-order marks, longest first: the UTF-32LE mark starts with the
@@ -755,6 +761,11 @@ import zipfile
 import zlib
 
 kind, archive, destination, raw, notes = sys.argv[1:6]
+# Names go out as the bytes they are, in what is printed and in the two
+# lists written below: spelled as an escape, a byte that is not valid text
+# ends in hex digits that run on into a token written after it, and the
+# longer word that makes is neither found in a name nor kept out of a log.
+sys.stderr.reconfigure(encoding="utf-8", errors="surrogateescape")
 
 REFUSED = 3
 NOT_A_FILE = "a member that is neither a file nor a directory"
@@ -838,9 +849,13 @@ def tar_members(handle, outside):
         else:
             yield member.name, TAR_KINDS.get(member.type, NOT_A_FILE), False, None
     with open(os.path.join(notes, "sdist.owners"), "w", encoding="utf-8",
-              errors="backslashreplace", newline="\n") as sink:
+              errors="surrogateescape", newline="\n") as sink:
         for owner in sorted(owners - {""}):
-            sink.write(owner.replace("\n", "?") + "\n")
+            # One line each, and nothing in it that the printing would
+            # drop: an extended header can put any byte in such a name.
+            for unprintable in "\r\n\0":
+                owner = owner.replace(unprintable, "?")
+            sink.write(owner + "\n")
 
 
 def zip_layout(handle, blob):
@@ -975,7 +990,7 @@ def unpack(members, problems=()):
     # directory is never written out as a file, so its name would
     # otherwise be published without being read.
     with open(os.path.join(notes, f"{kind}.names"), "w", encoding="utf-8",
-              errors="backslashreplace", newline="\n") as sink:
+              errors="surrogateescape", newline="\n") as sink:
         for name in spelled:
             sink.write(f"{kind}/{name}\n")
     if problems:
@@ -1048,9 +1063,14 @@ PY
 # If the check itself cannot be made, nothing is shown. There is no
 # pipeline in here whose failure could go unnoticed and leave every line
 # looking safe to print.
+#
+# NUL bytes are taken out first, because the loop that prints a line drops
+# them: a token with a NUL in the middle of it is no match to the search,
+# and is whole again by the time it is printed. What is searched has to be
+# what is printed.
 show_safely() {
     local hits number line status
-    if ! cat > "$WORK/show.in"; then
+    if ! tr -d '\0' > "$WORK/show.in"; then
         echo "     (not shown: these lines could not be checked for what they hold)"
         return 0
     fi

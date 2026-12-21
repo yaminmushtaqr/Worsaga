@@ -214,6 +214,8 @@ def _run(
         cwd=cwd,
         capture_output=True,
         text=True,
+        # A name is printed as the bytes it is, and those need not be text.
+        errors="surrogateescape",
         stdin=subprocess.DEVNULL,
         env={**os.environ, **env} if env else None,
     )
@@ -680,9 +682,18 @@ class TestTrackedFileScan:
         whatever lists had been written by then.
 
         The name is put straight into the index, so this asks nothing of
-        the file system and runs on all of them. Where names are Unicode
-        the entry cannot even be named and is given by its position;
-        elsewhere it is a file that is not there.
+        the file system and runs on all of them. On Windows the first
+        entry cannot even be named, and is given by its position.
+        Elsewhere it is a file that is not there, like the second, and
+        the complaint about such a file has its name in it.
+
+        Each name here is a credential with something before it that the
+        stream the complaint is written to might have no way to write:
+        a byte that is not text, and a letter no Windows code page has.
+        Either used to be spelled out as a backslash, a letter and some
+        hex digits, which ran on into the credential and made of it a
+        longer word that is not one. The complaint was let through,
+        credential and all.
         """
         worktree = _worktree(tmp_path)
         _track(worktree, "plain.txt", CREDENTIAL_LINE.encode())
@@ -693,7 +704,10 @@ class TestTrackedFileScan:
         subprocess.run(
             ["git", "update-index", "--index-info"],
             cwd=worktree, check=True, capture_output=True,
-            input=b"100644 " + blob + b"\tcaf\xe9.txt\n",
+            input=b"".join(
+                b"100644 " + blob + b"\t" + before + CREDENTIAL.encode() + b".txt\n"
+                for before in (b"caf\xe9", "\u0141".encode())
+            ),
         )
 
         result = _run(worktree, "--no-build")
@@ -702,15 +716,18 @@ class TestTrackedFileScan:
         assert "Traceback" not in result.stderr
         lines = result.stderr.splitlines()
         failed = lines.index("AUDIT FAIL: could not read and list every tracked file")
-        if os.name == "nt":
-            assert lines[failed - 1] == (
-                "     entry 1 has a name that cannot be read here"
-            )
-        else:
-            assert lines[failed - 1].startswith("     cannot read caf")
-            assert lines[failed - 1].endswith(".txt: not a regular file")
+        first = (
+            "     entry 1 has a name that cannot be read here" if os.name == "nt"
+            else NOT_SHOWN
+        )
+        assert lines[failed - 2:failed] == [first, NOT_SHOWN]
+        named = lines.index("AUDIT FAIL: credential-shaped string in a tracked name")
+        # git lists plain.txt between the two.
+        assert lines[named - 1].startswith("     tracked name 3 ")
+        assert lines[named - 2].startswith("     tracked name 1 ") == (os.name != "nt")
         # The files that can be read still are.
         assert "     plain.txt:1" in lines
+        assert CREDENTIAL not in _printed(result)
 
     @POSIX_NAMES
     def test_a_line_break_in_a_name_does_not_shift_the_names_after_it(
@@ -1124,6 +1141,70 @@ class TestFindingsDoNotRepeatWhatTheyFound:
         assert CREDENTIAL not in _printed(result)
         assert PASSED not in result.stdout
 
+    def test_what_is_beside_a_secret_in_a_name_does_not_get_it_printed(
+        self, tmp_path,
+    ):
+        """A line is checked as the bytes that will be printed, no others.
+
+        Two ways the check and the printing came apart, both in names
+        taken from an archive.
+
+        A byte that is not valid text was written out as an escape: a
+        backslash, a letter and four hex digits. Written straight before
+        a credential, those ran on into it and made one longer word that
+        is not a credential, so the name was not a finding and any line
+        it was printed on was let through.
+
+        And a NUL byte in the middle of a credential keeps the search
+        from seeing one, while the loop that prints the line drops the
+        NUL and puts the two halves back together.
+        """
+        worktree = _worktree(tmp_path)
+        dist = _dist(worktree)
+        beside = "caf\udce9" + CREDENTIAL
+        halved = CREDENTIAL[:16] + "\0" + CREDENTIAL[16:]
+        # The account and group that built the archive are names too, and
+        # an extended header can say anything at all for them.
+        built = _member(*PKG_INFO)
+        built[0].uname = beside
+        built[0].pax_headers = {"gname": halved}
+        folder = _member(f"demo-1.0/{beside}", kind=tarfile.DIRTYPE)
+        folder[0].pax_headers = {"uname": "two\rlines"}
+        _sdist_of(dist, built, folder)
+        _wheel_from(
+            dist,
+            _zip([INIT, (f"demo/{halved}.py", b"harmless\n", {"comment": b"noted"})]),
+        )
+
+        result = _run(worktree, "--dist-only")
+
+        assert result.returncode == 1
+        assert CREDENTIAL not in _printed(result)
+        lines = result.stderr.splitlines()
+        # Each archive has one complaint with the name in it: about the
+        # folder in the sdist, and about the wheel entry and its comment.
+        refused = lines.index(REFUSED_SDIST)
+        assert NOT_SHOWN in lines[:refused]
+        assert lines[refused + 1:lines.index(REFUSED_WHEEL)] == [
+            NOT_SHOWN, "     a member whose name holds a NUL or a line break",
+        ]
+        named = lines.index(
+            "AUDIT FAIL: credential-shaped string in a name inside the built artifact"
+        )
+        assert lines[named - 1] == (
+            "     a name inside the sdist (not shown: the name is the match)"
+        )
+        shown = result.stdout.splitlines()
+        owners = shown.index(
+            "-- account names recorded in the sdist's tar headers, and "
+            "published with it:"
+        )
+        assert shown[owners + 1:owners + 4] == [
+            NOT_SHOWN,
+            f"     {CREDENTIAL[:16]}?{CREDENTIAL[16:]}",
+            "     two?lines",
+        ]
+
     def test_a_name_in_dist_that_holds_a_secret_is_not_printed(self, tmp_path):
         """Not as a leftover, and not as the distribution itself.
 
@@ -1161,9 +1242,9 @@ class TestFindingsDoNotRepeatWhatTheyFound:
 
         Part of the look was a pipeline whose failure nothing noticed.
         When it failed, no line was marked as holding anything, and every
-        line was printed as it stood. So first a tool that pipeline used
-        is broken, and the name must still be withheld; then the search
-        itself is broken, and nothing at all may be shown.
+        line was printed as it stood. So first the tool the lines are
+        taken in through is broken, then the search itself, and either
+        way nothing at all may be shown.
         """
         worktree = _worktree(tmp_path)
         dist = _dist(worktree)
@@ -1175,13 +1256,14 @@ class TestFindingsDoNotRepeatWhatTheyFound:
         )
 
         result = _run(
-            worktree, "--dist-only", shims=_shims(tmp_path / "one", cut="exit 1\n"),
+            worktree, "--dist-only", shims=_shims(tmp_path / "one", tr="exit 1\n"),
         )
 
         assert result.returncode == 1
         assert "expected exactly one sdist and one wheel" in result.stderr
         assert CREDENTIAL not in _printed(result)
-        assert NOT_SHOWN in result.stderr.splitlines()
+        assert unchecked in result.stderr.splitlines()
+        assert NOT_SHOWN not in result.stderr.splitlines()
 
         result = _run(
             worktree, "--dist-only",
