@@ -876,8 +876,11 @@ def tool(
                 message = str(exc)
                 # The same pass a result gets: no secret, and nothing a
                 # terminal would obey. An error message quotes the names
-                # it failed on, and those are a course site's text.
-                cleaned = redact_payload(message)
+                # it failed on, and those are a course site's text. Nor a
+                # configuration location: the configuration and the
+                # feedback key say where their files are, for the command
+                # line, and the place is not a host's to have.
+                cleaned = _without_config_locations(redact_payload(message))
                 if cleaned == message:
                     raise
                 # The message carried a secret or a control sequence, so

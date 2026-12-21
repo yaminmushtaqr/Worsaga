@@ -1450,6 +1450,31 @@ class TestConfigurationErrorsNameNoLocalFile:
             main(["courses"])
         assert str(another_sites_token) in capsys.readouterr().err
 
+    def test_one_raised_from_inside_a_tool_is_named_too(self, tmp_path):
+        # The cache can need the key to read what it holds, and a failure
+        # there leaves the tool as an error, through the wrapper every
+        # tool goes through.
+        from worsaga import config
+        from worsaga.config import FeedbackKeyError
+
+        def _refused(*args, **kwargs):
+            raise FeedbackKeyError(
+                f"the config file {config.DEFAULT_CONFIG_PATH} could not be "
+                "read (Permission denied), so whether the feedback key is in "
+                "the credential store or beside it is not known"
+            )
+
+        with patch.object(mcp_server, "_get_recent_changes", _refused), \
+                patch.object(
+                    mcp_server, "_get_client",
+                    return_value=_GradesWithFeedback(),
+                ):
+            received = call_through_a_client(mcp_server, "get_changes")
+        said = " ".join(getattr(part, "text", "") for part in received.content)
+        assert received.isError is True
+        assert "could not be read (Permission denied)" in said
+        assert _names_no_local_path(said, tmp_path)
+
     @pytest.mark.parametrize(
         ("categories", "outcome"),
         [("grades", "failed"), ("grades,deadlines", "partial")],
