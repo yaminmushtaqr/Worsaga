@@ -75,10 +75,12 @@ changes what a script or an MCP host sees.
   `build_search_index` and `search_text` no longer return `cache_path` /
   `index_path`, and no MCP error carries a local path or another account's
   id (`download_material` and `export_study_pack` still return the path of
-  the file they saved, which is what they are for). `extract_material`'s
-  candidate lists are bounded and say how many were left out
-  (`candidates_omitted`). A failed MCP session ends with a redacted
-  `RuntimeError` ("the MCP server stopped: ...").
+  the file they saved, which is what they are for); a destination that
+  cannot be used answers `error_code: "destination_unavailable"`.
+  `extract_material`'s material and course candidate lists are bounded
+  and say how many were left out (`candidates_omitted`). A JSON `true` or
+  `false` is refused as a course id. A failed MCP session ends with a
+  redacted `RuntimeError` ("the MCP server stopped: ...").
 - **Exit codes.** `worsaga index` exits 1 when no course's contents could
   be fetched, or the index refused the write (files that fail to extract
   are counted, not fatal); `worsaga watch --cycles N` exits 1 when at
@@ -99,22 +101,32 @@ changes what a script or an MCP host sees.
   and `upgrade_advice`; `upgrade_command` is `null` when the install method
   cannot be established.
 - A course argument is taken as a course id only when it is all digits
-  (`123_45` is now a short code).
+  (`123_45` is now a short code), and `search-text --course` asks for the
+  numeric id when a code matches more than one indexed course.
+- **Unattended syncs pause on a sync state file they cannot use.** While
+  `syncstate.json` cannot be read or is not Worsaga's record, `watch`, a
+  scheduled sync and MCP `sync_now` make no request and say how to fix it
+  (or `worsaga purge --state --yes`); a sync you start yourself warns and
+  runs. A file sitting where a lock goes that is not a Worsaga lock is
+  never deleted: unattended syncs skip until it is moved.
+- **Typed tokens are never echoed.** `--token-stdin` and interactive
+  `setup` read a token typed at a terminal with echo off, and where echo
+  cannot be turned off they read nothing and say to pipe the token in.
 
 ### Added
 
 - **`worsaga purge`.** Lists everything Worsaga keeps on this machine and
   deletes nothing by default. With a selection (`--cache`, `--index`,
   `--downloads`, `--state`, `--config`) and `--yes` it deletes what the
-  listing named: the current account's rows in the cache and index
-  (`--all-accounts` and `--quarantined` widen that), everything in
-  Worsaga's downloads directory (including anything you saved into it with
-  `--output`), and the state records. The token goes only with `--config`;
-  a `--output` directory outside Worsaga's downloads directory and a
-  scheduled auto-sync are never touched. It refuses, exiting 1, anything it
-  cannot show is what the listing named: a downloads directory in a place
-  it should not be (home, the working directory, a git repository, a root
-  or mount point), a database it cannot positively identify as Worsaga's,
+  listing named: the current account's rows in the cache and index (`--all-
+  accounts` and `--quarantined` widen that), everything in Worsaga's
+  downloads directory (including anything you saved into it with
+  `--output`), and the state records. The token goes only with `--config`; a
+  `--output` directory outside Worsaga's downloads directory and a scheduled
+  auto-sync are never touched. It refuses, exiting 1, anything it cannot
+  show is what the listing named: a downloads directory in a place it should
+  not be (home, the working directory, a git repository, a root or mount
+  point), a database without the cache's or the index's own record table,
   overrides that point two stores at one file, a symbolic link or Windows
   junction, a lock it cannot take, a write in progress. Each target is
   looked at again as it is about to change, and one that is no longer what
@@ -183,8 +195,9 @@ changes what a script or an MCP host sees.
   `sync_now` collects forum discussions only when `forums` is enabled as
   well as `sync`, and reports a withheld category by name. The third-party
   notice is shown at the first read of other people's writing, never before
-  and never on a run that reads none, in the MCP server and in `sync`,
-  `watch` and `digest` alike.
+  and never on a run that reads none, in the MCP server and in every CLI
+  command that reads it (`sync`, `watch`, `digest`, `forums`, `updates`,
+  `notifications`, `inbox`).
 - **`worsaga update`** gives advice for how this copy was actually installed
   (pip, a user install, pipx, a uv tool, a virtual environment), and only
   what it can establish; a uv tool install is claimed only when uv's own
@@ -200,12 +213,12 @@ changes what a script or an MCP host sees.
   re-reads saved credentials before each cycle. Auto-sync schedules the
   Python that installed it, its previews are written for the shell they
   name, and on macOS an install or removal is judged by what `launchctl
-  list` shows (a failed first install removes its agent file; a failed
-  reinstall restores the previous one).
+  list` shows: a new agent is loaded only once the old one is gone, a
+  failed first install removes its agent file, a failed reinstall restores
+  the previous one, and a job that may still be running is said to be.
 - `notifications --unread-only` and the MCP messages tool say that their
   filters are applied locally over the newest 100 (Moodle has no
   server-side filter for these).
-- `--token-stdin` reads a token typed at a terminal without echoing it.
 - YAML and MCP install hints point at `worsaga update`.
 
 ### Fixed
@@ -222,15 +235,16 @@ changes what a script or an MCP host sees.
   extractor crashed, counts as failed, keeps its previous copy, and is not
   downloaded again until the file or Worsaga changes; a file some of whose
   pages could not be read is indexed with a warning naming it. A malformed
-  contents reply, or a file entry without a link, is a failed course whose
-  existing documents are kept. Names with invalid Unicode no longer abort;
+  contents reply, or a file entry without a link, a type or a name, is a
+  failed course whose existing documents are kept. Names with invalid Unicode no longer abort;
   searching an index already in the current format no longer writes to it
   (an older one is upgraded once, as any open does); a file refused before
   any request no longer uses up the download budget. `extract` no longer
   downloads a file it cannot read.
 - **Sync.** A malformed course list, forum listing or discussion reply fails
   its category instead of recording an empty one (and on a first sync,
-  instead of setting an empty baseline); an assignment listed under one
+  instead of setting an empty baseline), as does a course list with an
+  entry that has no id; an assignment listed under one
   course but naming another is left out; sync results stay encodable when
   a warning quotes text that cannot be encoded; a lock whose record could
   not be written is removed instead of blocking syncs for two hours; a
@@ -255,16 +269,18 @@ changes what a script or an MCP host sees.
   carrying a token is refused); an HTTP error no longer carries the
   response's headers, body or URL; configuration errors and `repr()` no
   longer quote a token; shortened token flags (`--tok=...`) are redacted,
-  and a token pasted after an unrelated option is hidden in argument
-  errors; a token hidden behind percent-escapes in a course file's name or
-  link never reaches listings, change records, the search index, saved file
-  names or study packs; a token pasted into `--url` or a hand-edited site
-  address is not printed. Values are redacted before they are stripped or
-  shortened, so neither can expose part of a token; log records are
-  cleaned before they are formatted, their extra fields and the `repr()`
-  of logged objects included. Each command and each MCP session registers
-  its secrets and log filters under its own ownership and gives back
-  exactly what it installed.
+  and a token-shaped value pasted as a site address, a course or any other
+  text is hidden for the whole command (only file and folder paths are given
+  back once the line has parsed); a token hidden behind percent-escapes in a
+  course file's name or link never reaches listings, change records, the
+  search index, saved file names or study packs; a token pasted into `--url`
+  or a hand-edited site address is not printed, by logout and purge wherever
+  they would repeat it. Values are redacted before they are stripped or
+  shortened, so neither can expose part of a token; log records are cleaned
+  before they are formatted, their extra fields and the `repr()` of logged
+  objects included. Each command and each MCP session registers its secrets
+  and log filters under its own ownership and gives back exactly what it
+  installed.
 - **Terminal control sequences and text-reordering characters** are removed
   from everything printed, every MCP result and error, log records, exit and
   interrupt messages; `--json` / `--yaml` output is never rewritten after
