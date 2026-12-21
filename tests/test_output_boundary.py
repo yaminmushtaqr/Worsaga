@@ -364,6 +364,9 @@ class TestOwnStyling:
         monkeypatch.setattr("sys.stdout", stream)
         monkeypatch.setenv("FORCE_COLOR", "1")
         monkeypatch.delenv("NO_COLOR", raising=False)
+        # Rich writes no colour to a terminal that says it has none, even
+        # with FORCE_COLOR, so the test brings its own.
+        monkeypatch.setenv("TERM", "xterm-256color")
         print(f"Course{ESC}[2J name")
         banner.print_banner(force_ansi=force_ansi, width=100)
         print(f"Section{ESC}]0;owned{BEL} name")
@@ -401,13 +404,20 @@ _HOSTILE_PAGE = (
 
 
 class HostileDemoClient(DemoMoodleClient):
-    """The demo course site with a control sequence in every free-text field."""
+    """The demo course site with a control sequence in every free-text field.
+
+    Not in a field that says what kind of thing an entry is: a file entry
+    whose ``type`` is no longer "file" is not a file at all, and every
+    file of the week dropped out of what the sweep reached.
+    """
 
     def _planted(self, value):
         if isinstance(value, dict):
             planted = {}
             for key, inner in value.items():
-                if isinstance(inner, str) and key in _TEXT_FIELDS:
+                if key == "type" and "fileurl" in value:
+                    planted[key] = inner
+                elif isinstance(inner, str) and key in _TEXT_FIELDS:
                     planted[key] = f"{inner}{PLANT}"
                 elif isinstance(inner, str) and key == "filename":
                     stem, dot, extension = inner.rpartition(".")
@@ -495,14 +505,35 @@ def test_the_hostile_site_really_is_hostile():
         assert _obeyed(answer), answer
 
 
+def test_the_hostile_site_still_offers_its_files():
+    # ... and every file of the week is still a file to discover, so the
+    # commands that read files read the planted names, not only the one
+    # file planted on its own.
+    from worsaga.materials import get_section_materials
+    from worsaga.sections import find_best_section, get_downloadable_files
+
+    hostile, plain = HostileDemoClient(), DemoMoodleClient()
+    for client in (hostile, plain):
+        client.sections = client.get_course_contents(101)
+    found = {
+        name: len(get_section_materials(client.sections, 101, "3"))
+        for name, client in (("hostile", hostile), ("plain", plain))
+    }
+    assert found["hostile"] == found["plain"] + 1
+    section, _kind, _name = find_best_section(hostile.sections, 3)
+    assert len(get_downloadable_files(section["modules"], max_files=None)) > 1
+
+
 #: Every command that prints something a course site wrote. `setup` asks
 #: questions, `watch` never returns and `auto-sync install` changes the
 #: machine's scheduler; none of the three is run here, and each prints
 #: through the same stream as these.
 _COMMANDS = [
     ["courses"],
+    ["courses", "--raw"],
     ["deadlines", "--days", "60"],
     ["contents", "ECON101"],
+    ["contents", "ECON101", "--raw"],
     ["contents", "ECON101", "--week", "3"],
     ["materials", "ECON101", "--week", "3"],
     ["download", "ECON101", "--week", "3", "--match", "planted"],
@@ -513,6 +544,7 @@ _COMMANDS = [
     ["assignments"],
     ["assignments", "ECON101"],
     ["forums", "ECON101"],
+    ["forum", "latest", "ECON101"],
     ["updates"],
     ["updates", "ECON101"],
     ["notifications"],
@@ -534,21 +566,37 @@ _COMMANDS = [
 ]
 
 
-def _run(argv, capsys):
-    with patch.object(cli, "DemoMoodleClient", HostileDemoClient):
+#: The commands above that are meant to fail, and the error code their
+#: JSON carries. Every other one has to succeed.
+_FAILING_COMMANDS = {
+    ("summary", "ECON101", "--week", "no-such-week"): "week_not_found",
+    ("contents", "NO-SUCH-COURSE"): "course_not_found",
+}
+
+
+def _run(argv, capsys, client_class=None):
+    """Run a command against the hostile site; return its output and exit."""
+    code = 0
+    with patch.object(cli, "DemoMoodleClient", client_class or HostileDemoClient):
         try:
             main(["--demo", *argv])
-        except SystemExit:
-            pass
+        except SystemExit as exc:
+            code = exc.code
     captured = capsys.readouterr()
-    return captured.out, captured.err
+    return captured.out, captured.err, code
+
+
+def _with_output(argv, tmp_path):
+    if argv[0] in ("download", "study-pack") and "--stdout" not in argv:
+        return [*argv, "--output", str(tmp_path)]
+    return argv
 
 
 @pytest.mark.parametrize("argv", _COMMANDS, ids=[" ".join(c) for c in _COMMANDS])
 def test_a_command_prints_nothing_a_terminal_would_obey(argv, capsys, tmp_path):
-    if argv[0] in ("download", "study-pack") and "--stdout" not in argv:
-        argv = [*argv, "--output", str(tmp_path)]
-    out, err = _run(argv, capsys)
+    out, err, code = _run(_with_output(argv, tmp_path), capsys)
+    failing = tuple(argv) in _FAILING_COMMANDS
+    assert code == (1 if failing else 0), (code, err[-300:])
     assert out or err
     assert _obeyed(out) == [], out[:300]
     assert _obeyed(err) == [], err[:300]
@@ -558,15 +606,56 @@ def test_a_command_prints_nothing_a_terminal_would_obey(argv, capsys, tmp_path):
 def test_a_commands_json_holds_nothing_a_terminal_would_obey(
     argv, capsys, tmp_path,
 ):
-    if argv[0] in ("download", "study-pack") and "--stdout" not in argv:
-        argv = [*argv, "--output", str(tmp_path)]
-    out, err = _run(["--json", *argv], capsys)
+    out, err, code = _run(["--json", *_with_output(argv, tmp_path)], capsys)
+    expected_error = _FAILING_COMMANDS.get(tuple(argv))
+    assert code == (1 if expected_error else 0), (code, err[-300:])
     assert _obeyed(err) == [], err[:300]
     assert _obeyed(out) == [], out[:300]
     # Every one of them prints one JSON document, and it has to parse: a
     # string inside JSON reaches its reader with the escapes decoded,
     # which the stream that printed it never saw.
-    assert _obeyed(json.loads(out)) == [], out[:300]
+    document = json.loads(out)
+    assert _obeyed(document) == [], out[:300]
+    if expected_error:
+        assert document["error_code"] == expected_error
+    else:
+        assert not (isinstance(document, dict) and "error" in document), out[:300]
+
+
+class _EditedHostileDemoClient(HostileDemoClient):
+    """The same hostile site a little later: renamed, regraded, added to."""
+
+    def get_user_grade_items(self, course_id):
+        payload = super().get_user_grade_items(course_id)
+        for usergrade in payload.get("usergrades", []):
+            for item in usergrade.get("gradeitems", []):
+                item["gradeformatted"] = f"99.00{PLANT}"
+        return payload
+
+    def _get_forum_discussions(self, forum_id):
+        discussions = super()._get_forum_discussions(forum_id)
+        for discussion in discussions.get("discussions", []):
+            discussion["name"] = f"Edited {discussion.get('name', '')}{PLANT}"
+            discussion["timemodified"] = int(discussion.get("timemodified") or 0) + 60
+        return discussions
+
+
+@pytest.mark.parametrize("structured", [[], ["--json"]])
+def test_the_changes_two_syncs_record_print_nothing_obeyed(
+    structured, capsys, tmp_path,
+):
+    # One sync is a baseline and records nothing to replay; the second,
+    # against the edited site, records the changes `changes` prints.
+    assert _run(["sync"], capsys)[2] == 0
+    assert _run(["sync"], capsys, _EditedHostileDemoClient)[2] == 0
+    out, err, code = _run([*structured, "changes"], capsys)
+    assert code == 0
+    assert "Edited" in out
+    assert _obeyed(out) == [] and _obeyed(err) == [], out[:300]
+    if structured:
+        document = json.loads(out)
+        assert document["changes"] if isinstance(document, dict) else document
+        assert _obeyed(document) == []
 
 
 #: Arguments for every MCP tool. A tool with no entry fails the sweep, so
@@ -632,12 +721,45 @@ def test_a_tool_returns_nothing_a_terminal_would_obey(tool, arguments, tmp_path)
     with patch.object(mcp_server, "_get_client", return_value=client), \
          patch.object(mcp_server, "default_downloads_dir", return_value=tmp_path):
         if tool in ("get_changes", "search_text"):
-            # Both read what an earlier run stored.
-            mcp_server.sync_now()
+            # Both read what an earlier run stored, and a change is only
+            # recorded by a second sync that finds something different.
+            assert "error" not in mcp_server.sync_now()
+            with patch.object(
+                mcp_server, "_get_client", return_value=_EditedHostileDemoClient(),
+            ):
+                assert "error" not in mcp_server.sync_now()
             mcp_server.build_search_index(course_id="ECON101")
         result = getattr(mcp_server, tool)(**arguments)
-    assert result not in (None, "", [], {}) or tool in ("get_changes",)
+    _assert_the_expected_shape(tool, _TOOL_ARGUMENTS[tool].index(arguments), result)
     assert _obeyed(result) == [], str(result)[:300]
+
+
+#: The calls above that are meant to fail, and how: an error code, or a
+#: selection error, which carries the candidates instead of a code.
+_FAILING_CALLS = {
+    ("get_weekly_summary", 1): "week_not_found",
+    ("download_material", 1): "candidates",
+    ("extract_material", 2): "course_not_found",
+}
+
+
+def _assert_the_expected_shape(tool, number, result):
+    assert result not in (None, "", [], {})
+    expected = _FAILING_CALLS.get((tool, number))
+    if expected == "candidates":
+        assert "error" in result and result["candidates"], result
+    elif expected:
+        assert result.get("error_code") == expected, result
+    elif isinstance(result, dict):
+        assert "error" not in result, str(result)[:300]
+    elif isinstance(result, list):
+        assert not any(
+            isinstance(item, dict) and "error" in item for item in result
+        ), str(result)[:300]
+    if tool == "get_changes":
+        # The regrading the second sync found (forum changes are withheld
+        # from a server without the forums capability).
+        assert any("99.00" in str(change) for change in result)
 
 
 def test_a_tools_error_message_is_cleaned_like_its_result():
@@ -744,6 +866,13 @@ class TestASecretIsRedactedBeforeItIsCut:
     )
     def test_no_tool_returns_part_of_the_token(self, tool, arguments, tmp_path):
         remember_secret(TOKEN_LIKE)
+        # The file named after the token is in the module "Elasticity
+        # handout"; a selector meant for the hostile site's planted file
+        # would select nothing here, and the call would sweep an error.
+        arguments = {
+            key: "handout" if value == "planted" else value
+            for key, value in arguments.items()
+        }
         client = SecretNamedDemoClient()
         with patch.object(mcp_server, "_get_client", return_value=client), \
              patch.object(mcp_server, "default_downloads_dir", return_value=tmp_path):
@@ -751,6 +880,8 @@ class TestASecretIsRedactedBeforeItIsCut:
                 mcp_server.sync_now()
                 mcp_server.build_search_index(course_id="ECON101")
             result = getattr(mcp_server, tool)(**arguments)
+        if tool in ("download_material", "extract_material") and "match" in arguments:
+            assert "error" not in result, result
         assert _longest_piece(json.dumps(result, default=str)) < 6
 
 
