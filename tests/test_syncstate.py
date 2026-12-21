@@ -454,8 +454,9 @@ class TestRecordOutcome:
         })
         entry = circuit_state(SITE)
         assert entry is not None
-        assert "0 consecutive authentication failures" in syncstate.circuit_message(
-            entry
+        # A counter nobody can read is left out, not reported as zero.
+        assert syncstate.circuit_message(entry).endswith(
+            "(Moodle rejected the credentials; no request was made)"
         )
 
     def test_a_corrupt_failure_class_closes_the_circuit(self):
@@ -468,12 +469,16 @@ class TestRecordOutcome:
         # A streak of one is the normal case, not the edge case: the
         # circuit opens on the first failure, so this exact wording is
         # what most users with an open circuit actually see.
-        (1, "auth", "(1 authentication failure; no request was made)"),
+        (1, "auth",
+         "(Moodle rejected the credentials; 1 failed sync; no request "
+         "was made)"),
         (2, "auth",
-         "(2 consecutive authentication failures; no request was made)"),
-        (1, "service_disabled", "(1 failure; no request was made)"),
+         "(Moodle rejected the credentials; 2 failed syncs in a row; no "
+         "request was made)"),
+        # The remedy for this class already says why, so only the count.
+        (1, "service_disabled", "(1 failed sync; no request was made)"),
         (2, "service_disabled",
-         "(2 consecutive failures; no request was made)"),
+         "(2 failed syncs in a row; no request was made)"),
     ])
     def test_the_circuit_message_pluralises_the_streak(
         self, failures, klass, streak,
@@ -833,7 +838,7 @@ class TestLockThatCannotBeCreated:
         assert state["circuit_open"] is False
         assert circuit_state(SITE) is None
 
-    def test_the_skip_does_not_close_an_open_circuit_either(
+    def test_an_open_circuit_is_answered_before_the_lock_is_tried(
         self, tmp_path, no_lock_files,
     ):
         record_outcome(SITE, "failed", failure_class="auth", now=10)
@@ -842,9 +847,19 @@ class TestLockThatCannotBeCreated:
             unattended=True,
         )
         # The circuit is consulted first, so this run is refused by it
-        # and never reaches the lock.
+        # and never reaches the lock: a failed run, not a skipped one.
         assert result["outcome"] == "failed"
         assert result["circuit_open"] is True
+        assert circuit_state(SITE) is not None
+
+    @pytest.mark.parametrize("reason", ["lock_unavailable", "sync_in_progress"])
+    def test_recording_a_skip_leaves_an_open_circuit_open(self, reason):
+        record_outcome(SITE, "failed", failure_class="auth", now=10)
+        state = record_outcome(SITE, "skipped", skipped_reason=reason, now=20)
+        assert state["circuit_open"] is True
+        assert state["failure_class"] == "auth"
+        assert state["consecutive_failures"] == 1
+        assert state["skipped_reason"] == reason
         assert circuit_state(SITE) is not None
 
     def test_an_unknown_reason_is_not_stored(self):
@@ -860,6 +875,288 @@ class TestLockThatCannotBeCreated:
             skipped_reason="lock_unavailable", now=10,
         )
         assert "skipped_reason" not in state
+
+
+class TestTheCircuitMessageCountsSyncsNotRejections:
+    def test_a_timeout_after_a_rejection_is_not_a_second_rejection(self):
+        record_outcome(SITE, "failed", failure_class="auth", now=10)
+        record_outcome(SITE, "failed", failure_class="network", now=20)
+        message = syncstate.circuit_message(circuit_state(SITE))
+        # One token was rejected, once. Two syncs failed.
+        assert "authentication failures" not in message
+        assert "Moodle rejected the credentials; 2 failed syncs in a row" in message
+
+    def test_the_other_circuit_class_replaces_the_recorded_one(self):
+        record_outcome(SITE, "failed", failure_class="auth", now=10)
+        state = record_outcome(
+            SITE, "failed", failure_class="service_disabled", now=20,
+        )
+        # Open either way, and for the newer reason.
+        assert state["circuit_open"] is True
+        assert state["failure_class"] == "service_disabled"
+        assert "web-service access" in syncstate.circuit_message(state)
+
+
+class TestASkipIsNotWrittenOverAnotherWriter:
+    """The state lock is advisory, and a skip is the one outcome to drop.
+
+    A write goes ahead without the lock when another process keeps hold of
+    it. For a run that went, its outcome matters more than the race. A
+    skipped run has nothing that must be kept, and written around a lock
+    it can replace a decision the holder was in the middle of recording.
+    """
+
+    @pytest.fixture
+    def busy_state_lock(self, monkeypatch):
+        from worsaga.synclock import SyncLock
+
+        holder = SyncLock(
+            "worsaga-syncstate", syncstate.sync_state_path(),
+            path=syncstate.state_lock_path(),
+            ttl_seconds=syncstate.STATE_LOCK_TTL_SECONDS,
+        )
+        assert holder.acquire() is True
+        monkeypatch.setattr(syncstate, "_LOCK_ATTEMPTS", 1)
+        yield holder
+        holder.release()
+
+    def test_a_skip_is_dropped_while_the_lock_is_held(self, busy_state_lock):
+        # The other process read an open circuit and is about to write
+        # that it is closed. Whatever the skip writes here, it writes
+        # from the same stale read.
+        path = syncstate.sync_state_path()
+        before = path.read_bytes() if path.exists() else None
+        state = record_outcome(
+            SITE, "skipped", skipped_reason="lock_unavailable", now=30,
+        )
+        after = path.read_bytes() if path.exists() else None
+        assert after == before
+        # Still computed for the caller, which is told what it asked.
+        assert state["last_outcome"] == "skipped"
+
+    def test_it_cannot_put_back_a_circuit_the_holder_just_closed(
+        self, busy_state_lock, monkeypatch,
+    ):
+        path = syncstate.sync_state_path()
+        record_outcome(SITE, "failed", failure_class="auth", now=10)
+        open_circuit = path.read_bytes()
+        record_outcome(SITE, "success", now=20)
+        closed_circuit = path.read_bytes()
+        path.write_bytes(open_circuit)
+        real_read = syncstate._read_all
+
+        def read_then_be_overtaken(target=None):
+            stale = real_read(target)
+            # The holder commits its success just after this read.
+            path.write_bytes(closed_circuit)
+            return stale
+
+        monkeypatch.setattr(syncstate, "_read_all", read_then_be_overtaken)
+        record_outcome(SITE, "skipped", skipped_reason="sync_in_progress", now=30)
+        monkeypatch.setattr(syncstate, "_read_all", real_read)
+        assert circuit_state(SITE) is None
+        assert read_site_state(SITE)["last_outcome"] == "success"
+
+    def test_a_run_that_went_is_still_recorded(self, busy_state_lock):
+        state = record_outcome(SITE, "failed", failure_class="auth", now=1)
+        assert state["circuit_open"] is True
+        assert read_site_state(SITE)["circuit_open"] is True
+
+    def test_a_skip_is_recorded_where_no_lock_can_be_made(self, no_lock_files):
+        # Nobody else holds a lock there either, so there is no writer
+        # to write over, and the reason is worth having.
+        record_outcome(SITE, "skipped", skipped_reason="lock_unavailable", now=5)
+        assert read_site_state(SITE)["skipped_reason"] == "lock_unavailable"
+
+
+class TestARejectionIsRecordedWhateverTheCacheDoes:
+    """What a run found out must reach the record even if the cache fails.
+
+    The credential circuit is opened by the record of a failed run. A run
+    whose token was rejected and whose cache then could not be opened used
+    to leave as an exception, with no record, so the next unattended run
+    presented the same token again.
+    """
+
+    REJECTED = MoodleRequestError("Invalid token", errorcode="invalidtoken")
+
+    def _broken_cache(self, monkeypatch):
+        from worsaga import sync as sync_module
+
+        opened = []
+
+        def refuse(path=None, *args, **kwargs):
+            opened.append(path)
+            raise PermissionError(13, "Permission denied")
+
+        monkeypatch.setattr(sync_module, "CacheStore", refuse)
+        return opened
+
+    def _never_verified(self):
+        """A client whose token is rejected before it learns who it is.
+
+        Which is what a revoked token looks like: the first call is the
+        one that would have verified the account, and it fails.
+        """
+        class _NeverVerified(_FakeClient):
+            verified_userid = None
+
+        return _NeverVerified(fail=self.REJECTED)
+
+    def test_a_rejected_token_opens_the_circuit_without_the_cache(
+        self, tmp_path, monkeypatch,
+    ):
+        opened = self._broken_cache(monkeypatch)
+        result = run_sync(
+            self._never_verified(), cache_path=tmp_path / "cache.db",
+        )
+        assert result["outcome"] == "failed"
+        assert result["failure_class"] == "auth"
+        assert circuit_state(SITE) is not None
+        # No account to file anything under, so nothing to open it for.
+        assert opened == []
+
+    def test_a_rejection_after_the_account_was_verified_is_recorded_too(
+        self, tmp_path, monkeypatch,
+    ):
+        # The token was withdrawn partway: the account is known, every
+        # fetch was refused. This run does go to the cache, to record
+        # that the account exists, and the cache failing must not cost
+        # the verdict.
+        opened = self._broken_cache(monkeypatch)
+        result = run_sync(
+            _FakeClient(fail=self.REJECTED), cache_path=tmp_path / "cache.db",
+        )
+        assert len(opened) == 1
+        assert result["outcome"] == "failed"
+        assert result["failure_class"] == "auth"
+        assert circuit_state(SITE) is not None
+
+    def test_a_verified_account_that_fetched_nothing_is_still_recorded_in_the_cache(
+        self, tmp_path,
+    ):
+        # Ending early for every run that fetched nothing would be
+        # simpler, and would leave the cache not knowing this account
+        # exists. A reader with no identity of its own relies on that to
+        # tell one account's rows from the only rows there are.
+        from worsaga.cache import CacheStore
+        from worsaga.principal import scope_key
+
+        cache_path = tmp_path / "cache.db"
+        result = run_sync(
+            _FakeClient(fail=OSError("network down")), cache_path=cache_path,
+        )
+        assert result["outcome"] == "failed"
+        with CacheStore(cache_path) as store:
+            assert store.get_principal(scope_key(SITE, 4242)) == 4242
+
+    def test_the_next_unattended_run_makes_no_request(
+        self, tmp_path, monkeypatch,
+    ):
+        self._broken_cache(monkeypatch)
+        run_sync(_FakeClient(fail=self.REJECTED), cache_path=tmp_path / "cache.db")
+        client = _CountingClient()
+        result = run_sync(
+            client, cache_path=tmp_path / "cache.db", unattended=True,
+        )
+        assert result["circuit_open"] is True
+        assert client.course_fetches == 0
+
+    def test_a_cache_that_will_not_open_is_a_failed_run_not_a_crash(
+        self, tmp_path, monkeypatch,
+    ):
+        from worsaga.synclock import lock_path
+
+        opened = self._broken_cache(monkeypatch)
+        cache_path = tmp_path / "cache.db"
+        result = run_sync(_FakeClient(), cache_path=cache_path)
+        assert len(opened) == 1
+        assert result["outcome"] == "failed"
+        # Fetched, and could not be written: not a Moodle that was down.
+        assert result["write_refused"] is True
+        assert any(
+            "the cache could not be opened (Permission denied)" in warning
+            for warning in result["warnings"]
+        )
+        assert read_site_state(SITE)["last_outcome"] == "failed"
+        assert not lock_path(SITE, cache_path).exists()
+
+    def test_a_directory_that_is_really_broken(self, tmp_path):
+        # Not a patched opener: the cache's directory is a file, so the
+        # lock, the cache and anything else there all fail for real.
+        blocker = tmp_path / "not-a-directory"
+        blocker.write_text("x", encoding="utf-8")
+        cache_path = blocker / "cache.db"
+
+        unattended = _CountingClient()
+        skipped = run_sync(unattended, cache_path=cache_path, unattended=True)
+        assert skipped["outcome"] == "skipped"
+        assert skipped["skipped_reason"] == "lock_unavailable"
+        assert unattended.course_fetches == 0
+        assert read_site_state(SITE)["skipped_reason"] == "lock_unavailable"
+
+        # By hand it gets past the lock and is stopped by the cache, as
+        # an outcome and a reason rather than an exception.
+        manual = run_sync(_FakeClient(), cache_path=cache_path)
+        assert manual["outcome"] == "failed"
+        assert manual["write_refused"] is True
+        assert read_site_state(SITE)["last_outcome"] == "failed"
+
+    def test_a_broken_state_directory_too_still_ends_in_an_outcome(
+        self, tmp_path, monkeypatch,
+    ):
+        # The default layout: cache, lock and sync state in one directory.
+        blocker = tmp_path / "not-a-directory"
+        blocker.write_text("x", encoding="utf-8")
+        monkeypatch.setenv("WORSAGA_STATE_DIR", str(blocker))
+        client = _CountingClient()
+        result = run_sync(
+            client, cache_path=blocker / "cache.db", unattended=True,
+        )
+        assert result["outcome"] == "skipped"
+        assert client.course_fetches == 0
+        # Nowhere to record it, which is why status cannot show it.
+        assert read_site_state(SITE) == {}
+
+
+class TestTheCircuitIsReadAgainUnderTheLock:
+    def test_a_verdict_recorded_while_taking_the_lock_is_honoured(
+        self, tmp_path, monkeypatch,
+    ):
+        # The sync that held the lock a moment ago was the one told the
+        # token is no good: its record lands between this run's first
+        # look at the circuit and its taking the lock.
+        from worsaga import sync as sync_module
+        from worsaga.synclock import lock_path
+
+        real_acquire = sync_module.SyncLock.acquire
+        state_lock = syncstate.state_lock_path()
+
+        def acquire(self):
+            # The state file's own lock is made of the same class.
+            if self.path != state_lock:
+                record_outcome(SITE, "failed", failure_class="auth", now=10)
+            return real_acquire(self)
+
+        monkeypatch.setattr(sync_module.SyncLock, "acquire", acquire)
+        client = _CountingClient()
+        cache_path = tmp_path / "cache.db"
+        result = run_sync(client, cache_path=cache_path, unattended=True)
+        assert result["outcome"] == "failed"
+        assert result["circuit_open"] is True
+        assert client.course_fetches == 0
+        # Refused from inside the locked region, and the lock given back.
+        assert not lock_path(SITE, cache_path).exists()
+        # A refusal is not a run: the streak is the other sync's one.
+        assert read_site_state(SITE)["consecutive_failures"] == 1
+
+    def test_a_run_somebody_started_still_goes(self, tmp_path, monkeypatch):
+        record_outcome(SITE, "failed", failure_class="auth", now=10)
+        client = _CountingClient()
+        result = run_sync(client, cache_path=tmp_path / "cache.db")
+        assert result["outcome"] == "success"
+        assert client.course_fetches == 1
+        assert circuit_state(SITE) is None
 
 
 class TestLockThatCannotBeCreatedAtTheCli:

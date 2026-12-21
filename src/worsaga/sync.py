@@ -944,25 +944,33 @@ def run_sync(
         cache_path, demo=is_demo, sibling=demo_cache_path,
     )
 
-    if unattended and not is_demo:
+    def _refused_by_circuit() -> dict[str, Any] | None:
+        """Return the refusal for an open circuit, or None to go ahead."""
+        if not unattended or is_demo:
+            return None
         blocked = circuit_state(origin)
-        if blocked is not None:
-            logger.warning(
-                "Skipping the unattended sync of %s: %s",
-                site, circuit_message(blocked),
-            )
-            return _no_run_result(
-                site,
-                started_at=started_at,
-                cache_path=cache_path,
-                outcome="failed",
-                warning=circuit_message(blocked),
-                categories=selected,
-                extra={
-                    "circuit_open": True,
-                    "failure_class": str(blocked.get("failure_class") or "auth"),
-                },
-            )
+        if blocked is None:
+            return None
+        logger.warning(
+            "Skipping the unattended sync of %s: %s",
+            site, circuit_message(blocked),
+        )
+        return _no_run_result(
+            site,
+            started_at=started_at,
+            cache_path=cache_path,
+            outcome="failed",
+            warning=circuit_message(blocked),
+            categories=selected,
+            extra={
+                "circuit_open": True,
+                "failure_class": str(blocked.get("failure_class") or "auth"),
+            },
+        )
+
+    refusal = _refused_by_circuit()
+    if refusal is not None:
+        return refusal
 
     # A run nobody is watching must hold the lock to go: where the lock
     # file cannot even be created, it is skipped rather than run unlocked
@@ -989,6 +997,12 @@ def run_sync(
         return result
 
     try:
+        # Asked again now that the lock is held. The sync that held it a
+        # moment ago may be the one that was just told the token is no
+        # good, and its verdict was not there to read the first time.
+        refusal = _refused_by_circuit()
+        if refusal is not None:
+            return refusal
         return _run_sync_locked(
             client,
             site=site,
@@ -1103,6 +1117,42 @@ def _run_sync_locked(
         heartbeat=heartbeat, categories=selected,
     )
 
+    def _unattributed(path: str) -> dict[str, Any]:
+        logger.warning(
+            "Nothing could be fetched from %s this run, so the account "
+            "behind it was never verified. Every cached row is filed "
+            "under the account that collected it, so no rows and no run "
+            "record were written to %s. Check the connection and "
+            "credentials and sync again.",
+            site, path,
+        )
+        warnings.append(
+            "nothing was written to the local cache: no Moodle call "
+            "succeeded, so this run could not be attributed to any "
+            "account"
+        )
+        return _nothing_written(path, refused=False)
+
+    if (
+        selected
+        and all(snapshots.get(name) is None for name in selected)
+        and known_principal(client) is None
+    ):
+        # No call succeeded, so there is no account to file anything
+        # under and nothing for the cache to do: the run ends here
+        # without opening it. What it has to say must be recorded
+        # whatever state the cache is in, a rejected token above all,
+        # which is what keeps the next unattended run from presenting it
+        # again. Left to the cache, a directory that had gone read-only
+        # turned that verdict into an exception and the circuit never
+        # opened.
+        #
+        # A run that did verify its account and then fetched nothing
+        # carries on: the cache still has to learn that this account
+        # exists, or a later reader with no identity of its own could
+        # take another account's rows for the only ones there are.
+        return _unattributed(_resolved_cache_path(cache_path))
+
     categories: dict[str, Any] = {}
     changes: list[dict[str, Any]] = []
 
@@ -1113,6 +1163,15 @@ def _run_sync_locked(
         # fetched and none of it can be written, which is the same
         # answer as a cache that refuses, in the cache's own words.
         return _refused(str(exc), _resolved_cache_path(cache_path))
+    except OSError as exc:
+        # The file or its directory cannot be created or opened at all.
+        # The same answer again, and for the same reason it has to be an
+        # answer rather than an exception: the run still has an outcome,
+        # and everything that acts on outcomes reads it from the record.
+        return _refused(
+            f"the cache could not be opened ({exc.strerror or exc})",
+            _resolved_cache_path(cache_path),
+        )
     with opened as cache:
         # Asked again of the store itself, which is the authority (the
         # look above can be overtaken by another process), and asked
@@ -1134,20 +1193,7 @@ def _run_sync_locked(
         principal = known_principal(client)
         scope = None if principal is None else scope_key(site, principal)
         if scope is None or not cache.bind_principal(scope, principal):
-            logger.warning(
-                "Nothing could be fetched from %s this run, so the account "
-                "behind it was never verified. Every cached row is filed "
-                "under the account that collected it, so no rows and no run "
-                "record were written to %s. Check the connection and "
-                "credentials and sync again.",
-                site, cache.path,
-            )
-            warnings.append(
-                "nothing was written to the local cache: no Moodle call "
-                "succeeded, so this run could not be attributed to any "
-                "account"
-            )
-            return _nothing_written(str(cache.path), refused=False)
+            return _unattributed(str(cache.path))
         # Rows an earlier Worsaga stored under a key that carried a
         # credential move to the key they would be written under now,
         # before anything is looked up by it.

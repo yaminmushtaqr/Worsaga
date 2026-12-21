@@ -16,15 +16,19 @@ So each run records its outcome here:
 - ``failed`` — the streak grows and the failure is filed under one of five
   coarse classes (``auth``, ``network``, ``rate_limited``,
   ``service_disabled``, ``other``). A failure never *closes* the circuit:
-  while it is open, a failure of any other class leaves it open and leaves
-  the recorded class as the one that opened it. A timeout says nothing
-  about whether a rejected token has been fixed.
+  while it is open, a failure of a class that does not open one leaves it
+  open and leaves the recorded class alone. A timeout says nothing about
+  whether a rejected token has been fixed. A failure of the *other*
+  class that opens one does replace the recorded class: the circuit stays
+  open, and the latest reason to stay away is the one worth reporting.
 - ``skipped`` — the run did not go: another process held the sync lock,
   or an unattended run could not create it at all. Neither a success nor
   a failure: the counters are left exactly as they were. The reason is
   kept (``skipped_reason``) until the next run that does go, because a
   scheduled sync has nobody to tell at the time and ``worsaga auto-sync
-  status`` is where a person will look.
+  status`` is where a person will look. It is also the one outcome that
+  is not worth a risk to record: when another process is in the middle
+  of writing this file, a skip is dropped rather than written around it.
 
 Two of those classes open the **circuit**: unattended runs (watch cycles,
 the scheduled auto-sync) then stop before touching the network and say
@@ -148,13 +152,13 @@ CIRCUIT_REMEDIES = {
 #: that has no wording of its own.
 CIRCUIT_REMEDY = CIRCUIT_REMEDIES["auth"]
 
-#: How an open circuit describes one failure that opened it (singular;
-#: :func:`circuit_message` pluralises). Singular matters because the
-#: circuit opens on the first failure, so a streak of one is the common
-#: case, not the edge case.
-_CIRCUIT_FAILURE_NOUN = {
-    "auth": "authentication failure",
-    "service_disabled": "failure",
+#: Why the circuit is open, for a class whose remedy does not already say.
+#: Stated apart from the count on purpose. The count is of failed syncs,
+#: of any kind, since the last one that worked; the circuit stays open
+#: through a timeout, so "two authentication failures" was said of one
+#: rejected token and one evening without a network.
+_CIRCUIT_REASON = {
+    "auth": "Moodle rejected the credentials",
 }
 
 
@@ -323,11 +327,18 @@ def circuit_message(entry: dict[str, Any]) -> str:
     failures = _as_int(entry.get("consecutive_failures")) or 0
     klass = str(entry.get("failure_class") or "auth")
     remedy = CIRCUIT_REMEDIES.get(klass, CIRCUIT_REMEDY)
-    noun = _CIRCUIT_FAILURE_NOUN.get(klass, "failure")
+    details = []
+    if klass in _CIRCUIT_REASON:
+        details.append(_CIRCUIT_REASON[klass])
     # The circuit opens on the first failure, so a streak of one is the
-    # normal message; "1 consecutive failures" would be wrong twice over.
-    streak = f"1 {noun}" if failures == 1 else f"{failures} consecutive {noun}s"
-    return f"{remedy} ({streak}; no request was made)"
+    # normal message, not the edge case. A counter that cannot be read
+    # is left out rather than reported as zero.
+    if failures == 1:
+        details.append("1 failed sync")
+    elif failures > 1:
+        details.append(f"{failures} failed syncs in a row")
+    details.append("no request was made")
+    return f"{remedy} ({'; '.join(details)})"
 
 
 def record_outcome(
@@ -348,7 +359,12 @@ def record_outcome(
     The read and the write happen inside one critical section, so a run
     that was skipped (and therefore wrote *outside* the sync lock) can
     never merge its outcome onto a snapshot another process has already
-    superseded — which is how a cleared circuit came back open.
+    superseded — which is how a cleared circuit came back open. That
+    section is only as good as the file lock behind it, and a write goes
+    ahead without the lock when another process keeps hold of it. For a
+    run that went, that is the right trade: its outcome matters more than
+    the race. A skipped run carries nothing that must be kept, so when
+    the lock stays busy its outcome is not written at all.
 
     Writing is best effort: this is an aid to unattended runs, never a
     precondition for one, so a read-only or full disk must not turn a
@@ -383,8 +399,10 @@ def record_outcome(
             # that a rejected token has been fixed, and treating it as
             # such would send the next unattended run straight back to
             # the site with the same credentials. So an open circuit
-            # keeps both its flag and the class that opened it; that
-            # class is what every reader of an open circuit acts on.
+            # keeps both its flag and its class, which is what every
+            # reader of an open circuit acts on. The one failure that
+            # does change the class is of the other kind that opens a
+            # circuit: it is open either way, and for the newer reason.
             already_open = bool(
                 entry.get("circuit_open")
                 and entry.get("failure_class") in CIRCUIT_CLASSES
@@ -397,7 +415,9 @@ def record_outcome(
         # must not clear a real failure streak or touch the circuit.
         return entry
 
-    return _update_site(site, _mutate, path=path)
+    return _update_site(
+        site, _mutate, path=path, needs_lock=outcome == "skipped",
+    )
 
 
 def clear_site(site: str, *, path: Path | None = None) -> None:
@@ -412,6 +432,12 @@ def _serialised():
     The file lock is advisory in the strictest sense: it makes concurrent
     writers take turns when it is available, and changes nothing when it
     is not. State this small is not worth failing a sync over.
+
+    Yields whether this writer has the file to itself: True with the lock
+    held, and True where no lock file can be made at all (nobody else has
+    one either). False only when another process held on to the lock
+    through every attempt, which is the one case where writing means
+    writing over somebody.
     """
     with _process_lock:
         lock = SyncLock(
@@ -437,7 +463,7 @@ def _serialised():
                 "is holding it",
             )
         try:
-            yield
+            yield taken
         finally:
             if taken:
                 lock.release()
@@ -448,15 +474,27 @@ def _update_site(
     mutate: Any,
     *,
     path: Path | None = None,
+    needs_lock: bool = False,
 ) -> dict[str, Any]:
-    """Read, apply *mutate*, and write back, all inside the critical section."""
+    """Read, apply *mutate*, and write back, all inside the critical section.
+
+    *needs_lock* marks an update that is not worth writing without the
+    file lock: when another process keeps hold of it, the state is
+    computed and returned but nothing is written.
+    """
     destination = path or sync_state_path()
     key = str(site)
-    with _serialised():
+    with _serialised() as alone:
         # Read inside the lock: merging onto a snapshot taken before it
         # was held is exactly the lost update this exists to prevent.
         sites = dict(_read_all(destination))
         entry = mutate(_normalise(sites.get(key)))
+        if needs_lock and not alone:
+            logger.debug(
+                "not recording a skipped sync of %s: another process is "
+                "writing the sync state", site,
+            )
+            return entry or {}
         if entry is None:
             sites.pop(key, None)
         else:
