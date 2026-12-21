@@ -180,6 +180,7 @@ from worsaga.textindex import (
     search_text_index as _search_text_index,
 )
 from worsaga.sync import (
+    SYNC_CATEGORIES_ENV,
     SYNC_LOOKAHEAD_DAYS,
     get_recent_changes as _get_recent_changes,
     resolve_sync_categories as _resolve_sync_categories,
@@ -275,9 +276,10 @@ ERROR_CODES = (
     "forum_not_found",      # forum id is not one of the course's forums
     "week_not_found",       # week query matched no section
     # sync_now or get_changes was given a category name that is not one.
-    # For get_changes that includes a category this server's capability
-    # profile does not replay: a withheld category is not offered, exactly
-    # as a withheld tool is not, and the message names the capability.
+    # That includes a category this server's capability profile does not
+    # include: a withheld category is not offered, exactly as a withheld
+    # tool is not, and the message names the capability. The message
+    # lists the categories on offer and never repeats what was sent.
     "invalid_categories",
     "invalid_output_dir",   # output_dir escaped the downloads directory
     # A local store this call needed could not be used: the search index
@@ -446,20 +448,24 @@ def resolve_capabilities(value: str | None = None) -> frozenset[str]:
 #: caches during the handshake stays true for the life of the process.
 ACTIVE_CAPABILITIES = resolve_capabilities()
 
-#: Sync category -> the capability ``get_changes`` needs before it will
-#: replay that category's events. ``None`` means the default profile.
+#: Sync category -> the capability a tool needs before it will collect
+#: that category (``sync_now``) or replay its events (``get_changes``).
+#: ``None`` means the default profile.
 #:
-#: The change feed is written by ``worsaga sync`` as well as by
-#: ``sync_now``, and a person at the keyboard can collect what no agent
-#: was given: a foreground sync includes forum discussions unless told
-#: otherwise. Replaying the whole feed would hand those subjects and
-#: authors to a host that was never granted ``forums``, through a tool
-#: that is in every profile. So a category is replayed only under the
-#: capability that governs reading that kind of content live.
+#: A capability authorises an operation; each protected kind of content
+#: the operation would read needs its own. ``sync`` lets an agent start a
+#: collection and ``get_changes`` is in every profile, but forum
+#: discussions are other people's writing whichever tool is asked for
+#: them. The change feed is also written by ``worsaga sync``, where a
+#: person at the keyboard can collect what no agent was given, and
+#: ``WORSAGA_SYNC_CATEGORIES`` can add forums to the default for those
+#: runs. Neither makes the content the host's: a category is collected
+#: or replayed here only under the capability that governs reading that
+#: kind of content live.
 #:
 #: A category that is not in this table is withheld under every profile,
 #: ``all`` included. One added to the sync later therefore stays out of
-#: the replay until somebody decides, here, what it is.
+#: both tools until somebody decides, here, what it is.
 CHANGE_CATEGORY_CAPABILITIES: dict[str, str | None] = {
     "deadlines": None,
     "files": None,
@@ -1729,10 +1735,18 @@ def sync_now(
     categories : str
         Comma-separated categories to collect (``deadlines``, ``files``,
         ``grades``, ``forums``), or ``"all"``. Empty (default) takes the
-        configured default, which does not include ``forums`` — those are
-        other people's writing, and an agent-triggered background
-        collection is not the place to start gathering it. An unknown
-        name returns ``{"error", "error_code": "invalid_categories"}``.
+        configured default, which does not include ``forums`` unless the
+        user set ``WORSAGA_SYNC_CATEGORIES`` to say so.
+
+        Forum discussions are other people's writing, so collecting them
+        needs the ``forums`` capability as well as ``sync``. Without it,
+        asking for ``forums`` (or ``all``, which includes it) returns
+        ``{"error", "error_code": "invalid_categories"}`` naming the
+        capability, before any request is made; and a configured default
+        that includes forums is collected without them, with
+        ``withheld_categories`` in the result saying which were left out
+        and why. An unknown name returns the same error code, listing the
+        valid names.
     store_feedback : bool
         Persist the full text of instructor feedback in the local cache.
         Omit it (the default) to follow ``WORSAGA_SYNC_STORE_FEEDBACK``,
@@ -1740,6 +1754,11 @@ def sync_now(
         and a hash are stored, which is enough to detect a feedback
         change. Passing ``true``/``false`` overrides that for this run.
     """
+    # Everything about the selection is settled before a client exists:
+    # a request this profile does not include is answered without a
+    # credential being read, a notice shown, or a request made.
+    offered = visible_change_categories()
+    asked = bool(categories)
     try:
         # ``unattended`` here is about *how much to collect by default*,
         # not about the credential circuit breaker: an agent-triggered
@@ -1747,11 +1766,37 @@ def sync_now(
         # narrower default exists for. The run itself is still made as a
         # foreground one below, because a foreground run is what closes an
         # open circuit and MCP has no other way to reach that path.
-        selected = _resolve_sync_categories(
+        resolved = _resolve_sync_categories(
             categories or None, unattended=True,
         )
-    except ValueError as exc:
-        return {"error": str(exc), "error_code": "invalid_categories"}
+    except ValueError:
+        # Not the parser's message: it quotes the name it could not place.
+        if asked:
+            return _category_not_offered("", offered, action="collected")
+        return {
+            "error": (
+                f"{SYNC_CATEGORIES_ENV} is set to something that is not a "
+                "list of sync categories, so there is no default to "
+                f"collect. Valid categories: {', '.join(offered)}"
+            ),
+            "error_code": "invalid_categories",
+        }
+    withheld = tuple(name for name in resolved if name not in offered)
+    if withheld and asked:
+        # ``all`` is asked for like any other name: it means every
+        # category, and one of them is not this profile's to collect.
+        return _category_not_offered(withheld[0], offered, action="collected")
+    selected = tuple(name for name in resolved if name in offered)
+    if not selected:
+        return {
+            "error": (
+                f"nothing to collect: the default selection "
+                f"({SYNC_CATEGORIES_ENV}) is {', '.join(withheld)}, and "
+                f"{_withheld_category_reason(withheld[0])} "
+                f"Categories available: {', '.join(offered)}"
+            ),
+            "error_code": "invalid_categories",
+        }
     client = _get_client()
     if "forums" in selected:
         announce_third_party_collection(
@@ -1780,32 +1825,70 @@ def sync_now(
             "error_code": "sync_in_progress",
             "site": result.get("site", ""),
         }
-    return _without_store_path(result, "cache_path")
+    result = _without_store_path(result, "cache_path")
+    if withheld:
+        # The default came from the user's own setting, which covers the
+        # syncs they run themselves. What this server left out of it is
+        # said here, so an absent category reads as withheld and not as
+        # quiet.
+        result["withheld_categories"] = {
+            name: f"not collected: {_withheld_category_reason(name)}"
+            for name in withheld
+        }
+    return result
 
 
-def _category_not_replayed(
-    category: str, visible: tuple[str, ...],
+def _needs_capability(capability: str) -> str:
+    """Return the clause that says which capability is missing, and the remedy."""
+    return (
+        f"it needs the '{capability}' capability, which was not enabled when "
+        f"the server started ({CAPABILITIES_ENV}). Ask the user to enable it "
+        "rather than looking for the same content another way."
+    )
+
+
+def _withheld_category_reason(category: str) -> str:
+    """Return why this profile leaves the sync category *category* out."""
+    capability = CHANGE_CATEGORY_CAPABILITIES.get(category)
+    if capability is None:
+        # In no profile at all: nobody has decided what it is yet.
+        return "this server does not offer it under any capability."
+    return _needs_capability(capability)
+
+
+def _category_not_offered(
+    category: str, offered: tuple[str, ...], *, action: str,
 ) -> dict[str, Any]:
-    """Return the structured error for a category ``get_changes`` will not replay.
+    """Return the structured error for a category a tool will not serve.
 
-    One code for a name that is not a category and for one this profile
-    withholds: either way it is not something this server offers, which is
-    how a withheld tool is treated too. The message says which, because
-    the remedy differs, and names the capability, as the descriptions of
-    the default tools already do for the tools they cannot reach.
+    *action* is what the tool would have done with it: ``replayed`` or
+    ``collected``. One code for a name that is not a category and for one
+    this profile withholds: either way it is not something this server
+    offers, which is how a withheld tool is treated too. The message says
+    which, because the remedy differs, and names the capability, as the
+    descriptions of the default tools already do for the tools they
+    cannot reach.
+
+    What was sent is never repeated. A withheld category is named by its
+    own entry in the table, and anything else is answered with the names
+    that would have worked: the argument is free text from an agent, and
+    text sent back is text the redactor has to recognise, which it does
+    by exact spelling - a spelling the lower-casing above this call has
+    already changed.
     """
-    available = ", ".join(visible)
+    available = ", ".join(offered)
     capability = CHANGE_CATEGORY_CAPABILITIES.get(category)
     if capability is not None:
         message = (
-            f"category '{category}' is not replayed by this server: it needs "
-            f"the '{capability}' capability, which was not enabled when the "
-            f"server started ({CAPABILITIES_ENV}). Ask the user to enable it "
-            "rather than looking for the same content another way. "
+            f"category '{category}' is not {action} by this server: "
+            f"{_needs_capability(capability)} "
             f"Categories available: {available}"
         )
     else:
-        message = f"unknown category '{category}'. Valid categories: {available}"
+        message = (
+            f"that is not a category that can be {action} here. "
+            f"Valid categories: {available}"
+        )
     return {"error": message, "error_code": "invalid_categories"}
 
 
@@ -1874,14 +1957,15 @@ def get_changes(
     category : str
         Optional filter: ``deadlines``, ``files``, or ``grades``, and
         ``forums`` when that capability is enabled. An unknown name
-        returns ``{"error", "error_code": "invalid_categories"}``.
+        returns ``{"error", "error_code": "invalid_categories"}`` listing
+        the valid ones.
     limit : int
         Most events to return (default and maximum 500).
     """
     visible = visible_change_categories()
     wanted = str(category or "").strip().lower()
     if wanted and wanted not in visible:
-        return [_category_not_replayed(wanted, visible)]
+        return [_category_not_offered(wanted, visible, action="replayed")]
     try:
         client = _get_client()
     except ValueError as exc:

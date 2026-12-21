@@ -666,8 +666,8 @@ class TestChangeReplayFollowsTheProfile:
         assert "Not classified" not in json.dumps(events)
         assert self._changes(server, demo, category="office_hours") == [{
             "error": (
-                "unknown category 'office_hours'. Valid categories: "
-                "deadlines, files, grades, forums"
+                "that is not a category that can be replayed here. "
+                "Valid categories: deadlines, files, grades, forums"
             ),
             "error_code": "invalid_categories",
         }]
@@ -712,8 +712,8 @@ class TestChangeReplayFollowsTheProfile:
         result = self._changes(server, demo, category="bogus")
         assert result == [{
             "error": (
-                "unknown category 'bogus'. Valid categories: "
-                "deadlines, files, grades"
+                "that is not a category that can be replayed here. "
+                "Valid categories: deadlines, files, grades"
             ),
             "error_code": "invalid_categories",
         }]
@@ -833,6 +833,258 @@ class TestChangeReplayFollowsTheProfile:
         assert [event["title"] for event in events] == ["Essay 1"]
         assert events[0]["after"] == {"grade": "64"}
         assert "improved" not in json.dumps(events)
+
+
+class _ForumWatcher:
+    """Mixed into the demo client: counts forum reads, and can grow a thread."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.forum_reads = 0
+        self.extra_discussions = []
+
+    def get_forums_by_courses(self, course_ids):
+        self.forum_reads += 1
+        return super().get_forums_by_courses(course_ids)
+
+    def get_forum_discussions(self, forum_id):
+        self.forum_reads += 1
+        payload = super().get_forum_discussions(forum_id)
+        if self.extra_discussions:
+            payload = {
+                "discussions": [
+                    *payload.get("discussions", []), *self.extra_discussions,
+                ],
+            }
+        return payload
+
+    def start_a_thread(self):
+        """Somebody posts between two syncs."""
+        self.extra_discussions.append({
+            "id": 990001, "discussion": 990001,
+            "name": "Anyone else stuck on question 4",
+            "subject": "Anyone else stuck on question 4",
+            "userfullname": "A. Student", "usermodifiedfullname": "A. Student",
+            "timemodified": int(time.time()), "created": int(time.time()),
+            "numreplies": 0, "message": "I cannot get the elasticity to come out.",
+        })
+
+
+def _forum_watcher():
+    from worsaga.demo import DemoMoodleClient
+
+    class _Watched(_ForumWatcher, DemoMoodleClient):
+        pass
+
+    return _Watched()
+
+
+class TestSyncFollowsTheProfile:
+    """``sync`` lets an agent start a collection. It does not make forum
+    discussions the agent's to collect: that is what ``forums`` is for."""
+
+    def _refused_before_anything_happens(self, server, tmp_path, **kwargs):
+        def _must_not_happen(*args, **kw):
+            raise AssertionError("a withheld selection got as far as the run")
+
+        with patch.object(server, "_get_client", _must_not_happen), \
+                patch.object(server, "_run_sync", _must_not_happen), \
+                patch.object(
+                    server, "announce_third_party_collection", _must_not_happen):
+            result = server.sync_now(**kwargs)
+        assert not (tmp_path / "cache.db").exists()
+        assert not (tmp_path / "state").exists()
+        assert set(result) == {"error", "error_code"}
+        assert result["error_code"] == "invalid_categories"
+        return result["error"]
+
+    @pytest.mark.parametrize(
+        "asked", ["forums", "all", "grades,forums", " Forums ", "ALL"],
+    )
+    def test_asking_for_forums_without_the_capability_is_refused(
+        self, server_with, tmp_path, asked,
+    ):
+        server = server_with("sync")
+
+        message = self._refused_before_anything_happens(
+            server, tmp_path, categories=asked,
+        )
+
+        assert message.startswith("category 'forums' is not collected")
+        assert "'forums' capability" in message
+        assert "WORSAGA_MCP_CAPABILITIES" in message
+        assert message.endswith("Categories available: deadlines, files, grades")
+
+    def test_the_categories_the_profile_includes_are_still_collected(
+        self, server_with,
+    ):
+        server = server_with("sync")
+        client = _forum_watcher()
+
+        with patch.object(server, "_get_client", return_value=client):
+            result = server.sync_now(categories="grades,deadlines")
+
+        assert result["outcome"] == "success"
+        assert result["selected_categories"] == ["deadlines", "grades"]
+        assert "withheld_categories" not in result
+        assert client.forum_reads == 0
+
+    def test_a_default_that_includes_forums_is_collected_without_them(
+        self, server_with, monkeypatch,
+    ):
+        """The user's own setting widens their syncs, not the agent's.
+
+        ``WORSAGA_SYNC_CATEGORIES`` is how a person makes ``worsaga sync``
+        and ``worsaga watch`` collect forums. Read as this server's
+        default too, it handed every new discussion to a host that had
+        ``sync`` and nothing else.
+        """
+        from worsaga.cache import CacheStore
+        from worsaga.principal import scope_key
+
+        monkeypatch.setenv("WORSAGA_SYNC_CATEGORIES", "all")
+        server = server_with("sync")
+        client = _forum_watcher()
+
+        with patch.object(server, "_get_client", return_value=client):
+            baseline = server.sync_now()
+            client.start_a_thread()
+            second = server.sync_now()
+
+        for result in (baseline, second):
+            assert result["outcome"] == "success"
+            assert result["selected_categories"] == ["deadlines", "files", "grades"]
+            assert result["categories"]["forums"] == {
+                "synced": False, "selected": False, "items": 0, "new": 0,
+                "updated": 0, "adopted": 0, "migrated": 0, "baseline": False,
+            }
+            assert set(result["withheld_categories"]) == {"forums"}
+            reason = result["withheld_categories"]["forums"]
+            assert reason.startswith("not collected: it needs the 'forums'")
+            assert "WORSAGA_MCP_CAPABILITIES" in reason
+        rendered = json.dumps(second)
+        assert "stuck on question 4" not in rendered
+        assert "A. Student" not in rendered
+        assert all(event["category"] != "forums" for event in second["changes"])
+        # Not fetched and not stored either: the selection decided it,
+        # not a filter over the answer.
+        assert client.forum_reads == 0
+        scope = scope_key(client.base_url, client.verified_userid)
+        with CacheStore() as store:
+            assert store.get_items(scope, "forums") == {}
+            assert store.get_changes(scope, category="forums") == []
+
+    def test_with_forums_granted_the_same_run_reports_the_thread(
+        self, server_with, monkeypatch,
+    ):
+        """What the test above would see if nothing were withheld."""
+        monkeypatch.setenv("WORSAGA_SYNC_CATEGORIES", "all")
+        server = server_with("sync,forums")
+        client = _forum_watcher()
+
+        with patch.object(server, "_get_client", return_value=client):
+            server.sync_now()
+            client.start_a_thread()
+            second = server.sync_now()
+
+        assert second["selected_categories"] == [
+            "deadlines", "files", "grades", "forums",
+        ]
+        assert "withheld_categories" not in second
+        # One per forum the watcher added it to.
+        assert {
+            event["title"] for event in second["changes"]
+            if event["category"] == "forums"
+        } == {"Anyone else stuck on question 4"}
+        assert "A. Student" in json.dumps(second)
+        assert client.forum_reads > 0
+
+    def test_asking_for_all_with_forums_granted_collects_all_four(
+        self, server_with,
+    ):
+        server = server_with("sync,forums")
+        with patch.object(server, "_get_client", return_value=_forum_watcher()):
+            result = server.sync_now(categories="all")
+        assert result["selected_categories"] == [
+            "deadlines", "files", "grades", "forums",
+        ]
+
+    def test_a_default_of_nothing_but_forums_is_refused(
+        self, server_with, tmp_path, monkeypatch,
+    ):
+        monkeypatch.setenv("WORSAGA_SYNC_CATEGORIES", "forums")
+        server = server_with("sync")
+
+        message = self._refused_before_anything_happens(server, tmp_path)
+
+        assert message.startswith("nothing to collect")
+        assert "WORSAGA_SYNC_CATEGORIES" in message
+        assert "'forums' capability" in message
+
+    def test_a_default_that_is_no_list_of_categories_is_refused_unquoted(
+        self, server_with, tmp_path, monkeypatch,
+    ):
+        monkeypatch.setenv("WORSAGA_SYNC_CATEGORIES", "Everything-PLEASE")
+        server = server_with("sync")
+
+        message = self._refused_before_anything_happens(server, tmp_path)
+
+        assert "WORSAGA_SYNC_CATEGORIES" in message
+        assert "everything-please" not in message.lower()
+        assert message.endswith("Valid categories: deadlines, files, grades")
+
+    def test_the_built_in_default_is_untouched(self, server_with):
+        server = server_with("sync")
+        with patch.object(server, "_get_client", return_value=_forum_watcher()):
+            result = server.sync_now()
+        assert result["selected_categories"] == ["deadlines", "files", "grades"]
+        assert "withheld_categories" not in result
+
+
+class TestACategoryNameIsNeverSentBack:
+    """What was typed where a category belongs is answered, not repeated.
+
+    The redactor recognises a registered secret by its exact spelling. A
+    name lower-cased for matching and then quoted in the error was a
+    spelling it had never been told about.
+    """
+
+    #: Mixed case on purpose: the lower-cased form is the one that leaked.
+    SECRET = "AbCdEf" + "02468" + "Testing"
+
+    def _text_a_host_receives(self, server, name, arguments):
+        from test_mcp_server import call_through_a_client
+        from worsaga.redact import remember_secret
+
+        remember_secret(self.SECRET)
+        result = call_through_a_client(server, name, arguments)
+        assert result.isError is False
+        return json.dumps(result.structuredContent) + "".join(
+            block.text for block in result.content
+        )
+
+    def test_get_changes_does_not_repeat_it(self, server_with):
+        server = server_with(None)
+
+        received = self._text_a_host_receives(
+            server, "get_changes", {"category": self.SECRET},
+        )
+
+        assert "invalid_categories" in received
+        assert self.SECRET.lower() not in received.lower()
+        assert "Valid categories: deadlines, files, grades" in received
+
+    @pytest.mark.parametrize("prefix", ["", "grades,"])
+    def test_sync_now_does_not_repeat_it(self, server_with, prefix):
+        server = server_with("sync")
+
+        received = self._text_a_host_receives(
+            server, "sync_now", {"categories": prefix + self.SECRET},
+        )
+
+        assert "invalid_categories" in received
+        assert self.SECRET.lower() not in received.lower()
+        assert "Valid categories: deadlines, files, grades" in received
 
 
 class TestInputCaps:
@@ -1088,20 +1340,21 @@ class TestSyncNowSelector:
                 mcp_server.sync_now(**kwargs)
         return seen
 
-    def test_explicit_categories_are_honoured(self):
+    def test_explicit_categories_are_honoured(self, server_with):
+        server = server_with("sync,forums")
         seen = {}
 
         def _capture(client, **kwargs):
             seen.update(kwargs)
             return {"outcome": "success", "categories": {}, "changes": []}
 
-        with patch.object(mcp_server, "_run_sync", _capture), \
+        with patch.object(server, "_run_sync", _capture), \
                 patch.object(
-                    mcp_server, "_get_client", return_value=self._client()), \
+                    server, "_get_client", return_value=self._client()), \
                 patch.object(
-                    mcp_server, "announce_third_party_collection",
+                    server, "announce_third_party_collection",
                     lambda *a, **k: False):
-            mcp_server.sync_now(categories="forums,grades")
+            server.sync_now(categories="forums,grades")
         assert seen["categories"] == ("grades", "forums")
 
     def test_an_unknown_category_is_a_structured_error(self):

@@ -576,7 +576,10 @@ class TestMcpSurface:
     def test_get_changes_bad_category_is_structured_error(self):
         result = self.mcp_server.get_changes(category="bogus")
         assert len(result) == 1
-        assert "unknown category" in result[0]["error"]
+        assert result[0]["error_code"] == "invalid_categories"
+        # It lists what would have worked and does not repeat what was sent.
+        assert "Valid categories: deadlines, files, grades" in result[0]["error"]
+        assert "bogus" not in result[0]["error"]
 
 
 class _CountingClient(_FakeClient):
