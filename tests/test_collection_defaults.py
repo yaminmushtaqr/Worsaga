@@ -12,6 +12,7 @@ Three invariants live here:
 """
 
 import json
+import sys
 import time
 
 import pytest
@@ -1555,6 +1556,20 @@ class TestThirdPartyNotice:
 
     def test_the_text_is_ascii(self):
         notices.THIRD_PARTY_NOTICE.encode("ascii")
+
+    def test_without_an_error_stream_nothing_goes_to_stdout(
+        self, tmp_path, capsys, monkeypatch,
+    ):
+        """A process started with no stderr has ``sys.stderr`` of None,
+        and ``print(file=None)`` writes to stdout: for the MCP server,
+        the protocol stream. Not shown, so not recorded either."""
+        path = tmp_path / "notices.json"
+        with monkeypatch.context() as patched:
+            patched.setattr(sys, "stderr", None)
+            shown = notices.announce_third_party_collection(SITE, path=path)
+        assert shown is False
+        assert capsys.readouterr().out == ""
+        assert notices.notice_shown(SITE, path=path) is False
 
     def test_an_unwritable_record_does_not_raise(self, tmp_path, capsys):
         # A directory where the file should be: the write fails, the

@@ -172,6 +172,7 @@ from worsaga.deadlines import get_upcoming_deadlines
 from worsaga.demo import DemoMoodleClient, demo_mode_enabled
 from worsaga.doctor import ConnectionCheckError, build_connection_info
 from worsaga.digest import DIGEST_SOURCES
+from worsaga.digest import _SaysSoBeforeForumPosts
 from worsaga.digest import get_digest as _get_digest
 from worsaga.forums import get_course_forums as _get_course_forums
 from worsaga.forums import get_forum_discussions as _get_forum_discussions
@@ -1299,6 +1300,48 @@ def get_assignment_status(
         return _assignment_not_found(exc)
 
 
+def _notice_before_reading(client: MoodleClient) -> Callable[[], None]:
+    """Return the step a tool takes just before reading others' writing.
+
+    The third-party notice is owed once other people's writing is read,
+    and it is spent when shown: it is recorded and not shown again. So it
+    is shown at the first such request and not on the way in, where the
+    tool may still fail to find the course, the forum, or the account:
+    a notice shown then is recorded as given for a read that never
+    started. The account comes first - notifications and messages are
+    asked for by user id, and a real client looks that up by a request
+    of its own that can fail - and the notice after it. The forum
+    reader makes its requests from several threads at once, so the step
+    shows the notice once, under a lock, and no request begins before it
+    has been shown.
+
+    A notice that cannot be printed - the host has closed this server's
+    error stream - is no reason to skip the read: it tells the person,
+    it does not ask them. It is not recorded either, so it is tried
+    again before the next read and owed to a later call. This is what
+    ``get_digest`` does for its sections.
+    """
+    announced = False
+    one_at_a_time = threading.Lock()
+
+    def _before_reading() -> None:
+        nonlocal announced
+        with one_at_a_time:
+            if announced:
+                return
+            # A client with no such lookup has nothing to settle.
+            getattr(client, "userid", None)
+            try:
+                announce_third_party_collection(
+                    client.base_url, is_demo=demo_mode_enabled(),
+                )
+            except (OSError, ValueError):
+                return
+            announced = True
+
+    return _before_reading
+
+
 @tool(
     capability="forums",
     third_party=True,
@@ -1318,9 +1361,9 @@ def get_course_forums(
     resolved, error = _resolve_course_arg(client, course_id)
     if error is not None:
         return error
-    announce_third_party_collection(
-        client.base_url, is_demo=demo_mode_enabled(),
-    )
+    # The forum list is this tool's one request, and what it reads is
+    # the forums' names and the descriptions their authors wrote.
+    _notice_before_reading(client)()
     try:
         return _get_course_forums(client, course_id=resolved)
     except CourseNotFoundError as exc:
@@ -1353,12 +1396,12 @@ def get_forum_discussions(
     resolved, error = _resolve_course_arg(client, course_id)
     if error is not None:
         return error
-    announce_third_party_collection(
-        client.base_url, is_demo=demo_mode_enabled(),
-    )
     try:
+        # Told at the first request for a forum's discussions, which a
+        # course without forums, or a forum that is not the course's,
+        # never makes.
         return _get_forum_discussions(
-            client,
+            _SaysSoBeforeForumPosts(client, _notice_before_reading(client)),
             course_id=resolved,
             forum_id=forum_id,
         )
@@ -1393,12 +1436,9 @@ def get_latest_updates(
     resolved, error = _resolve_course_arg(client, course_id)
     if error is not None:
         return error
-    announce_third_party_collection(
-        client.base_url, is_demo=demo_mode_enabled(),
-    )
     try:
         return _get_latest_updates(
-            client,
+            _SaysSoBeforeForumPosts(client, _notice_before_reading(client)),
             course_id=resolved,
             since_days=_bounded(
                 since_days, default=7, minimum=0, maximum=MAX_SINCE_DAYS,
@@ -1432,9 +1472,7 @@ def get_notifications(unread_only: bool = False) -> dict[str, Any]:
     it came from is returned like any other.
     """
     client = _get_client()
-    announce_third_party_collection(
-        client.base_url, is_demo=demo_mode_enabled(),
-    )
+    _notice_before_reading(client)()
     if "forums" in ACTIVE_CAPABILITIES:
         return {
             "notifications": _get_notifications(client, unread_only=unread_only),
@@ -1468,12 +1506,10 @@ def get_messages(since_days: int | None = None) -> list[dict[str, Any]]:
     not every message there is.
     """
     client = _get_client()
-    announce_third_party_collection(
-        client.base_url, is_demo=demo_mode_enabled(),
-    )
     window = None if since_days is None else _bounded(
         since_days, default=7, minimum=0, maximum=MAX_SINCE_DAYS,
     )
+    _notice_before_reading(client)()
     return _get_messages(client, since_days=window)
 
 

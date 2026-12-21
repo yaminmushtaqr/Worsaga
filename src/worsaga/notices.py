@@ -217,6 +217,13 @@ def announce_third_party_collection(
     """
     if is_demo or quiet or not site:
         return False
+    target = stream if stream is not None else sys.stderr
+    if target is None:
+        # No error stream at all: a host that started this process
+        # without one. print(file=None) writes to stdout, which is a data
+        # channel and, for the MCP server, the protocol itself. Nothing
+        # is shown, so nothing is recorded: the notice is still owed.
+        return False
     # Cheap unlocked check first: after the first run this is the answer
     # every time, and taking a file lock on every 'worsaga updates'
     # forever would be a poor trade for a one-off notice.
@@ -225,7 +232,7 @@ def announce_third_party_collection(
     with _serialised(path) as locked:
         if notice_shown(site, path=path):
             return False
-        print(THIRD_PARTY_NOTICE, file=stream or sys.stderr)
+        print(THIRD_PARTY_NOTICE, file=target)
         if locked:
             record_notice(site, path=path)
     return True

@@ -1529,6 +1529,119 @@ class TestDigestFollowsTheProfile:
         assert "Question 4" not in json.dumps(digest)
 
 
+class TestTheStandaloneToolsSayItAtTheRead:
+    """The forum, notification and message tools show the third-party
+    notice the way ``get_digest`` does: once the account is known, just
+    before the first read of what other people wrote, and a notice that
+    cannot be shown costs no read."""
+
+    #: tool -> (capability, arguments, the first request the notice is for)
+    TOOLS = {
+        "get_course_forums": ("forums", {"course_id": "ECON101"}, "list"),
+        "get_forum_discussions": ("forums", {"course_id": "ECON101"}, "read"),
+        "get_latest_updates": ("forums", {"since_days": 365}, "read"),
+        "get_notifications": ("notifications", {}, "read"),
+        "get_messages": ("messages", {}, "read"),
+    }
+
+    def _logged(self):
+        """A demo client that logs the account lookup and each request."""
+        from worsaga.demo import DemoMoodleClient
+
+        log: list[str] = []
+
+        class _Logged(DemoMoodleClient):
+            @property
+            def userid(self):
+                log.append("account")
+                return super().userid
+
+            def get_forums_by_courses(self, course_ids):
+                log.append("list")
+                return super().get_forums_by_courses(course_ids)
+
+            def _get_forum_discussions(self, forum_id):
+                log.append("read")
+                return super()._get_forum_discussions(forum_id)
+
+            def get_popup_notifications(self, unread_only=False):
+                log.append("read")
+                return super().get_popup_notifications(unread_only=unread_only)
+
+            def get_messages(self, since_time=None):
+                log.append("read")
+                return super().get_messages(since_time=since_time)
+
+        return _Logged(), log
+
+    def _call(self, server, name, client, notice):
+        _, arguments, _ = self.TOOLS[name]
+        with patch.object(server, "_get_client", return_value=client), \
+                patch.object(server, "announce_third_party_collection", notice):
+            return getattr(server, name)(**arguments)
+
+    @pytest.mark.parametrize("name", sorted(TOOLS))
+    def test_the_account_then_the_notice_then_the_read(self, server_with, name):
+        capability, _, first = self.TOOLS[name]
+        server = server_with(capability)
+        client, log = self._logged()
+
+        result = self._call(
+            server, name, client, lambda *a, **k: log.append("notice") or True,
+        )
+
+        assert result and "error_code" not in json.dumps(result)
+        assert log.count("notice") == 1
+        assert log.index("account") < log.index("notice") < log.index(first)
+
+    @pytest.mark.parametrize("name", sorted(TOOLS))
+    def test_a_notice_that_cannot_be_shown_costs_no_read(self, server_with, name):
+        capability, _, _ = self.TOOLS[name]
+        server = server_with(capability)
+        as_usual = self._call(
+            server, name, self._logged()[0], lambda *a, **k: False,
+        )
+        tried = []
+
+        def _closed_stream(*args, **kwargs):
+            tried.append(True)
+            raise ValueError("I/O operation on closed file.")
+
+        result = self._call(server, name, self._logged()[0], _closed_stream)
+
+        assert tried
+        assert result == as_usual
+
+    def test_no_notice_for_a_forum_the_course_does_not_have(self, server_with):
+        server = server_with("forums")
+        client, log = self._logged()
+        with patch.object(server, "_get_client", return_value=client), \
+                patch.object(
+                    server, "announce_third_party_collection",
+                    lambda *a, **k: log.append("notice") or True):
+            result = server.get_forum_discussions("ECON101", forum_id=987654)
+
+        assert result["error_code"] == "forum_not_found"
+        assert "notice" not in log and "read" not in log
+
+    def test_no_notice_when_the_forums_cannot_be_listed(self, server_with):
+        server = server_with("forums")
+        client, log = self._logged()
+
+        def _unavailable(course_ids):
+            raise RuntimeError("the forum list is unavailable")
+
+        client.get_forums_by_courses = _unavailable
+        with patch.object(server, "_get_client", return_value=client), \
+                patch.object(
+                    server, "announce_third_party_collection",
+                    lambda *a, **k: log.append("notice") or True):
+            result = server.get_latest_updates(since_days=365)
+
+        assert result == []
+        assert "notice" not in log
+
+
 def _client_with_forum_notifications():
     """A demo client whose notifications include what the forum module sends."""
     from worsaga.demo import DEMO_BASE_URL, DemoMoodleClient
