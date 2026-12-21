@@ -24,11 +24,16 @@ with a timeout.
 Alongside the scheduler entry, install writes a small local metadata
 record (``autosync.json`` in the user data directory) so ``status``
 can report the intended interval and command without parsing
-locale-dependent scheduler output. The record is owner-only, records the
-authenticated user id when one is known, and install refuses to overwrite
-a record belonging to a different Moodle account (see
-:mod:`worsaga.principal`). Every scheduler subprocess runs with the API
-token stripped from its environment (see :func:`worsaga.secureio.child_env`).
+locale-dependent scheduler output. ``status`` also compares that record
+with what an install would register *now* and says when they differ
+(``needs_reinstall``): an entry registered by an older Worsaga, or by a
+different installation, keeps running exactly what it was given.
+
+The record is owner-only, records the authenticated user id when one is
+known, and install refuses to overwrite a record belonging to a different
+Moodle account (see :mod:`worsaga.principal`). Every scheduler subprocess
+runs with the API token stripped from its environment (see
+:func:`worsaga.secureio.child_env`).
 """
 
 from __future__ import annotations
@@ -124,22 +129,65 @@ def autosync_platform() -> str:
 def sync_command() -> list[str]:
     """Return the command the scheduler should run periodically.
 
-    Prefers the installed ``worsaga`` entry point; falls back to the
-    current interpreter with ``-m worsaga.cli``. Never contains
-    credentials.
+    The interpreter running this process, asked for Worsaga by module
+    name: ``<python> -m worsaga.cli sync --quiet --unattended``. That is
+    the installation that is registering the job, named by an absolute
+    path, so the job keeps running *this* Worsaga against the stores it
+    was set up with.
 
-    ``--unattended`` marks the run as one nobody is watching, so it
-    honours the credential circuit breaker instead of authenticating with
-    a token a previous run already proved is rejected. A job
-    registered by an older Worsaga simply keeps running without the flag
-    until it is reinstalled; it syncs exactly as it always did.
+    It used to be whatever ``worsaga`` came first on ``PATH``. A second
+    copy earlier on the path — another virtualenv, an old pipx install —
+    was then what the scheduler ran, silently and at a different version,
+    against the same cache; and ``PATH`` when the scheduler fires is not
+    ``PATH`` in the shell that ran the install.
+
+    ``-P`` (Python 3.11 and later) stops ``-m`` from putting the working
+    directory at the front of the import path. The scheduler chooses that
+    directory, not the user, and a launcher script never looked there, so
+    without it a ``worsaga`` package in the scheduler's working directory
+    would be imported in place of the installed one.
+
+    The launcher on ``PATH`` is still used in one case: an interpreter
+    that cannot name its own executable (``sys.executable`` is empty in
+    some embedded Pythons), where there is no module form to write.
+
+    Never contains credentials. ``--unattended`` marks the run as one
+    nobody is watching, so it honours the credential circuit breaker
+    instead of authenticating with a token a previous run already proved
+    is rejected. A job registered by an older Worsaga keeps running the
+    command it was given until it is reinstalled; ``status`` says so (see
+    :func:`_reinstall_reasons`).
     """
-    exe = shutil.which("worsaga")
-    if exe:
-        return [exe, "sync", "--quiet", "--unattended"]
-    return [
-        sys.executable, "-m", "worsaga.cli", "sync", "--quiet", "--unattended",
-    ]
+    arguments = ["sync", "--quiet", "--unattended"]
+    interpreter = sys.executable
+    if interpreter:
+        safe_path = ["-P"] if sys.version_info >= (3, 11) else []
+        return [interpreter, *safe_path, "-m", "worsaga.cli", *arguments]
+    return [shutil.which("worsaga") or "worsaga", *arguments]
+
+
+def _reinstall_reasons(record: dict[str, Any]) -> list[str]:
+    """Return why the registered entry is not what an install would write.
+
+    The scheduler keeps running whatever it was given. An entry from an
+    older Worsaga, or from another installation on this machine, is
+    therefore not "installed and healthy" just because it is registered:
+    it may launch a different copy, or lack what a new entry has. Each
+    reason is one difference between the record of what was registered
+    and what :func:`install_autosync` would register from this process.
+
+    Compared against the local record, which is what Worsaga knows about
+    the entry without parsing scheduler output. The interval is the
+    user's choice and is never a reason.
+    """
+    reasons: list[str] = []
+    if record.get("command") != sync_command():
+        reasons.append(
+            "the scheduled command is not the one this installation would "
+            "register, so the job may be running a different copy of "
+            "Worsaga"
+        )
+    return reasons
 
 
 def autosync_record_path() -> Path:
@@ -712,6 +760,12 @@ def autosync_status() -> dict[str, Any]:
     full listing without the job, or ``LoadState=not-found`` — never
     from a bare nonzero exit code. ``installed`` is the boolean
     ``state == "installed"``.
+
+    ``needs_reinstall`` is present when the job is installed and its
+    record could be read. True means the entry is not what an install
+    from this process would register (``reinstall_reasons`` lists how,
+    ``expected_command`` is what it would run): registered is not the
+    same as current, and the scheduler never updates an entry by itself.
     """
     platform = autosync_platform()
     record, record_error = _read_record_with_error()
@@ -763,6 +817,15 @@ def autosync_status() -> dict[str, Any]:
     if error:
         result["error"] = error
     result.update(extra)
+    if result["installed"] and record is not None:
+        # Only for an entry the scheduler really lists and Worsaga has a
+        # record of: with either missing there is nothing to compare, and
+        # the record errors above already say so.
+        reasons = _reinstall_reasons(record)
+        result["needs_reinstall"] = bool(reasons)
+        if reasons:
+            result["reinstall_reasons"] = reasons
+            result["expected_command"] = sync_command()
     _attach_last_sync(result)
     return result
 

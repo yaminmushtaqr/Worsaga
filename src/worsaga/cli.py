@@ -782,8 +782,11 @@ def _build_parser() -> argparse.ArgumentParser:
             "Register a periodic 'worsaga sync --quiet' with the "
             "platform scheduler (Task Scheduler on Windows, launchd on "
             "macOS, a systemd user timer on Linux), inspect it, or "
-            "remove it. 'install --dry-run' shows exactly what would "
-            "be executed or written without changing anything."
+            "remove it. The job runs the Python that installed it, not "
+            "whichever 'worsaga' is first on PATH. 'install --dry-run' "
+            "shows exactly what would be executed or written without "
+            "changing anything, and 'status' says when a registered job "
+            "is no longer what an install would register."
         ),
     )
     au.add_argument(
@@ -2369,11 +2372,18 @@ def cmd_autosync(args: argparse.Namespace) -> None:
             result.get("state", ""),
             "installed" if result["installed"] else "not installed",
         )
+        if result.get("needs_reinstall"):
+            # Registered is not the same as current: the headline must
+            # not read as healthy for an entry that runs something else.
+            state += ", needs reinstall"
         print(f"Auto-sync: {state} ({result.get('method', '?')})")
         record = result.get("record")
         if record:
             print(f"  interval: {record.get('interval_minutes', '?')} min")
             print(f"  command:  {' '.join(record.get('command', []))}")
+            expected = result.get("expected_command")
+            if expected and expected != record.get("command"):
+                print(f"  current:  {' '.join(expected)}")
         if result.get("last_sync_at"):
             print(
                 "  last sync (manual or scheduled): "
@@ -2416,6 +2426,14 @@ def cmd_autosync(args: argparse.Namespace) -> None:
                     "'worsaga sync' yourself to resume them.",
                     file=sys.stderr,
                 )
+        if result.get("reinstall_reasons"):
+            for reason in result["reinstall_reasons"]:
+                print(f"Warning: {reason}.", file=sys.stderr)
+            print(
+                "  Run 'worsaga auto-sync install' to replace the entry "
+                "(add --dry-run to see what it would register first).",
+                file=sys.stderr,
+            )
         if result.get("error"):
             print(f"Warning: {result['error']}", file=sys.stderr)
         if result.get("record_error"):

@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -56,8 +57,8 @@ def isolated_cache(tmp_path, monkeypatch):
 def windows(monkeypatch):
     monkeypatch.setattr(sys, "platform", "win32")
     # Faking win32 on a POSIX host would send stdlib shutil.which down
-    # its Windows-only _winapi path; force sync_command's interpreter
-    # fallback so these tests are host-independent.
+    # its Windows-only _winapi path. Nothing on the Windows path needs a
+    # lookup, so any that is made is a plain miss on every host.
     monkeypatch.setattr(autosync.shutil, "which", lambda name: None)
 
 
@@ -71,21 +72,96 @@ def linux(monkeypatch):
     monkeypatch.setattr(sys, "platform", "linux")
 
 
-class TestSyncCommand:
-    def test_prefers_entry_point(self):
-        with patch.object(autosync.shutil, "which",
-                          return_value="C:\\bin\\worsaga.exe"):
-            assert sync_command() == [
-                "C:\\bin\\worsaga.exe", "sync", "--quiet", "--unattended",
-            ]
+#: Where the source tree under test lives, for the child processes below.
+_SRC = str(Path(autosync.__file__).resolve().parents[1])
 
-    def test_falls_back_to_interpreter(self):
-        with patch.object(autosync.shutil, "which", return_value=None):
+#: What `sync_command` puts between the interpreter and `-m`.
+_SAFE_PATH = ["-P"] if sys.version_info >= (3, 11) else []
+
+
+class TestSyncCommand:
+    def test_runs_this_interpreter_not_whatever_is_first_on_path(self):
+        # Another copy earlier on PATH - a second virtualenv, an old pipx
+        # install - must not be what the scheduler ends up running.
+        with patch.object(autosync.shutil, "which",
+                          return_value="C:\\other\\worsaga.exe") as which:
             command = sync_command()
-        assert command[0] == sys.executable
-        assert command[1:] == [
-            "-m", "worsaga.cli", "sync", "--quiet", "--unattended",
+        assert command == [
+            sys.executable, *_SAFE_PATH, "-m", "worsaga.cli",
+            "sync", "--quiet", "--unattended",
         ]
+        assert "C:\\other\\worsaga.exe" not in command
+        # Not consulted at all: PATH has no say in what gets registered.
+        which.assert_not_called()
+
+    def test_the_interpreter_is_named_by_an_absolute_path(self):
+        # The scheduler's PATH is not the shell's, so a bare "python"
+        # would be a different lookup at run time.
+        assert os.path.isabs(sync_command()[0])
+
+    @pytest.mark.parametrize("version, flags", [
+        ((3, 10, 14), []),
+        ((3, 11, 0), ["-P"]),
+        ((3, 13, 5), ["-P"]),
+    ])
+    def test_safe_path_is_asked_for_where_python_has_it(
+        self, monkeypatch, version, flags,
+    ):
+        # -P arrived in 3.11; on 3.10 it is an unknown option and the
+        # scheduled job would fail to start at all.
+        monkeypatch.setattr(sys, "version_info", version)
+        command = sync_command()
+        assert command[1:command.index("-m")] == flags
+
+    def test_the_command_starts_worsaga(self, tmp_path):
+        # Run it, rather than trust its shape: everything up to the
+        # subcommand, with --version in place of the sync. The child gets
+        # the source tree by PYTHONPATH because this suite is not
+        # necessarily installed.
+        launcher = sync_command()[:-3]
+        proc = subprocess.run(
+            [*launcher, "--version"], capture_output=True, text=True,
+            timeout=60, cwd=tmp_path,
+            env={**os.environ, "PYTHONPATH": _SRC},
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.startswith("worsaga ")
+
+    @pytest.mark.skipif(
+        sys.version_info < (3, 11), reason="-P needs Python 3.11",
+    )
+    def test_a_package_in_the_working_directory_is_not_run_instead(
+        self, tmp_path,
+    ):
+        # The scheduler picks the working directory. `-m` alone would
+        # import a `worsaga` found there ahead of the installed one.
+        decoy = tmp_path / "worsaga"
+        decoy.mkdir()
+        (decoy / "__init__.py").write_text("", encoding="utf-8")
+        (decoy / "cli.py").write_text(
+            "print('decoy ran')\n", encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [*sync_command()[:-3], "--version"], capture_output=True,
+            text=True, timeout=60, cwd=tmp_path,
+            env={**os.environ, "PYTHONPATH": _SRC},
+        )
+        assert "decoy ran" not in proc.stdout
+        assert proc.stdout.startswith("worsaga ")
+
+    def test_an_interpreter_that_cannot_name_itself_uses_the_launcher(
+        self, monkeypatch,
+    ):
+        # The one case left for the PATH lookup: an embedded Python,
+        # where sys.executable is empty and there is no module form.
+        monkeypatch.setattr(sys, "executable", "")
+        with patch.object(autosync.shutil, "which",
+                          return_value="/usr/local/bin/worsaga"):
+            assert sync_command() == [
+                "/usr/local/bin/worsaga", "sync", "--quiet", "--unattended",
+            ]
+        with patch.object(autosync.shutil, "which", return_value=None):
+            assert sync_command()[0] == "worsaga"
 
     def test_scheduled_run_is_marked_unattended(self):
         # The scheduled job must honour the credential circuit breaker;
@@ -291,6 +367,26 @@ class TestInstallWindows:
         assert task_command.startswith('"C:\\My Tools\\worsaga.exe"')
 
 
+    def test_dry_run_shows_the_command_that_would_be_registered(self, windows):
+        with patch.object(autosync.shutil, "which",
+                          return_value="C:\\other\\worsaga.exe"):
+            result = install_autosync(30, dry_run=True)
+        run = result["actions"][0]["run"]
+        task_command = run[run.index("/TR") + 1]
+        assert result["command"] == sync_command()
+        assert sys.executable in task_command
+        assert "-m worsaga.cli sync --quiet --unattended" in task_command
+        assert "other" not in task_command
+
+    def test_the_record_keeps_what_was_registered(self, windows):
+        with patch.object(autosync, "_run", return_value=_ok(_TASK_ROW)):
+            install_autosync(30)
+        record = json.loads(
+            autosync.autosync_record_path().read_text(encoding="utf-8")
+        )
+        assert record["command"] == sync_command()
+
+
 class TestInstallMacos:
     def test_dry_run_plist_content(self, macos):
         with patch.object(autosync, "sync_command",
@@ -330,7 +426,6 @@ class TestInstallLinux:
         assert "OnUnitActiveSec=20min" in writes[1]["content"]
         runs = [a["run"] for a in result["actions"] if "run" in a]
         assert ["systemctl", "--user", "daemon-reload"] in runs
-
 
 _TASK_ROW = '"\\WorsagaAutoSync","21/07/2026 15:00:00","Ready"'
 _OTHER_ROW = '"\\SomeOtherTask","21/07/2026 15:00:00","Ready"'
@@ -488,6 +583,97 @@ class TestStatus:
         assert result["state"] == "unknown"
         assert result["method"] == "none"
         assert "systemctl not found" in result["error"]
+
+
+class TestNeedsReinstall:
+    """Registered is not the same as current.
+
+    The scheduler runs what it was given until it is told otherwise, so
+    an entry from an older Worsaga is not healthy just because it is
+    listed. Status compares the record of what was registered with what
+    an install from this process would register now.
+    """
+
+    def _status(self, record, listing=None):
+        autosync._write_record(record)
+        with patch.object(
+            autosync, "_run",
+            return_value=_ok(_TASK_ROW if listing is None else listing),
+        ):
+            return autosync_status()
+
+    def test_an_entry_from_the_old_path_lookup_needs_reinstall(self, windows):
+        old = ["C:\\bin\\worsaga.exe", "sync", "--quiet", "--unattended"]
+        status = self._status({
+            "interval_minutes": 30, "method": "schtasks", "command": old,
+        })
+        assert status["installed"] is True
+        assert status["needs_reinstall"] is True
+        assert status["expected_command"] == sync_command()
+        (reason,) = status["reinstall_reasons"]
+        assert "not the one this installation would register" in reason
+
+    def test_an_entry_from_before_the_unattended_flag_needs_reinstall(
+        self, windows,
+    ):
+        status = self._status({
+            "interval_minutes": 30, "method": "schtasks",
+            "command": [sys.executable, "-m", "worsaga.cli", "sync", "--quiet"],
+        })
+        assert status["needs_reinstall"] is True
+
+    def test_a_current_entry_does_not(self, windows):
+        status = self._status({
+            "interval_minutes": 45, "method": "schtasks",
+            "command": sync_command(),
+        })
+        assert status["needs_reinstall"] is False
+        assert "reinstall_reasons" not in status
+        assert "expected_command" not in status
+
+    def test_the_interval_is_the_users_choice_not_a_difference(self, windows):
+        for minutes in (15, 30, 720):
+            status = self._status({
+                "interval_minutes": minutes, "method": "schtasks",
+                "command": sync_command(),
+            })
+            assert status["needs_reinstall"] is False
+
+    def test_a_record_with_no_command_cannot_be_called_current(self, windows):
+        status = self._status({"interval_minutes": 30, "method": "schtasks"})
+        assert status["needs_reinstall"] is True
+
+    def test_nothing_is_said_about_a_job_that_is_not_installed(self, windows):
+        status = self._status(
+            {"interval_minutes": 30, "command": ["old"]}, listing=_OTHER_ROW,
+        )
+        assert status["state"] == "absent"
+        assert "needs_reinstall" not in status
+
+    def test_nothing_is_said_when_the_scheduler_cannot_be_asked(self, windows):
+        autosync._write_record({"interval_minutes": 30, "command": ["old"]})
+        with patch.object(autosync, "_run", return_value=_fail("denied")):
+            status = autosync_status()
+        assert status["state"] == "unknown"
+        assert "needs_reinstall" not in status
+
+    def test_nothing_is_said_without_a_readable_record(self, windows):
+        autosync.autosync_record_path().write_text("{not valid json")
+        with patch.object(autosync, "_run", return_value=_ok(_TASK_ROW)):
+            status = autosync_status()
+        assert status["installed"] is True
+        assert "needs_reinstall" not in status
+        assert "record_error" in status
+
+    def test_reinstalling_clears_it(self, windows):
+        self._status({
+            "interval_minutes": 30, "method": "schtasks",
+            "command": ["C:\\bin\\worsaga.exe", "sync", "--quiet"],
+        })
+        with patch.object(autosync, "_run", return_value=_ok(_TASK_ROW)):
+            assert autosync_status()["needs_reinstall"] is True
+            install_autosync(30)
+            assert autosync_status()["needs_reinstall"] is False
 
 
 class TestRemove:
@@ -906,6 +1092,48 @@ class TestCliSurface:
         out = capsys.readouterr().out
         assert "installed (schtasks)" in out
         assert "30 min" in out
+
+    def test_status_does_not_call_an_outdated_entry_healthy(
+        self, windows, capsys,
+    ):
+        old = ["C:\\bin\\worsaga.exe", "sync", "--quiet", "--unattended"]
+        autosync._write_record({
+            "interval_minutes": 30, "method": "schtasks", "command": old,
+        })
+        with patch.object(autosync, "_run", return_value=_ok(_TASK_ROW)):
+            main(["auto-sync", "status"])
+        captured = capsys.readouterr()
+        assert "Auto-sync: installed, needs reinstall (schtasks)" in captured.out
+        # Both commands, so the difference can be seen and not only told.
+        assert "command:  C:\\bin\\worsaga.exe sync" in captured.out
+        assert f"current:  {sys.executable}" in captured.out
+        assert "not the one this installation would register" in captured.err
+        assert "worsaga auto-sync install" in captured.err
+
+    def test_status_of_a_current_entry_reads_as_before(self, windows, capsys):
+        with patch.object(autosync, "_run", return_value=_ok(_TASK_ROW)):
+            install_autosync(30)
+            capsys.readouterr()
+            main(["auto-sync", "status"])
+        captured = capsys.readouterr()
+        assert "Auto-sync: installed (schtasks)" in captured.out
+        assert "needs reinstall" not in captured.out
+        assert "current:" not in captured.out
+        assert "auto-sync install" not in captured.err
+
+    def test_status_json_says_whether_a_reinstall_is_needed(
+        self, windows, capsys,
+    ):
+        autosync._write_record({
+            "interval_minutes": 30, "method": "schtasks",
+            "command": ["worsaga", "sync", "--quiet"],
+        })
+        with patch.object(autosync, "_run", return_value=_ok(_TASK_ROW)):
+            main(["--json", "auto-sync", "status"])
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["needs_reinstall"] is True
+        assert payload["expected_command"] == sync_command()
+        assert payload["reinstall_reasons"]
 
     def test_status_hides_quarantined_record_detail(
         self, windows, capsys,
