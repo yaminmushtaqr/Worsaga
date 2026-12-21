@@ -250,6 +250,12 @@ _BAD_FILE_USERID = (
     "numeric Moodle user id. The value it holds is not repeated here."
 )
 
+_BAD_FILE_TOKEN = (
+    "The 'token' in the credentials file must be text: the web-service "
+    "token as it was issued, in quotes. The value it holds is not repeated "
+    "here. Run 'worsaga setup' again to write it."
+)
+
 
 def points_to_store(creds: object) -> bool:
     """Whether a config file's contents say the token is in the store."""
@@ -784,6 +790,12 @@ class MoodleConfig:
                     resolved_url = creds.get("url", "")
                 if need_file_token:
                     file_token = creds.get("token", "")
+                    if file_token is not None and not isinstance(file_token, str):
+                        # A list or a number holding the token is neither
+                        # registered nor judged as a stored token below,
+                        # and would still be sent: refused before any of
+                        # it, whatever site it is paired with.
+                        raise ValueError(_BAD_FILE_TOKEN)
                     remember_secret(file_token)
                     if not need_file_url:
                         # Before the store is asked: a token that is not

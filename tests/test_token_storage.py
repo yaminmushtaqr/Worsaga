@@ -262,6 +262,57 @@ class TestLoadingFromTheStore:
         assert not any(FILE_TOKEN in line for line in logged), logged
 
 
+#: Shaped like a Moodle token, and assembled so no tracked file holds one.
+HEX_TOKEN = "0a1b2c3d" * 4
+
+
+class TestAFileTokenIsText:
+    """A token field holding anything but text is refused, and not quoted.
+
+    Such a value was neither registered with the redactor nor seen as a
+    stored token by the check that keeps one to its own site, yet it was
+    still handed to the client, which sent it.
+    """
+
+    @pytest.mark.parametrize(
+        "held", [[HEX_TOKEN], {"token": HEX_TOKEN}, 10 ** 40],
+        ids=["list", "object", "number"],
+    )
+    def test_it_is_refused_before_the_site_is_judged(
+        self, no_env_token, config_path, held,
+    ):
+        _write(config_path, url=SITE, userid=42, token=held)
+
+        with pytest.raises(ValueError) as caught:
+            MoodleConfig.load(url=OTHER_SITE)
+
+        message = str(caught.value)
+        assert "'token'" in message and "must be text" in message
+        assert HEX_TOKEN not in message and str(10 ** 40) not in message
+        assert caught.value.__context__ is None
+
+    def test_no_request_is_made_with_it(
+        self, no_env_token, config_path, capsys, monkeypatch,
+    ):
+        from worsaga import client as client_module
+
+        _write(config_path, url=SITE, userid=42, token=[HEX_TOKEN])
+        sent = []
+
+        def record(*args, **kwargs):
+            sent.append(repr((args, kwargs)))
+            raise OSError("stopped here")
+
+        monkeypatch.setattr(client_module, "_open_url", record)
+
+        code, out, err = _run(["--url", OTHER_SITE, "courses"], capsys)
+
+        assert code != 0
+        assert sent == []
+        assert HEX_TOKEN not in out + err
+        assert "must be text" in err
+
+
 # ── Writing, moving, removing ─────────────────────────────────────
 
 
