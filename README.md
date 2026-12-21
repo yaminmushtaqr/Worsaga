@@ -272,8 +272,19 @@ worsaga purge                # List what could be deleted (deletes nothing)
 worsaga purge --all --yes    # Delete cache, index, downloads and state records
 worsaga logout               # Remove the stored token from this machine
 worsaga setup                # Guided first-time setup
-worsaga update               # Show the safe upgrade command
+worsaga update               # How this copy was installed, and how to upgrade it
 ```
+
+`worsaga update` works out how the running copy was installed — pipx, `uv
+tool`, a virtual environment, `pip install --user`, the interpreter's own
+site-packages, a development install, or a source checkout — and gives the
+command that upgrades that copy, naming the Python that runs it. It runs
+nothing and fetches nothing. Where it cannot establish how the copy got
+there, or no single command is safe to paste (a Python the operating system
+manages, a path that each Windows shell quotes differently), it says so
+rather than guessing: with `--json`, `upgrade_command` is then `null`, and
+`upgrade_options` lists labelled alternatives, each a `label` and a
+`command`.
 
 Course arguments accept a Moodle course ID or a short-code; short-codes use
 prefix matching (e.g. `ECON101` matches `ECON101_2526` when unique).
