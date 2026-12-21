@@ -248,9 +248,14 @@ def sync_state_path() -> Path:
     return default_state_dir() / "syncstate.json"
 
 
-def state_lock_path() -> Path:
-    """Path of the short-lived lock guarding state mutations."""
-    return sync_state_path().with_name("syncstate.lock")
+def state_lock_path(path: Path | None = None) -> Path:
+    """Path of the short-lived lock guarding state mutations.
+
+    Beside the state file it guards, *path* when given: a writer of
+    another file waiting on the default file's lock was held up, and
+    then not written, by a process that was never writing its file.
+    """
+    return (path or sync_state_path()).with_name("syncstate.lock")
 
 
 def _read_all(path: Path | None = None) -> dict[str, Any]:
@@ -457,8 +462,10 @@ def clear_site(site: str, *, path: Path | None = None) -> None:
 
 
 @contextlib.contextmanager
-def _serialised(*, patient: bool = True):
+def _serialised(*, path: Path | None = None, patient: bool = True):
     """Hold the process mutex and, if it can be had, the file lock.
+
+    The lock of the state file at *path*, the default one when omitted.
 
     A *patient* writer tries for the file lock :data:`_LOCK_ATTEMPTS`
     times; any other tries once. The body runs either way, since state
@@ -474,8 +481,8 @@ def _serialised(*, patient: bool = True):
     with _process_lock:
         lock = SyncLock(
             "worsaga-syncstate",
-            sync_state_path(),
-            path=state_lock_path(),
+            path or sync_state_path(),
+            path=state_lock_path(path),
             ttl_seconds=STATE_LOCK_TTL_SECONDS,
         )
         taken = False
@@ -520,7 +527,7 @@ def _update_site(
     """
     destination = path or sync_state_path()
     key = str(site)
-    with _serialised(patient=not needs_lock) as alone:
+    with _serialised(path=destination, patient=not needs_lock) as alone:
         # Taken before the read, so a write that lands between the two is
         # seen as a change rather than missed.
         before = _file_bytes(destination) if needs_lock else None
@@ -544,7 +551,8 @@ def _update_site(
                     "so the record was left as that process leaves it "
                     "rather than written over. The next sync records its "
                     "own outcome.",
-                    what[:1].upper() + what[1:], site, state_lock_path(),
+                    what[:1].upper() + what[1:], site,
+                    state_lock_path(destination),
                 )
             return entry or {}
         if needs_lock and _file_bytes(destination) != before:

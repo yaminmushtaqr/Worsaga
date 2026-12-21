@@ -583,6 +583,43 @@ class TestStateIsSerialised:
             for record in caplog.records
         )
 
+    @staticmethod
+    def _hold(state_file):
+        from worsaga.synclock import SyncLock
+
+        holder = SyncLock(
+            "worsaga-syncstate", state_file,
+            path=state_file.with_name("syncstate.lock"),
+            ttl_seconds=syncstate.STATE_LOCK_TTL_SECONDS,
+        )
+        assert holder.acquire() is True
+        return holder
+
+    def test_a_state_file_of_its_own_is_not_held_up_by_the_default_one(
+        self, tmp_path, monkeypatch,
+    ):
+        own = tmp_path / "elsewhere" / "syncstate.json"
+        holder = self._hold(syncstate.sync_state_path())
+        monkeypatch.setattr(syncstate, "_LOCK_ATTEMPTS", 1)
+        try:
+            record_outcome(SITE, "failed", failure_class="auth", now=2, path=own)
+        finally:
+            holder.release()
+        assert read_site_state(SITE, path=own).get("circuit_open") is True
+
+    def test_a_state_file_of_its_own_is_locked_beside_it(
+        self, tmp_path, monkeypatch,
+    ):
+        own = tmp_path / "elsewhere" / "syncstate.json"
+        holder = self._hold(own)
+        assert holder.path.parent == own.parent
+        monkeypatch.setattr(syncstate, "_LOCK_ATTEMPTS", 1)
+        try:
+            record_outcome(SITE, "failed", failure_class="auth", now=2, path=own)
+        finally:
+            holder.release()
+        assert not own.exists()
+
     def test_concurrent_writes_to_two_sites_both_survive(self):
         import threading
 
