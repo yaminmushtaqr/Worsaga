@@ -604,6 +604,253 @@ class TestTokenFreeUrlKey:
         )
 
 
+# ── What a record carries: the name and the key ──────────────────
+
+
+def _escaped(text: str, depth: int = 1) -> str:
+    """Return *text* spelled in percent-escapes, *depth* layers deep."""
+    spelled = "".join(f"%{byte:02x}" for byte in text.encode())
+    for _ in range(depth - 1):
+        spelled = spelled.replace("%", "%25")
+    return spelled
+
+
+def _gives_up(text: str, secret: str) -> bool:
+    """Whether *text* yields *secret* under any amount of percent-decoding."""
+    reading = str(text)
+    for _ in range(64):
+        if secret in reading:
+            return True
+        decoded = urllib.parse.unquote(reading)
+        if decoded == reading:
+            return False
+        reading = decoded
+    raise AssertionError("the text was still decoding after 64 passes")
+
+
+#: Shaped like a token and nobody's: a file named after its own checksum.
+CHECKSUM = "9e8d" + "7c6b5a49" * 3 + "3827"
+
+#: Where every file in these tests is served from, so that the name is
+#: the only thing that varies.
+PLAIN_ADDRESS = "https://moodle.example.com/pluginfile.php/0/f.pdf"
+
+
+def _course_with(*files: dict, links: tuple = ()) -> list[dict]:
+    modules = [{
+        "id": 7001, "name": "Handouts", "modname": "folder",
+        "contents": list(files),
+    }]
+    modules += [
+        {"id": 7100 + number, "name": "Reading", "modname": "url", "url": link}
+        for number, link in enumerate(links)
+    ]
+    return [{"id": 700, "name": "Week 1", "section": 1, "modules": modules}]
+
+
+def _file(name, address: str = PLAIN_ADDRESS) -> dict:
+    return {**_make_file("placeholder.pdf"), "filename": name, "fileurl": address}
+
+
+class TestWhatARecordCarries:
+    """A file's name and key are text the server chose, in every listing.
+
+    A token written out in either is struck where the listing is printed
+    or stored. One behind percent-escapes has no span to strike, and went
+    out whole: in the name, and in the key built from the name.
+    """
+
+    @pytest.fixture(autouse=True)
+    def configured(self):
+        # What building a client does: the token becomes recognisable.
+        MoodleConfig(url="https://moodle.example.com", token=KEY_SECRET)
+
+    #: (name, what must not be readable in the record afterwards)
+    HIDING = [
+        (f"notes-{_escaped(KEY_SECRET)}.pdf", KEY_SECRET),
+        (f"notes-{_escaped(KEY_SECRET, 3)}.pdf", KEY_SECRET),
+        (f"{_escaped(KEY_SECRET, 7)}.pdf", KEY_SECRET),
+        ("notes?to%6Ben=abcdef.pdf", "abcdef"),
+        # Still changing when the decoder stops: nothing can be said for it.
+        (f"notes-{_escaped('x', 12)}.pdf", "%25"),
+    ]
+    HIDING_IDS = [
+        "escaped once", "three deep", "seven deep", "parameter name escaped",
+        "never settles",
+    ]
+
+    @pytest.mark.parametrize("name,unreadable", HIDING, ids=HIDING_IDS)
+    def test_a_name_hiding_a_credential_is_not_listed(self, name, unreadable):
+        (record,) = extract_materials(_course_with(_file(name)), COURSE_ID)
+        # The name the file is saved under, extension and all: that is
+        # what the search index and the extractors pick a parser by.
+        assert record["file_name"] == "download.pdf"
+        assert re.fullmatch(r"[0-9a-f]{16}~.+", record["dedupe_key"])
+        for field in ("file_name", "dedupe_key"):
+            assert not _gives_up(record[field], unreadable), field
+
+    @pytest.mark.parametrize("name,unreadable", HIDING, ids=HIDING_IDS)
+    def test_every_listing_gives_the_same_name_and_key(self, name, unreadable):
+        """The week view and the course map must cross-reference."""
+        sections = _course_with(_file(name))
+        (record,) = extract_materials(sections, COURSE_ID)
+        (in_week,) = get_section_materials(sections, COURSE_ID, 1)
+        (in_map,) = build_course_contents(sections, COURSE_ID)[0]["modules"][0]["files"]
+        for other in (in_week, in_map):
+            assert other["file_name"] == record["file_name"]
+            assert other["dedupe_key"] == record["dedupe_key"]
+            assert not _gives_up(str(other), unreadable)
+
+    @pytest.mark.parametrize("name,unreadable", HIDING, ids=HIDING_IDS)
+    def test_the_key_listed_is_the_key_the_row_is_filed_under(
+        self, name, unreadable,
+    ):
+        """A file's row is filed under ``course:key``, through the same call.
+
+        If that call changed the result again, the key in a change record
+        would be one no listing ever showed.
+        """
+        from worsaga.cache import sanitize_key
+
+        (record,) = extract_materials(_course_with(_file(name)), COURSE_ID)
+        filed = f"{COURSE_ID}:{record['dedupe_key']}"
+        assert sanitize_key(filed) == filed
+
+    def test_files_that_differ_only_in_what_is_hidden_stay_apart(self):
+        """One name for all of them now, so the key is all that tells them apart."""
+        names = [name for name, _ in self.HIDING]
+        records = extract_materials(
+            _course_with(*(_file(name) for name in names)), COURSE_ID,
+        )
+        assert [record["file_name"] for record in records] == (
+            ["download.pdf"] * len(names)
+        )
+        assert len({record["dedupe_key"] for record in records}) == len(names)
+        # And the same file is the same key the next time it is listed.
+        again = extract_materials(
+            _course_with(*(_file(name) for name in names)), COURSE_ID,
+        )
+        assert [r["dedupe_key"] for r in again] == [r["dedupe_key"] for r in records]
+
+    @pytest.mark.parametrize("name,listed", [
+        (f"{_escaped(KEY_SECRET, 2)}.PPTX", "download.PPTX"),
+        (f"{_escaped(KEY_SECRET, 2)}.tar.gz", "download.gz"),
+        (f"{_escaped(KEY_SECRET, 2)}", "download"),
+        # An extension that is itself the hiding place is not kept.
+        (f"notes.{_escaped(KEY_SECRET, 2)}", "download"),
+        (f"{_escaped(KEY_SECRET, 2)}.p-d", "download"),
+    ], ids=["capitals", "two extensions", "none", "the hiding place", "not plain"])
+    def test_only_a_plain_extension_is_kept(self, name, listed):
+        (record,) = extract_materials(_course_with(_file(name)), COURSE_ID)
+        assert record["file_name"] == listed
+        assert not _gives_up(str(record), KEY_SECRET)
+
+    def test_a_credential_hidden_in_the_address_changes_only_the_key(self):
+        """The name is fine; the key is built from the address as well."""
+        address = (
+            "https://moodle.example.com/pluginfile.php/0/"
+            f"{_escaped(KEY_SECRET, 2)}.pdf"
+        )
+        link = f"https://www.example.org/read/{_escaped(KEY_SECRET, 2)}"
+        sections = _course_with(_file("slides.pdf", address), links=(link,))
+        records = extract_materials(sections, COURSE_ID)
+        assert [record["file_name"] for record in records] == ["slides.pdf", ""]
+        for record in records:
+            assert re.fullmatch(r"[0-9a-f]{16}~.+", record["dedupe_key"])
+            assert not _gives_up(record["dedupe_key"], KEY_SECRET)
+        assert records[0]["dedupe_key"] != records[1]["dedupe_key"]
+
+    @pytest.mark.parametrize("name", [
+        "week1_slides.pdf",
+        "100%25 done.pdf",
+        "50% of the mark.pdf",
+        "notes (v2) [final].pdf",
+        "caf\u00e9 r\u00e9sum\u00e9.pdf",
+        "odd\ud800name.pdf",
+        # Credential-shaped as written, which is not the same as hiding
+        # one: each of these is rewritten where it is printed or stored.
+        "lexer_token=int.txt",
+        "x%3Fwstoken%3Dabcdef.pdf",
+        f"{CHECKSUM}.pdf",
+        f"notes-{KEY_SECRET}-v2.pdf",
+    ])
+    def test_every_other_name_and_key_is_exactly_as_it_was_built(self, name):
+        """Pinned, because the stores find a file's row by this text.
+
+        They rewrite a key that shows a credential themselves, from
+        ``course:key`` as built, and file the row under a digest of that
+        whole string. Given a key already rewritten they would compute a
+        different one: the row they hold would not be found, and the file
+        would be indexed again and announced as new. And a name struck
+        here loses its extension with the value (``lexer_token=int.txt``
+        would read ``lexer_token=***``), which is how the index decides
+        a file can be read at all.
+        """
+        sections = _course_with(_file(name))
+        (record,) = extract_materials(sections, COURSE_ID)
+        (in_map,) = build_course_contents(sections, COURSE_ID)[0]["modules"][0]["files"]
+        for listed in (record, in_map):
+            assert listed["file_name"] == name
+            assert listed["dedupe_key"] == f"7001:{name}:/pluginfile.php/0/f.pdf"
+
+    #: A value nobody registered, so only the shape of the parameter
+    #: around it can give it away.
+    STRAY = "LEAKEDVALUE"
+
+    @pytest.mark.parametrize("link,as_built", [
+        # A path parameter on a segment before the last, which the URL
+        # parser leaves inside the path.
+        (f"https://www.example.org/dir;token={STRAY}/doc.pdf", True),
+        (f"https://www.example.org/dir;sesskey={STRAY}/doc.pdf", True),
+        (f"https://www.example.org/dir;%2574oken={STRAY}/doc.pdf", False),
+        # A parameter whose own ``=`` is escaped, which the query parser
+        # reads as a name with no value.
+        (f"https://www.example.org/a.pdf?v=2&%74oken%3D{STRAY}", True),
+        (f"https://www.example.org/a.pdf?v=2&%2574oken%253D{STRAY}", False),
+    ], ids=[
+        "token on an earlier segment", "sesskey on an earlier segment",
+        "its name escaped", "separator escaped", "separator escaped twice",
+    ])
+    def test_a_credential_the_link_key_kept_is_not_shown_or_filed(
+        self, link, as_built,
+    ):
+        """What the link key lets through, the next step in line stops.
+
+        Written out, the parameter is struck where the listing is
+        printed and where its row is filed, like any other. Behind
+        percent-escapes neither of those can see it, so the record
+        itself must not carry it.
+        """
+        from worsaga.cache import sanitize_key
+        from worsaga.materials import strip_file_urls
+        from worsaga.redact import redact_payload
+
+        (record,) = extract_materials(_course_with(links=(link,)), COURSE_ID)
+        key = record["dedupe_key"]
+        assert (self.STRAY in key) is as_built
+        if not as_built:
+            assert not _gives_up(key, self.STRAY)
+        (shown,) = redact_payload(strip_file_urls([record]))
+        assert not _gives_up(str(shown), self.STRAY)
+        assert not _gives_up(sanitize_key(f"{COURSE_ID}:{key}"), self.STRAY)
+
+    @pytest.mark.parametrize("name", [None, 7, 3.5, ["a"], {"a": 1}])
+    def test_a_name_that_is_not_text_is_listed_without_complaint(self, name):
+        (record,) = extract_materials(_course_with(_file(name)), COURSE_ID)
+        assert record["file_name"] == name
+        assert record["dedupe_key"] == f"7001:{name}:/pluginfile.php/0/f.pdf"
+
+    def test_a_very_long_name_is_not_read_and_not_listed(self):
+        """Past the bound the scrub stops reading, so nothing vouches for it."""
+        from worsaga.redact import MAX_SERVER_TEXT_CHARS
+
+        name = "n" * (MAX_SERVER_TEXT_CHARS + 1) + ".pdf"
+        (record,) = extract_materials(_course_with(_file(name)), COURSE_ID)
+        assert record["file_name"] == "download.pdf"
+        # A key is read whatever its length, and this one holds nothing.
+        assert record["dedupe_key"] == f"7001:{name}:/pluginfile.php/0/f.pdf"
+
+
 # ── get_section_materials ────────────────────────────────────────
 
 

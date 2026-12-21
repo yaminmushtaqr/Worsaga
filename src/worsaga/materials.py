@@ -18,6 +18,7 @@ import urllib.parse
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from worsaga.cache import sanitize_key
 from worsaga.client import DownloadError
 from worsaga.config import default_downloads_dir
 from worsaga.extraction import MAX_TEXT_PER_FILE, extract_file_structured
@@ -125,19 +126,20 @@ def _build_material(
     module_id = module.get("id", 0)
 
     if file_info:
-        file_name = file_info.get("filename", "")
+        file_name, dedupe_key = _listed_name_and_key(module_id, file_info)
         file_url = file_info.get("fileurl", "")
         file_size = file_info.get("filesize", 0)
         mime_type = file_info.get("mimetype", "")
         time_modified = file_info.get("timemodified", 0)
-        dedupe_key = f"{module_id}:{file_name}:{_dedupe_location_key(file_info)}"
     else:
         file_name = ""
         file_url = module.get("url", "")
         file_size = 0
         mime_type = ""
         time_modified = module.get("added", 0)
-        dedupe_key = f"{module_id}::{_token_free_url_key(file_url)}"
+        dedupe_key = _listed_key(
+            f"{module_id}::{_token_free_url_key(file_url)}"
+        )
 
     record = {
         "course_id": course_id,
@@ -264,6 +266,66 @@ def _dedupe_location_key(file_info: dict) -> str:
     )
 
 
+def _hides_a_credential(text: str) -> bool:
+    """Whether *text* holds a credential that only shows once it is decoded.
+
+    The one case nothing further out can mend. A credential spelled out
+    as written is struck where it stands by whatever prints or stores
+    the text, and the rest of the text survives. One behind
+    percent-escapes has no span to strike, so the only safe thing to do
+    with the text is not to hand it on, and that has to be decided here,
+    where the text is still one known field and not part of a page of
+    output.
+    """
+    return bool(text) and not redact_server_text(text, withheld="")
+
+
+def _listed_key(key: str) -> str:
+    """Return a ``dedupe_key`` as a record may carry it.
+
+    As built, byte for byte, unless it hides a credential behind
+    percent-escapes (:func:`_hides_a_credential`). Then it goes through
+    :func:`worsaga.cache.sanitize_key`, the mapping the stores file rows
+    under: the words are withheld and a short digest of the key as built
+    stands in for them, so two such files are still two. Prefixing that
+    result with a course id, which is how the sync cache and the text
+    index key a file, gives a string that mapping leaves alone, so what
+    a listing shows is what the row is filed under.
+
+    Every other key is left exactly as it was, including one that shows
+    a credential as written. That is deliberate. The stores rewrite such
+    a key themselves, from ``course:key`` as built, and the digest they
+    file the row under is of that whole string. Handed a key already
+    rewritten they would compute a different one, and every row they
+    hold for such a file would be met as a stranger: indexed a second
+    time and announced as new.
+    """
+    return sanitize_key(key) if _hides_a_credential(key) else key
+
+
+def _listed_name_and_key(module_id: object, file_info: dict) -> tuple[object, str]:
+    """Return a file's ``(file_name, dedupe_key)`` as a record may carry them.
+
+    Both are text the server chose, and both leave here in every
+    listing. The key is built from the name as the server gave it and
+    then passed through :func:`_listed_key`, so a file whose name cannot
+    be shown still has an identity of its own.
+
+    The name is replaced only when it hides a credential behind
+    percent-escapes, by :func:`_repeatable_file_name`: the same name the
+    file is saved under, which keeps a plain extension so the file is
+    still recognised for what it is. A name that merely shows something
+    credential-shaped as written (``lexer_token=int.txt`` is a file
+    name) is left alone: striking it here would take its extension with
+    it, and with that the file's place in the search index.
+    """
+    name = file_info.get("filename", "")
+    key = _listed_key(f"{module_id}:{name}:{_dedupe_location_key(file_info)}")
+    if isinstance(name, str) and _hides_a_credential(name):
+        name = _repeatable_file_name(name, fallback="download")
+    return name, key
+
+
 # ── Extraction helpers ───────────────────────────────────────────
 
 
@@ -372,17 +434,16 @@ def build_course_contents(
             for file_info in module.get("contents", []):
                 if file_info.get("type", "") != "file":
                     continue
-                file_name = file_info.get("filename", "")
+                file_name, dedupe_key = _listed_name_and_key(
+                    module_id, file_info,
+                )
                 files.append(
                     course_module_file_record(
                         file_name=file_name,
                         file_size=file_info.get("filesize", 0),
                         mime_type=file_info.get("mimetype", ""),
                         time_modified=file_info.get("timemodified", 0),
-                        dedupe_key=(
-                            f"{module_id}:{file_name}:"
-                            f"{_dedupe_location_key(file_info)}"
-                        ),
+                        dedupe_key=dedupe_key,
                     )
                 )
             modname = module.get("modname", "")

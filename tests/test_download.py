@@ -586,6 +586,27 @@ class TestADownloadThatWorkedDoesNotRepeatTheNameEither:
         assert result["file_type"] == "pdf"
         assert not _gives_up(json.dumps(result), NAME_TOKEN)
 
+    @pytest.mark.parametrize("depth", [1, 2, 5])
+    def test_a_listed_file_is_saved_under_the_name_the_listing_gave(
+        self, tmp_path, depth,
+    ):
+        """One name from the listing to the disk, and it is not the token."""
+        sections = [{
+            "id": 1, "name": "Week 1", "section": 1,
+            "modules": [{
+                "id": 13, "name": "Slides", "modname": "resource",
+                "contents": [{
+                    **_make_file("x.pdf"),
+                    "filename": f"notes-{_escaped(NAME_TOKEN, depth)}.pdf",
+                }],
+            }],
+        }]
+        (listed,) = extract_materials(sections, 101)
+        result = download_material(self._client(), listed, output_dir=tmp_path)
+        saved = Path(result["local_path"]).name
+        assert listed["file_name"] == result["file_name"] == saved == "download.pdf"
+        assert not _gives_up(json.dumps(listed), NAME_TOKEN)
+
     def test_a_token_written_out_plainly_is_struck_in_place(self, tmp_path):
         result = download_material(
             self._client(), self._material(f"notes-{NAME_TOKEN}-v2.pdf"),
