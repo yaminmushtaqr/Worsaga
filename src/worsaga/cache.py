@@ -389,9 +389,12 @@ def _refuse_a_path_through_a_file(path: Path) -> None:
         except (FileNotFoundError, NotADirectoryError):
             continue
         if not stat.S_ISDIR(info.st_mode):
+            # Without the path: this becomes a store's ``reason``, which
+            # is passed on where no path may go, and every message built
+            # on it names the store already.
             raise NotADirectoryError(
-                f"'{parent}' is not a folder, so nothing can be kept "
-                "inside it"
+                "a folder on the way to it is not a folder but a file, so "
+                "nothing can be kept inside it"
             )
         return
 

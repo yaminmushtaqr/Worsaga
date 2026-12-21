@@ -1118,6 +1118,21 @@ class TestAMarkerThatCouldNotBeReadIsNotAnAnswer:
         )
         assert read_last_sync_at("https://moodle.example.com", path) is None
 
+    def test_the_reason_for_a_path_through_a_file_names_no_path(self, tmp_path):
+        """The reason is passed on where a path may not go; the message has one."""
+        from worsaga.cache import StoreUnreadableError, stored_schema_version
+
+        (tmp_path / "taken").write_text("a file, where a folder would go")
+        path = tmp_path / "taken" / "cache.db"
+
+        with pytest.raises(StoreUnreadableError) as raised:
+            stored_schema_version(path)
+
+        assert "not a folder" in raised.value.reason
+        assert "taken" not in raised.value.reason
+        assert str(tmp_path) not in raised.value.reason
+        assert str(path) in str(raised.value)
+
     @staticmethod
     def _destination_look_fails(monkeypatch, path, error):
         """Make the look at *path* itself fail, and nothing else."""
