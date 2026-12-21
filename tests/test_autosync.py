@@ -2814,12 +2814,76 @@ class TestDemoModeLeavesTheSchedulerAlone:
         assert touched == []
         assert autosync.autosync_record_path().exists()
 
+    #: The site a real install was made for, which a demo must not repeat.
+    REAL_SITE = "https://moodle.test.invalid"
+
+    @pytest.fixture
+    def real_record(self, tmp_path):
+        """A real install's record, naming the site and the interpreter."""
+        autosync._write_record({
+            "interval_minutes": 30, "method": "schtasks",
+            "command": [
+                str(tmp_path / "real-python.exe"), "-m", "worsaga.cli", "sync",
+            ],
+            "site": self.REAL_SITE, "installed_at": 1_700_000_000,
+        })
+
     @pytest.mark.parametrize("how", ["flag", "env"])
-    def test_status_still_reports(self, touched, monkeypatch, capsys, how):
-        main([*self._demo_argv(how, monkeypatch), "auto-sync", "status"])
-        assert "Auto-sync: installed (schtasks)" in capsys.readouterr().out
-        # The listing, and nothing that changes or loads anything.
-        assert touched == [["schtasks", "/Query", "/FO", "CSV", "/NH"]]
+    @pytest.mark.parametrize("structured", [False, True], ids=["text", "json"])
+    def test_status_reads_nothing_real(
+        self, touched, real_record, tmp_path, monkeypatch, capsys, how,
+        structured,
+    ):
+        # The scheduler and the record are the real account's: listed, they
+        # put its site and its interpreter's path beside demo's last sync.
+        from worsaga.demo import DemoMoodleClient
+        from worsaga.sync import run_sync
+
+        argv = self._demo_argv(how, monkeypatch)
+        run_sync(DemoMoodleClient())
+        main([*(["--json"] if structured else []), *argv, "auto-sync", "status"])
+        out = capsys.readouterr().out
+        assert touched == []
+        assert self.REAL_SITE not in out
+        assert "real-python" not in out
+        if structured:
+            shown = json.loads(out)
+            assert shown["installed"] is False
+            assert shown["demo_mode"] is True
+            assert shown["record"] is None
+            assert "without --demo" in shown["note"]
+            assert shown["last_sync_at"]
+        else:
+            assert "Auto-sync: not installed (demo)" in out
+            assert "last sync (manual or scheduled)" in out
+
+    def test_a_host_in_demo_mode_is_told_nothing_real(
+        self, real_record, tmp_path, monkeypatch,
+    ):
+        """Through a real client session, on macOS, with a job installed."""
+        from test_mcp_server import _names_no_local_path, call_through_a_client
+        from worsaga import mcp_server
+
+        def _tripwire(argv, **kwargs):
+            raise AssertionError(f"demo mode asked the scheduler: {argv}")
+
+        monkeypatch.setattr(autosync, "autosync_platform", lambda: "macos")
+        monkeypatch.setattr(autosync, "_run", _tripwire)
+        plist = autosync._macos_plist_path()
+        plist.parent.mkdir(parents=True)
+        plist.write_bytes(b"<plist/>\n")
+        monkeypatch.setenv("WORSAGA_DEMO", "1")
+
+        received = call_through_a_client(mcp_server, "get_autosync_status")
+        assert received.isError is False
+        answer = received.structuredContent
+        assert answer["installed"] is False
+        assert answer["demo_mode"] is True
+        assert answer["record"] is None
+        assert "plist" not in answer
+        shown = [answer, [block.text for block in received.content]]
+        assert self.REAL_SITE not in json.dumps(shown)
+        assert _names_no_local_path(shown, tmp_path)
 
 
 class TestMcpSurface:

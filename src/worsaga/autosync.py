@@ -1327,6 +1327,14 @@ def _linux_state() -> tuple[str, str | None, dict[str, Any]]:
     return "unknown", f"unexpected LoadState '{load_state or '?'}'", {}
 
 
+#: What a demo's status says in place of the real scheduled sync.
+_DEMO_STATUS_NOTE = (
+    "Demo mode registers no scheduled sync and does not look at the real "
+    "one; 'worsaga auto-sync status' without --demo, and with "
+    "WORSAGA_DEMO unset, reports that."
+)
+
+
 def autosync_status(*, demo: bool = False) -> dict[str, Any]:
     """Report whether the background sync is registered (read-only).
 
@@ -1351,8 +1359,29 @@ def autosync_status(*, demo: bool = False) -> dict[str, Any]:
     ``expected_command`` (when the command is what differs) is what a new
     entry would run. ``jitter_seconds`` is the recorded start delay, read
     the way it was compared.
+
+    In demo mode (*demo*, or ``WORSAGA_DEMO``) neither the install record
+    nor the scheduler is read: they are the real account's, and named
+    its site, the interpreter's path and the launchd file beside demo's
+    own last sync. Demo mode cannot register a sync, so none is reported,
+    with ``demo_mode`` and a ``note`` that say why.
     """
     platform = autosync_platform()
+    from worsaga.demo import demo_mode_enabled
+
+    if demo or demo_mode_enabled():
+        shown: dict[str, Any] = {
+            "platform": platform,
+            "installed": False,
+            "state": "absent",
+            "method": "demo",
+            "record": None,
+            "record_stale": False,
+            "demo_mode": True,
+            "note": _DEMO_STATUS_NOTE,
+        }
+        _attach_last_sync(shown, demo=True)
+        return shown
     record, record_error = _read_record_with_error()
     stale_record = False
     stale_error = None

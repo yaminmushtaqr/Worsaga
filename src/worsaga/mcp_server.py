@@ -3306,6 +3306,10 @@ def get_autosync_status() -> dict[str, Any]:
     shows the user all of that in their own terminal. Where the
     scheduler's own files could not be looked at, ``state`` is
     ``"unknown"`` and ``error`` says so, without naming them.
+
+    In demo mode nothing of the real scheduled sync is read: the result
+    has ``demo_mode`` true, ``installed`` false and a ``note``, and
+    ``last_sync_at`` is the demo's own.
     """
     try:
         status = _autosync_status()
