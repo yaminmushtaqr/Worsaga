@@ -1325,7 +1325,8 @@ def _echoes_a_credential(
         return True
     if any(form and form.lower() in host for form in forms):
         return True
-    for written in target.query.split("&"):
+    # A semicolon separates fields for many servers as an ampersand does.
+    for written in re.split(r"[&;]", target.query):
         # ``+`` read as a space and the edges trimmed, as the parsers at
         # the far end do. A name that decodes to something with a
         # delimiter of its own in it is judged piece by piece: no real

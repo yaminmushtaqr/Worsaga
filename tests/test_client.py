@@ -1963,6 +1963,21 @@ class TestRedirectsRefused:
         assert error.code == "redirect"
         assert "echo an authentication credential" in str(error)
 
+    @pytest.mark.parametrize("query", [
+        "id=1;wstoken=notourtoken", "id=1;token=notourtoken",
+        "id=1&x=2;Token=notourtoken",
+    ])
+    def test_a_credential_parameter_after_a_semicolon_is_refused(
+        self, redirect_client, query,
+    ):
+        # A semicolon separates parameters for many servers as an
+        # ampersand does, so what follows one is a parameter of its own.
+        error = self._refused(
+            redirect_client, f"https://files.cdn-example.net/bucket/file.txt?{query}",
+        )
+        assert error.code == "redirect"
+        assert "echo an authentication credential" in str(error)
+
     def test_a_redirect_without_a_location_is_a_network_failure(
         self, redirect_client,
     ):
