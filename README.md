@@ -547,12 +547,15 @@ real course data. The MCP equivalents are `sync_now()` and `get_changes()`.
 **Upgrading an older store.** Rows written before per-account keying carry
 no account, and Worsaga will not guess whose they are: it adopts them only
 when the store itself recorded the account, and otherwise **quarantines**
-them — they stay in the file, are ignored by every query, and are removed
-only when you purge. A store written by 0.8.2 carries that record, so the
-ordinary upgrade is seamless. An older one may not, in which case your
-cached history or search results go quiet until you rebuild them with
-`worsaga sync` or `worsaga index`; the one-line notice printed on the first
-run afterwards says which. Reading with no verified account — `worsaga
+them — they stay in the file and are ignored by every query. No command
+removes quarantined rows yet: they are there until you delete the store file
+itself (`worsaga config` prints both paths), which also removes the current
+data in it, and `worsaga sync` or `worsaga index` then builds a fresh one. A
+store written by 0.8.2 carries that record, so the ordinary upgrade is
+seamless. An older one may not, in which case your cached history or search
+results go quiet until you rebuild them with `worsaga sync` or `worsaga
+index`; the one-line notice printed on the first run afterwards says which.
+Reading with no verified account — `worsaga
 changes` and `worsaga search-text` make no network request, so in a fresh
 process there is no account to check against — resolves to the single
 account a store holds, and reports nothing at all when it holds two rather
