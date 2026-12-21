@@ -758,6 +758,101 @@ class TestUpdateCommand:
         assert all(option["label"].startswith("if that was ")
                    for option in advice["options"])
 
+    def test_a_python_something_else_manages_gets_no_pip_command_when_unsure(
+        self, tmp_path,
+    ):
+        class Unreadable:
+            def read_text(self, name):
+                return "pip\n"
+
+            def locate_file(self, path):
+                raise RuntimeError("no files recorded")
+
+        env = _Environment(tmp_path, venv=False)
+        install, advice = self._advice(env.facts(
+            distribution=Unreadable(), externally_managed=True,
+        ))
+        assert install["method"] == "unknown"
+        assert not any(" -m pip " in command for command in _commands(advice))
+        assert _commands(advice) == [
+            "pipx upgrade worsaga", "uv tool upgrade worsaga",
+        ]
+
+    @pytest.mark.parametrize("managed", [False, True])
+    def test_a_copy_outside_the_interpreter_is_offered_no_usual_command(
+        self, tmp_path, managed,
+    ):
+        # `pip install --target vendor` plus PYTHONPATH=vendor. Detection
+        # established that the copy is in none of this Python's install
+        # directories, so neither pip for it nor a pipx or uv tool
+        # environment, each of which installs into its own, upgrades it.
+        env = _Environment(tmp_path, venv=False)
+        env.move_package_to(tmp_path / "vendor")
+        install, advice = self._advice(env.facts(externally_managed=managed))
+        assert install["method"] == "unknown"
+        assert _commands(advice) == []
+        assert install["reason"] in advice["notes"]
+        assert "whichever tool" in advice["how"]
+
+    @pytest.mark.parametrize("record", ["{not json", "{}"])
+    def test_an_unreadable_record_of_a_suffixed_pipx_environment(
+        self, tmp_path, record,
+    ):
+        # pipx manages it, under a name that is not "worsaga": neither
+        # "pipx upgrade worsaga" nor uv nor pip is the way to upgrade it.
+        env = _Environment(tmp_path, name="worsaga-test")
+        (env.prefix / "pipx_metadata.json").write_text(record, encoding="utf-8")
+        install, advice = self._advice(env.facts())
+        assert install["method"] == "unknown"
+        assert "pipx upgrade worsaga" not in _commands(advice)
+        assert not any(
+            command.startswith("uv ") or " -m pip " in command
+            for command in _commands(advice)
+        )
+
+    def test_an_unreadable_record_of_pipxs_own_worsaga_environment(self, tmp_path):
+        env = _Environment(tmp_path, name="worsaga")
+        (env.prefix / "pipx_metadata.json").write_text("{}", encoding="utf-8")
+        install, advice = self._advice(env.facts())
+        assert install["method"] == "unknown"
+        assert _commands(advice) == ["pipx upgrade worsaga"]
+
+    def test_a_copy_in_the_prefix_itself_is_not_the_interpreters(self, tmp_path):
+        # On Windows the site module lists the prefix among the directories
+        # it reads, but nothing installs packages there: a copy in it was
+        # put there by hand or with --target.
+        env = _Environment(tmp_path, venv=False)
+        env.move_package_to(env.prefix)
+        install, advice = self._advice(env.facts())
+        assert install["method"] == "unknown"
+        assert advice["command"] is None
+
+    def test_an_editable_install_of_an_enclosing_checkout_is_not_this_one(
+        self, tmp_path,
+    ):
+        # The recorded checkout holds another checkout - a worktree, say -
+        # whose package is running. Being inside the recorded directory is
+        # not being its package.
+        installed = tmp_path / "repo"
+        (installed / "src" / "worsaga").mkdir(parents=True)
+        running = installed / ".claude" / "worktrees" / "another" / "src" / "worsaga"
+        running.mkdir(parents=True)
+        env = _Environment(tmp_path, direct_url=self._editable(installed))
+        install, advice = self._advice(env.facts(package_dir=running))
+        assert install["method"] == "source"
+        assert "Not installed as a package" in advice["installed"]
+
+    @pytest.mark.parametrize("layout", [("src", "worsaga"), ("worsaga",)])
+    def test_an_editable_install_runs_from_its_checkouts_package(
+        self, tmp_path, layout,
+    ):
+        checkout = tmp_path / "checkout"
+        package = checkout.joinpath(*layout)
+        package.mkdir(parents=True)
+        env = _Environment(tmp_path, direct_url=self._editable(checkout))
+        install, _advice = self._advice(env.facts(package_dir=package))
+        assert install["method"] == "editable"
+
     def test_an_installer_name_cannot_carry_anything_into_the_advice(
         self, tmp_path,
     ):
@@ -843,6 +938,57 @@ class TestUpdateCommand:
                 ' --upgrade "worsaga[mcp]"'
             ),
         }]
+
+    @pytest.mark.parametrize(
+        "quote", ["'", "\u2018", "\u2019", "\u201a", "\u201b"],
+    )
+    def test_powershell_quoting_doubles_every_quote_it_reads_as_one(
+        self, tmp_path, quote,
+    ):
+        # PowerShell ends a single-quoted string at any of five quotation
+        # marks, the typographic ones included, and reads each doubled as
+        # one of itself.
+        from worsaga import cli
+
+        env = _Environment(tmp_path)
+        python = rf"C:\Users\O{quote}Neil\python.exe"
+        advice = cli._upgrade_advice(
+            cli._detect_install(**env.facts()), python=python, os_name="nt",
+        )
+        powershell = [o for o in advice["options"] if o["label"] == "in PowerShell"]
+        assert powershell == [{
+            "label": "in PowerShell",
+            "command": (
+                rf"& 'C:\Users\O{quote}{quote}Neil\python.exe'"
+                ' -m pip install --upgrade "worsaga[mcp]"'
+            ),
+        }]
+
+    @pytest.mark.parametrize("os_name", ["posix", "nt"])
+    @pytest.mark.parametrize(
+        "python",
+        [
+            # Each would be printed as a different path, or a shorter one:
+            # the output boundary removes the override and the escape, and
+            # redacts what follows "token=".
+            "C:\\Users\\a\u202eb\\python.exe",
+            "/opt/a\u202eb/python3",
+            "C:\\token=stuff\\python.exe",
+            "/srv/token=stuff/bin/python3",
+            "C:\\py\x9b0m\\python.exe",
+        ],
+    )
+    def test_an_interpreter_the_output_would_change_gets_no_command(
+        self, tmp_path, os_name, python,
+    ):
+        from worsaga import cli
+
+        env = _Environment(tmp_path)
+        advice = cli._upgrade_advice(
+            cli._detect_install(**env.facts()), python=python, os_name=os_name,
+        )
+        assert _commands(advice) == []
+        assert "could not be written into a command safely" in advice["how"]
 
     @pytest.mark.parametrize("os_name", ["posix", "nt"])
     @pytest.mark.parametrize("python", ["", "/opt/py\nthon", "C:\\py\x1b[0m.exe"])

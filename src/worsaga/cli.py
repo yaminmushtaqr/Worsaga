@@ -135,6 +135,7 @@ from worsaga.purge import (
 from worsaga.purge import logout as remove_stored_credentials
 from worsaga.redact import (
     RedactingStream,
+    fit_to_leave,
     install_log_redaction,
     redact_payload,
     redact_text,
@@ -1305,16 +1306,6 @@ def _same_place(left: Path, right: Path) -> bool:
         return False
 
 
-def _is_inside(path: Path, parent: Path) -> bool:
-    """Return True when *path* is *parent* or somewhere beneath it."""
-    try:
-        inner = os.path.normcase(str(path.resolve()))
-        outer = os.path.normcase(str(parent.resolve())).rstrip("\\/")
-    except OSError:
-        return False
-    return inner == outer or inner.startswith(outer + os.sep)
-
-
 def _metadata_text(distribution: object, name: str) -> str:
     """Return one metadata file of *distribution*, or an empty string."""
     try:
@@ -1343,19 +1334,39 @@ def _install_dirs(environment: Path, *, described: bool) -> list[Path]:
     directory named in ``PYTHONPATH`` can hold a ``pip --target`` copy.
     Neither is installed *in* the environment, and upgrading "the
     environment" would leave either copy exactly as it was.
+
+    The directories are the install scheme's ``purelib`` and ``platlib``
+    and the site-packages directories ``site`` lists, which on some
+    systems name more than the scheme does. Never the prefix itself: on
+    Windows ``site`` lists it among the directories it reads, but nothing
+    installs a package there, so a copy found in it was put there some
+    other way.
     """
     import site
     import sysconfig
 
     if described:
-        return [Path(entry) for entry in site.getsitepackages([str(environment)])]
-    in_venv = sys.prefix != getattr(sys, "base_prefix", sys.prefix)
-    found = (
-        site.getsitepackages([sys.prefix, sys.exec_prefix])
-        if in_venv else site.getsitepackages()
-    )
-    found += [sysconfig.get_path("purelib"), sysconfig.get_path("platlib")]
-    return [Path(entry) for entry in found if entry]
+        base = str(environment)
+        scheme = sysconfig.get_paths(vars={
+            "base": base, "platbase": base,
+            "installed_base": base, "installed_platbase": base,
+        })
+        found = [
+            scheme["purelib"], scheme["platlib"], *site.getsitepackages([base]),
+        ]
+        prefixes = [environment]
+    else:
+        in_venv = sys.prefix != getattr(sys, "base_prefix", sys.prefix)
+        found = (
+            site.getsitepackages([sys.prefix, sys.exec_prefix])
+            if in_venv else site.getsitepackages()
+        )
+        found += [sysconfig.get_path("purelib"), sysconfig.get_path("platlib")]
+        prefixes = [Path(sys.prefix), Path(sys.exec_prefix)]
+    return [
+        Path(entry) for entry in found
+        if entry and not any(_same_place(Path(entry), p) for p in prefixes)
+    ]
 
 
 def _editable_source(direct_url: str) -> Path | None:
@@ -1373,6 +1384,20 @@ def _editable_source(direct_url: str) -> Path | None:
     if parsed.scheme != "file" or not parsed.path:
         return None
     return Path(url2pathname(parsed.path))
+
+
+def _is_checkouts_package(location: Path, checkout: Path) -> bool:
+    """Whether *location* is the package directory of the project at *checkout*.
+
+    Where an install of the project there loads the package from: its
+    ``src`` directory or its top level. Being somewhere inside the
+    checkout is not enough, since a checkout can hold another one (a
+    worktree, a vendored copy) whose package is not the one installed.
+    """
+    return any(
+        _same_place(location, checkout / Path(*layout))
+        for layout in (("src", "worsaga"), ("worsaga",))
+    )
 
 
 def _is_source_tree(location: Path) -> bool:
@@ -1439,6 +1464,9 @@ def _detect_install(
     includes any ``--suffix``), ``conda`` is ``yes`` for a conda
     environment and ``externally_managed`` is ``yes`` where the
     interpreter carries the marker that makes pip refuse to change it.
+    ``ruled_out`` names, space-separated, the usual ways of upgrading
+    (``pip``, ``pipx``, ``uv-tool``) that an ``unknown`` answer's evidence
+    contradicts, so that they are not offered as guesses.
 
     The arguments exist so a test can describe an environment; called with
     none, this describes the one it is running in.
@@ -1446,7 +1474,7 @@ def _detect_install(
     details = {
         "method": "unknown", "installer": "", "environment": "",
         "location": "", "tool": "", "injected": "", "conda": "",
-        "externally_managed": "", "reason": "",
+        "externally_managed": "", "reason": "", "ruled_out": "",
     }
     try:
         import importlib.metadata
@@ -1492,10 +1520,12 @@ def _detect_install(
         installed_at = Path(distribution.locate_file("worsaga"))  # type: ignore[attr-defined]
         if source is not None:
             # An editable install's metadata says where its checkout is.
-            # It is this install only if that is the checkout running: a
-            # second checkout on the path is not what was installed.
+            # It is this install only if that checkout's package is the
+            # one running: a second checkout on the path, or one inside
+            # the recorded one, is not what was installed.
             details["method"] = (
-                "editable" if _is_inside(location, source) else "source"
+                "editable" if _is_checkouts_package(location, source)
+                else "source"
             )
             return details
         if not _same_place(installed_at, location):
@@ -1527,10 +1557,21 @@ def _detect_install(
                     f"This copy runs from {location}, which is not a "
                     f"directory the Python at {environment} installs into."
                 )
+                # pip for this Python would install a second copy beside
+                # it, and a pipx or uv tool environment installs into its
+                # own directories, which this is not one of.
+                details["ruled_out"] = "pip pipx uv-tool"
             return details
 
         if (environment / "pipx_metadata.json").is_file():
             name = environment.name
+            # pipx's environment, so neither pip nor uv is how it is
+            # upgraded, and "pipx upgrade worsaga" names a different one
+            # unless that is what this one is called.
+            details["ruled_out"] = (
+                "pip uv-tool" if name.lower() == "worsaga"
+                else "pip pipx uv-tool"
+            )
             try:
                 recorded = json.loads(
                     (environment / "pipx_metadata.json").read_text(
@@ -1571,6 +1612,7 @@ def _detect_install(
                     f"uv manages the tool environment at {environment}, "
                     "whose name could not be written into a command."
                 )
+                details["ruled_out"] = "pip pipx uv-tool"
         elif in_venv:
             details["method"] = "venv"
         else:
@@ -1579,7 +1621,9 @@ def _detect_install(
     except Exception:
         # Advice is all this is for. An environment odd enough to break
         # the detection gets the honest answer, not a traceback.
-        details.update(method="unknown", installer="", tool="", injected="")
+        details.update(
+            method="unknown", installer="", tool="", injected="", ruled_out="",
+        )
         return details
 
 
@@ -1599,9 +1643,19 @@ def _with_interpreter(
     Every POSIX shell reads single quotes the same way. cmd and PowerShell
     do not agree with each other, so on Windows a path that needs no
     quoting is used as it stands and one that does is given once for each.
-    A path that cannot be written safely at all yields nothing.
+    PowerShell ends a single-quoted string at any of five quotation marks,
+    the typographic ones included, and reads each doubled as one of
+    itself, so every one of them is doubled.
+
+    A path that cannot be written safely at all yields nothing, and so
+    does one the output would show differently: the command is printed
+    through the same cleaning and redaction as everything else, which
+    would turn a path holding a direction override or a ``token=`` into
+    a command naming some other path.
     """
     if not python or re.search(r"[\x00-\x1f\x7f]", python):
+        return None, []
+    if fit_to_leave(python) != python:
         return None, []
     if (os_name or os.name) != "nt":
         import shlex
@@ -1610,7 +1664,9 @@ def _with_interpreter(
     if re.fullmatch(r"[A-Za-z0-9_.:\\/-]+", python):
         return f"{before}{python}{after}", []
     options = []
-    quoted = "'" + python.replace("'", "''") + "'"
+    quoted = "'" + re.sub(
+        "['\u2018\u2019\u201a\u201b]", lambda quote: quote.group() * 2, python,
+    ) + "'"
     options.append({
         "label": "in PowerShell",
         # A quoted path at the start of a line is a string, not a command,
@@ -1764,19 +1820,27 @@ def _upgrade_advice(
         )
         if install.get("reason"):
             advice["notes"].append(install["reason"])
+        # The usual ways, less each that what was found contradicts, and
+        # pip on a Python that refuses it, as everywhere else here.
+        ruled_out = set(install.get("ruled_out", "").split())
+        if install.get("externally_managed"):
+            ruled_out.add("pip")
+        candidates = [
+            ("pipx", "if that was pipx", "pipx upgrade worsaga"),
+            ("uv-tool", "if that was uv tool", "uv tool upgrade worsaga"),
+            ("pip", "if that was pip, into the Python that runs this copy",
+             pip_command),
+        ]
+        advice["options"] = [
+            {"label": label, "command": command}
+            for way, label, command in candidates
+            if command and way not in ruled_out
+        ]
         advice["how"] = (
             "Upgrade it with whichever tool you installed it with. The "
-            "usual ones:"
+            "usual ones:" if advice["options"]
+            else "Upgrade it with whichever tool you installed it with."
         )
-        advice["options"] = [
-            {"label": "if that was pipx", "command": "pipx upgrade worsaga"},
-            {"label": "if that was uv tool", "command": "uv tool upgrade worsaga"},
-        ]
-        if pip_command:
-            advice["options"].append({
-                "label": "if that was pip, into the Python that runs this copy",
-                "command": pip_command,
-            })
     return advice
 
 
