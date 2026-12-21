@@ -1530,10 +1530,10 @@ class TestDigestFollowsTheProfile:
 
 
 class TestTheStandaloneToolsSayItAtTheRead:
-    """The forum, notification and message tools show the third-party
-    notice the way ``get_digest`` does: once the account is known, just
-    before the first read of what other people wrote, and a notice that
-    cannot be shown costs no read."""
+    """The forum, notification and message tools, and a sync that
+    collects forums, show the third-party notice the way ``get_digest``
+    does: once the account is known, just before the first read of what
+    other people wrote, and a notice that cannot be shown costs no read."""
 
     #: tool -> (capability, arguments, the first request the notice is for)
     TOOLS = {
@@ -1542,7 +1542,12 @@ class TestTheStandaloneToolsSayItAtTheRead:
         "get_latest_updates": ("forums", {"since_days": 365}, "read"),
         "get_notifications": ("notifications", {}, "read"),
         "get_messages": ("messages", {}, "read"),
+        "sync_now": ("sync,forums", {"categories": "forums"}, "read"),
     }
+
+    #: The tools whose answer is the same call after call. A sync's is
+    #: not: the second run is no longer a baseline.
+    REPEATABLE = sorted(set(TOOLS) - {"sync_now"})
 
     def _logged(self):
         """A demo client that logs the account lookup and each request."""
@@ -1594,7 +1599,7 @@ class TestTheStandaloneToolsSayItAtTheRead:
         assert log.count("notice") == 1
         assert log.index("account") < log.index("notice") < log.index(first)
 
-    @pytest.mark.parametrize("name", sorted(TOOLS))
+    @pytest.mark.parametrize("name", REPEATABLE)
     def test_a_notice_that_cannot_be_shown_costs_no_read(self, server_with, name):
         capability, _, _ = self.TOOLS[name]
         server = server_with(capability)
@@ -1611,6 +1616,42 @@ class TestTheStandaloneToolsSayItAtTheRead:
 
         assert tried
         assert result == as_usual
+
+    def test_a_sync_whose_notice_cannot_be_shown_still_collects_the_forums(
+        self, server_with,
+    ):
+        server = server_with("sync,forums")
+        client, log = self._logged()
+        tried = []
+
+        def _closed_stream(*args, **kwargs):
+            tried.append(True)
+            raise ValueError("I/O operation on closed file.")
+
+        result = self._call(server, "sync_now", client, _closed_stream)
+
+        assert result["outcome"] == "success"
+        assert result["categories"]["forums"]["synced"] is True
+        assert result["categories"]["forums"]["items"] > 0
+        # Not shown, so not spent: it is tried again before each read.
+        assert len(tried) == log.count("read") > 0
+
+    def test_no_notice_from_a_sync_that_reads_no_forum(self, server_with):
+        """The forum list could not be had, so no forum was read."""
+        server = server_with("sync,forums")
+        client, log = self._logged()
+
+        def _unavailable(course_ids):
+            raise RuntimeError("the forum list is unavailable")
+
+        client.get_forums_by_courses = _unavailable
+        result = self._call(
+            server, "sync_now", client,
+            lambda *a, **k: log.append("notice") or True,
+        )
+
+        assert result["categories"]["forums"]["synced"] is False
+        assert "notice" not in log and "read" not in log
 
     def test_no_notice_for_a_forum_the_course_does_not_have(self, server_with):
         server = server_with("forums")

@@ -2340,13 +2340,16 @@ def sync_now(
             "error_code": "invalid_categories",
         }
     client = _get_client()
-    if "forums" in selected:
-        announce_third_party_collection(
-            client.base_url, is_demo=demo_mode_enabled(),
-        )
     try:
         result = _run_sync(
-            client,
+            # Told at the first request for a forum's discussions, as the
+            # forum tools tell it, and not on the way in: a run can end
+            # before it reads one - another sync holds the lock, the cache
+            # will take nothing, the course or forum list cannot be had,
+            # the account has no forum - and a notice shown then is
+            # recorded as given for a collection that never happened.
+            _SaysSoBeforeForumPosts(client, _notice_before_reading(client))
+            if "forums" in selected else client,
             lookahead_days=_bounded(
                 lookahead_days, default=SYNC_LOOKAHEAD_DAYS,
                 minimum=0, maximum=MAX_LOOKAHEAD_DAYS,
