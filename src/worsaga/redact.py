@@ -1468,6 +1468,11 @@ def _fit_value(value: Any) -> Any:
     stands in for it: a format such as ``%.24s`` shows only the start of
     what it is given, and a secret cut short there is one no later look
     at the message can recognise.
+
+    Its text both ways: what ``str()`` gives, and what ``repr()`` gives,
+    which a format asks for with ``%r`` and which can say far more - a
+    decode error shows the bytes it could not decode only there. One that
+    holds something to strike either way is not kept.
     """
     if isinstance(value, str):
         return fit_to_leave(value)
@@ -1475,7 +1480,10 @@ def _fit_value(value: Any) -> Any:
         return value
     text = str(value)
     cleaned = fit_to_leave(text)
-    return value if cleaned == text else cleaned
+    if cleaned != text:
+        return cleaned
+    shown = repr(value)
+    return value if fit_to_leave(shown) == shown else cleaned
 
 
 def _clean_record(record: logging.LogRecord) -> None:
