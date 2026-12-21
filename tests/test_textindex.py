@@ -1302,9 +1302,10 @@ class TestAReplyThatIsNotACourseIsNotAnEmptyCourse:
         # A module with nothing to download has no ``contents`` at all.
         [{"modules": [{"id": 5, "name": "Forum", "modname": "forum"}]}],
         [{"modules": [{"id": 5, "contents": []}]}],
-        # ``fileurl`` is optional in a file record.
+        # ``fileurl`` is optional in a file record, and nothing is lost by
+        # a file the index would never hold going without one.
         [{"modules": [{"id": 5, "name": "Page", "contents": [
-            {"type": "file", "filename": "notes.txt", "filesize": 3},
+            {"type": "file", "filename": "photo.jpg", "filesize": 3},
         ]}]}],
     ]
 
@@ -1335,6 +1336,40 @@ class TestAReplyThatIsNotACourseIsNotAnEmptyCourse:
         assert result["outcome"] == "failed"
         assert result["failure_reason"] == "fetch_failed"
         assert [w for w in result["warnings"] if "contents fetch failed" in w]
+        assert search_text_index(SITE, "gradient", index_path=index_path)["hits"]
+
+    @pytest.mark.parametrize(
+        "listed",
+        [{}, {"fileurl": ""}, {"fileurl": None}, {"fileurl": "   "},
+         {"fileurl": 7}],
+        ids=["no fileurl", "empty", "null", "blank", "a number"],
+    )
+    def test_a_file_listed_without_a_link_keeps_what_is_indexed(
+        self, index_path, listed,
+    ):
+        # The same module, the same file, and nothing to fetch it from:
+        # not a file that was withdrawn.
+        client = _MutableClient()
+        build_text_index(client, index_path=index_path)
+        listing = client.get_course_contents
+
+        def without_a_link(course_id):
+            sections = listing(course_id)
+            entry = sections[0]["modules"][0]["contents"][0]
+            entry.pop("fileurl")
+            entry.update(listed)
+            return sections
+
+        client.get_course_contents = without_a_link
+        result = build_text_index(client, index_path=index_path)
+
+        assert result["files_removed"] == 0
+        assert result["index"]["documents"] == 2
+        assert result["courses_failed"] == 1
+        assert result["outcome"] == "failed"
+        (warning,) = [w for w in result["warnings"] if "alpha-notes.txt" in w]
+        assert warning.startswith("T101: contents fetch failed")
+        assert "without a link" in warning
         assert search_text_index(SITE, "gradient", index_path=index_path)["hits"]
 
     def test_one_such_course_among_several_is_a_partial_build(self, index_path):

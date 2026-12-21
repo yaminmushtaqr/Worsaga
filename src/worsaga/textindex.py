@@ -1711,6 +1711,11 @@ def _supported(material: dict[str, Any]) -> bool:
     return PurePosixPath(name).suffix.lower() in SUPPORTED_EXTENSIONS
 
 
+def _fetchable(file_url: Any) -> bool:
+    """Whether *file_url* is something a download could be asked for."""
+    return isinstance(file_url, str) and bool(file_url.strip())
+
+
 #: What ``index`` reports for an index this build cannot read at all.
 _NO_STATS = {"documents": 0, "pages": 0, "courses": 0, "last_indexed_at": None}
 
@@ -2150,6 +2155,28 @@ def build_text_index(
                 warnings.append(
                     f"{shortname or cid}: contents fetch failed: the reply "
                     "was not a list of course sections"
+                )
+                failures.append("other")
+                courses_failed += 1
+                continue
+            # Moodle sends a link with every file a user may download. A
+            # file this index would hold, listed without one, is a reply
+            # that did not arrive intact, not a file that went away: left
+            # out of what was observed, its indexed copy was deleted below
+            # as withdrawn. The course is not read from a reply like that.
+            unlinked = next(
+                (
+                    material for material in materials
+                    if _supported(material)
+                    and not _fetchable(material.get("file_url"))
+                ),
+                None,
+            )
+            if unlinked is not None:
+                warnings.append(
+                    f"{shortname or cid}: contents fetch failed: the reply "
+                    f"listed {storable_text(str(unlinked.get('file_name', '')))}"
+                    " without a link to download it from"
                 )
                 failures.append("other")
                 courses_failed += 1
