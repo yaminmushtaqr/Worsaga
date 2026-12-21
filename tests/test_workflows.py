@@ -1299,6 +1299,71 @@ def _run_step(bash, script, tmp_path, cwd, env, **stand_ins):
     )
 
 
+_GIT = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+
+
+class _Commits:
+    """A repository written out commit by commit, through git fast-import."""
+
+    def __init__(self) -> None:
+        self.stream: list[str] = []
+        self.count = 0
+
+    def commit(
+        self,
+        ref: str,
+        parent: int | None = None,
+        merge: int | None = None,
+        files: dict[str, str] | None = None,
+    ) -> int:
+        """Add a commit to *ref*; return its mark.
+
+        Unless *files* says what the commit writes, it writes a file of its
+        own, so that every commit has a line in it to read.
+        """
+        self.count += 1
+        message = f"commit {self.count}"
+        self.stream.extend([
+            f"commit refs/heads/{ref}",
+            f"mark :{self.count}",
+            "committer A Student <student@example.invalid> "
+            f"{1700000000 + self.count} +0000",
+            f"data {len(message)}",
+            message,
+        ])
+        if parent is not None:
+            self.stream.append(f"from :{parent}")
+        if merge is not None:
+            self.stream.append(f"merge :{merge}")
+        if files is None:
+            files = {f"file-{self.count}.txt": f"line {self.count}\n"}
+        for path, content in files.items():
+            data = content.encode()
+            self.stream.extend([f"M 644 inline {path}", f"data {len(data)}", content])
+        self.stream.append("")
+        return self.count
+
+    def write(self, repo: Path) -> dict[int, str]:
+        """Make *repo* out of the commits; return each mark's commit id."""
+        env = {**os.environ, **_GIT}
+        marks = repo.parent / f"{repo.name}.marks"
+        subprocess.run(
+            ["git", "init", "--quiet", str(repo)],
+            check=True, capture_output=True, env=env,
+        )
+        subprocess.run(
+            ["git", "fast-import", "--quiet", f"--export-marks={marks}"],
+            cwd=repo, check=True, capture_output=True, env=env,
+            input="\n".join(self.stream).encode(),
+        )
+        return {
+            int(mark.lstrip(":")): commit
+            for mark, commit in (
+                line.split() for line in marks.read_text().splitlines()
+            )
+        }
+
+
 def _history(repo: Path) -> dict[str, list[str]]:
     """Make a repository with a long branch in it; return its commits.
 
@@ -1309,70 +1374,64 @@ def _history(repo: Path) -> dict[str, list[str]]:
     it. Forty is the point -- a list of a pull request's commits arrives
     thirty to a page.
     """
-    stream: list[str] = []
-    count = 0
-
-    def commit(ref: str, parent: int | None = None, merge: int | None = None) -> int:
-        nonlocal count
-        count += 1
-        message = f"commit {count}"
-        stream.extend([
-            f"commit refs/heads/{ref}",
-            f"mark :{count}",
-            "committer A Student <student@example.invalid> "
-            f"{1700000000 + count} +0000",
-            f"data {len(message)}",
-            message,
-        ])
-        if parent is not None:
-            stream.append(f"from :{parent}")
-        if merge is not None:
-            stream.append(f"merge :{merge}")
-        stream.append("")
-        return count
-
-    first = commit("main")
-    base = [first, commit("main", parent=first)]
-    side = [commit("side", parent=base[-1])]
-    side.append(commit("side", parent=side[-1]))
-    topic = [commit("topic", parent=base[-1])]
+    made = _Commits()
+    first = made.commit("main")
+    base = [first, made.commit("main", parent=first)]
+    side = [made.commit("side", parent=base[-1])]
+    side.append(made.commit("side", parent=side[-1]))
+    topic = [made.commit("topic", parent=base[-1])]
     for number in range(39):
-        topic.append(
-            commit("topic", parent=topic[-1], merge=side[-1] if number == 19 else None)
-        )
-    later = [commit("main", parent=base[-1])]
+        topic.append(made.commit(
+            "topic", parent=topic[-1], merge=side[-1] if number == 19 else None,
+        ))
+    later = [made.commit("main", parent=base[-1])]
 
-    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
-    marks = repo.parent / "marks"
-    subprocess.run(
-        ["git", "init", "--quiet", str(repo)], check=True, capture_output=True, env=env,
-    )
-    subprocess.run(
-        ["git", "fast-import", "--quiet", f"--export-marks={marks}"],
-        cwd=repo, check=True, capture_output=True, env=env,
-        input="\n".join(stream).encode(),
-    )
-    ids = dict(
-        line.lstrip(":").split() for line in marks.read_text().splitlines()
-    )
+    ids = made.write(repo)
     return {
-        "base": [ids[str(mark)] for mark in base],
-        "proposed": [ids[str(mark)] for mark in side + topic],
-        "tip": [ids[str(topic[-1])]],
-        "later": [ids[str(mark)] for mark in later],
+        "base": [ids[mark] for mark in base],
+        "proposed": [ids[mark] for mark in side + topic],
+        "tip": [ids[topic[-1]]],
+        "later": [ids[mark] for mark in later],
     }
 
 
-# Stands in for the scanner: it writes down what it was asked, and which
-# commits `git log` gives for the options it was handed -- split on spaces,
-# which is how the scanner itself passes them on.
+def _conflict_resolved(repo: Path, added: str) -> dict[str, str]:
+    """Make a repository whose merge adds a line that neither side had.
+
+    Two branches change the same line of a file differently, and the merge
+    that joins them settles it by writing *added* as well -- what a person
+    resolving a conflict can do -- and the next commit takes that line out
+    again. Returns the commit the branch left from and the branch's tip.
+    """
+    made = _Commits()
+    base = made.commit("main", files={"notes.txt": "one\n"})
+    side = made.commit("side", parent=base, files={"notes.txt": "side\n"})
+    topic = made.commit("topic", parent=base, files={"notes.txt": "topic\n"})
+    merged = made.commit(
+        "topic", parent=topic, merge=side,
+        files={"notes.txt": f"settled\n{added}\n"},
+    )
+    tip = made.commit("topic", parent=merged, files={"notes.txt": "settled\n"})
+    ids = made.write(repo)
+    return {"base": ids[base], "tip": ids[tip]}
+
+
+# Stands in for the scanner: it writes down what it was asked, and what it
+# would have read. The scanner (gitleaks 8.30.1, sources/git.go) runs
+# `git log -p -U0` followed by the options it was handed, split on spaces,
+# and reads the added lines of that patch; the same command is run here,
+# and which commits the same options list.
 _SCANNER = (
     'for argument in "$@"; do\n'
     '  printf \'%s\\n\' "$argument" >> "$SEEN/arguments"\n'
     '  case "$argument" in\n'
-    '    --log-opts=*) git log --format=%H ${argument#--log-opts=} > "$SEEN/commits" ;;\n'
+    "    --log-opts=*) options=${argument#--log-opts=} ;;\n"
     "  esac\n"
     "done\n"
+    'git log -p -U0 $options > "$SEEN/patches"\n'
+    # --diff-merges asks for patches of its own accord; --no-patch, last,
+    # leaves only the list.
+    'git log --format=%H $options --no-patch > "$SEEN/commits"\n'
 )
 
 
@@ -1409,22 +1468,30 @@ class TestTheSecretScan:
             path for path, _, _, _ in _scalars(text) if path[:1] == ("on",)
         ] == []
 
-    def _scanned(self, bash, tmp_path, repo, **event) -> tuple[set[str], list[str]]:
+    def _scan(self, bash, tmp_path, repo, **event) -> subprocess.CompletedProcess:
+        """Run the scan step in *repo*; what the scanner saw is in ``seen``."""
         seen = tmp_path / "seen"
         seen.mkdir()
+        runner = tmp_path / "runner"
+        runner.mkdir()
         env = {
             "EVENT_NAME": "", "PR_BASE": "", "PR_HEAD": "",
             "PUSH_BEFORE": "", "PUSH_AFTER": "",
-            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+            **_GIT,
+            "RUNNER_TEMP": runner.as_posix(),
             "SEEN": seen.as_posix(),
             **event,
         }
-        result = _run_step(
+        return _run_step(
             bash, self._step("gitleaks git")[("run",)], tmp_path, repo, env,
             gitleaks=_SCANNER,
         )
 
+    def _scanned(self, bash, tmp_path, repo, **event) -> tuple[set[str], list[str]]:
+        result = self._scan(bash, tmp_path, repo, **event)
+
         assert result.returncode == 0, result.stderr
+        seen = tmp_path / "seen"
         return (
             set((seen / "commits").read_text().split()),
             (seen / "arguments").read_text().splitlines(),
@@ -1471,9 +1538,61 @@ class TestTheSecretScan:
 
         assert len(commits["proposed"]) == 42
         assert scanned == set(commits["proposed"])
-        assert arguments[0] == "git"
-        # The log of a public repository is public.
-        assert "--redact" in arguments
+        # The options reach git split at spaces, each one whole.
+        (options,) = [
+            argument.removeprefix("--log-opts=")
+            for argument in arguments if argument.startswith("--log-opts=")
+        ]
+        assert options.split(" ") == [
+            "--diff-merges=first-parent",
+            f"{commits['base'][-1]}..{commits['tip'][0]}",
+        ]
+
+    def test_what_a_merge_itself_adds_is_read(self, bash, tmp_path):
+        """git prints no patch for a merge commit unless it is asked to.
+
+        So a line written while settling a conflict, and taken out again
+        by the next commit, was in no patch the scanner read: the merge
+        showed nothing and the next commit only a removal. Shown against
+        its first parent, a merge's patch holds every line it adds there,
+        and the commits on its other side are still listed and read.
+        """
+        added = "a line that only the merge commit adds"
+        ends = _conflict_resolved(tmp_path / "repo", added)
+
+        scanned, _ = self._scanned(
+            bash, tmp_path, tmp_path / "repo",
+            EVENT_NAME="pull_request", PR_BASE=ends["base"], PR_HEAD=ends["tip"],
+        )
+
+        patches = (tmp_path / "seen" / "patches").read_text()
+        assert f"\n+{added}\n" in patches
+        assert len(scanned) == 4
+
+    def test_nothing_but_where_a_finding_is_reaches_the_public_log(
+        self, bash, tmp_path,
+    ):
+        """The log of a public repository is public.
+
+        --redact puts REDACTED in place of the secret a rule matched.
+        --verbose prints each finding with up to twenty characters of the
+        line on either side of the match, and a password written straight
+        after a token is not what the rule matched, so it is printed as it
+        stands. The scanner is run without it.
+        """
+        commits = _history(tmp_path / "repo")
+
+        _, arguments = self._scanned(
+            bash, tmp_path, tmp_path / "repo",
+            EVENT_NAME="push",
+            PUSH_BEFORE=commits["base"][0],
+            PUSH_AFTER=commits["tip"][0],
+        )
+
+        assert [
+            argument for argument in arguments
+            if not argument.startswith("--log-opts=")
+        ] == ["git", "--redact", "--no-banner", "."]
 
     def test_every_commit_of_a_push_is_scanned(self, bash, tmp_path):
         commits = _history(tmp_path / "repo")
