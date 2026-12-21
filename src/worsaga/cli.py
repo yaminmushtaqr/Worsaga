@@ -47,9 +47,11 @@ import json
 import os
 import re
 import sys
+import threading
 import traceback
 import urllib.error
 from pathlib import Path
+from typing import Callable
 
 from worsaga.banner import print_banner, should_show_banner
 from worsaga.assignments import get_assignments as get_assignments_data
@@ -94,6 +96,7 @@ from worsaga.cache import (
 
 from worsaga.deadlines import get_upcoming_deadlines
 from worsaga.demo import DemoMoodleClient, demo_mode_enabled
+from worsaga.digest import _SaysSoBeforeForumPosts
 from worsaga.digest import get_digest as get_digest_data
 from worsaga.forums import get_course_forums as get_course_forums_data
 from worsaga.forums import get_forum_discussions as get_forum_discussions_data
@@ -1212,6 +1215,40 @@ def _announce_third_party(args: argparse.Namespace, client: MoodleClient) -> Non
         is_demo=_demo_mode(args),
         quiet=bool(getattr(args, "quiet", False)),
     )
+
+
+def _before_protected_read(
+    args: argparse.Namespace, client: MoodleClient,
+) -> Callable[[], None]:
+    """Return the step taken just before a request for others' writing.
+
+    For the commands that may read none: sync and watch, which can be
+    skipped for the lock or find no forum, and digest, whose readers can
+    fail before they ask. The notice is spent when shown - recorded, and
+    not shown again - so it is shown at the first such request and not
+    on the way in, where a run that went on to read nothing recorded it
+    as given. The MCP server's tools do the same.
+
+    Shown once, under a lock: the forum reader asks from several threads
+    at once, and no request begins before it is shown. A notice that
+    cannot be printed is no reason to skip the read; it is not recorded
+    then, and is tried again before the next one.
+    """
+    announced = False
+    one_at_a_time = threading.Lock()
+
+    def _before_reading() -> None:
+        nonlocal announced
+        with one_at_a_time:
+            if announced:
+                return
+            try:
+                _announce_third_party(args, client)
+            except (OSError, ValueError):
+                return
+            announced = True
+
+    return _before_reading
 
 
 def _progress_reporter(args: argparse.Namespace):
@@ -2334,12 +2371,13 @@ def cmd_inbox(args: argparse.Namespace) -> None:
 
 def cmd_digest(args: argparse.Namespace) -> None:
     client = _client(args)
-    # The digest folds forum updates, notifications, and messages in with
-    # the user's own deadlines and assignments.
-    _announce_third_party(args, client)
     since_days = _since_to_days(args.since, default_days=1)
+    # The digest folds forum updates, notifications, and messages in with
+    # the user's own deadlines and assignments: told at the first of
+    # those requests, if one is made.
     digest = get_digest_data(
         client, since_days=since_days, on_progress=_progress_reporter(args),
+        before_protected_read=_before_protected_read(args, client),
     )
     if _emit_data(args, digest):
         return
@@ -3075,12 +3113,16 @@ def cmd_sync(args: argparse.Namespace) -> None:
     selected = resolve_sync_categories(
         getattr(args, "categories", None), unattended=unattended,
     )
-    if "forums" in selected:
-        _announce_third_party(args, client)
     if not args.quiet and not wants_structured(args):
         print("Syncing metadata (nothing is downloaded)...", file=sys.stderr)
     result = run_sync(
-        client, lookahead_days=args.days, on_progress=_progress_reporter(args),
+        # Told at the first request for a forum's discussions, not on the
+        # way in: a run can end before it reads one - another sync holds
+        # the lock, the course or forum list cannot be had, there is no
+        # forum - and a notice shown then is recorded as given.
+        _SaysSoBeforeForumPosts(client, _before_protected_read(args, client))
+        if "forums" in selected else client,
+        lookahead_days=args.days, on_progress=_progress_reporter(args),
         unattended=unattended,
         categories=selected,
         store_feedback=True if getattr(args, "store_feedback", False) else None,
@@ -3301,8 +3343,14 @@ def cmd_watch(args: argparse.Namespace) -> None:
     selected = resolve_sync_categories(
         getattr(args, "categories", None), unattended=True,
     )
-    if "forums" in selected:
-        _announce_third_party(args, client)
+    # Told at the first request for a forum's discussions in any cycle,
+    # as a sync is (see cmd_sync), and once for the whole watch.
+    say_so = _before_protected_read(args, client)
+
+    def _reading(cycle_client: MoodleClient) -> MoodleClient:
+        if "forums" not in selected:
+            return cycle_client
+        return _SaysSoBeforeForumPosts(cycle_client, say_so)
 
     if requested < MIN_WATCH_INTERVAL and not structured and not args.quiet:
         # A below-floor request is honoured but clamped; say so rather than
@@ -3472,7 +3520,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
 
     try:
         summary = run_watch(
-            client,
+            _reading(client),
             interval_seconds=interval,
             max_cycles=args.cycles,
             notify=not args.no_notify,
@@ -3485,7 +3533,9 @@ def cmd_watch(args: argparse.Namespace) -> None:
             on_cycle=_on_cycle,
             on_cycle_start=_on_cycle_start,
             on_progress=_progress_reporter(args),
-            reload_client=None if _demo_mode(args) else _reload_client,
+            reload_client=None if _demo_mode(args) else (
+                lambda previous: _reading(_reload_client(previous))
+            ),
         )
     except KeyboardInterrupt:
         if not structured and not args.quiet:

@@ -1657,3 +1657,116 @@ class TestThirdPartyNotice:
         path = tmp_path / "notices.json"
         assert notices.notices_lock_path(path).parent == path.parent
         assert notices.notices_lock_path(path).name == "notices.lock"
+
+
+class _LiveClient(_FakeClient):
+    """The fake above as a live site, which takes the sync lock."""
+
+    is_demo = False
+
+    def __init__(self):
+        super().__init__()
+        self.forums_listed = [
+            {"id": 6, "course": 101, "name": "Announcements", "type": "news"},
+        ]
+
+    def get_forums_by_courses(self, course_ids):
+        self.calls.append("forums")
+        return {"forums": self.forums_listed}
+
+    @property
+    def userid(self):
+        # What notifications and messages are asked for by; here it
+        # cannot be had, so neither is ever requested.
+        raise RuntimeError("the site did not say who this is")
+
+
+class TestTheCommandLineTellsAtTheFirstRead:
+    """The notice is spent when shown, so it is shown when a read begins.
+
+    sync, watch and digest showed it on the way in, before the sync lock
+    was taken or any forum was found. A run that then read nothing - the
+    lock held by another sync, no forum, no account - recorded it as
+    given, and the next run that did read other people's writing went
+    without it.
+    """
+
+    NOTICE = "other people"
+
+    @pytest.fixture
+    def client(self, monkeypatch):
+        from worsaga import cli
+
+        client = _LiveClient()
+        monkeypatch.setattr(cli, "_client", lambda args: client)
+        return client
+
+    @staticmethod
+    def _run(*argv):
+        from worsaga.cli import main
+
+        try:
+            main(list(argv))
+        except SystemExit as exc:
+            return exc.code
+        return 0
+
+    @pytest.fixture
+    def lock_held(self):
+        """Another sync of this site, holding its lock."""
+        from worsaga.principal import canonical_origin
+        from worsaga.sync import _resolved_cache_path
+        from worsaga.synclock import SyncLock
+
+        holder = SyncLock(canonical_origin(SITE), _resolved_cache_path(None))
+        assert holder.acquire()
+        yield holder
+        holder.release()
+
+    def test_a_sync_skipped_for_the_lock_leaves_it_owed(
+        self, client, lock_held, capsys,
+    ):
+        self._run("sync", "--categories", "forums")
+        assert self.NOTICE not in capsys.readouterr().err
+        assert notices.notice_shown(SITE) is False
+        assert "discussions" not in client.calls
+
+        lock_held.release()
+        self._run("sync", "--categories", "forums")
+        assert capsys.readouterr().err.count(self.NOTICE) == 1
+        assert notices.notice_shown(SITE) is True
+        assert client.calls.count("discussions") == 1
+
+    def test_a_sync_that_finds_no_forum_leaves_it_owed(self, client, capsys):
+        client.forums_listed = []
+        self._run("sync", "--categories", "forums")
+        assert self.NOTICE not in capsys.readouterr().err
+        assert notices.notice_shown(SITE) is False
+
+    def test_a_watch_whose_cycle_was_skipped_leaves_it_owed(
+        self, client, lock_held, capsys,
+    ):
+        self._run(
+            "watch", "--cycles", "1", "--no-notify", "--categories", "forums",
+        )
+        assert self.NOTICE not in capsys.readouterr().err
+        assert notices.notice_shown(SITE) is False
+
+        lock_held.release()
+        self._run(
+            "watch", "--cycles", "1", "--no-notify", "--categories", "forums",
+        )
+        assert capsys.readouterr().err.count(self.NOTICE) == 1
+
+    def test_a_digest_that_read_nobodys_writing_leaves_it_owed(
+        self, client, capsys,
+    ):
+        client.forums_listed = []
+        self._run("digest")
+        assert self.NOTICE not in capsys.readouterr().err
+        assert notices.notice_shown(SITE) is False
+
+        client.forums_listed = _LiveClient().forums_listed
+        self._run("digest")
+        assert capsys.readouterr().err.count(self.NOTICE) == 1
+        assert "discussions" in client.calls
