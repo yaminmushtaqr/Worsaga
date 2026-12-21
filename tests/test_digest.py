@@ -106,3 +106,112 @@ def test_digest_combines_sources_and_warnings():
     assert digest["updates"] == [{"name": "Announcement"}]
     assert digest["messages"] == [{"subject": "Hi"}]
     assert digest["warnings"] == ["assignments: assignments denied"]
+
+
+class TestWithheldSections:
+    """A caller that may not be shown everything; the command line passes
+    neither argument and is unaffected."""
+
+    def _counting(self):
+        class _Client(CountingClient):
+            def get_popup_notifications(self, unread_only=False):
+                self._count("get_popup_notifications")
+                return super().get_popup_notifications(unread_only=unread_only)
+
+            def get_messages(self, since_time=None):
+                self._count("get_messages")
+                return super().get_messages(since_time=since_time)
+
+        return _Client()
+
+    def test_the_default_result_has_the_keys_it_always_had(self):
+        digest = get_digest(self._counting(), since_days=30)
+        assert list(digest) == [
+            "since_days", "deadlines", "assignments", "updates",
+            "notifications", "messages", "warnings",
+        ]
+        assert digest["updates"] and digest["notifications"] and digest["messages"]
+
+    def test_the_sections_are_the_declared_ones(self):
+        from worsaga.digest import DIGEST_SOURCES
+
+        digest = get_digest(self._counting(), since_days=1)
+        assert tuple(
+            key for key in digest if key not in ("since_days", "warnings")
+        ) == DIGEST_SOURCES
+
+    def test_a_withheld_section_is_empty_and_its_source_is_never_called(self):
+        client = self._counting()
+        seen = []
+
+        digest = get_digest(
+            client, since_days=30,
+            withheld={
+                "updates": "no forums here",
+                "notifications": "no notifications here",
+                "messages": "no messages here",
+            },
+            on_progress=lambda index, total, name: seen.append((index, total, name)),
+        )
+
+        assert digest["updates"] == []
+        assert digest["notifications"] == []
+        assert digest["messages"] == []
+        assert digest["deadlines"] and digest["assignments"]
+        assert digest["warnings"] == []
+        assert digest["withheld"] == {
+            "updates": "no forums here",
+            "notifications": "no notifications here",
+            "messages": "no messages here",
+        }
+        for read in (
+            "get_forums_by_courses", "get_popup_notifications", "get_messages",
+        ):
+            assert read not in client.counts, read
+        # Progress counts the sources that ran, so it still reaches the end.
+        assert seen == [(1, 2, "deadlines"), (2, 2, "assignments")]
+
+    def test_one_withheld_section_leaves_the_others_read(self):
+        client = self._counting()
+        digest = get_digest(
+            client, since_days=30, withheld={"messages": "no messages here"},
+        )
+        assert digest["messages"] == []
+        assert digest["updates"] and digest["notifications"]
+        assert digest["withheld"] == {"messages": "no messages here"}
+        assert "get_messages" not in client.counts
+
+    def test_a_name_that_is_no_section_withholds_nothing(self):
+        digest = get_digest(
+            self._counting(), since_days=30, withheld={"rumours": "none"},
+        )
+        assert "withheld" not in digest
+
+    def test_forum_posts_are_left_out_of_the_notifications_and_counted(self):
+        class _Client(DemoMoodleClient):
+            def get_popup_notifications(self, unread_only=False):
+                return {"notifications": [
+                    {"id": 1, "component": "mod_assign", "subject": "Due soon",
+                     "timecreated": 10},
+                    {"id": 2, "component": "mod_forum", "eventtype": "posts",
+                     "subject": "Re: Question 4", "timecreated": 20,
+                     "userfromfullname": "A. Student"},
+                ]}
+
+        digest = get_digest(
+            _Client(), since_days=1, forum_posts_withheld="no forum posts here",
+        )
+
+        assert [row["subject"] for row in digest["notifications"]] == ["Due soon"]
+        assert digest["withheld"] == {
+            "notifications": "1 from the forum module left out: no forum posts here",
+        }
+        assert "Question 4" not in str(digest)
+
+    def test_nothing_is_said_when_no_forum_post_was_there_to_leave_out(self):
+        digest = get_digest(
+            self._counting(), since_days=1,
+            forum_posts_withheld="no forum posts here",
+        )
+        assert digest["notifications"]
+        assert "withheld" not in digest

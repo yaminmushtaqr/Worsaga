@@ -133,6 +133,7 @@ from worsaga.courses import (
 from worsaga.deadlines import get_upcoming_deadlines
 from worsaga.demo import DemoMoodleClient, demo_mode_enabled
 from worsaga.doctor import ConnectionCheckError, build_connection_info
+from worsaga.digest import DIGEST_SOURCES
 from worsaga.digest import get_digest as _get_digest
 from worsaga.forums import get_course_forums as _get_course_forums
 from worsaga.forums import get_forum_discussions as _get_forum_discussions
@@ -188,6 +189,10 @@ from worsaga.sync import (
 )
 from worsaga.messages import get_messages as _get_messages
 from worsaga.messages import get_notifications as _get_notifications
+from worsaga.messages import (
+    get_notifications_without_forum_posts
+    as _get_notifications_without_forum_posts,
+)
 
 class RedactingFastMCP(FastMCP):
     """A FastMCP whose tool-call failures cannot carry a credential.
@@ -380,12 +385,16 @@ MCP_CAPABILITIES: dict[str, tuple[str, ...]] = {
         "get_course_forums", "get_forum_discussions", "get_latest_updates",
     ),
     "messages": ("get_messages",),
+    # Moodle also sends a forum post as a notification. Those are forum
+    # content and are left out without ``forums``; see get_notifications.
     "notifications": ("get_notifications",),
-    # Folds forum updates, notifications, and messages in with the user's
-    # own deadlines and assignments, so it is only as private as its
-    # weakest source.
+    # The user's own deadlines and assignments in one call. The sections
+    # for forum updates, notifications, and messages are each read only
+    # with that content's own capability; see DIGEST_SECTION_CAPABILITIES.
     "digest": ("get_digest",),
-    # Writes the local sync cache, and can collect from Moodle.
+    # Writes the local sync cache, and can collect from Moodle. Which
+    # categories it may collect is CHANGE_CATEGORY_CAPABILITIES' to say:
+    # forum discussions need ``forums`` here as everywhere.
     #
     # ``get_changes`` is deliberately *not* here. It makes no request and
     # collects nothing: it replays events from data the user already chose
@@ -486,6 +495,71 @@ def visible_change_categories(
         name
         for name, capability in CHANGE_CATEGORY_CAPABILITIES.items()
         if capability is None or capability in active
+    )
+
+
+#: Digest section -> the capability ``get_digest`` needs before it will
+#: read that section's source. ``None`` means ``digest`` alone is enough:
+#: the user's own deadlines and assignments.
+#:
+#: The other three sections are forum updates, notifications, and private
+#: messages, each of which has a capability of its own because each is
+#: other people's writing. A tool that folds them together is not a way
+#: round those: a section is read only when its own capability is also
+#: enabled, and otherwise its source is not called at all.
+#:
+#: A section that is not in this table is withheld under every profile.
+DIGEST_SECTION_CAPABILITIES: dict[str, str | None] = {
+    "deadlines": None,
+    "assignments": None,
+    "updates": "forums",
+    "notifications": "notifications",
+    "messages": "messages",
+}
+
+#: What each protected digest section reads, for the sentence that says
+#: why it was not read.
+_DIGEST_SECTION_READS: dict[str, str] = {
+    "updates": "reading forum updates",
+    "notifications": "reading notifications",
+    "messages": "reading messages",
+}
+
+
+def withheld_digest_sections(
+    capabilities: frozenset[str] | None = None,
+) -> dict[str, str]:
+    """Return the digest sections a profile may not be shown, with the reason.
+
+    *capabilities* defaults to the profile this process started with.
+    """
+    active = ACTIVE_CAPABILITIES if capabilities is None else capabilities
+    withheld: dict[str, str] = {}
+    for section in DIGEST_SOURCES:
+        if section not in DIGEST_SECTION_CAPABILITIES:
+            # Added to the digest and not yet decided here.
+            withheld[section] = "this server does not offer it under any capability."
+            continue
+        capability = DIGEST_SECTION_CAPABILITIES[section]
+        if capability is not None and capability not in active:
+            withheld[section] = _needs_capability(
+                _DIGEST_SECTION_READS.get(section, f"reading {section}"),
+                capability,
+            )
+    return withheld
+
+
+#: What a forum-post notification is, for the sentence that says why
+#: one was left out.
+_FORUM_NOTIFICATIONS = "showing forum posts that arrived as notifications"
+
+
+def _needs_capability(what: str, capability: str) -> str:
+    """Return the sentence that says which capability *what* needs, and the remedy."""
+    return (
+        f"{what} needs the '{capability}' capability, which was not enabled "
+        f"when the server started ({CAPABILITIES_ENV}). Ask the user to "
+        "enable it rather than looking for the same content another way."
     )
 
 
@@ -1121,12 +1195,33 @@ def get_latest_updates(
     annotations=_annotations(title="Moodle notifications"),
 )
 def get_notifications(unread_only: bool = False) -> list[dict[str, Any]]:
-    """Return popup notifications without marking them read."""
+    """Return popup notifications without marking them read.
+
+    Moodle delivers a forum post to its subscribers as a notification
+    too, carrying the post's subject, author, opening text, and a link to
+    the discussion. That is forum content, so those are returned only
+    with the ``forums`` capability as well. Without it they are left
+    out, and the list then ends with one record of a different shape,
+    ``{"withheld": <how many>, "reason": ...}``, naming the capability.
+    Only a notification Moodle marks as sent by its forum module is
+    treated this way; one that does not say where it came from is
+    returned like any other.
+    """
     client = _get_client()
     announce_third_party_collection(
         client.base_url, is_demo=demo_mode_enabled(),
     )
-    return _get_notifications(client, unread_only=unread_only)
+    if "forums" in ACTIVE_CAPABILITIES:
+        return _get_notifications(client, unread_only=unread_only)
+    records, from_forums = _get_notifications_without_forum_posts(
+        client, unread_only=unread_only,
+    )
+    if from_forums:
+        records.append({
+            "withheld": from_forums,
+            "reason": _needs_capability(_FORUM_NOTIFICATIONS, "forums"),
+        })
+    return records
 
 
 @tool(
@@ -1158,18 +1253,38 @@ def get_messages(since_days: int | None = None) -> list[dict[str, Any]]:
 def get_digest(since_days: int = 1) -> dict[str, Any]:
     """Return a live study digest with partial-failure warnings.
 
-    Aggregates deadlines and assignments (the user's own) with forum
-    updates, notifications, and messages (other people's), so it is only
-    as private as its widest source. *since_days* is clamped to 0-365.
+    Always holds the user's own ``deadlines`` and ``assignments``. The
+    other three sections are other people's writing, and each is read
+    only when its own capability is enabled alongside ``digest``:
+    ``updates`` (forum updates) needs ``forums``, ``notifications`` needs
+    ``notifications``, ``messages`` needs ``messages``. A section whose
+    capability is missing is an empty list and nothing is requested for
+    it; ``withheld`` in the result maps each such section to the reason,
+    naming the capability, so an empty section is not read as a quiet
+    week. With ``notifications`` but not ``forums``, notifications the
+    forum module sent are left out and counted there too.
+    *since_days* is clamped to 0-365.
     """
     client = _get_client()
-    announce_third_party_collection(
-        client.base_url, is_demo=demo_mode_enabled(),
-    )
+    withheld = withheld_digest_sections()
+    if any(
+        capability is not None and section not in withheld
+        for section, capability in DIGEST_SECTION_CAPABILITIES.items()
+    ):
+        # Only when other people's writing is about to be read. A digest
+        # of deadlines and assignments alone collects none.
+        announce_third_party_collection(
+            client.base_url, is_demo=demo_mode_enabled(),
+        )
     return _get_digest(
         client,
         since_days=_bounded(
             since_days, default=1, minimum=0, maximum=MAX_SINCE_DAYS,
+        ),
+        withheld=withheld,
+        forum_posts_withheld=(
+            None if "forums" in ACTIVE_CAPABILITIES
+            else _needs_capability(_FORUM_NOTIFICATIONS, "forums")
         ),
     )
 
@@ -1838,22 +1953,13 @@ def sync_now(
     return result
 
 
-def _needs_capability(capability: str) -> str:
-    """Return the clause that says which capability is missing, and the remedy."""
-    return (
-        f"it needs the '{capability}' capability, which was not enabled when "
-        f"the server started ({CAPABILITIES_ENV}). Ask the user to enable it "
-        "rather than looking for the same content another way."
-    )
-
-
 def _withheld_category_reason(category: str) -> str:
     """Return why this profile leaves the sync category *category* out."""
     capability = CHANGE_CATEGORY_CAPABILITIES.get(category)
     if capability is None:
         # In no profile at all: nobody has decided what it is yet.
         return "this server does not offer it under any capability."
-    return _needs_capability(capability)
+    return _needs_capability("it", capability)
 
 
 def _category_not_offered(
@@ -1881,7 +1987,7 @@ def _category_not_offered(
     if capability is not None:
         message = (
             f"category '{category}' is not {action} by this server: "
-            f"{_needs_capability(capability)} "
+            f"{_needs_capability('it', capability)} "
             f"Categories available: {available}"
         )
     else:

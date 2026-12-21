@@ -2,10 +2,14 @@
 
 from unittest.mock import Mock
 
+import pytest
+
 from worsaga.messages import (
     _sender,
     get_messages,
     get_notifications,
+    get_notifications_without_forum_posts,
+    is_forum_notification,
     normalize_messages,
     normalize_notifications,
 )
@@ -117,3 +121,78 @@ def test_get_messages_filters_since_locally():
     result = get_messages(client, since_days=1)
     # The exact cutoff depends on current time, so a very old fixture is filtered.
     assert result == []
+
+
+# ── Forum posts that arrive as notifications ─────────────────────
+
+
+@pytest.mark.parametrize(
+    "item,expected",
+    [
+        ({"component": "mod_forum", "eventtype": "posts"}, True),
+        ({"component": "mod_forum", "eventtype": "digests"}, True),
+        ({"component": " MOD_Forum "}, True),
+        ({"component": "mod_assign", "eventtype": "assign_notification"}, False),
+        # Says nothing about where it came from: not ours to guess.
+        ({"subject": "Re: Question 4"}, False),
+        ({"component": ""}, False),
+        ({"component": None}, False),
+        ({"component": "mod_forumng"}, False),
+        ("mod_forum", False),
+        (None, False),
+    ],
+)
+def test_a_forum_notification_is_one_that_names_the_forum_module(item, expected):
+    assert is_forum_notification(item) is expected
+
+
+def _mixed_notifications():
+    return {"notifications": [
+        {"id": 1, "component": "mod_assign", "subject": "Due soon",
+         "timecreated": 10, "read": False},
+        {"id": 2, "component": "mod_forum", "eventtype": "posts",
+         "subject": "Re: Question 4", "fullmessage": "Has anyone solved it?",
+         "userfromfullname": "A. Student", "timecreated": 20, "read": False},
+        {"id": 3, "component": "mod_forum", "eventtype": "digests",
+         "subject": "Forum digest", "timecreated": 30, "read": True},
+        {"id": 4, "subject": "No origin given", "timecreated": 40, "read": False},
+    ]}
+
+
+def test_the_forum_modules_notifications_are_kept_apart_and_counted():
+    client = Mock()
+    client.get_popup_notifications.return_value = _mixed_notifications()
+
+    records, from_forums = get_notifications_without_forum_posts(client)
+
+    assert [row["id"] for row in records] == [4, 1]
+    assert from_forums == 2
+    client.get_popup_notifications.assert_called_once_with(unread_only=False)
+
+
+def test_the_count_follows_the_unread_filter():
+    """It is how many would otherwise have been in the list."""
+    client = Mock()
+    client.get_popup_notifications.return_value = _mixed_notifications()
+
+    records, from_forums = get_notifications_without_forum_posts(
+        client, unread_only=True,
+    )
+
+    assert [row["id"] for row in records] == [4, 1]
+    assert from_forums == 1
+
+
+def test_a_payload_that_is_a_bare_list_is_read_the_same_way():
+    client = Mock()
+    client.get_popup_notifications.return_value = (
+        _mixed_notifications()["notifications"]
+    )
+    records, from_forums = get_notifications_without_forum_posts(client)
+    assert [row["id"] for row in records] == [4, 1] and from_forums == 2
+
+
+def test_the_plain_reader_still_returns_everything():
+    client = Mock()
+    client.get_popup_notifications.return_value = _mixed_notifications()
+    assert [row["id"] for row in get_notifications(client)] == [4, 3, 2, 1]

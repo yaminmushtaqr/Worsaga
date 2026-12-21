@@ -1041,6 +1041,273 @@ class TestSyncFollowsTheProfile:
         assert "withheld_categories" not in result
 
 
+def _watched_demo():
+    """A demo client that counts each read of other people's writing."""
+    from worsaga.demo import DemoMoodleClient
+
+    class _Watched(_ForumWatcher, DemoMoodleClient):
+        def __init__(self):
+            super().__init__()
+            self.notification_reads = 0
+            self.message_reads = 0
+
+        def get_popup_notifications(self, unread_only=False):
+            self.notification_reads += 1
+            return super().get_popup_notifications(unread_only=unread_only)
+
+        def get_messages(self, since_time=None):
+            self.message_reads += 1
+            return super().get_messages(since_time=since_time)
+
+    return _Watched()
+
+
+#: Digest section -> (its capability, the client counter its source moves).
+_DIGEST_SECTIONS = {
+    "updates": ("forums", "forum_reads"),
+    "notifications": ("notifications", "notification_reads"),
+    "messages": ("messages", "message_reads"),
+}
+
+
+class TestDigestFollowsTheProfile:
+    """``digest`` is a way to ask for five things at once, not a way to be
+    given three of them without their own capabilities."""
+
+    def _digest(self, server, client, **kwargs):
+        announced = []
+        with patch.object(server, "_get_client", return_value=client), \
+                patch.object(
+                    server, "announce_third_party_collection",
+                    lambda *a, **k: announced.append(a) or False):
+            result = server.get_digest(since_days=30, **kwargs)
+        return result, announced
+
+    def test_the_section_table_is_the_decided_one(self):
+        assert mcp_server.DIGEST_SECTION_CAPABILITIES == {
+            "deadlines": None,
+            "assignments": None,
+            "updates": "forums",
+            "notifications": "notifications",
+            "messages": "messages",
+        }
+
+    def test_every_digest_section_has_a_decision(self):
+        from worsaga.digest import DIGEST_SOURCES
+
+        assert set(mcp_server.DIGEST_SECTION_CAPABILITIES) == set(DIGEST_SOURCES)
+        named = {
+            capability
+            for capability in mcp_server.DIGEST_SECTION_CAPABILITIES.values()
+            if capability is not None
+        }
+        assert named <= set(mcp_server.MCP_CAPABILITIES)
+
+    def test_a_section_nobody_classified_is_withheld_under_every_profile(
+        self, monkeypatch,
+    ):
+        monkeypatch.setattr(
+            mcp_server, "DIGEST_SOURCES",
+            (*mcp_server.DIGEST_SOURCES, "office_hours"),
+        )
+        withheld = mcp_server.withheld_digest_sections(
+            frozenset(mcp_server.MCP_CAPABILITIES),
+        )
+        assert set(withheld) == {"office_hours"}
+
+    def test_digest_alone_reads_only_the_users_own_record(self, server_with):
+        server = server_with("digest")
+        client = _watched_demo()
+
+        digest, announced = self._digest(server, client)
+
+        assert digest["deadlines"] and digest["assignments"]
+        assert digest["updates"] == []
+        assert digest["notifications"] == []
+        assert digest["messages"] == []
+        assert digest["warnings"] == []
+        assert set(digest["withheld"]) == set(_DIGEST_SECTIONS)
+        for section, (capability, _) in _DIGEST_SECTIONS.items():
+            reason = digest["withheld"][section]
+            assert f"needs the '{capability}' capability" in reason
+            assert "WORSAGA_MCP_CAPABILITIES" in reason
+        # Not read and dropped: not read.
+        assert (
+            client.forum_reads, client.notification_reads, client.message_reads,
+        ) == (0, 0, 0)
+        # And nothing of other people's was collected, so nothing to announce.
+        assert announced == []
+        rendered = json.dumps(digest)
+        for theirs in ("Demo Classmate", "Study group", "Week 3 reading pack"):
+            assert theirs not in rendered
+
+    @pytest.mark.parametrize("section", sorted(_DIGEST_SECTIONS))
+    def test_each_section_is_read_once_its_own_capability_is_added(
+        self, server_with, section,
+    ):
+        capability, counter = _DIGEST_SECTIONS[section]
+        server = server_with(f"digest,{capability}")
+        client = _watched_demo()
+
+        digest, announced = self._digest(server, client)
+
+        assert digest[section], section
+        assert getattr(client, counter) > 0
+        others = set(_DIGEST_SECTIONS) - {section}
+        assert set(digest["withheld"]) == others
+        for other in others:
+            assert digest[other] == []
+            assert getattr(client, _DIGEST_SECTIONS[other][1]) == 0
+        assert len(announced) == 1
+
+    def test_with_every_capability_nothing_is_withheld(self, server_with):
+        server = server_with("all")
+        digest, announced = self._digest(server, _watched_demo())
+        assert "withheld" not in digest
+        assert digest["updates"] and digest["notifications"] and digest["messages"]
+        assert len(announced) == 1
+
+    def test_a_host_given_digest_alone_receives_none_of_it(self, server_with):
+        """The same thing, as a real client session is answered."""
+        from test_mcp_server import call_through_a_client
+
+        server = server_with("digest")
+        with patch.object(server, "_get_client", return_value=_watched_demo()):
+            result = call_through_a_client(server, "get_digest", {"since_days": 30})
+
+        assert result.isError is False
+        digest = result.structuredContent
+        assert digest["deadlines"] and set(digest["withheld"]) == set(_DIGEST_SECTIONS)
+        received = json.dumps(digest) + "".join(b.text for b in result.content)
+        for theirs in ("Demo Classmate", "Study group", "Week 3 reading pack"):
+            assert theirs not in received
+
+    def test_forum_posts_do_not_arrive_through_the_notifications_section(
+        self, server_with,
+    ):
+        server = server_with("digest,notifications")
+        digest, _ = self._digest(server, _client_with_forum_notifications())
+
+        assert [row["subject"] for row in digest["notifications"]] == [
+            "No origin given", "Due soon",
+        ]
+        reason = digest["withheld"]["notifications"]
+        assert reason.startswith("3 from the forum module left out")
+        assert "needs the 'forums' capability" in reason
+        assert "Question 4" not in json.dumps(digest)
+
+
+def _client_with_forum_notifications():
+    """A demo client whose notifications include what the forum module sends."""
+    from worsaga.demo import DEMO_BASE_URL, DemoMoodleClient
+
+    class _Client(DemoMoodleClient):
+        def get_popup_notifications(self, unread_only=False):
+            return {"notifications": [
+                {"id": 1, "component": "mod_assign", "subject": "Due soon",
+                 "fullmessage": "Problem Set 3 is due.", "timecreated": 10,
+                 "read": False},
+                {"id": 2, "component": "mod_forum", "eventtype": "posts",
+                 "subject": "Re: Question 4",
+                 "fullmessage": "Has anyone solved it? I am stuck.",
+                 "userfromfullname": "A. Student", "timecreated": 20,
+                 "read": False,
+                 "contexturl": f"{DEMO_BASE_URL}/mod/forum/discuss.php?d=12"},
+                {"id": 3, "component": "mod_forum", "eventtype": "digests",
+                 "subject": "Forum digest: 4 posts", "timecreated": 30,
+                 "fullmessage": "Question 4 again, and three others.",
+                 "read": True},
+                {"id": 4, "component": " MOD_Forum ", "subject": "Re: Question 4",
+                 "userfromfullname": "B. Student", "timecreated": 35,
+                 "read": False},
+                {"id": 5, "subject": "No origin given", "timecreated": 40,
+                 "read": False},
+            ]}
+
+    return _Client()
+
+
+class TestForumPostsInNotifications:
+    """Moodle sends a forum post to its subscribers as a notification.
+
+    With ``notifications`` and without ``forums`` that was a second way
+    to read the forums: subject, author, the opening of the post, and a
+    link to the discussion.
+    """
+
+    def _notifications(self, server, **kwargs):
+        with patch.object(
+            server, "_get_client",
+            return_value=_client_with_forum_notifications(),
+        ), patch.object(
+            server, "announce_third_party_collection", lambda *a, **k: False,
+        ):
+            return server.get_notifications(**kwargs)
+
+    def test_without_forums_they_are_left_out_and_counted(self, server_with):
+        server = server_with("notifications")
+
+        result = self._notifications(server)
+
+        assert [row.get("subject") for row in result[:-1]] == [
+            "No origin given", "Due soon",
+        ]
+        note = result[-1]
+        assert set(note) == {"withheld", "reason"}
+        assert note["withheld"] == 3
+        assert "needs the 'forums' capability" in note["reason"]
+        assert "WORSAGA_MCP_CAPABILITIES" in note["reason"]
+        rendered = json.dumps(result)
+        for theirs in ("Question 4", "A. Student", "B. Student", "discuss.php",
+                       "Forum digest", "stuck"):
+            assert theirs not in rendered
+
+    def test_one_that_does_not_say_where_it_came_from_stays(self, server_with):
+        """The user did grant notifications; only a stated origin is acted on."""
+        server = server_with("notifications")
+        subjects = [row.get("subject") for row in self._notifications(server)]
+        assert "No origin given" in subjects
+
+    def test_with_forums_they_are_returned_like_any_other(self, server_with):
+        server = server_with("notifications,forums")
+
+        result = self._notifications(server)
+
+        assert [row["id"] for row in result] == [5, 4, 3, 2, 1]
+        assert all("withheld" not in row for row in result)
+
+    def test_the_count_is_of_what_would_have_been_listed(self, server_with):
+        server = server_with("notifications")
+        result = self._notifications(server, unread_only=True)
+        # The digest notification is already read, so it was never due.
+        assert result[-1]["withheld"] == 2
+
+    def test_nothing_is_appended_when_nothing_was_left_out(self, server_with):
+        from worsaga.demo import DemoMoodleClient
+
+        server = server_with("notifications")
+        with patch.object(server, "_get_client", return_value=DemoMoodleClient()):
+            result = server.get_notifications()
+        assert len(result) == 3
+        assert all("withheld" not in row for row in result)
+
+    def test_a_host_receives_the_same_answer(self, server_with):
+        from test_mcp_server import call_through_a_client
+
+        server = server_with("notifications")
+        with patch.object(
+            server, "_get_client",
+            return_value=_client_with_forum_notifications(),
+        ):
+            result = call_through_a_client(server, "get_notifications")
+
+        assert result.isError is False
+        listed = result.structuredContent["result"]
+        assert listed[-1]["withheld"] == 3
+        received = json.dumps(listed) + "".join(b.text for b in result.content)
+        assert "Question 4" not in received and "A. Student" not in received
+
+
 class TestACategoryNameIsNeverSentBack:
     """What was typed where a category belongs is answered, not repeated.
 

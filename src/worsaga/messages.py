@@ -86,13 +86,65 @@ def normalize_messages(payload: dict[str, Any] | list[Any]) -> list[dict[str, An
     return records
 
 
+#: The component Moodle's forum module names on the notifications it
+#: sends: one for a post in a discussion the user follows, or one digest
+#: of several.
+FORUM_NOTIFICATION_COMPONENT = "mod_forum"
+
+
+def is_forum_notification(item: Any) -> bool:
+    """Whether a raw popup notification says the forum module sent it.
+
+    Moodle's popup payload names the ``component`` that generated each
+    notification. For a forum post that is ``mod_forum``, and the record
+    is the post in miniature: its subject, its author, the opening of its
+    text, and a link to the discussion. That makes it forum content
+    arriving by another door, which is why a caller may want it kept
+    apart from a notification that an assignment is due.
+
+    Only what the record itself says is used. One that names no
+    component, or a different one, is not a forum post as far as anything
+    in it can show, and is left with the rest.
+    """
+    if not isinstance(item, dict):
+        return False
+    component = str(item.get("component") or "").strip().lower()
+    return component == FORUM_NOTIFICATION_COMPONENT
+
+
+def _unread(records: list[dict[str, Any]], unread_only: bool) -> list[dict[str, Any]]:
+    if not unread_only:
+        return records
+    return [record for record in records if record.get("read") is not True]
+
+
 def get_notifications(client: MoodleClient, unread_only: bool = False) -> list[dict[str, Any]]:
     """Return popup notifications without marking them read."""
     payload = client.get_popup_notifications(unread_only=unread_only)
-    records = normalize_notifications(payload)
-    if unread_only:
-        records = [record for record in records if record.get("read") is not True]
-    return records
+    return _unread(normalize_notifications(payload), unread_only)
+
+
+def get_notifications_without_forum_posts(
+    client: MoodleClient, unread_only: bool = False,
+) -> tuple[list[dict[str, Any]], int]:
+    """Return the notifications the forum module did not send, and how many it did.
+
+    The same read as :func:`get_notifications`, for a caller that may be
+    shown notifications but not forum content. The second value counts
+    the records left out - after the same *unread_only* rule, so it is
+    the number that would otherwise have been in the list - and nothing
+    else about them is returned. See :func:`is_forum_notification` for
+    how one is recognised.
+    """
+    payload = client.get_popup_notifications(unread_only=unread_only)
+    items = payload.get("notifications", []) if isinstance(payload, dict) else payload
+    items = items if isinstance(items, list) else []
+    kept = [item for item in items if not is_forum_notification(item)]
+    from_forums = [item for item in items if is_forum_notification(item)]
+    return (
+        _unread(normalize_notifications(kept), unread_only),
+        len(_unread(normalize_notifications(from_forums), unread_only)),
+    )
 
 
 def get_messages(client: MoodleClient, since_days: int | None = None) -> list[dict[str, Any]]:

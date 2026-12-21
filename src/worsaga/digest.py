@@ -2,14 +2,23 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from worsaga.assignments import get_assignments
 from worsaga.client import MoodleClient, MoodleWriteAttemptError
 from worsaga.concurrency import ProgressCallback
 from worsaga.deadlines import get_upcoming_deadlines
 from worsaga.forums import get_latest_updates
-from worsaga.messages import get_messages, get_notifications
+from worsaga.messages import (
+    get_messages,
+    get_notifications,
+    get_notifications_without_forum_posts,
+)
+
+#: The digest's sections, in the order their sources run. The first two
+#: are the user's own record; the other three read what other people
+#: wrote.
+DIGEST_SOURCES = ("deadlines", "assignments", "updates", "notifications", "messages")
 
 
 def _safe_source(
@@ -32,6 +41,8 @@ def get_digest(
     *,
     since_days: int = 1,
     on_progress: ProgressCallback | None = None,
+    withheld: Mapping[str, str] | None = None,
+    forum_posts_withheld: str | None = None,
 ) -> dict[str, Any]:
     """Return a live digest; partial source failures become warnings.
 
@@ -39,6 +50,20 @@ def get_digest(
     per-forum concurrency, which is where the time goes). ``on_progress``
     (default silent) reports one completed source at a time so a caller can
     show liveness instead of a multi-second hang.
+
+    A caller that may not be shown everything says so with the last two
+    arguments; ``worsaga digest`` passes neither and its result is what
+    it always was. *withheld* maps a section in :data:`DIGEST_SOURCES` to
+    the reason it is not to be read: its source is not called at all, so
+    no request is made for it, and its section is an empty list.
+    *forum_posts_withheld*, when given, is the reason forum content is
+    not to be shown: the notifications source then leaves out what the
+    forum module sent (see
+    :func:`worsaga.messages.get_notifications_without_forum_posts`).
+    Either way the result gains a ``withheld`` entry mapping each
+    affected section to its reason, with the number of notifications left
+    out in front of theirs, so an empty section is never mistaken for a
+    quiet week.
 
     The enrolled-course list is fetched **once** for the whole digest and
     handed to the three sources that need it. Each of them used to list the
@@ -49,6 +74,23 @@ def get_digest(
     own warnings, exactly as before.
     """
     warnings: list[str] = []
+    not_read = {
+        name: reason for name, reason in (withheld or {}).items()
+        if name in DIGEST_SOURCES
+    }
+    left_out: dict[str, str] = dict(not_read)
+
+    def _notifications() -> list[dict[str, Any]]:
+        if forum_posts_withheld is None:
+            return get_notifications(client)
+        records, from_forums = get_notifications_without_forum_posts(client)
+        if from_forums:
+            left_out["notifications"] = (
+                f"{from_forums} from the forum module left out: "
+                f"{forum_posts_withheld}"
+            )
+        return records
+
     try:
         courses: list[dict[str, Any]] | None = client.get_courses()
     except Exception:
@@ -62,16 +104,17 @@ def get_digest(
         ("updates", lambda: get_latest_updates(
             client, since_days=since_days, courses=courses,
         )),
-        ("notifications", lambda: get_notifications(client)),
+        ("notifications", _notifications),
         ("messages", lambda: get_messages(client, since_days=since_days)),
     ]
-    collected: dict[str, Any] = {}
-    total = len(sources)
-    for index, (name, fn) in enumerate(sources, start=1):
+    collected: dict[str, Any] = {name: [] for name, _ in sources}
+    to_read = [(name, fn) for name, fn in sources if name not in not_read]
+    total = len(to_read)
+    for index, (name, fn) in enumerate(to_read, start=1):
         collected[name] = _safe_source(name, warnings, fn, [])
         if on_progress is not None:
             on_progress(index, total, name)
-    return {
+    digest = {
         "since_days": since_days,
         "deadlines": collected["deadlines"],
         "assignments": collected["assignments"],
@@ -80,3 +123,6 @@ def get_digest(
         "messages": collected["messages"],
         "warnings": warnings,
     }
+    if left_out:
+        digest["withheld"] = left_out
+    return digest
