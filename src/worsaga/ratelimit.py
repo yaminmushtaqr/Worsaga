@@ -364,19 +364,33 @@ class OriginCoordinator:
             self._next_start = start + self.min_gap
             return start, start - now
 
-    def _cooldown_outlasts(self, start: float) -> bool:
-        """Whether the cooldown now ends after the reserved *start*.
+    def _settle_reservation(self, start: float) -> bool:
+        """Grant the reserved *start*, or give it back; True when granted.
 
-        Compared with the reservation rather than with the clock. A
-        reservation is never earlier than the cooldown known when it was
-        made, so "later than my start" can only mean the cooldown moved
-        while this thread slept — and it stays exact on a platform whose
-        monotonic clock ticks more coarsely than its sleep, where "is any
-        cooldown left right now?" would read a few milliseconds of an
-        already-honoured wait as a new one.
+        Granted unless the cooldown now ends after *start*. Compared with
+        the reservation rather than with the clock: a reservation is never
+        earlier than the cooldown known when it was made, so "later than my
+        start" can only mean the cooldown moved while this thread slept —
+        and it stays exact on a platform whose monotonic clock ticks more
+        coarsely than its sleep, where "is any cooldown left right now?"
+        would read a few milliseconds of an already-honoured wait as a new
+        one.
+
+        A reservation that is given up is handed back when it is still the
+        last one made. Nothing went out in it, so the next reservation
+        belongs right behind the cooldown; left in place, it would queue a
+        whole gap behind a slot nobody used, and a one-second cooldown
+        would cost a minute at the longest gap. When another request has
+        reserved behind this one, that reservation stands and nothing
+        moves: taking the slot back then would put two starts closer than
+        the gap.
         """
         with self._lock:
-            return self._cooldown_until > start
+            if self._cooldown_until <= start:
+                return True
+            if self._next_start == start + self.min_gap:
+                self._next_start = start
+            return False
 
     def acquire(self) -> float:
         """Wait for permission to issue one request; return its start time.
@@ -396,23 +410,29 @@ class OriginCoordinator:
         takes a new one behind the cooldown instead, and does so again if
         the cooldown moves again, so the start it finally returns is never
         earlier than the cooldown in force when it is granted.
+
+        That second look includes what other processes recorded. A wait is
+        exactly when another Worsaga process would have been refused and
+        written its cooldown down, so every wait here ends by re-reading
+        the shared record, whatever the usual interval between reads.
         """
         self._slots.acquire()
         try:
             if self.cooldown_remaining() <= 0:
                 # Only when this process believes it is clear to go: a
-                # coordinator already cooling down has nothing to learn,
-                # and this is the one place that touches the filesystem
-                # on the request path.
+                # coordinator that is about to wait looks afterwards, when
+                # the answer is still current.
                 self._maybe_refresh_cooldown()
             remaining = self.cooldown_remaining()
             if remaining > 0:
                 self._sleep(remaining)
+                self._maybe_refresh_cooldown(after_wait=True)
             while True:
                 start, wait = self._reserve()
                 if wait > 0:
                     self._sleep(wait)
-                if not self._cooldown_outlasts(start):
+                    self._maybe_refresh_cooldown(after_wait=True)
+                if self._settle_reservation(start):
                     return start
         except BaseException:
             self._slots.release()
@@ -497,7 +517,7 @@ class OriginCoordinator:
             return None
         return (info.st_mtime_ns, info.st_size)
 
-    def _maybe_refresh_cooldown(self) -> None:
+    def _maybe_refresh_cooldown(self, *, after_wait: bool = False) -> None:
         """Pick up a cooldown another process recorded since the last look.
 
         A ``watch`` loop lives for days; without this it would read the
@@ -505,18 +525,22 @@ class OriginCoordinator:
         sync`` run in another terminal was just told to back off.
 
         Two guards keep this off the hot path. It runs at most once per
-        :data:`STATE_REFRESH_SECONDS` of monotonic time, so a fan-out
-        cannot stat the file per request; and when it does run it compares
-        ``(mtime_ns, size)`` first, so an unchanged file costs one ``stat``
-        and no parse. Both are deliberately cheap rather than exact: a
-        cooldown noticed a second late is a second of ordinary pacing, and
-        the coordinator that *set* it is correct immediately.
+        :data:`STATE_REFRESH_SECONDS` of monotonic time, so requests that
+        go out without waiting do not stat the file each; and when it does
+        run it compares ``(mtime_ns, size)`` first, so an unchanged file
+        costs one ``stat`` and no parse.
+
+        *after_wait* sets the first guard aside. A request that has just
+        waited is about to go out on the strength of a look taken before
+        the wait, and the interval is longer than the ordinary gap between
+        requests, so it would hide a cooldown written during that very
+        wait. One ``stat`` per request that had to wait is the price.
         """
         if not self._reads_state:
             return
         with self._lock:
             now = self._monotonic()
-            if now < self._next_state_check:
+            if not after_wait and now < self._next_state_check:
                 return
             self._next_state_check = now + STATE_REFRESH_SECONDS
         stamp = self._state_fingerprint()

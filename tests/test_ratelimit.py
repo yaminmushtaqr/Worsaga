@@ -488,9 +488,47 @@ class TestCooldownIsRecheckedWhenTheSlotComesDue:
             pass
         with coordinator.request_slot() as second:
             pass
-        # The abandoned reservation is not handed to anyone: the next
-        # request is still a full gap behind the one that waited.
+        # Wherever the reservation it gave up went, the next request is
+        # still a full gap behind the one that waited.
         assert round(second - first, 6) == 0.25
+
+    def test_a_short_cooldown_costs_its_own_length_not_a_whole_gap(self):
+        # The longest gap, and a one-second refusal landing just as the
+        # reserved slot comes due. Nothing went out in that slot, so the
+        # request belongs one second later, not a whole gap behind it.
+        coordinator, clock = self._primed([1], min_gap=60.0)
+        with coordinator.request_slot() as start:
+            pass
+        assert clock.sleeps == [60.0, 1.0]
+        assert start == 1061.0
+        # And the request after it is one gap behind that, not two.
+        with coordinator.request_slot() as following:
+            pass
+        assert following == 1121.0
+
+    def test_a_reservation_somebody_queued_behind_is_not_taken_back(self):
+        # Another request has reserved the slot after this one. Handing
+        # the given-up slot back would put this request's new start inside
+        # that one's gap, so the later reservation stands.
+        clock = FakeClock()
+        holder: dict = {}
+        behind: list[float] = []
+
+        def sleep(seconds: float) -> None:
+            clock.sleep(seconds)
+            if not behind:
+                behind.append(holder["coordinator"]._reserve()[0])
+                holder["coordinator"].note_backpressure(retry_after="1")
+
+        coordinator = _coordinator(clock, min_gap=60.0, sleep_fn=sleep)
+        holder["coordinator"] = coordinator
+        with coordinator.request_slot():
+            pass
+        with coordinator.request_slot() as start:
+            pass
+        assert behind == [1120.0]
+        assert start == 1180.0
+        assert start - behind[0] >= 60.0
 
     def test_an_interrupted_sit_out_gives_the_slot_back(self):
         clock = FakeClock()
@@ -517,6 +555,115 @@ class TestCooldownIsRecheckedWhenTheSlotComesDue:
         # origin. There is only one, so it is free only if it came back.
         assert coordinator._slots.acquire(blocking=False)
         coordinator._slots.release()
+
+
+class TestAnotherProcessIsRefusedDuringTheWait:
+    """A cooldown written by another Worsaga process while this one waits.
+
+    Two coordinators stand for two processes: they share nothing but the
+    state file. The one under test is waiting — for its slot, or out a
+    cooldown of its own — when the other is told to back off, and must
+    not go on the wire inside the wait the server asked for.
+    """
+
+    WALL = 1_700_000_000.0
+
+    def _pair(self, tmp_path, *, min_gap, refusal, during_wait=1):
+        """Return ``(waiting, other, clock, waited)``.
+
+        Both run on one clock, wall time included, because the shared
+        record holds a wall-clock deadline. *other* is refused for
+        *refusal* seconds halfway through the *during_wait*-th time
+        *waiting* sleeps.
+        """
+        clock = FakeClock()
+        state = tmp_path / "backpressure.json"
+        waited: list[float] = []
+        holder: dict = {}
+
+        def wall() -> float:
+            return self.WALL + (clock.monotonic() - 1000.0)
+
+        def sleep(seconds: float) -> None:
+            waited.append(seconds)
+            if len(waited) == during_wait:
+                clock.sleep(seconds / 2)
+                holder["other"].note_backpressure(retry_after=str(refusal))
+                clock.sleep(seconds / 2)
+            else:
+                clock.sleep(seconds)
+
+        shared = {"state_path": state, "load_state": True, "now_fn": wall}
+        waiting = _coordinator(clock, min_gap=min_gap, sleep_fn=sleep, **shared)
+        holder["other"] = _coordinator(clock, min_gap=min_gap, **shared)
+        return waiting, holder["other"], clock, waited
+
+    @pytest.mark.parametrize("min_gap", [0.25, 10.0])
+    def test_a_request_waiting_for_its_slot_sits_it_out(self, tmp_path, min_gap):
+        # At the ordinary gap the whole wait is shorter than the interval
+        # between routine reads of the shared record, so a look that
+        # honoured that interval would not happen at all.
+        assert 0.25 < ratelimit.STATE_REFRESH_SECONDS < 10.0
+        waiting, _, clock, waited = self._pair(
+            tmp_path, min_gap=min_gap, refusal=60,
+        )
+        with waiting.request_slot():
+            pass
+        with waiting.request_slot() as start:
+            granted_at = clock.monotonic()
+        # Refused halfway through the gap, for sixty seconds from then.
+        deadline = 1000.0 + min_gap / 2 + 60.0
+        assert waited == [min_gap, 60.0 - min_gap / 2]
+        assert start == granted_at == deadline
+
+    def test_a_request_sitting_out_its_own_cooldown_sits_it_out(self, tmp_path):
+        # A short cooldown of this process's own is running, so nothing
+        # was read before the wait; the longer one the other process
+        # recorded during it must still be found afterwards.
+        waiting, _, clock, waited = self._pair(
+            tmp_path, min_gap=0.25, refusal=60,
+        )
+        waiting.note_backpressure(retry_after="2")
+        with waiting.request_slot() as start:
+            pass
+        assert waited == [2.0, 59.0]
+        assert start == 1061.0
+
+    def test_a_second_refusal_during_the_longer_wait_counts_too(self, tmp_path):
+        waiting, other, clock, waited = self._pair(
+            tmp_path, min_gap=0.25, refusal=60,
+        )
+        original = waiting._sleep
+
+        def sleep(seconds: float) -> None:
+            original(seconds)
+            if len(waited) == 2:
+                other.note_backpressure(retry_after="120")
+
+        waiting._sleep = sleep
+        with waiting.request_slot():
+            pass
+        with waiting.request_slot() as start:
+            pass
+        # Extended at the end of the first cooldown, for 120 s from then.
+        assert start == 1000.125 + 60.0 + 120.0
+
+    def test_an_unchanged_record_is_not_read_again(self, tmp_path, monkeypatch):
+        # Looking after every wait must stay one stat: the record is only
+        # parsed when it has changed.
+        waiting, _, _, _ = self._pair(
+            tmp_path, min_gap=0.25, refusal=60, during_wait=0,
+        )
+        reads: list[int] = []
+        real_read = ratelimit._read_state
+        monkeypatch.setattr(
+            ratelimit, "_read_state",
+            lambda path: reads.append(1) or real_read(path),
+        )
+        for _ in range(5):
+            with waiting.request_slot():
+                pass
+        assert reads == []
 
 
 class TestRetryBudget:
