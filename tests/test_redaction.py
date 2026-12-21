@@ -2741,16 +2741,59 @@ def test_the_sweep_covers_every_mcp_tool(leaky_mcp):
 
 
 def _an_error(result):
-    """Whether a tool answered with an error instead of what it was asked for."""
+    """Whether a tool answered with an error instead of what it was asked for.
+
+    An error carries ``error``: alone, with an ``error_code``, or with the
+    ``candidates`` a material selection that found nothing lists. Or it
+    is a run whose ``outcome`` is ``failed``. The one answer that carries
+    ``error`` as part of what was asked for is the scheduled-sync check,
+    which reports a scheduler it could not ask as ``state`` ``unknown``
+    and says why there.
+    """
     records = result if isinstance(result, list) else [result]
     return any(
         isinstance(record, dict) and (
-            "error_code" in record
-            or set(record) == {"error"}
+            ("error" in record and "state" not in record)
+            or "error_code" in record
             or record.get("outcome") == "failed"
         )
         for record in records
     )
+
+
+@pytest.mark.parametrize("answer", [
+    {"error": "No materials found for week '99'.", "candidates": []},
+    {"error": "2 files match.", "candidates": [{"index": 0}, {"index": 1}]},
+    {"error": "no such course", "error_code": "course_not_found"},
+    [{"error": "slow down", "error_code": "rate_limited"}],
+    {"error": "a bare refusal"},
+    {"outcome": "failed", "warnings": []},
+])
+def test_the_sweep_knows_an_error_when_it_sees_one(answer):
+    assert _an_error(answer)
+
+
+@pytest.mark.parametrize("answer", [
+    {"platform": "linux", "installed": False, "state": "unknown",
+     "error": "systemctl not found; cannot inspect user systemd"},
+    {"outcome": "success", "warnings": ["one course could not be read"]},
+    {"notifications": []},
+    [],
+])
+def test_and_an_answer_when_it_sees_one(answer):
+    assert not _an_error(answer)
+
+
+def test_the_sweep_knows_a_material_selection_that_found_nothing(leaky_mcp):
+    """What the two material tools really answer for a week with none."""
+    course = next(
+        c["id"] for c in leaky_mcp.list_courses() if c["shortname"] == "ECON101"
+    )
+    for answer in (
+        leaky_mcp.download_material(course, "99", index=0),
+        leaky_mcp.extract_material(course, "99", index=0),
+    ):
+        assert _an_error(answer), answer
 
 
 def test_no_mcp_tool_returns_the_token(leaky_mcp):
