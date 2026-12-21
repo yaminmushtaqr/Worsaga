@@ -1089,9 +1089,12 @@ def download_material(
     # partial download, and concurrent downloads can never share (or
     # truncate) each other's temp file or final name. The temp file is
     # the one that becomes the download, permissions and all, so it is
-    # created owner-only like the reservation it replaces.
+    # created owner-only like the reservation it replaces. Its name is a
+    # short random one of its own in the same folder, not the file's
+    # name with more added: a long name would then pass the limit a
+    # volume puts on one name (255 characters on NTFS and most others).
     try:
-        fd, tmp_path = open_private_temp(dest_path, suffix=".part")
+        fd, tmp_path = open_private_temp(dest_dir / "download", suffix=".part")
     except OSError:
         dest_path.unlink(missing_ok=True)  # remove the empty placeholder
         raise

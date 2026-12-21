@@ -392,12 +392,50 @@ class TestDownloadPermissions:
 
         monkeypatch.setattr(secureio.os, "open", spy)
         monkeypatch.setattr(secureio, "_ON_WINDOWS", False)
+        made = []
+        real_helper = secureio.open_new_private_file
+
+        def helper(path, **kwargs):
+            made.append(Path(path).suffix)
+            return real_helper(path, **kwargs)
+
+        # The private helper, not merely a 0600 open: the standard
+        # library's own temporary files are created 0600 as well, and on
+        # Windows only the helper gives a file its own access list.
+        monkeypatch.setattr(secureio, "open_new_private_file", helper)
         mock_client = MagicMock()
         mock_client.download_file.return_value = b"data"
 
         download_material(mock_client, _materials()[0], output_dir=tmp_path)
 
         assert modes == [(".pdf", 0o600), (".part", 0o600)]
+        assert made == [".part"]
+
+    def test_a_long_file_name_fits_while_it_is_written(self, tmp_path, monkeypatch):
+        """The temporary file has a short name of its own: the file's own
+        name grown by a suffix can pass a volume's limit for one name."""
+        name = "n" * 236 + ".pdf"
+        made = []
+        real_helper = secureio.open_new_private_file
+
+        def helper(path, **kwargs):
+            made.append(Path(path))
+            return real_helper(path, **kwargs)
+
+        monkeypatch.setattr(secureio, "open_new_private_file", helper)
+        mock_client = MagicMock()
+        mock_client.download_file.return_value = b"data"
+
+        result = download_material(
+            mock_client, {**_materials()[0], "file_name": name}, output_dir=tmp_path,
+        )
+
+        assert Path(result["local_path"]).name == name
+        assert Path(result["local_path"]).read_bytes() == b"data"
+        [temporary] = made
+        assert temporary.parent == tmp_path
+        assert len(temporary.name) <= 32, temporary.name
+        assert not temporary.exists()
 
     @pytest.mark.skipif(
         os.name == "nt", reason="POSIX permissions are not applicable on Windows"
