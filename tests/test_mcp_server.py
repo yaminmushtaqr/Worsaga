@@ -2099,6 +2099,45 @@ class TestUnreadableStores:
         default_index_path()
         assert "private-relative" in capsys.readouterr().err
 
+    def test_where_the_stores_are_is_worked_out_once_a_session(
+        self, monkeypatch, caplog, capsys,
+    ):
+        """Each value of each record is looked at for the stores' paths.
+        Where the stores are is worked out once, as the session starts,
+        and not again for every record; outside a session it is looked up
+        each time, since an override may have changed since."""
+        import logging
+
+        looked_up = []
+        real = mcp_server._looked_up_spellings
+
+        def _counted():
+            looked_up.append(True)
+            return real()
+
+        monkeypatch.setattr(mcp_server, "_looked_up_spellings", _counted)
+        warned = logging.getLogger("worsaga.sync")
+
+        def _several():
+            for part in ("grades", "files", "forums"):
+                warned.warning("sync fetch failed for %s: %s", part, "timed out")
+
+        _, logged, _ = self._logged_in_a_session(monkeypatch, caplog, capsys, _several)
+
+        assert [line for line in logged if line.startswith("sync fetch failed")] == [
+            f"sync fetch failed for {part}: timed out"
+            for part in ("grades", "files", "forums")
+        ]
+        assert len(looked_up) == 1
+
+        looked_up.clear()
+        for part in ("grades", "files"):
+            mcp_server._no_local_path_in(logging.LogRecord(
+                "worsaga.sync", logging.WARNING, __file__, 1,
+                "sync fetch failed for %s", (part,), None,
+            ))
+        assert len(looked_up) == 2
+
     def test_where_worsaga_is_installed_is_not_in_a_record_either(
         self, tmp_path, monkeypatch, caplog, capsys,
     ):
