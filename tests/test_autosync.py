@@ -2828,6 +2828,25 @@ class TestDemoModeLeavesTheSchedulerAlone:
             "site": self.REAL_SITE, "installed_at": 1_700_000_000,
         })
 
+    @staticmethod
+    def _spy_on_the_state_file(monkeypatch):
+        """Every read of the sync state file, the real account's record.
+
+        Its sites' outcomes are the real account's; demo mode keeps none,
+        so a demo's status has nothing to look up in it.
+        """
+        from worsaga import syncstate
+
+        reads = []
+        real_load = syncstate._load_sites
+
+        def _load(path):
+            reads.append(path)
+            return real_load(path)
+
+        monkeypatch.setattr(syncstate, "_load_sites", _load)
+        return reads
+
     @pytest.mark.parametrize("how", ["flag", "env"])
     @pytest.mark.parametrize("structured", [False, True], ids=["text", "json"])
     def test_status_reads_nothing_real(
@@ -2841,9 +2860,11 @@ class TestDemoModeLeavesTheSchedulerAlone:
 
         argv = self._demo_argv(how, monkeypatch)
         run_sync(DemoMoodleClient())
+        state_reads = self._spy_on_the_state_file(monkeypatch)
         main([*(["--json"] if structured else []), *argv, "auto-sync", "status"])
         out = capsys.readouterr().out
         assert touched == []
+        assert state_reads == []
         assert self.REAL_SITE not in out
         assert "real-python" not in out
         if structured:
@@ -2873,10 +2894,12 @@ class TestDemoModeLeavesTheSchedulerAlone:
         plist.parent.mkdir(parents=True)
         plist.write_bytes(b"<plist/>\n")
         monkeypatch.setenv("WORSAGA_DEMO", "1")
+        state_reads = self._spy_on_the_state_file(monkeypatch)
 
         received = call_through_a_client(mcp_server, "get_autosync_status")
         assert received.isError is False
         answer = received.structuredContent
+        assert state_reads == []
         assert answer["installed"] is False
         assert answer["demo_mode"] is True
         assert answer["record"] is None

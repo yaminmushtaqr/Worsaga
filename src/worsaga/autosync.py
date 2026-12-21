@@ -1465,6 +1465,9 @@ def _attach_last_sync(result: dict[str, Any], *, demo: bool = False) -> None:
     Both readers are non-creating (status must never bring state into
     existence as a side effect) and both are skipped silently when no
     site is configured.
+
+    *demo* reads demo mode's own cache and nothing else: the sync state
+    file is the real account's record, and demo mode keeps none in it.
     """
     try:
         from worsaga.cache import read_last_sync_at
@@ -1483,6 +1486,8 @@ def _attach_last_sync(result: dict[str, Any], *, demo: bool = False) -> None:
         )
         if ts is not None:
             result["last_sync_at"] = ts
+        if demo:
+            return
         state = read_site_state(canonical_origin(client.base_url))
         if state:
             result["sync_state"] = state
