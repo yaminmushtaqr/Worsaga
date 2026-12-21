@@ -77,17 +77,37 @@ worthless.
   `worsaga setup --move-to-keyring`; `worsaga doctor` says where the token
   is, and warns when it is kept in two places. If the extra is installed
   but the store cannot be used (a locked keychain, a Linux session with no
-  Secret Service), setup stops and asks rather than falling back to plain
-  text on its own. On Windows the entry is kept on this machine only, not
-  roamed with the profile.
+  Secret Service, a `keyring` install that fails to load, or a backend the
+  package itself would not recommend, the plain-text file backends of
+  `keyrings.alt` among them), setup stops and asks rather than falling
+  back to plain text on its own; any other third-party backend you select
+  is trusted as the package presents it. On Windows the entry is kept on
+  this machine only, not roamed with the profile, unless you set
+  `KEYRING_PROPERTY_PERSIST` yourself.
+- **Which site gets the token.** A stored token is only ever sent to the
+  site it was stored for: a `--url` or `WORSAGA_URL` naming another site
+  is refused, and the token for that site has to be given explicitly. A
+  site address that contains the token itself is refused by setup before
+  anything is sent or saved.
+- **What is never lost.** Setup and `--move-to-keyring` read what a
+  credential store entry held before replacing it, and put it back if the
+  write, the check that it reads back, or the config file write that
+  follows fails. The config file names the entry setup wrote, so `logout`
+  removes that entry, and reports it when it cannot be found rather than
+  saying the token is gone. An error from the store about reading an
+  entry never repeats what the store said, which could include the token.
 - **File permissions.** The config file and every store Worsaga writes are
   owner-only: mode `0600` (directories `0700`) on Linux and macOS. On
   Windows, which has no such modes, each file and directory Worsaga creates
-  gets its own access list — full control for your account, SYSTEM and
-  Administrators, nothing inherited — so a folder that lets other users or
-  groups read its contents does not pass that on. Where Windows cannot
-  apply one (a FAT or exFAT drive, some network shares) Worsaga prints a
-  warning and the file keeps its folder's permissions. The config file is
+  — downloads and their temporary files included — is created with its
+  own access list, in the same call that creates it: full control for
+  your account, SYSTEM and Administrators, nothing inherited — so a folder
+  that lets other users or groups read its contents does not pass that on,
+  not even for a moment. Where Windows cannot apply one (a FAT or exFAT
+  drive, some network shares) Worsaga prints a warning and the file keeps
+  its folder's permissions; where the list would shut Worsaga's own
+  process out (some sandboxes), what the file had before is put back and
+  that is said too. The config file is
   in `%LOCALAPPDATA%\worsaga\worsaga\config.json`, inside your user
   profile. Files and folders written by older versions inherited the
   profile's permissions — which include any group another program has
