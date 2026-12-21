@@ -162,6 +162,7 @@ from worsaga.config import (
     _load_config_file,
     default_downloads_dir,
 )
+from worsaga.controls import strip_control_sequences
 from worsaga.courses import (
     CourseAmbiguousError,
     CourseResolutionError,
@@ -1052,6 +1053,8 @@ def _resolve_course_arg(
     """
     if course_id is None:
         return None, None
+    if _names_no_course(course_id):
+        return None, _no_course_named()
     try:
         return resolve_course_id(client, course_id), None
     except CourseAmbiguousError as exc:
@@ -1089,8 +1092,8 @@ def _means_all_courses(course_id: int | str | None) -> bool:
     The empty string is the other one, being what an argument left out
     arrives as. A string of nothing but spaces is neither: somebody sent
     it, it names no course, and reading it as "every course" would turn
-    a slip into the widest request the tool can make. It goes on to be
-    looked up like any other name, and is not found.
+    a slip into the widest request the tool can make. It is answered as
+    naming no course (:func:`_names_no_course`).
     """
     if course_id is None:
         return True
@@ -1105,6 +1108,34 @@ def _means_all_courses(course_id: int | str | None) -> bool:
         return int(text.strip()) == 0
     except ValueError:
         return False
+
+
+def _names_no_course(course_id: int | str | None) -> bool:
+    """Whether *course_id* is a string with no name in it at all.
+
+    Empty, or nothing but spaces and the characters a listing strips
+    from a short code. The course lookup compares what is left once
+    those are gone, and what is left of this is the empty string, which
+    is the start of every code: it was taken as the prefix of any course
+    whose code before its first ``_`` or ``-`` is two characters or
+    fewer, so a slip picked that course. Answered here, before the
+    lookup and without a request.
+    """
+    return isinstance(course_id, str) and not strip_control_sequences(
+        course_id,
+    ).strip()
+
+
+def _no_course_named() -> dict[str, Any]:
+    """Return the structured error for a course argument that names nothing."""
+    return {
+        "error": (
+            "The course given is blank: it holds nothing but spaces or "
+            "characters that do not show, so it names no course. Give a "
+            "numeric course id or a short code; list_courses shows both."
+        ),
+        "error_code": "course_not_found",
+    }
 
 
 @tool(
@@ -2452,7 +2483,9 @@ def build_search_index(
         courses. This tool fetches from Moodle, so the id is confirmed
         against your enrolled courses: an id or name that is not among them
         returns ``course_not_found``, and an ambiguous prefix returns
-        ``course_ambiguous`` with a ``candidates`` list.
+        ``course_ambiguous`` with a ``candidates`` list. A string of
+        nothing but spaces names no course and returns
+        ``course_not_found``.
     week : str
         Only index sections matching this week number or name
         (empty = the whole course).
@@ -2462,6 +2495,10 @@ def build_search_index(
         raisable from here.
     """
     client = _get_client()
+    if not _means_all_courses(course_id) and _names_no_course(course_id):
+        # The build looks a name up with the same lookup the other tools
+        # use, so one that names nothing stops here, as it does there.
+        return _no_course_named()
     try:
         # The course goes to the build as it was given. The build
         # confirms it against the course list it fetches anyway, after
@@ -2567,7 +2604,8 @@ def search_text(
         short-code has to be matched against your enrolled courses, which
         is the one case that contacts Moodle: an unknown name then returns
         ``course_not_found`` and an ambiguous prefix ``course_ambiguous``
-        with a ``candidates`` list.
+        with a ``candidates`` list. A string of nothing but spaces names
+        no course and returns ``course_not_found`` without a request.
     limit : int
         Maximum hits to return (default 20, clamped to 1-200).
     """

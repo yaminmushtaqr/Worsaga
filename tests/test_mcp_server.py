@@ -2156,9 +2156,8 @@ class TestAllCoursesSentinel:
     def test_a_string_of_spaces_is_not_every_course(self, blank):
         """It was sent, it names nothing, and it must not widen the call.
 
-        The build resolves a named course itself, so what matters is what
-        it is handed: the name to look up, and never the "every course"
-        that is no name at all. The search resolves it before reading.
+        Nor is it handed on to be looked up: neither the build nor the
+        index ever sees it.
         """
         handed = []
 
@@ -2167,16 +2166,77 @@ class TestAllCoursesSentinel:
             return {}
 
         def _must_not_run(*args, **kwargs):
-            raise AssertionError("a blank course became every course")
+            raise AssertionError("a blank course reached the index")
 
         with patch.object(mcp_server, "_get_client", return_value=_demo()), \
                 patch.object(mcp_server, "_build_text_index", _build), \
                 patch.object(mcp_server, "_search_text_index", _must_not_run):
-            mcp_server.build_search_index(course_id=blank)
+            built = mcp_server.build_search_index(course_id=blank)
             found = mcp_server.search_text("elasticity", course_id=blank)
 
-        assert handed == [blank]
+        assert handed == []
+        assert built["error_code"] == "course_not_found"
         assert found["error_code"] == "course_not_found"
+
+    def _with_a_two_letter_stem(self):
+        """The demo, with ECON101 filed under a code whose stem is two letters.
+
+        The stem is what comes before a code's first ``_`` or ``-``, and a
+        name up to two characters shorter than a stem is a prefix of it.
+        """
+        client = _demo()
+        # A copy: the demo's course list is one module-level list, shared
+        # by every demo client in the process.
+        client._data["courses"] = [dict(c) for c in client._data["courses"]]
+        renamed = 0
+        for course in client._data["courses"]:
+            if course["shortname"] == "ECON101":
+                course["shortname"] = "AA-101"
+                renamed += 1
+        assert renamed == 1
+        return client
+
+    @pytest.mark.parametrize("blank", ["   ", "\t", " \n ", "\u202e"])
+    def test_a_blank_name_does_not_pick_a_course_with_a_two_letter_stem(
+        self, blank,
+    ):
+        """What is left of it once spaces and hidden characters are gone is
+        the empty string, which starts every code. The lookup took it as a
+        prefix of ``AA-101``: the build indexed that course and the search
+        searched it."""
+        from worsaga.textindex import demo_index_path
+
+        client = self._with_a_two_letter_stem()
+        with patch.object(mcp_server, "_get_client", return_value=client):
+            built = mcp_server.build_search_index(course_id=blank, max_files=2)
+            found = mcp_server.search_text("elasticity", course_id=blank)
+
+        assert built["error_code"] == "course_not_found"
+        assert found["error_code"] == "course_not_found"
+        assert not demo_index_path().exists()
+
+    @pytest.mark.parametrize("blank", ["", "   ", "\u202e"])
+    def test_no_course_taking_tool_reads_a_blank_name_as_a_course(self, blank):
+        """The lookup every course-taking tool shares, which is where the
+        empty name met the short stem; only the two index tools read
+        ``""`` as every course, before it gets there."""
+        client = self._with_a_two_letter_stem()
+        with patch.object(mcp_server, "_get_client", return_value=client):
+            answers = {
+                "get_course_contents": mcp_server.get_course_contents(blank),
+                "get_week_materials": mcp_server.get_week_materials(blank, "1"),
+                "get_assignments": mcp_server.get_assignments(blank),
+                "get_calendar_events": mcp_server.get_calendar_events(blank),
+            }
+        for name, answer in answers.items():
+            assert isinstance(answer, dict), name
+            assert answer["error_code"] == "course_not_found", name
+
+    def test_the_two_letter_stem_still_answers_to_its_own_name(self):
+        client = self._with_a_two_letter_stem()
+        with patch.object(mcp_server, "_get_client", return_value=client):
+            contents = mcp_server.get_course_contents("AA")
+        assert isinstance(contents, list) and contents
 
     def test_spaces_reach_no_course_and_create_no_index(self, tmp_path):
         """The same with the build left in place: nothing is indexed."""
