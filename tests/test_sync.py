@@ -319,6 +319,25 @@ class TestAContentsReplyThatIsNotACourse:
         assert result["categories"]["files"]["synced"] is True
         assert result["categories"]["files"]["items"] == files
 
+    def test_a_course_name_no_encoder_will_take_is_named_escaped(
+        self, cache_path,
+    ):
+        """A short name with a lone surrogate, which JSON decodes as it is.
+
+        Quoted as it was in the warning, it made the whole result text no
+        UTF-8 encoder accepts, and an MCP host was handed an encoding
+        error in place of the run's outcome.
+        """
+        client = _FakeClient()
+        client.courses[0]["shortname"] = "X\ud800Y"
+        client.contents = [{"modules": {}}]
+
+        result = run_sync(client, cache_path=cache_path)
+
+        json.dumps(result, ensure_ascii=False).encode("utf-8")
+        assert result["categories"]["files"]["synced"] is False
+        assert [w for w in result["warnings"] if w.startswith("files: X\\ud800Y:")]
+
     def test_the_check_says_nothing_about_fields(self):
         from worsaga.sync import CourseContentsError, course_sections
 

@@ -95,6 +95,7 @@ from worsaga.cache import (
     demo_routed_path,
     sanitize_key,
     sanitize_payload,
+    storable_text,
     write_refusal,
 )
 from worsaga.client import MoodleClient, MoodleWriteAttemptError
@@ -547,9 +548,10 @@ def _fetch_file_metadata(
         except CourseContentsError as exc:
             # Strict like every other failure here: the category is
             # skipped, never recorded as a course with no files in it.
-            raise CourseContentsError(
-                f"{course.get('shortname') or course_id}: {exc}"
-            ) from None
+            # The name is escaped as the index build escapes it: one
+            # holding a lone surrogate made the whole result unencodable.
+            named = storable_text(str(course.get("shortname") or course_id))
+            raise CourseContentsError(f"{named}: {exc}") from None
         materials = strip_file_urls(
             extract_materials(sections, course_id, base_url=client.base_url)
         )
