@@ -1457,6 +1457,7 @@ _SCANNER = (
     '  printf \'%s\\n\' "$argument" >> "$SEEN/arguments"\n'
     '  case "$argument" in\n'
     "    --log-opts=*) options=${argument#--log-opts=} ;;\n"
+    '    --report-template=*) cp "${argument#--report-template=}" "$SEEN/template" ;;\n'
     "  esac\n"
     "done\n"
     'git log -p -U0 $options > "$SEEN/patches"\n'
@@ -1557,7 +1558,7 @@ class TestTheSecretScan:
         }
         # The checkout is the only action in the job: no action decides
         # what is scanned, and nothing asks the API for a list of commits.
-        assert [("uses",) in step for step in steps] == [True, False, False]
+        assert [("uses",) in step for step in steps] == [True, False, False, False]
         script = "\n".join(_commands(self.NAME, "secret-scan"))
         for narrowing in (
             "--first-parent", "--no-merges", "--max-count", "--since",
@@ -1752,8 +1753,55 @@ class TestTheSecretScan:
 
         assert [
             argument for argument in arguments
-            if not argument.startswith("--log-opts=")
-        ] == ["git", "--redact", "--no-banner", "--no-color", "."]
+            if not argument.startswith(("--log-opts=", "--report-template="))
+        ] == [
+            "git", "--redact", "--no-banner", "--no-color",
+            "--ignore-gitleaks-allow",
+            "--report-format=template", "--report-path=-",
+            ".",
+        ]
+        # Which rule, and where: a failing scan has to say where to look,
+        # and the report it prints names nothing else of a finding -- not
+        # the secret, the line, the match, the commit message or author.
+        template = (tmp_path / "seen" / "template").read_text()
+        fields = set(re.findall(r"\{\{[^}]*?\.(\w+)", template))
+        assert fields == {"RuleID", "Commit", "File", "StartLine"}
+        assert template.count("{{") == template.count("}}") == 6
+        assert "range ." in template and "{{ end }}" in template
+
+    @pytest.mark.parametrize(
+        "name", [".gitleaks.toml", ".gitleaksignore", ".gitleaks.yaml", ".gitleaks"],
+    )
+    def test_the_change_under_scan_cannot_bring_the_scanner_settings(
+        self, bash, tmp_path, name,
+    ):
+        """What counts as a finding is the scanner's to say, not the change's.
+
+        gitleaks reads its rules from .gitleaks.toml and the findings to
+        pass over from .gitleaksignore, both at the top of the checkout it
+        scans (cmd/root.go): a pull request could add either and clear
+        itself. Neither has ever been part of this repository, so one
+        there now is refused before the scan; and the scanner is told to
+        disregard the gitleaks:allow comments a line can carry about
+        itself (see the arguments held above).
+        """
+        steps = _jobs(self.NAME)["secret-scan"]
+        (refusal,) = [
+            index for index, step in enumerate(steps)
+            if "-name '.gitleaks*'" in step.get(("run",), "")
+        ]
+        assert refusal < steps.index(self._step("gitleaks git"))
+        checkout = tmp_path / "checkout"
+        checkout.mkdir()
+        (checkout / "README.md").write_text("notes\n")
+
+        clean = _run_step(bash, steps[refusal][("run",)], tmp_path, checkout, {})
+        (checkout / name).write_text("# settings\n")
+        brought = _run_step(bash, steps[refusal][("run",)], tmp_path, checkout, {})
+
+        assert clean.returncode == 0, clean.stderr
+        assert brought.returncode != 0
+        assert name in brought.stderr
 
     def test_every_commit_of_a_push_is_scanned(self, bash, tmp_path):
         commits = _history(tmp_path / "repo")
