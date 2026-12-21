@@ -525,9 +525,10 @@ def test_the_hostile_site_still_offers_its_files():
 
 
 #: Every command that prints something a course site wrote. `setup` asks
-#: questions, `watch` never returns and `auto-sync install` changes the
-#: machine's scheduler; none of the three is run here, and each prints
-#: through the same stream as these.
+#: questions and `auto-sync install` changes the machine's scheduler;
+#: neither is run here, and each prints through the same stream as these.
+#: `watch` runs one cycle, which on a fresh store is a baseline; the
+#: changes a later cycle prints are swept below.
 _COMMANDS = [
     ["courses"],
     ["courses", "--raw"],
@@ -559,6 +560,7 @@ _COMMANDS = [
     ["study-pack", "ECON101", "--week", "3"],
     ["sync"],
     ["changes"],
+    ["watch", "--cycles", "1", "--no-notify"],
     ["index", "ECON101"],
     ["search-text", "elasticity"],
     ["doctor"],
@@ -656,6 +658,79 @@ def test_the_changes_two_syncs_record_print_nothing_obeyed(
         document = json.loads(out)
         assert document["changes"] if isinstance(document, dict) else document
         assert _obeyed(document) == []
+
+
+#: Text with a credential parameter next to what JSON escapes, followed
+#: by everything the boundary removes.
+_BESIDE_AN_ESCAPE = 'note?token=x" end'
+
+
+class _RenamedHostileDemoClient(_EditedHostileDemoClient):
+    """The edited site with every grade item renamed to that text."""
+
+    def get_user_grade_items(self, course_id):
+        payload = super().get_user_grade_items(course_id)
+        for usergrade in payload.get("usergrades", []):
+            for item in usergrade.get("gradeitems", []):
+                item["itemname"] = f"Quiz {_BESIDE_AN_ESCAPE}{PLANT}"
+        return payload
+
+
+def _watch_once(mode, capsys, client_class):
+    argv = [*([mode] if mode else []), "watch", "--cycles", "1", "--no-notify"]
+    return _run(argv, capsys, client_class)
+
+
+def _watched_cycles(mode, out):
+    """The cycles a structured watch printed, read strictly.
+
+    One JSON object per line, every line one, or one YAML document per
+    cycle, each opened by its separator.
+    """
+    if mode == "--json":
+        assert out.endswith("\n"), out[-300:]
+        return [json.loads(line) for line in out.splitlines()]
+    yaml = pytest.importorskip("yaml")
+    assert out.startswith("---\n"), out[:300]
+    return list(yaml.safe_load_all(out))
+
+
+@pytest.mark.parametrize("mode", ["", "--json", "--yaml"])
+def test_the_changes_a_watch_cycle_prints_are_clean_and_parse(mode, capsys):
+    # One sync is the baseline; the watch cycle after it, against the
+    # renamed site, finds the changes and prints them as it goes.
+    assert _run(["sync"], capsys)[2] == 0
+    out, err, code = _watch_once(mode, capsys, _RenamedHostileDemoClient)
+    assert code == 0, err[-300:]
+    assert _obeyed(out) == [] and _obeyed(err) == [], out[:300]
+    struck = f'Quiz note?token={REDACTED}" end'
+    if not mode:
+        assert struck in out
+        return
+    cycles = _watched_cycles(mode, out)
+    assert [cycle["cycle"] for cycle in cycles] == [1]
+    assert _obeyed(cycles) == []
+    titles = {change["title"] for change in cycles[0]["changes"]}
+    assert struck in titles, sorted(titles)
+
+
+@pytest.mark.parametrize("mode", ["", "--json", "--yaml"])
+def test_a_failed_watch_cycle_prints_its_error_clean(mode, capsys):
+    # A cycle that raised carries the exception's own words, which no
+    # store has cleaned on the way.
+    failure = RuntimeError(f"the site said {_BESIDE_AN_ESCAPE}{PLANT}")
+    with patch("worsaga.watch.run_sync", side_effect=failure):
+        out, err, code = _watch_once(mode, capsys, HostileDemoClient)
+    assert code == 1, err[-300:]
+    assert _obeyed(out) == [] and _obeyed(err) == [], (out[:300], err[-300:])
+    struck = f'the site said note?token={REDACTED}" end'
+    if not mode:
+        assert struck in err
+        return
+    cycles = _watched_cycles(mode, out)
+    assert [(cycle["cycle"], cycle["ok"]) for cycle in cycles] == [(1, False)]
+    assert _obeyed(cycles) == []
+    assert cycles[0]["error"].startswith(struck), cycles[0]["error"]
 
 
 #: Arguments for every MCP tool. A tool with no entry fails the sweep, so

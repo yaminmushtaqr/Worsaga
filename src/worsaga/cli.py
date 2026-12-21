@@ -3280,15 +3280,20 @@ def cmd_watch(args: argparse.Namespace) -> None:
             token_has_worked = True
         if structured:
             # A clean stream contract: NDJSON (one compact object per
-            # line) for JSON, explicit document separators for YAML.
+            # line) for JSON, explicit document separators for YAML. Made
+            # fit to leave as a structure and printed as rendered, as
+            # every other structured answer is (_emit_data): a cycle's
+            # titles and a failed cycle's error are the site's text.
+            clean = redact_payload(result, redact_keys=True)
             if getattr(args, "yaml", False):
                 # Render before emitting the separator so a missing
                 # PyYAML fails cleanly instead of leaving a stray "---".
-                rendered = render_structured(result, yaml_mode=True)
-                print("---")
-                print(rendered, flush=True)
+                rendered = "---\n" + render_structured(clean, yaml_mode=True)
             else:
-                print(json.dumps(result, default=str), flush=True)
+                rendered = json.dumps(clean, default=str)
+            as_rendered = getattr(sys.stdout, "structured_output", None)
+            with as_rendered() if callable(as_rendered) else contextlib.nullcontext():
+                print(rendered, flush=True)
             return
         stamp = _display_timestamp(result.get("synced_at"))
 
