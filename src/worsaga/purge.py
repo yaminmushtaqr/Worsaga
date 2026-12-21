@@ -466,7 +466,9 @@ def _remember_stored_tokens(
                 reach.owned_look = _store_look(stored)
                 _remember_store_token(reach.owned_look, reach)
             elif look_in_store and config.points_to_store(stored):
-                _remember_store_token(_store_look(stored), reach)
+                _remember_store_token(
+                    _store_look(stored, already=reach.owned_look), reach,
+                )
             continue
         try:
             text = Path(path).read_text(encoding="utf-8", errors="replace")
@@ -2432,7 +2434,9 @@ def _store_entry_of(stored: dict[str, Any] | None) -> tuple[str, str] | None:
         return None
 
 
-def _store_look(stored: dict[str, Any] | None) -> dict[str, Any]:
+def _store_look(
+    stored: dict[str, Any] | None, *, already: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Ask the credential store, once, for the entry a config file leads to.
 
     The entry it records, or the one its site and user id name, whether
@@ -2441,6 +2445,10 @@ def _store_look(stored: dict[str, Any] | None) -> dict[str, Any]:
     could not be read, ``status`` the store's (None when there is no
     entry to ask for). A token read is registered with the output
     redactor before anything can print it.
+
+    *already* is what the store said for another file: when that file
+    leads to the same entry, its answer is this one's too, and the store
+    is not asked twice about one entry.
     """
     look: dict[str, Any] = {
         "stored": stored,
@@ -2451,6 +2459,15 @@ def _store_look(stored: dict[str, Any] | None) -> dict[str, Any]:
         "failure": None,
     }
     if look["entry"] is None:
+        return look
+    if (
+        already is not None and already["entry"] is not None
+        and credstore.same_entry(already["entry"], look["entry"])
+    ):
+        look.update(
+            status=already["status"], found=already["found"],
+            failure=already["failure"],
+        )
         return look
     look["status"] = credstore.status()
     if not look["status"].ready:
@@ -2751,19 +2768,45 @@ def _stored_for(stored: dict[str, Any], url: str | None) -> str:
         return ""
     if recorded is None:
         return beside
-    for site in (beside, url or "", from_env):
+    return _entry_site(recorded, stored, url)
+
+
+def _entry_site(
+    entry: tuple[str, str], stored: dict[str, Any], url: str | None,
+) -> str:
+    """The site a credential-store entry was made for, or ``""``.
+
+    An entry's name is made from its site, so of the sites known here -
+    the address beside it in *stored*, then one named for this run - the
+    one that makes the same name is the site it was made for. None
+    other is guessed.
+    """
+    for site in (_site_text(stored), url or "", os.environ.get("WORSAGA_URL", "")):
         try:
             service, _ = credstore.entry_name(config.canonical_moodle_url(site), 0)
         except ValueError:
             continue
-        if service.casefold() == recorded[0].casefold():
+        if service.casefold() == entry[0].casefold():
             return site
     return ""
 
 
+def _in_use_from_the_store(
+    external: Path | None, entry: tuple[str, str] | None,
+) -> bool:
+    """Whether the file in use, not Worsaga's, keeps its token in *entry*."""
+    if external is None or entry is None:
+        return False
+    theirs = _read_stored(external)
+    if not config.points_to_store(theirs):
+        return False
+    in_use = _store_entry_of(theirs)
+    return in_use is not None and credstore.same_entry(in_use, entry)
+
+
 def _revocation_site(
     *, url: str | None, external: Path | None, owned: Path | None,
-    shadowed: Path,
+    shadowed: Path, found: tuple[str, str] | None = None,
 ) -> str:
     """The site whose Security keys page revokes the token at issue, or ``""``.
 
@@ -2775,17 +2818,27 @@ def _revocation_site(
     for (:func:`_stored_for`), and never on the site of a file that does
     not hold it. *owned* is Worsaga's own file when it is the one in use;
     *shadowed* is that file whichever is.
+
+    *found* is the credential-store entry Worsaga's own file leads to,
+    when the store handed over a token from it although the file does
+    not say the token is there. That token is held for the file as much
+    as one it names, and is revoked on the site its entry was made for
+    (:func:`_entry_site`), or on none that can be named.
     """
     named = url or os.environ.get("WORSAGA_URL", "")
     in_use = owned if owned is not None else external
     stored = (_read_stored(in_use) if in_use is not None else None) or {}
     if _keeps_a_token(stored):
         return _stored_for(stored, url)
+    if owned is not None and found is not None:
+        return _entry_site(found, stored, url)
     if owned is not None or os.environ.get("WORSAGA_TOKEN", ""):
         return named or _site_text(stored)
     behind = _read_stored(shadowed) or {}
     if _keeps_a_token(behind):
         return _stored_for(behind, url)
+    if found is not None:
+        return _entry_site(found, behind, url)
     return named or _site_text(stored)
 
 
@@ -2881,7 +2934,7 @@ def _logout_decision(
     reach.add(store_token)
     site = _revocation_site(
         url=url, external=external, owned=owned if owned_in_use else None,
-        shadowed=owned,
+        shadowed=owned, found=look["entry"] if store_token is not None else None,
     )
     if _withheld(site, reach):
         site = ""
@@ -2907,11 +2960,14 @@ def _logout_decision(
         # a run reads here, and is left exactly as it is — so a token in
         # it is still on this machine, and that is said. So is one the
         # store still holds for it when the file no longer says so: the
-        # look above found it, and nothing here removes it either.
+        # look above found it, and nothing here removes it either -
+        # unless the file in use keeps its token in that same entry,
+        # which is then the token in use, said where that file is.
         in_file = _holds_token(owned)
         in_store = (
             store_action["remove_token"]
             if store_action is not None and not config.points_to_store(stored)
+            and not _in_use_from_the_store(external, look["entry"])
             else None
         )
         shadowed = in_file or in_store is not None

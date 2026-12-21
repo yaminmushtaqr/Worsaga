@@ -936,6 +936,95 @@ class TestWhatTheChecksFindIsNotPrinted:
         assert memory_store.entries == {entry: self.TOKEN}
         assert self.TOKEN not in out + err
 
+    @pytest.mark.parametrize("json_flag", [["--json"], []], ids=["json", "text"])
+    def test_that_entry_is_revoked_on_its_own_site(
+        self, memory_store, monkeypatch, capsys, tmp_path, json_flag,
+    ):
+        """The file in use names another site and holds no token. The
+        only token found is the entry for Worsaga's own file, and that is
+        the one revoked: on the site it was stored for, not on the site
+        of a file that holds nothing."""
+        self._owned(monkeypatch, {"url": SITE, "userid": 42})
+        memory_store.entries[credstore.entry_name(SITE, 42)] = self.TOKEN
+        other = tmp_path / "other.json"
+        other.write_text(json.dumps({"url": "https://other.test.invalid", "userid": 9}))
+
+        code, out, _ = _run(["--creds-path", str(other), *json_flag, "logout"], capsys)
+
+        assert code == 1
+        if json_flag:
+            assert json.loads(out)["revoke_url"] == TOKEN_PAGE
+        assert TOKEN_PAGE in out
+        assert "other.test.invalid/user/managetoken.php" not in out
+
+    def test_an_entry_whose_site_is_not_known_names_no_page(
+        self, memory_store, monkeypatch, capsys, tmp_path,
+    ):
+        """Worsaga's own file records an entry made for another site than
+        the one it now gives, and no site named for the run is that one:
+        no page is named, rather than either file's site."""
+        service, user = credstore.entry_name(SITE, 42)
+        self._owned(monkeypatch, {
+            "url": "https://renamed.test.invalid", "userid": 42,
+            "token_entry": {"service": service, "username": user},
+        })
+        memory_store.entries[(service, user)] = self.TOKEN
+        other = tmp_path / "other.json"
+        other.write_text(json.dumps({"url": "https://other.test.invalid", "userid": 9}))
+
+        code, out, _ = _run(
+            ["--creds-path", str(other), "--json", "logout"], capsys,
+        )
+
+        assert code == 1
+        assert json.loads(out)["revoke_url"] == ""
+        assert "managetoken.php" not in out
+
+    def test_an_entry_worsagas_own_file_leads_to_is_revoked_on_its_site(
+        self, memory_store, monkeypatch, capsys,
+    ):
+        """In use, and with no token named in it: the entry for its site
+        and user id is what the logout removes, whatever site the run was
+        given."""
+        self._owned(monkeypatch, {"url": SITE, "userid": 42})
+        entry = credstore.entry_name(SITE, 42)
+        memory_store.entries[entry] = self.TOKEN
+
+        code, out, _ = _run(
+            ["--url", "https://school.test.invalid", "--json", "logout"], capsys,
+        )
+
+        assert code == 0
+        assert memory_store.entries == {}
+        assert json.loads(out)["revoke_url"] == TOKEN_PAGE
+
+    def test_one_entry_two_files_name_is_asked_for_once_and_described_once(
+        self, memory_store, monkeypatch, capsys, tmp_path,
+    ):
+        """The file in use keeps its token in the entry Worsaga's own file
+        leads to as well. One entry, one question to the store, and it is
+        not then also called a token that is not in use."""
+        self._owned(monkeypatch, {"url": SITE, "userid": 42})
+        entry = credstore.entry_name(SITE, 42)
+        memory_store.entries[entry] = self.TOKEN
+        other = tmp_path / "other.json"
+        other.write_text(json.dumps(
+            {"url": SITE, "userid": 42, "token_store": "keyring"},
+        ))
+
+        code, out, err = _run(
+            ["--creds-path", str(other), "--json", "logout"], capsys,
+        )
+
+        assert code == 1
+        result = json.loads(out)
+        assert memory_store.calls.count(("get", *entry)) == 1
+        assert "points to a token in the operating system's credential store" in result["error"]
+        assert "not the one in use" not in result["error"]
+        assert result["revoke_url"] == TOKEN_PAGE
+        assert memory_store.entries == {entry: self.TOKEN}
+        assert self.TOKEN not in out + err
+
     @pytest.mark.parametrize(
         "argv",
         [
