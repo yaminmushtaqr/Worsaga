@@ -222,7 +222,9 @@ changing the version and commit the lock with the release. CI installs with
 `uv sync --locked`, which stops on a lock that is out of step rather than
 re-resolving it, so a release commit that forgets this fails every test job
 instead of being tested against something other than what the lock says.
-The same goes for any change to a dependency range.
+The publishing workflow runs its tests the same way, so a tag on such a
+commit publishes nothing. The same goes for any change to a dependency
+range.
 
 Published versions and release tags are immutable. Never move or reuse a tag
 after its distributions reach PyPI: PyPI will not replace a filename that has
@@ -254,8 +256,9 @@ test and no workflow can check them:
 
 Dependabot keeps the pinned actions and `uv.lock` current. It does not see
 two versions that are written inside the workflows and raised by hand: the
-uv version (`version:` in `ci.yml` and `dependency-audit.yml`, which must
-agree), and the gitleaks version with its digest in `ci.yml`.
+uv version (`version:` in `ci.yml`, `dependency-audit.yml` and
+`publish.yml`, which must agree), and the gitleaks version with its digest
+in `ci.yml`.
 
 When the dependency audit fails, the workflow file lists the ways forward
 in order: take the fixed version into the lock, change the declared range,

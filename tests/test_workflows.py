@@ -462,6 +462,10 @@ class TestThePublishingWorkflow:
         manifest is stored as an artifact in the step straight after the
         audit, where nothing from the tree has run yet. What the job that
         publishes does with that stored copy is the next test.
+
+        When the project does run, it runs on what uv.lock pins, as the
+        jobs in ci.yml that gate a change do: the tests a release rests on
+        are not to be run against whatever was resolved that morning.
         """
         text = (WORKFLOWS / "publish.yml").read_text(encoding="utf-8")
         build = [
@@ -485,6 +489,37 @@ class TestThePublishingWorkflow:
         ]
         assert len(between) == 1
         assert between[0][0] == ("uses",) and "upload-artifact" in between[0][1]
+
+        steps = _jobs("publish.yml")["build"]
+        kept = next(
+            index for index, step in enumerate(steps)
+            if step.get(("with", "name")) == "release-digests"
+        )
+        (uv,) = [
+            index for index, step in enumerate(steps)
+            if "astral-sh/setup-uv@" in step.get(("uses",), "")
+        ]
+        (tested,) = [
+            index for index, step in enumerate(steps)
+            if "pytest" in step.get(("run",), "")
+        ]
+        (python,) = [
+            step[("with", "python-version")] for step in steps
+            if "actions/setup-python@" in step.get(("uses",), "")
+        ]
+        assert kept < uv < tested
+        # Installed from the lock and nothing else, and run as installed.
+        assert _script(steps[tested]) == [
+            "uv sync --locked --all-extras",
+            "uv run --no-sync python -m pytest -q",
+        ]
+        assert not any(
+            re.search(r"pip install\b.*(-e |\.\[)", line)
+            for line in _commands("publish.yml", "build")
+        )
+        # On the interpreter installed for the job, and no other.
+        assert steps[tested].get(("env", "UV_PYTHON")) == python
+        assert steps[tested].get(("env", "UV_PYTHON_DOWNLOADS")) == "never"
 
     def test_nothing_is_published_until_it_matches_the_stored_digests(self):
         """Fetch both, compare them, and only then publish: in that order.
