@@ -91,7 +91,7 @@ import traceback
 import urllib.parse
 from typing import Any, Iterable, Iterator, Sequence
 
-from worsaga.controls import cut_text, split_unfinished, strip_control_sequences
+from worsaga.controls import cut_point, split_unfinished, strip_control_sequences
 
 #: What a redacted value is replaced with. Says nothing about the
 #: original — not its length, not a prefix — so a captured transcript
@@ -366,23 +366,42 @@ def cut_to_leave(
     returned whole. Otherwise *marker*, if given, is appended to show the
     loss and counts toward *limit*; a *limit* with no room for it gets a
     plain cut.
+
+    A run of asterisks is read as markers from its start, three at a
+    time, with whatever is left over at its end as ordinary characters:
+    the text no longer says which of them a redaction put there, and this
+    is the reading that moves the cut back by two characters at most. It
+    is worked out once, from the characters either side of the cut, so a
+    long run of literal asterisks costs one look along it.
     """
     fitted = fit_to_leave(str(text), secrets=secrets)
     if len(fitted) <= limit:
         return fitted
     if len(marker) >= limit:
         marker = ""
-    end = max(0, limit - len(marker))
-    while True:
-        end = len(cut_text(fitted, end))
-        inside = [
-            start for start in range(max(0, end - len(REDACTED) + 1), end)
-            if fitted.startswith(REDACTED, start)
-        ]
-        if not inside:
-            break
-        end = inside[0]
-    return fitted[:end] + marker
+    end = cut_point(fitted, max(0, limit - len(marker)))
+    return fitted[:_outside_a_marker(fitted, end)] + marker
+
+
+def _outside_a_marker(text: str, end: int) -> int:
+    """Return *end*, moved back to the start of a marker it would cut.
+
+    The marker is one character repeated (:data:`REDACTED`), so a cut can
+    only fall inside one where that character is on both sides of it.
+    """
+    char, size = REDACTED[0], len(REDACTED)
+    if not 0 < end < len(text) or text[end - 1] != char or text[end] != char:
+        return end
+    start = end - 1
+    while start and text[start - 1] == char:
+        start -= 1
+    stop = end + 1
+    while stop < len(text) and text[stop] == char:
+        stop += 1
+    inside = (end - start) % size
+    if inside and end - inside + size <= stop:
+        return end - inside
+    return end
 
 
 def redact_payload(

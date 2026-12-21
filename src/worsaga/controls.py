@@ -19,6 +19,7 @@ import re
 
 __all__ = [
     "MAX_STRING_PAYLOAD",
+    "cut_point",
     "cut_text",
     "encodable_text",
     "split_unfinished",
@@ -164,16 +165,26 @@ def cut_text(text: str, limit: int) -> str:
     else that survives stripping is more than one character long in a way
     a cut could turn into something a terminal obeys.
     """
+    end = cut_point(text, limit)
+    return text if end == len(text) else text[:end]
+
+
+def cut_point(text: str, limit: int) -> int:
+    """Return where :func:`cut_text` cuts *text*, without cutting it.
+
+    For a caller that has more to check before it cuts, so that working
+    out the place costs nothing but the characters it looks at.
+    """
     if limit <= 0:
-        return ""
+        return 0
     if len(text) <= limit:
-        return text
+        return len(text)
     end = limit
     # A cancel tag (U+E007F) closes a flag, so a piece ending in one is
     # whole; any other trailing tag character is the front of a cut flag.
     while end and 0xE0000 <= ord(text[end - 1]) < 0xE007F:
         end -= 1
-    return text[:end]
+    return end
 
 
 def encodable_text(text: str) -> str:

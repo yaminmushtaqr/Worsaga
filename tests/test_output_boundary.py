@@ -955,6 +955,34 @@ class TestCutToLeave:
             cut = cut_to_leave(text, limit)
             assert _obeyed(cut) == [], (limit, cut)
 
+    @pytest.mark.parametrize("lead", ["", "\U0001F600", "notes "])
+    def test_a_run_of_asterisks_is_cut_once_and_kept(self, lead):
+        # Every overlapping "***" used to count as a marker, so the cut
+        # backed up three characters at a time, copying the text each
+        # time, all the way to the start of the run.
+        text = lead + "*" * 400_000
+        started = time.perf_counter()
+        cut = cut_to_leave(text, 200_000)
+        assert time.perf_counter() - started < 1.0
+        assert text.startswith(cut)
+        assert 200_000 - len(REDACTED) < len(cut) <= 200_000
+
+    @pytest.mark.parametrize(
+        ("text", "limit", "expected"),
+        [
+            (f"ab {REDACTED} cd", 4, "ab "),
+            (f"ab {REDACTED} cd", 5, "ab "),
+            (f"ab {REDACTED} cd", 6, f"ab {REDACTED}"),
+            # Two markers side by side are two markers.
+            (f"ab {REDACTED}{REDACTED} cd", 7, f"ab {REDACTED}"),
+            (f"ab {REDACTED}{REDACTED} cd", 9, f"ab {REDACTED}{REDACTED}"),
+            # A lone asterisk after a marker is a character of its own.
+            (f"ab {REDACTED}* cd", 7, f"ab {REDACTED}*"),
+        ],
+    )
+    def test_the_cut_backs_up_only_out_of_a_marker(self, text, limit, expected):
+        assert cut_to_leave(text, limit) == expected
+
     def test_the_marker_counts_toward_the_limit(self):
         assert cut_to_leave("abcdefgh", 6, marker="...") == "abc..."
         assert cut_to_leave("abcdefgh", 8, marker="...") == "abcdefgh"
