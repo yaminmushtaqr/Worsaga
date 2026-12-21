@@ -17,6 +17,7 @@ from worsaga.config import (
     canonical_moodle_url,
     default_downloads_dir,
     default_state_dir,
+    remove_stored_token,
 )
 from worsaga.secureio import SecureWriteError
 from worsaga.textindex import default_index_path
@@ -1064,3 +1065,117 @@ class TestConfigCommandReportsEveryStore:
         assert payload["found"] is True
         assert Path(payload["config_path"]).is_absolute()
         assert Path(payload["config_path"]) == creds.resolve()
+
+
+class TestRemoveStoredToken:
+    """Taking the token out of the config file, and only the token."""
+
+    TOKEN = "token-that-logout-removes"
+
+    def _stored(self, tmp_path, **extra):
+        dest = tmp_path / "config.json"
+        MoodleConfig.write_config(
+            url="https://example.com/moodle", token=self.TOKEN, path=dest,
+            **extra,
+        )
+        return dest
+
+    def test_the_token_goes_and_everything_else_stays(self, tmp_path):
+        dest = self._stored(tmp_path, userid=7)
+
+        assert remove_stored_token(dest) is True
+
+        assert json.loads(dest.read_text()) == {
+            "url": "https://example.com/moodle", "userid": 7,
+        }
+
+    def test_the_default_is_worsagas_own_config_file(self):
+        from worsaga import config as config_module
+
+        dest = Path(config_module.DEFAULT_CONFIG_PATH)
+        MoodleConfig.write_config(
+            url="https://example.com", token=self.TOKEN, path=dest,
+        )
+
+        assert remove_stored_token() is True
+        assert "token" not in json.loads(dest.read_text())
+
+    def test_a_missing_file_is_nothing_to_remove(self, tmp_path):
+        dest = tmp_path / "config.json"
+
+        assert remove_stored_token(dest) is False
+        assert not dest.exists()
+
+    def test_a_file_with_no_token_is_not_rewritten(self, tmp_path, monkeypatch):
+        dest = tmp_path / "config.json"
+        dest.write_text('{"url":   "https://example.com"}')
+        monkeypatch.setattr(
+            "worsaga.config.write_private_file",
+            lambda *args, **kwargs: pytest.fail("rewrote a file with no token"),
+        )
+
+        assert remove_stored_token(dest) is False
+        assert dest.read_text() == '{"url":   "https://example.com"}'
+
+    @pytest.mark.parametrize("content", [
+        '{"url": "https://example.com", "token": "token-that-log',
+        '["token-that-logout-removes"]',
+        "",
+    ])
+    def test_a_file_that_is_not_a_config_is_deleted(self, tmp_path, content):
+        """It cannot be rewritten without a token nobody can locate in it."""
+        dest = tmp_path / "config.json"
+        dest.write_text(content)
+
+        assert remove_stored_token(dest) is True
+        assert not dest.exists()
+
+    def test_the_removed_token_is_struck_from_later_output(self, tmp_path):
+        from worsaga.redact import known_secrets
+
+        dest = self._stored(tmp_path)
+        from worsaga import redact
+
+        redact.forget_secrets()
+
+        remove_stored_token(dest)
+
+        assert self.TOKEN in known_secrets()
+
+    def test_a_write_that_fails_leaves_the_file_as_it_was(
+        self, tmp_path, monkeypatch,
+    ):
+        dest = self._stored(tmp_path)
+        before = dest.read_bytes()
+
+        def refuse(*args, **kwargs):
+            raise SecureWriteError("the rename was refused")
+
+        monkeypatch.setattr("worsaga.config.write_private_file", refuse)
+
+        with pytest.raises(OSError):
+            remove_stored_token(dest)
+        assert dest.read_bytes() == before
+
+    def test_a_config_that_is_a_link_is_not_written_through(self, tmp_path):
+        real = tmp_path / "real.json"
+        real.write_text(json.dumps({"url": "https://example.com",
+                                    "token": self.TOKEN}))
+        link = tmp_path / "config.json"
+        try:
+            os.symlink(real, link)
+        except (OSError, NotImplementedError):
+            pytest.skip("this platform will not create a symbolic link here")
+
+        with pytest.raises(OSError):
+            remove_stored_token(link)
+        assert json.loads(real.read_text())["token"] == self.TOKEN
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX permissions not on Windows")
+    def test_the_rewritten_file_is_owner_only(self, tmp_path):
+        dest = self._stored(tmp_path)
+        os.chmod(dest, 0o644)
+
+        remove_stored_token(dest)
+
+        assert oct(dest.stat().st_mode & 0o777) == "0o600"

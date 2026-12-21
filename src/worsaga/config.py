@@ -483,6 +483,52 @@ class MoodleConfig:
         )
 
 
+def remove_stored_token(path: Path | None = None) -> bool:
+    """Take the token out of Worsaga's own config file. True if one went.
+
+    The file is rewritten whole, without its ``token`` entry, through
+    :func:`worsaga.secureio.write_private_file`: owner-only from the
+    first byte and renamed into place, so there is never a moment where
+    the file is half-written or holds anything but the old content or
+    the new. The site address and user id stay, which is what lets a
+    later ``worsaga setup`` or ``worsaga purge`` still know which site
+    and account this machine was set up for.
+
+    A file that does not parse as a JSON object is **deleted** instead.
+    It cannot be rewritten without its token, because there is no saying
+    where in it the token is, and a logout that leaves it there has not
+    logged anybody out.
+
+    This removes the copy on this machine and nothing else. The old
+    bytes are not overwritten in place, and the token goes on working on
+    the server until it is revoked there; see ``worsaga logout``.
+
+    Missing file, or no token in it: ``False``, and nothing is written.
+    An ``OSError`` (a file that cannot be read, a destination that is a
+    symbolic link, a rename the system refused) propagates, because a
+    token that could not be removed must not be reported as removed.
+    """
+    dest = path or DEFAULT_CONFIG_PATH
+    try:
+        stored = _load_config_file(dest)
+    except FileNotFoundError:
+        return False
+    except ValueError:
+        stored = None
+    if not isinstance(stored, dict):
+        os.unlink(dest)
+        return True
+    token = stored.get("token")
+    if not token:
+        return False
+    # Before anything can raise: an error below names the file, and the
+    # token must already be something the output boundary strikes out.
+    remember_secret(token if isinstance(token, str) else None)
+    kept = {key: value for key, value in stored.items() if key != "token"}
+    write_private_file(dest, json.dumps(kept, indent=2) + "\n")
+    return True
+
+
 def test_connection(config: MoodleConfig | None = None) -> dict:
     """Verify credentials by calling core_webservice_get_site_info.
 
