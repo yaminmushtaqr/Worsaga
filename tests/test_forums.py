@@ -6,6 +6,7 @@ import pytest
 
 from worsaga.client import CourseNotFoundError, ForumNotFoundError
 from worsaga.forums import (
+    get_course_forums,
     get_forum_discussions,
     get_latest_updates,
     is_announcement_forum,
@@ -172,6 +173,55 @@ class TestOnlyTheListingsOwnForumsAreAskedAbout:
         with patch("time.time", return_value=1000 + 86400):
             get_latest_updates(client, since_days=1)
         assert asked == [5]
+
+    #: Entries whose ids name nothing as Moodle sent them. Read leniently,
+    #: the first two became forums 1 and 3, and the course of the next
+    #: five became the one course asked about.
+    NOT_IDS = {
+        "a flag for an id": {"id": True, "course": 1, "name": "Flag"},
+        "a fraction for an id": {"id": 3.5, "course": 1, "name": "Fraction"},
+        "a flag for a course": {"id": 7, "course": True, "name": "Flag"},
+        "no course": {"id": 8, "name": "Nowhere"},
+        "course zero": {"id": 9, "course": 0, "name": "Zero"},
+        "a fraction for a course": {"id": 10, "course": 1.0, "name": "Fraction"},
+        "a course that is not digits": {"id": 11, "course": "1a", "name": "Odd"},
+        "a negative course": {"id": 12, "course": -1, "name": "Negative"},
+        "not a forum at all": "Announcements",
+    }
+
+    @pytest.mark.parametrize("stray", list(NOT_IDS.values()), ids=list(NOT_IDS))
+    def test_ids_are_read_as_moodle_sent_them(self, stray):
+        listing = [{"id": 5, "course": 1, "name": "Announcements"}, stray]
+        client, asked = self._client(listing)
+        get_forum_discussions(client, 1)
+        assert asked == [5]
+        # Nor is it shown as one of the course's forums.
+        client, _ = self._client(listing)
+        assert [f["forum_id"] for f in get_course_forums(client, 1)] == [5]
+
+    def test_each_course_s_own_answer_is_checked_against_that_course(self):
+        # The batched call fails and each course is asked on its own. An
+        # answer about course 1 that puts a forum in course 2 is as
+        # inconsistent as any other, although course 2 is enrolled too.
+        client, asked = self._client([])
+        client.courses = [
+            {"id": 1, "shortname": "ECON101"}, {"id": 2, "shortname": "STAT120"},
+        ]
+
+        def forums(course_ids):
+            if course_ids == [1]:
+                return {"forums": [
+                    {"id": 5, "course": 1, "name": "Announcements"},
+                    {"id": 6, "course": 2, "name": "Announcements"},
+                ]}
+            if course_ids == [2]:
+                return {"forums": [{"id": 7, "course": 2, "name": "Seminar"}]}
+            raise RuntimeError("the batched listing was refused")
+
+        client.get_forums_by_courses = forums
+        with patch("time.time", return_value=1000 + 86400):
+            get_latest_updates(client, since_days=1)
+        assert sorted(asked) == [5, 7]
 
 
 def test_get_latest_updates_batches_forum_discovery():

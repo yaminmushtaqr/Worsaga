@@ -66,7 +66,7 @@ def _child_id(value: Any) -> int | None:
 def _listed_assignments(
     payload: Any, *, requested: set[int],
 ) -> list[dict[str, Any]]:
-    """Return the assignments a listing vouches for, to ask their status.
+    """Return the listing as far as it vouches for its assignments.
 
     The status request takes an assignment id on trust, so the listing
     asked for the *requested* courses is the only thing that vouches for
@@ -74,7 +74,12 @@ def _listed_assignments(
     an id that can name it. Every course the listing names for an entry
     (the course it is listed under, and its own ``course`` field when it
     has one) must be a requested course. A server that answers with
-    anything else is inconsistent, and that entry is not asked about.
+    anything else is inconsistent, and that entry is neither asked about
+    nor returned: a record of it would be an assignment of a course this
+    request was not about, presented as one of its own.
+
+    The result keeps the listing's shape, each course with only the
+    assignments it vouches for, so it can be normalised as it is.
     """
     listed: list[dict[str, Any]] = []
     courses = payload.get("courses", []) if isinstance(payload, dict) else []
@@ -83,6 +88,7 @@ def _listed_assignments(
             continue
         under = _child_id(course.get("id"))
         assignments = course.get("assignments")
+        vouched: list[dict[str, Any]] = []
         for assignment in assignments if isinstance(assignments, list) else []:
             if not isinstance(assignment, dict):
                 continue
@@ -100,7 +106,9 @@ def _listed_assignments(
                     assignment.get("id"), course.get("id"),
                 )
                 continue
-            listed.append(assignment)
+            vouched.append(assignment)
+        if vouched:
+            listed.append({**course, "assignments": vouched})
     return listed
 
 
@@ -308,9 +316,12 @@ def get_assignments(
         logger.warning("Moodle assignment fetch failed: %s", exc)
         raise
 
-    with_ids = _listed_assignments(
+    listing = _listed_assignments(
         payload, requested={cid for cid in course_ids if cid},
     )
+    with_ids = [
+        assignment for course in listing for assignment in course["assignments"]
+    ]
 
     def _fetch_status(assignment: dict[str, Any]) -> tuple[int, dict[str, Any] | None]:
         assignment_id = _child_id(assignment.get("id")) or 0
@@ -351,8 +362,10 @@ def get_assignments(
     # was never used, so the request only widened data exposure.
     del include_feedback
 
+    # The listing as far as it vouched for itself, never the raw answer:
+    # what was not asked about is not shown either.
     return normalize_assignments(
-        payload if isinstance(payload, dict) else {},
+        {"courses": listing},
         course_map=course_map,
         base_url=client.base_url,
         statuses=statuses,

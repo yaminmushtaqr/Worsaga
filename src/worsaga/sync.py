@@ -135,7 +135,7 @@ from worsaga.client import MoodleClient, MoodleWriteAttemptError
 from worsaga.concurrency import ProgressCallback, run_parallel
 from worsaga.config import FeedbackKeyError, load_feedback_key
 from worsaga.deadlines import get_upcoming_deadlines
-from worsaga.forums import normalize_forum_discussions, normalize_forums
+from worsaga.forums import listed_forums, normalize_forum_discussions
 from worsaga.grademeta import (
     DEMO_FEEDBACK_KEY,
     FEEDBACK_HASH_CHARS,
@@ -831,6 +831,12 @@ def _fetch_forum_discussions(
     mistaken for a Moodle with no forum activity. The per-forum fetch fans
     out concurrently with results reassembled in forum order.
 
+    The forums come from the same validated listing every forum reader
+    uses (:func:`worsaga.forums.listed_forums`), read strictly: a listing
+    that names a forum it cannot vouch for fails the category. Left out
+    instead, its forum's discussions would be missing from a snapshot
+    that replaces the last good one.
+
     *courses* reuses the enrolled-course list the run already fetched;
     omitting it falls back to fetching one.
     """
@@ -840,7 +846,7 @@ def _fetch_forum_discussions(
     course_names = {
         c["id"]: str(c.get("shortname") or c["id"]) for c in courses if c.get("id")
     }
-    forums = normalize_forums(client.get_forums_by_courses(course_ids), course_id=0)
+    forums = listed_forums(client, course_ids, strict=True)
 
     def _fetch_forum(forum: dict[str, Any]) -> list[dict[str, Any]]:
         course_id = forum.get("course_id") or 0

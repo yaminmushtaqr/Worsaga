@@ -219,6 +219,42 @@ class TestRunSync:
         assert result["categories"]["forums"]["baseline"] is False
         assert result["changes"] == []
 
+    #: Entries a forum listing for course 201 cannot vouch for.
+    STRAY_FORUMS = {
+        "another course": {"id": 7, "course": 77, "name": "Elsewhere"},
+        "a negative id": {"id": -3, "course": 201, "name": "Negative"},
+        "a flag for an id": {"id": True, "course": 201, "name": "Flag"},
+        "a fraction for an id": {"id": 3.5, "course": 201, "name": "Fraction"},
+        "no course": {"id": 8, "name": "Nowhere"},
+        "course zero": {"id": 9, "course": 0, "name": "Zero"},
+    }
+
+    @pytest.mark.parametrize(
+        "stray", list(STRAY_FORUMS.values()), ids=list(STRAY_FORUMS),
+    )
+    def test_a_listing_it_cannot_trust_fails_the_forums(self, cache_path, stray):
+        # The same validated listing every forum reader uses, read
+        # strictly: no discussion is asked for on its word, and the
+        # snapshot the last good run took is not replaced by part of one.
+        client = _FakeClient()
+        run_sync(client, cache_path=cache_path)
+        client.forums["forums"].append(stray)
+        asked = []
+        real_discussions = client._get_forum_discussions
+        client._get_forum_discussions = lambda forum_id: (
+            asked.append(forum_id) or real_discussions(forum_id)
+        )
+        result = run_sync(client, cache_path=cache_path)
+        assert asked == []
+        assert result["categories"]["forums"]["synced"] is False
+        assert any(
+            w.startswith("forums:") and "forum listing" in w
+            for w in result["warnings"]
+        )
+        assert result["outcome"] == "partial"
+        with CacheStore(cache_path) as store:
+            assert list(store.get_items(SCOPE, "forums")) != []
+
     def test_write_attempt_error_propagates(self, cache_path):
         client = _FakeClient()
 

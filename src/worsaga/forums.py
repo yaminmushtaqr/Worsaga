@@ -6,6 +6,7 @@ import logging
 import time
 from typing import Any
 
+from worsaga.assignments import _child_id
 from worsaga.client import (
     CourseNotFoundError,
     ForumNotFoundError,
@@ -105,40 +106,69 @@ def normalize_forum_discussions(
     return records
 
 
-def _vouched_for(
-    forums: list[dict[str, Any]], course_ids: Any,
-) -> list[dict[str, Any]]:
-    """Return the forums a listing vouches for, to ask their discussions.
+class ForumListingError(ValueError):
+    """A forum listing that named forums it could not vouch for."""
 
-    The discussions request takes a forum id on trust, so the listing
-    asked for *course_ids* is the only thing that vouches for one, and
-    only for a forum it puts in one of those courses with an id that can
-    name it. A forum listed in any other course, or without such an id,
-    is an inconsistent answer, and its discussions are not asked for.
+
+def listed_forums(
+    client: MoodleClient,
+    course_ids: list[int],
+    *,
+    strict: bool = False,
+) -> list[dict[str, Any]]:
+    """Ask for the forums of *course_ids*; return the ones the answer vouches for.
+
+    Every reader of forum listings goes through here: the discussions
+    request takes a forum id on trust, so the listing is the only thing
+    that vouches for one. It vouches only for a forum it puts in one of
+    *course_ids* - the courses asked about in this one call, not in some
+    wider request it is part of - under ids that name a forum and a
+    course. Both ids are read strictly from what Moodle sent, the way an
+    assignment's are (:func:`worsaga.assignments._child_id`): ``true``,
+    ``3.5``, a missing id, and zero or a negative name nothing, and are
+    never read as 1, as 3, or as the course that was asked about.
+
+    Any other entry is an inconsistent answer and is left out, with a
+    warning. *strict* raises :class:`ForumListingError` instead, for a
+    snapshot that must not be taken from part of an answer.
     """
-    requested = set(course_ids)
+    requested = {cid for cid in map(_child_id, course_ids) if cid}
+    payload = client.get_forums_by_courses(list(course_ids))
+    forums = payload.get("forums", []) if isinstance(payload, dict) else payload
     vouched: list[dict[str, Any]] = []
+    refused = 0
+    if not isinstance(forums, list):
+        logger.warning("Moodle's forum listing was not a list of forums")
+        forums, refused = [], 1
     for forum in forums:
-        forum_id = forum.get("forum_id")
-        if (
-            isinstance(forum_id, int) and not isinstance(forum_id, bool)
-            and forum_id > 0 and forum.get("course_id") in requested
-        ):
-            vouched.append(forum)
+        forum_id = parent = None
+        if isinstance(forum, dict):
+            forum_id = _child_id(forum.get("id"))
+            parent = _child_id(forum.get("course"))
+        if forum_id is not None and parent in requested:
+            vouched.append({**forum, "id": forum_id, "course": parent})
             continue
+        refused += 1
         logger.warning(
             "Moodle listed forum %r under course %r, which this request "
             "did not ask about or which names no forum; its discussions "
             "were not requested",
-            forum_id, forum.get("course_id"),
+            forum.get("id") if isinstance(forum, dict) else forum,
+            forum.get("course") if isinstance(forum, dict) else None,
         )
-    return vouched
+    if strict and refused:
+        raise ForumListingError(
+            f"the forum listing named {refused} "
+            f"{'forum' if refused == 1 else 'forums'} in a course it was not "
+            "asked about, or without an id that names one, so no forum "
+            "was read from it"
+        )
+    return normalize_forums(vouched, course_id=0)
 
 
 def get_course_forums(client: MoodleClient, course_id: int) -> list[dict[str, Any]]:
-    """Return forum containers for a course."""
-    payload = client.get_forums_by_courses([course_id])
-    return normalize_forums(payload, course_id=course_id)
+    """Return the forum containers a listing for *course_id* vouches for."""
+    return listed_forums(client, [course_id])
 
 
 def get_forum_discussions(
@@ -153,7 +183,7 @@ def get_forum_discussions(
     fetched here, so the check is free — and an unknown id is no longer
     fabricated into a placeholder forum whose id was then handed to Moodle.
     """
-    forums = _vouched_for(get_course_forums(client, course_id), [course_id])
+    forums = get_course_forums(client, course_id)
     if forum_id is not None:
         forums = [forum for forum in forums if forum["forum_id"] == forum_id]
         if not forums:
@@ -227,8 +257,7 @@ def get_latest_updates(
         for course in courses
     }
     try:
-        forums_payload = client.get_forums_by_courses(course_ids)
-        forums = normalize_forums(forums_payload, course_id=0)
+        forums = listed_forums(client, course_ids)
     except MoodleWriteAttemptError:
         raise
     except Exception as exc:
@@ -236,10 +265,9 @@ def get_latest_updates(
         forums = []
         for cid in course_ids:
             try:
-                forums.extend(normalize_forums(
-                    client.get_forums_by_courses([cid]),
-                    course_id=cid,
-                ))
+                # Each answer is checked against its own question: one
+                # course, not the whole list the failed call asked about.
+                forums.extend(listed_forums(client, [cid]))
             except MoodleWriteAttemptError:
                 raise
             except Exception as course_exc:
@@ -248,7 +276,6 @@ def get_latest_updates(
                     cid,
                     course_exc,
                 )
-    forums = _vouched_for(forums, course_ids)
 
     def _fetch_forum(forum: dict[str, Any]) -> list[dict[str, Any]]:
         cid = as_int(forum.get("course_id"), 0) or 0

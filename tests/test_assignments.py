@@ -179,32 +179,38 @@ class TestOnlyTheListingsOwnAssignmentsAreAskedAbout:
     The listing was asked for the requested courses only, so it can only
     vouch for an assignment it puts in one of them, with an id that can
     name one. A server that answers with anything else is inconsistent,
-    and nothing it said about that entry is asked about in turn.
+    and nothing it said about that entry is asked about in turn, nor
+    returned as one of the course's assignments.
     """
 
-    def _asked(self, payload):
+    def _client(self, payload):
         client = FakeAssignmentClient()
         client.payload = payload
         asked = []
         client._get_assignment_submission_status = lambda aid: (
             asked.append(aid) or client.statuses.get(aid, {})
         )
-        get_assignments(client, course_id=1, now=NOW)
-        return asked
+        return client, asked
+
+    def _asked(self, payload):
+        """Return ``(status requests made, ids of the records returned)``."""
+        client, asked = self._client(payload)
+        records = get_assignments(client, course_id=1, now=NOW)
+        return asked, [record["id"] for record in records]
 
     def test_one_listed_under_a_course_nobody_asked_about(self):
-        asked = self._asked({"courses": [
+        asked, returned = self._asked({"courses": [
             {"id": 1, "assignments": [_assignment()]},
             {"id": 77, "assignments": [_assignment(id=31)]},
         ]})
-        assert asked == [10]
+        assert asked == returned == [10]
 
     def test_one_that_says_it_belongs_to_another_course(self):
-        asked = self._asked({"courses": [{"id": 1, "assignments": [
+        asked, returned = self._asked({"courses": [{"id": 1, "assignments": [
             _assignment(course=1),
             _assignment(id=31, course=77),
         ]}]})
-        assert asked == [10]
+        assert asked == returned == [10]
 
     @pytest.mark.parametrize("child_id", [0, -5, None, "x", True, 3.5, "12a"])
     def test_one_whose_id_names_nothing(self, child_id):
@@ -213,23 +219,34 @@ class TestOnlyTheListingsOwnAssignmentsAreAskedAbout:
             del bad["id"]
         else:
             bad["id"] = child_id
-        asked = self._asked({"courses": [{"id": 1, "assignments": [
+        asked, returned = self._asked({"courses": [{"id": 1, "assignments": [
             bad, _assignment(id=31),
         ]}]})
-        assert asked == [31]
+        assert asked == returned == [31]
 
     def test_a_listing_without_a_course_id_vouches_for_nothing(self):
-        asked = self._asked({"courses": [
+        asked, returned = self._asked({"courses": [
             {"assignments": [_assignment()]},
             "not a course",
             {"id": 1, "assignments": ["not an assignment", _assignment(id=31)]},
         ]})
-        assert asked == [31]
+        assert asked == returned == [31]
 
     def test_an_id_given_as_digits_is_still_one(self):
-        asked = self._asked({"courses": [{"id": "1", "assignments": [
+        asked, returned = self._asked({"courses": [{"id": "1", "assignments": [
             _assignment(id="31", course="1"),
         ]}]})
+        assert asked == returned == [31]
+
+    def test_one_status_is_never_another_course_s_assignment(self):
+        # Asked about assignment 32 of course 1, a listing that puts 32
+        # in course 77 has not said course 1 has one.
+        client, asked = self._client({"courses": [
+            {"id": 77, "assignments": [_assignment(id=32, course=77)]},
+            {"id": 1, "assignments": [_assignment(id=31, course=1)]},
+        ]})
+        with pytest.raises(AssignmentNotFoundError):
+            get_assignment_status(client, course_id=1, assignment_id=32)
         assert asked == [31]
 
 
