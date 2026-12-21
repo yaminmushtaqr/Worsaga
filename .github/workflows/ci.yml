@@ -30,7 +30,8 @@ permissions:
 # the commit the action is pinned to also pins the uv binary, and
 # require-checksums refuses a version it has no such checksum for.
 # Dependabot keeps the action's pin current; the uv version itself is
-# raised by hand, in this file and in dependency-audit.yml together.
+# raised by hand, in this file, dependency-audit.yml and publish.yml
+# together.
 
 jobs:
   lint:

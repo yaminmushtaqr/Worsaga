@@ -80,8 +80,8 @@ jobs:
           require-checksums: true
           enable-cache: false
       # No --no-extra, --no-dev or --only-* here: left alone, the audit
-      # covers every extra and every group, the mcp and yaml extras
-      # included, and a flag that narrows it would do so silently.
+      # covers every extra and every group, the mcp, secure and yaml
+      # extras included, and a flag that narrows it would do so silently.
       - name: Audit the locked versions
         run: uv audit --locked --preview-features audit-command
 

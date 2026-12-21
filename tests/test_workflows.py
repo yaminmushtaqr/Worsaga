@@ -1476,10 +1476,13 @@ class TestEveryWorkflowKeepsTheHouseRules:
             "defaults" in path for name in _ALL for path, *_ in _nodes(_read(name))
         )
 
-    # publish.yml checks out with the default and is not held to this.
-    @pytest.mark.parametrize("name", sorted(set(_ALL) - {"publish.yml"}))
+    @pytest.mark.parametrize("name", _ALL)
     def test_a_checkout_does_not_leave_the_token_in_the_clone(self, name):
-        """No job here pushes, so none needs git to stay signed in."""
+        """No job here pushes, so none needs git to stay signed in.
+
+        The publishing workflow's build job least of all: it installs the
+        project and runs the whole test suite in that clone.
+        """
         checkouts = [
             step
             for steps in _jobs(name).values()

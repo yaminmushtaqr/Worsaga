@@ -158,11 +158,12 @@ worthless.
 
 What stands between an upstream problem and a Worsaga release:
 
-- **A lock that CI installs.** `uv.lock` pins every dependency, the `mcp`
-  and `yaml` extras included, and the tests run on exactly those versions.
-  A lock that no longer matches `pyproject.toml` fails the build instead
-  of being quietly re-resolved. One job installs the newest versions the
-  declared ranges allow, so that a breaking release upstream is seen early.
+- **A lock that CI installs.** `uv.lock` pins every dependency, the `mcp`,
+  `secure` and `yaml` extras included, and the tests run on exactly those
+  versions. A lock that no longer matches `pyproject.toml` fails the build
+  instead of being quietly re-resolved. One job installs the newest
+  versions the declared ranges allow, so that a breaking release upstream
+  is seen early.
 - **A weekly vulnerability audit** of both sets of versions — the locked
   ones and the newest allowed ones — against the OSV database. It also
   runs on any change to the dependencies, and a finding fails it.
@@ -170,8 +171,13 @@ What stands between an upstream problem and a Worsaga release:
   dependencies of dependencies included, and to the pinned GitHub Actions
   once a week. Nothing is merged automatically.
 - **CodeQL** analyses the Python source and the workflow files.
-- **A secret scan** reads every commit that is pushed, to any branch or
-  tag, and every commit a pull request proposes.
+- **A secret scan** is configured for every push, to any branch or tag,
+  and every pull request, and reads every commit each one adds or
+  proposes. Whether it starts is up to GitHub's own rules: a push or pull
+  request whose latest commit message asks to skip CI (`[skip ci]` and the
+  like) starts no workflow, nor does a push of more than three tags at
+  once, and a push runs the workflows of the commit it pushed, so a tag on
+  a commit from before the scan was added is not scanned.
 - **Workflows that can do little.** Third-party actions are pinned to
   commits, tokens are read-only unless a job has to write, and releases go
   to PyPI through trusted publishing, so there is no stored upload
