@@ -201,6 +201,22 @@ class TestEnablingCapabilities:
         assert "telepathy" in captured.err
         assert captured.out == ""
 
+    @pytest.mark.parametrize("pasted", ["token", "token in capitals"])
+    def test_a_token_pasted_among_them_is_not_printed(
+        self, server_with, capsys, monkeypatch, pasted,
+    ):
+        # The list is read at import, before the server registers the
+        # environment's token with its output redaction. Assembled here,
+        # so no token-shaped run of hex characters sits in the source.
+        token = "0123456789abcdef" * 2
+        monkeypatch.setenv("WORSAGA_TOKEN", token)
+        listed = token.upper() if pasted == "token in capitals" else token
+        server = server_with(f"forums,{listed}")
+        assert server.ACTIVE_CAPABILITIES == frozenset({"forums"})
+        err = capsys.readouterr().err
+        assert "unknown MCP capability" in err
+        assert token[:8] not in err.lower()
+
     def test_the_profile_summary_names_both_sides(self, server_with):
         server = server_with("forums")
         summary = server.profile_summary()

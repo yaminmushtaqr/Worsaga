@@ -540,13 +540,33 @@ def resolve_capabilities(value: str | None = None) -> frozenset[str]:
                 # With no error stream, print() would write to stdout,
                 # which for this server is the protocol.
                 print(
-                    f"worsaga: ignoring unknown MCP capability '{name}'. "
-                    f"Known capabilities: "
+                    f"worsaga: ignoring unknown MCP capability "
+                    f"{_shown_capability(name)}. Known capabilities: "
                     f"{', '.join(sorted(MCP_CAPABILITIES))}, "
                     f"or '{CAPABILITY_ALL}'.",
                     file=sys.stderr,
                 )
     return frozenset(known)
+
+
+def _shown_capability(name: str) -> str:
+    """Return how the warning above names the unknown *name*.
+
+    Repeated back only when it is a word, as every capability is, so a
+    misspelling can be seen and fixed. Anything else is not: the list is
+    read at import, before the server registers any secret with its
+    output redaction, and a token pasted into the wrong variable would
+    otherwise go to stderr whole.
+    """
+    if (
+        len(name) <= 32 and name.isascii()
+        and name.replace("-", "").replace("_", "").isalpha()
+    ):
+        return f"'{name}'"
+    return (
+        "(not repeated here: it is not a word, and it could be a "
+        "credential put in the wrong place)"
+    )
 
 
 #: Resolved once, at import — which for a stdio server is start-up. A
