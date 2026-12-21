@@ -1076,6 +1076,183 @@ class TestWhatTheChecksFindIsNotPrinted:
         assert json.loads(out)["revoke_url"] == TOKEN_PAGE
         assert "other.test.invalid/user/managetoken.php" not in out
 
+    @staticmethod
+    def _logout_answer(out, argv):
+        """The logout's answer, from ``logout`` or ``purge --config``."""
+        result = json.loads(out)
+        if argv[1] == "purge":
+            target = next(t for t in result["targets"] if t["name"] == "config")
+            result = target["logout"]
+        return result
+
+    @pytest.mark.parametrize(
+        "argv",
+        [["--json", "logout"], ["--json", "purge", "--config", "--yes"]],
+        ids=["logout", "purge-config"],
+    )
+    def test_a_copy_beside_a_shared_entry_does_not_hide_that_entry(
+        self, memory_store, monkeypatch, capsys, tmp_path, argv,
+    ):
+        """The file in use keeps its token in the entry Worsaga's own file
+        leads to, and a copy of a token in itself besides. A run uses the
+        store's, so the advice names that entry as well as the copy:
+        deleting the copy alone leaves the token in use where it is."""
+        self._owned(monkeypatch, {"url": SITE, "userid": 42, "token_store": "keyring"})
+        entry = credstore.entry_name(SITE, 42)
+        memory_store.entries[entry] = self.TOKEN
+        copy = "fedcba9876543210" * 2
+        other = tmp_path / "other.json"
+        other.write_text(json.dumps({
+            "url": SITE, "userid": 42, "token_store": "keyring", "token": copy,
+        }))
+
+        code, out, err = _run(["--creds-path", str(other), *argv], capsys)
+
+        assert code == 1
+        result = self._logout_answer(out, argv)
+        error = " ".join(result["error"].split())
+        # The entry in use, said once, and the copy in the file.
+        assert error.count(f"'{entry[0]}' for '{entry[1]}'") == 1
+        assert "the one a run uses" in error
+        assert 'the "token" entry' in error
+        assert "not the one in use" not in error
+        assert result["revoke_url"] == TOKEN_PAGE
+        assert memory_store.entries == {entry: self.TOKEN}
+        assert self.TOKEN not in out + err
+        assert copy not in out + err
+
+    @pytest.mark.parametrize(
+        "argv",
+        [["--json", "logout"], ["--json", "purge", "--config", "--yes"]],
+        ids=["logout", "purge-config"],
+    )
+    def test_an_entry_the_store_says_is_empty_is_not_one_to_remove(
+        self, memory_store, monkeypatch, capsys, tmp_path, argv,
+    ):
+        """The file in use points to an entry the store, asked, has
+        nothing in. The advice says so, rather than telling the user to
+        remove a token that is not there; the logout is still refused,
+        since the file is not Worsaga's to edit."""
+        self._owned(monkeypatch, {"url": SITE, "userid": 42})
+        memory_store.entries[credstore.entry_name(SITE, 42)] = self.TOKEN
+        other = tmp_path / "other.json"
+        other.write_text(json.dumps({
+            "url": "https://other.test.invalid", "userid": 9,
+            "token_store": "keyring",
+        }))
+        theirs = credstore.entry_name("https://other.test.invalid", 9)
+
+        code, out, err = _run(["--creds-path", str(other), *argv], capsys)
+
+        assert code == 1
+        result = self._logout_answer(out, argv)
+        error = " ".join(result["error"].split())
+        assert f"'{theirs[0]}' for '{theirs[1]}'" in error
+        assert "has no token in that entry" in error
+        assert "Remove that entry" not in error
+        assert result["refused"] is True
+        assert result["revoke_url"] == TOKEN_PAGE
+        assert self.TOKEN not in out + err
+
+    @pytest.mark.parametrize(
+        "argv",
+        [["--json", "logout"], ["--json", "purge", "--config", "--yes"]],
+        ids=["logout", "purge-config"],
+    )
+    def test_an_empty_entry_in_worsagas_own_file_is_not_the_site_named(
+        self, memory_store, monkeypatch, capsys, argv,
+    ):
+        """Worsaga's own file, the one in use, points to an entry for one
+        site that the store has nothing in, while the environment gives
+        the token and the site a run uses. That token is the one at issue,
+        and its site is the one named, not the site of an empty entry."""
+        self._owned(monkeypatch, {
+            "url": "https://other.test.invalid", "userid": 9,
+            "token_store": "keyring",
+        })
+        monkeypatch.setenv("WORSAGA_URL", SITE)
+        monkeypatch.setenv("WORSAGA_TOKEN", self.TOKEN)
+        assert config.MoodleConfig.load().url == SITE
+
+        code, out, err = _run(argv, capsys)
+
+        assert code == 1
+        result = self._logout_answer(out, argv)
+        assert result["revoke_url"] == TOKEN_PAGE
+        assert "other.test.invalid/user/managetoken.php" not in out
+        assert "WORSAGA_TOKEN" in result["error"]
+        assert self.TOKEN not in out + err
+
+    @pytest.mark.parametrize(
+        "argv",
+        [["--json", "logout"], ["--json", "purge", "--config", "--yes"]],
+        ids=["logout", "purge-config"],
+    )
+    def test_with_no_other_token_the_empty_entrys_own_site_is_named(
+        self, memory_store, monkeypatch, capsys, argv,
+    ):
+        """Guards the guard: with nothing in the environment's token
+        either, no token is in use, and the one the entry once held was
+        stored for the file's own site - not the site the environment
+        names."""
+        self._owned(monkeypatch, {"url": SITE, "userid": 42, "token_store": "keyring"})
+        monkeypatch.setenv("WORSAGA_URL", "https://other.test.invalid")
+
+        code, out, _ = _run(argv, capsys)
+
+        assert code == 1
+        assert self._logout_answer(out, argv)["revoke_url"] == TOKEN_PAGE
+        assert "other.test.invalid/user/managetoken.php" not in out
+
+    @pytest.mark.parametrize(
+        "argv",
+        [["--json", "logout"], ["--json", "purge", "--config", "--yes"]],
+        ids=["logout", "purge-config"],
+    )
+    def test_a_token_written_in_a_file_pointing_to_an_empty_entry_is_still_its_own(
+        self, memory_store, monkeypatch, capsys, argv,
+    ):
+        """Guards the guard: a file that points to an empty entry and holds
+        a token itself is still where the token at issue was stored, and
+        that site is the one named."""
+        self._owned(monkeypatch, {
+            "url": SITE, "userid": 9, "token_store": "keyring",
+            "token": "fedcba9876543210" * 2,
+        })
+        monkeypatch.setenv("WORSAGA_URL", "https://other.test.invalid")
+        monkeypatch.setenv("WORSAGA_TOKEN", self.TOKEN)
+
+        _, out, _ = _run(argv, capsys)
+
+        assert self._logout_answer(out, argv)["revoke_url"] == TOKEN_PAGE
+        assert "other.test.invalid/user/managetoken.php" not in out
+
+    @pytest.mark.parametrize(
+        "argv",
+        [["--json", "logout"], ["--json", "purge", "--config", "--yes"]],
+        ids=["logout", "purge-config"],
+    )
+    def test_a_store_that_cannot_say_leaves_both_named(
+        self, unusable_store, monkeypatch, capsys, tmp_path, argv,
+    ):
+        """Guards the guard: with the store out of reach, the entry the
+        file in use points to may hold the token a run uses, and is named
+        beside the copy the file holds."""
+        self._owned(monkeypatch, {"url": SITE, "userid": 42})
+        other = tmp_path / "other.json"
+        other.write_text(json.dumps({
+            "url": SITE, "userid": 42, "token_store": "keyring",
+            "token": "fedcba9876543210" * 2,
+        }))
+        entry = credstore.entry_name(SITE, 42)
+
+        code, out, _ = _run(["--creds-path", str(other), *argv], capsys)
+
+        assert code == 1
+        error = " ".join(self._logout_answer(out, argv)["error"].split())
+        assert f"'{entry[0]}' for '{entry[1]}'" in error
+        assert 'the "token" entry' in error
+
     @pytest.mark.parametrize(
         "argv",
         [
