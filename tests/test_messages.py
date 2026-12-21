@@ -183,6 +183,31 @@ def test_the_count_follows_the_unread_filter():
     assert from_forums == 1
 
 
+@pytest.mark.parametrize("unread_only,expected", [(False, 2), (True, 1)])
+def test_a_record_left_out_cannot_break_the_ones_that_are_kept(
+    unread_only, expected,
+):
+    """A withheld record is counted, not built.
+
+    Building one formats its timestamp, and Moodle can send one no
+    calendar holds. That used to raise out of a read whose caller was
+    never going to see the record.
+    """
+    payload = _mixed_notifications()
+    for item in payload["notifications"]:
+        if item.get("component") == "mod_forum":
+            item["timecreated"] = 10 ** 18
+    client = Mock()
+    client.get_popup_notifications.return_value = payload
+
+    records, from_forums = get_notifications_without_forum_posts(
+        client, unread_only=unread_only,
+    )
+
+    assert [row["id"] for row in records] == [4, 1]
+    assert from_forums == expected
+
+
 def test_a_payload_that_is_a_bare_list_is_read_the_same_way():
     client = Mock()
     client.get_popup_notifications.return_value = (

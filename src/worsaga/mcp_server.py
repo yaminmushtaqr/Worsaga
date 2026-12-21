@@ -86,7 +86,8 @@ another road:
 - ``get_digest`` reads its forum, notification, and message sections only
   with those capabilities; see :data:`DIGEST_SECTION_CAPABILITIES`.
 - ``get_notifications`` leaves out, without ``forums``, the notifications
-  Moodle's forum module sends about posts.
+  Moodle's forum module sends about posts, and says how many beside the
+  list it returns.
 
 Not protected in this sense: the name and description of a forum as an
 *activity* in a course, as it appears in course contents, calendar events,
@@ -1266,34 +1267,44 @@ def get_latest_updates(
     third_party=True,
     annotations=_annotations(title="Moodle notifications"),
 )
-def get_notifications(unread_only: bool = False) -> list[dict[str, Any]]:
+def get_notifications(unread_only: bool = False) -> dict[str, Any]:
     """Return popup notifications without marking them read.
+
+    The result is ``{"notifications": [...]}``, newest first. Each record
+    has a ``subject`` and a ``body_preview``, the opening of the
+    notification's text.
 
     Moodle delivers a forum post to its subscribers as a notification
     too, carrying the post's subject, author, opening text, and a link to
     the discussion. That is forum content, so those are returned only
-    with the ``forums`` capability as well. Without it they are left
-    out, and the list then ends with one record of a different shape,
-    ``{"withheld": <how many>, "reason": ...}``, naming the capability.
-    Only a notification Moodle marks as sent by its forum module is
-    treated this way; one that does not say where it came from is
-    returned like any other.
+    with the ``forums`` capability as well. Without it they are left out
+    of ``notifications``, and the result gains ``"withheld": {"count":
+    <how many>, "reason": ...}`` naming the capability, so that a short
+    or empty list is not read as a quiet week. ``withheld`` is absent
+    when nothing was left out. Only a notification Moodle marks as sent
+    by its forum module is treated this way; one that does not say where
+    it came from is returned like any other.
     """
     client = _get_client()
     announce_third_party_collection(
         client.base_url, is_demo=demo_mode_enabled(),
     )
     if "forums" in ACTIVE_CAPABILITIES:
-        return _get_notifications(client, unread_only=unread_only)
+        return {
+            "notifications": _get_notifications(client, unread_only=unread_only),
+        }
     records, from_forums = _get_notifications_without_forum_posts(
         client, unread_only=unread_only,
     )
+    result: dict[str, Any] = {"notifications": records}
     if from_forums:
-        records.append({
-            "withheld": from_forums,
+        # Beside the list and never in it: every entry of the list is a
+        # notification, so a caller can count it and walk it.
+        result["withheld"] = {
+            "count": from_forums,
             "reason": _needs_capability(_FORUM_NOTIFICATIONS, "forums"),
-        })
-    return records
+        }
+    return result
 
 
 @tool(

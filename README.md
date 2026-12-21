@@ -311,10 +311,12 @@ forum discussions, private messages and notifications. So:
 - `get_digest` with `digest` alone returns your deadlines and assignments.
   The forum updates, notifications and messages sections stay empty, with a
   note naming the capability each one needs.
-- `get_notifications` without `forums` leaves out the notifications Moodle's
-  forum module sends — each one carries a post's subject, author and
-  opening text — and says how many it left out. A notification that does
-  not say which part of Moodle sent it is returned.
+- `get_notifications` returns `{"notifications": [...]}`. Without `forums`
+  it leaves out the notifications Moodle's forum module sends — each one
+  carries a post's subject, author and opening text — and says so beside
+  the list, as `"withheld": {"count": ..., "reason": ...}`, so every entry
+  of the list is still a notification. A notification that does not say
+  which part of Moodle sent it is returned.
 
 What is *not* protected in this sense is the name and description of a
 forum as an activity in a course. Those appear in course contents, in

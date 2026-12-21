@@ -237,12 +237,12 @@ class TestNativeReturns:
         assert isinstance(result, list)
         assert result[0]["name"] == "Update"
 
-    def test_get_notifications_returns_list(self):
+    def test_get_notifications_returns_them_under_one_key(self):
         client = _FakeClient(notifications_payload={"notifications": [{"id": 1, "subject": "Notice"}]})
         with patch.object(mcp_server, "_get_client", return_value=client):
             result = mcp_server.get_notifications()
-        assert isinstance(result, list)
-        assert result[0]["subject"] == "Notice"
+        assert set(result) == {"notifications"}
+        assert result["notifications"][0]["subject"] == "Notice"
 
     def test_get_messages_returns_list(self):
         client = _FakeClient(messages_payload={"messages": [{"id": 1, "smallmessage": "Hi"}]})

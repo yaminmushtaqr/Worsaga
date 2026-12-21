@@ -140,16 +140,23 @@ def get_notifications_without_forum_posts(
     the number that would otherwise have been in the list - and nothing
     else about them is returned. See :func:`is_forum_notification` for
     how one is recognised.
+
+    The records left out are counted and never built. Building one reads
+    its timestamp, its sender and its text, and a record that cannot be
+    built - a timestamp no calendar holds - raises. One the caller was
+    never going to be shown must not cost them the ones they were.
     """
     payload = client.get_popup_notifications(unread_only=unread_only)
     items = payload.get("notifications", []) if isinstance(payload, dict) else payload
     items = items if isinstance(items, list) else []
     kept = [item for item in items if not is_forum_notification(item)]
-    from_forums = [item for item in items if is_forum_notification(item)]
-    return (
-        _unread(normalize_notifications(kept), unread_only),
-        len(_unread(normalize_notifications(from_forums), unread_only)),
+    from_forums = sum(
+        1 for item in items
+        if is_forum_notification(item)
+        # The whole of the unread rule, applied to the one field it reads.
+        and not (unread_only and as_bool(item.get("read"), None) is True)
     )
+    return _unread(normalize_notifications(kept), unread_only), from_forums
 
 
 def get_messages(client: MoodleClient, since_days: int | None = None) -> list[dict[str, Any]]:
