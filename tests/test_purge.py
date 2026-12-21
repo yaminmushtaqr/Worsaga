@@ -13,6 +13,7 @@ import errno
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -1349,18 +1350,60 @@ class TestStoresThisBuildCannotRead:
         assert default_index_path().read_bytes() == before
         assert "--all-accounts does not change that" in " ".join(out.split())
 
-    def test_all_accounts_removes_a_damaged_store_with_a_warning(self, capsys):
-        """SQLite's own file, unreadable past its header: whose it is cannot be told."""
-        default_index_path().write_bytes(
-            b"SQLite format 3\x00" + b"\xff" * 84 + b"damaged" * 500,
+    @pytest.mark.parametrize("damage", ["schema", "crashed-write"])
+    def test_a_file_a_variable_names_that_cannot_be_identified_stays(
+        self, damage, capsys,
+    ):
+        """SQLite stopped before any table showed whose file this is.
+
+        The variable may name anybody's database, so --all-accounts does
+        not make it Worsaga's to remove.
+        """
+        path = default_index_path()
+        beside = _damaged_before_identification(path, damage)
+        before = {item: item.read_bytes() for item in [path, *beside]}
+
+        _, listing = _run_json(
+            ["purge", "--index", "--all-accounts", "--quarantined"], capsys,
+        )
+        code, out, _ = _run(
+            ["purge", "--index", "--all-accounts", "--quarantined", "--yes"],
+            capsys,
         )
 
+        target = _target(listing, "index")
+        assert target["removal"] is None
+        assert target["actions"] == []
+        assert code == 1
+        assert {item: item.read_bytes() for item in before} == before
+        said = " ".join(out.split())
+        assert "not known to be one of Worsaga's stores" in said
+        assert "WORSAGA_INDEX_PATH" in said
+
+    @pytest.mark.parametrize("damage", ["schema", "crashed-write"])
+    def test_a_damaged_store_where_worsaga_keeps_it_goes_with_a_warning(
+        self, damage, tmp_path, monkeypatch, capsys,
+    ):
+        """Nothing but Worsaga puts a file there, so --all-accounts may remove it."""
+        import platformdirs
+
+        data = tmp_path / "data"
+        data.mkdir()
+        monkeypatch.setattr(platformdirs, "user_data_dir", lambda *a, **k: str(data))
+        monkeypatch.delenv("WORSAGA_INDEX_PATH")
+        path = default_index_path()
+        assert path == (data / "search.db").resolve()
+        beside = _damaged_before_identification(path, damage)
+
+        refused, _, _ = _run(["purge", "--index", "--yes"], capsys)
+        assert refused == 1 and path.exists()
         code, out, _ = _run(
             ["purge", "--index", "--all-accounts", "--yes"], capsys,
         )
 
         assert code == 0
-        assert not default_index_path().exists()
+        assert not path.exists()
+        assert not any(item.exists() for item in beside)
         assert "whose data it holds could not be determined" in " ".join(out.split())
 
     @pytest.mark.parametrize("store", ["cache", "index"])
@@ -1392,6 +1435,42 @@ class TestStoresThisBuildCannotRead:
         assert code == 0
         assert not path.exists()
         assert "whose data it holds could not be determined" in " ".join(out.split())
+
+
+def _damaged_before_identification(path, damage):
+    """Leave at *path* a database SQLite stops reading before its tables.
+
+    ``schema``: past its header nothing is a database. ``crashed-write``:
+    somebody's notes, left by a process killed inside a write, so a
+    read-only look meets a journal only a writer may roll back. Returns
+    what is beside the file.
+    """
+    if damage == "schema":
+        path.write_bytes(b"SQLite format 3\x00" + b"\xff" * 84 + b"damaged" * 500)
+        return []
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute("CREATE TABLE notes (body TEXT)")
+        conn.execute("INSERT INTO notes VALUES ('chapter three')")
+        conn.commit()
+    finally:
+        conn.close()
+    script = (
+        "import os, sqlite3, sys\n"
+        "conn = sqlite3.connect(sys.argv[1], isolation_level=None)\n"
+        "conn.execute('PRAGMA cache_size = 5')\n"
+        "conn.execute('BEGIN IMMEDIATE')\n"
+        "conn.executemany('INSERT INTO notes VALUES (?)',"
+        " [('a' * 500,)] * 2000)\n"
+        "os._exit(0)\n"
+    )
+    subprocess.run([sys.executable, "-c", script, str(path)], check=True)
+    journal = Path(f"{path}-journal")
+    assert journal.exists()
+    with pytest.raises(cache_module.StoreUnreadableError) as exc:
+        purge._store_shape(path)
+    assert exc.value.needs_writable_open
+    return [journal]
 
 
 def _damage_data_pages(path):

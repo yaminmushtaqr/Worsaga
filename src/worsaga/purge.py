@@ -35,7 +35,10 @@ feedback digests are made with, which is kept with them — unless
 out. A file that is
 not a Worsaga store — not SQLite at all, or a database holding tables
 Worsaga never creates — is not removed whatever is asked, and neither is
-anything two locations both claim.
+anything two locations both claim. Nor is a database SQLite stops
+reading before its tables show it is a store, wherever a variable has
+sent the store; only in the folder Worsaga keeps it in is such a file a
+damaged store of its own.
 
 **Whose data.** The cache and the index can each hold several Moodle
 accounts' rows in one file (:mod:`worsaga.principal`). A purge acts on
@@ -1677,9 +1680,13 @@ def _survey(path: Path, kind: str) -> dict[str, Any]:
     says: a marker is one row anybody's table of that name can hold,
     and a file is taken for a store at all, readable or not, only on the
     evidence of the store's own record, column for column
-    (:func:`_compared`).
+    (:func:`_compared`). An ``unreadable`` file says whether that
+    evidence was seen (``identified``): SQLite can fail before its
+    tables are listed, on a damaged schema or a transaction a crash left
+    half-finished, and then nothing shows whose file it is.
     """
     spec = _STORES[kind]
+    identified = False
     info = _lstat(path)
     if info is None:
         return {"state": "unreachable", "reason": "it is no longer there"}
@@ -1742,6 +1749,7 @@ def _survey(path: Path, kind: str) -> dict[str, Any]:
                           "what else it holds could be anybody's, so it is "
                           "not known to be one of Worsaga's stores",
             }
+        identified = True
         if newer:
             return {
                 "state": "newer",
@@ -1751,7 +1759,7 @@ def _survey(path: Path, kind: str) -> dict[str, Any]:
             }
         if "meta" not in objects:
             return {
-                "state": "unreadable",
+                "state": "unreadable", "identified": True,
                 "reason": "it has Worsaga's tables but no record of which "
                           "Worsaga wrote it",
             }
@@ -1761,7 +1769,10 @@ def _survey(path: Path, kind: str) -> dict[str, Any]:
         if _is_lock_error(exc):
             return {"state": "busy", "reason": reason}
         if exc.damaged or exc.needs_writable_open:
-            return {"state": "unreadable", "reason": reason}
+            return {
+                "state": "unreadable", "identified": identified,
+                "reason": reason,
+            }
         return {"state": "unreachable", "reason": reason}
     # A full-text table this SQLite cannot read still leaves whose
     # documents these are known, and no page of theirs can be deleted
@@ -1813,6 +1824,21 @@ _NAMED_LOCATIONS: dict[str, tuple[str, Any]] = {
     "downloads": ("WORSAGA_DOWNLOADS_DIR", lambda: _data_dir() / "downloads"),
     "state": ("WORSAGA_STATE_DIR", _data_dir),
 }
+
+
+def _where_worsaga_keeps_it(kind: str, path: Path, *, demo_file: bool) -> bool:
+    """Whether *path* is the store's own place rather than one it was sent to.
+
+    That is where the platform puts it when no variable moves it, or
+    demo mode's file beside that, resolved as the store's own path is.
+    """
+    try:
+        own = _NAMED_LOCATIONS[kind][1]().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return False
+    if demo_file:
+        own = cache_store.demo_sibling(own)
+    return os.path.normcase(str(own)) == os.path.normcase(str(path))
 
 
 def _given_link(name: str) -> tuple[Path, str] | None:
@@ -1914,6 +1940,23 @@ def _store_target(
             "else, or remove the file yourself if you are sure what it is."
         ))
     demo_only = bool(options.get("demo"))
+    if (
+        state == "unreadable" and not survey.get("identified")
+        and not _where_worsaga_keeps_it(kind, path, demo_file=demo_file)
+    ):
+        # Nothing showed the file is a store before SQLite stopped
+        # reading it. Where Worsaga keeps a store unprompted, a damaged
+        # file is a damaged store; anywhere a variable sent it, the file
+        # there may be anybody's.
+        return _refused(target, (
+            f"{path} was not touched: its contents could not be read "
+            f"({survey['reason']}) before anything in it showed that it is "
+            f"a {spec['label'].lower()}, so it is not known to be one of "
+            "Worsaga's stores. Worsaga removes only a store it can tell is "
+            "its own, and --all-accounts does not change that outside the "
+            f"folder Worsaga keeps it in. Point {spec['variable']} somewhere "
+            "else, or remove the file yourself if you are sure what it is."
+        ))
     if state in ("newer", "unreadable"):
         what = (
             survey["reason"] if state == "newer"
