@@ -248,6 +248,20 @@ def ensure_private_file(
     return target
 
 
+def warn_if_journal_shared(database: str | Path) -> None:
+    """Say once if SQLite's journal beside the existing *database* will not be private.
+
+    :func:`ensure_private_file` says it for every database opened through
+    it. This is for a writer that opens one already there without it (a
+    purge removing some accounts' rows, which writes a journal as it
+    deletes and rebuilds), so a folder passing access on to other
+    accounts is reported there too. Windows only: elsewhere SQLite gives
+    the journal the database's own mode.
+    """
+    if _ON_WINDOWS:
+        _warn_if_folder_shares(Path(database))
+
+
 def write_private_file(
     path: str | Path,
     data: bytes | str,

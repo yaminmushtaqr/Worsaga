@@ -1626,6 +1626,40 @@ class TestTheStateDirectoryIsLookedAtAgainBeforeTheRun:
         assert result["ok"] is False
 
 
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="Windows access lists exist only on Windows",
+)
+class TestAJournalInASharedFolder:
+    def test_is_said_before_rows_are_removed_from_a_store_there(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        """SQLite writes a journal while it removes rows and rebuilds the
+        file, with what the folder passes on, which here lets every local
+        account read it."""
+        from worsaga import secureio
+
+        shared = tmp_path / "shared"
+        shared.mkdir()
+        account = secureio._account_sid()
+        assert secureio._set_dacl(shared, (
+            f"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{account})"
+            "(A;OICI;FR;;;BU)"
+        ), protect=True) == 0
+        monkeypatch.setenv("WORSAGA_CACHE_PATH", str(shared / "cache.db"))
+        _fill_cache(SITE, MINE, 1)
+        theirs = _fill_cache(SITE, THEIRS, 1)
+        # Said once a process, and the seeding above said it already.
+        secureio._reported_access_problems.clear()
+        capsys.readouterr()
+
+        code, out, err = _run(["--json", "purge", "--cache", "--yes"], capsys)
+
+        assert code == 0
+        assert _target(json.loads(out), "cache")["status"] == "purged"
+        assert _cache_rows() == {theirs: 1}
+        assert "journal" in err and f"'{shared}'" in err
+
+
 # ── Auto-sync ─────────────────────────────────────────────────────
 
 

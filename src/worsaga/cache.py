@@ -129,6 +129,7 @@ from worsaga.secureio import (
     SecureWriteError,
     _refuse_unsafe_destination,
     ensure_private_file,
+    warn_if_journal_shared,
 )
 
 logger = logging.getLogger(__name__)
@@ -1567,6 +1568,9 @@ def _open_for_removal(
         )
     if version is not None and version > known_version:
         return _read_only_connection(path), True
+    # Not opened through ensure_private_file, which is where a folder that
+    # would give the journal this removal writes to other accounts is said.
+    warn_if_journal_shared(path)
     conn: sqlite3.Connection | None = None
     try:
         uri = _read_only_uri(path.resolve())[: -len("mode=ro")] + "mode=rw"
