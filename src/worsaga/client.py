@@ -2317,9 +2317,21 @@ class MoodleClient:
             return courses
 
     def _fetch_courses(self) -> list[dict]:
-        """Fetch the enrolled-course list, normalised to a list."""
+        """Fetch the enrolled-course list; raise if the reply is not one.
+
+        Moodle answers with a list, empty for an account with no courses.
+        Anything else used to be read as that empty list, and then a sync
+        recorded every course-scoped category as holding nothing, a
+        baseline the next good reply was compared with, and every course
+        was out of scope for the rest of the command.
+        """
         result = self.call("core_enrol_get_users_courses")
-        return result if isinstance(result, list) else []
+        if not isinstance(result, list):
+            raise MoodleResponseError(
+                "Moodle's reply to 'core_enrol_get_users_courses' was not a "
+                "list of courses, so it was not read as an enrolment in none."
+            )
+        return result
 
     def get_assignments(self, course_id: int) -> dict:
         """Return assignments for a single course."""

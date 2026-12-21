@@ -468,6 +468,112 @@ class TestAForumListingThatIsNotOne:
         assert after["changes"] == []
 
 
+class TestADiscussionReplyThatIsNotOne:
+    """A listing vouched for its forums, and then the discussions did not come.
+
+    A warnings-only envelope, or discussions without an id to tell them
+    apart, read as a forum with no discussions: the category synced
+    empty, and on a first sync that was the baseline the next good reply
+    was compared with.
+    """
+
+    MALFORMED = [
+        {"warnings": [{"message": "unavailable"}]}, {}, None, [], "x",
+        {"discussions": None}, {"discussions": {}}, {"discussions": [7]},
+        {"discussions": [{"name": "No id at all"}]},
+        {"discussions": [{"discussion": 0, "name": "Zero"}]},
+        {"discussions": [{"discussion": True, "name": "True"}]},
+        {"discussions": [{"discussion": "3.5", "name": "Not a whole number"}]},
+    ]
+
+    @pytest.mark.parametrize("reply", MALFORMED, ids=repr)
+    def test_the_category_fails_and_sets_no_baseline(self, cache_path, reply):
+        client = _FakeClient()
+        real = client._get_forum_discussions
+        client._get_forum_discussions = lambda forum_id: reply
+
+        during = run_sync(client, cache_path=cache_path)
+        assert during["categories"]["forums"]["synced"] is False
+        assert during["categories"]["forums"]["baseline"] is False
+        assert [w for w in during["warnings"] if w.startswith("forums:")]
+        with CacheStore(cache_path) as cache:
+            assert cache.get_category_state(SCOPE, "forums") is None
+
+        client._get_forum_discussions = real
+        after = run_sync(client, cache_path=cache_path)
+        assert after["categories"]["forums"]["baseline"] is True
+        assert after["changes"] == []
+
+    @pytest.mark.parametrize(
+        "reply",
+        [{"discussions": []}, {"discussions": [], "warnings": []}],
+        ids=repr,
+    )
+    def test_a_forum_with_no_discussions_still_has_none(self, cache_path, reply):
+        client = _FakeClient()
+        client._get_forum_discussions = lambda forum_id: reply
+        result = run_sync(client, cache_path=cache_path)
+        assert result["categories"]["forums"]["synced"] is True
+        assert result["categories"]["forums"]["items"] == 0
+
+    def test_the_readers_that_skip_a_bad_forum_still_do(self):
+        from worsaga.forums import get_latest_updates
+
+        client = _FakeClient()
+        client._get_forum_discussions = lambda forum_id: {"warnings": []}
+        assert get_latest_updates(client) == []
+
+
+class TestACourseListThatIsNotOne:
+    """A course list that is not a list is not an enrolment in nothing.
+
+    Read as one, every course-scoped category synced empty: no files, no
+    forums, no deadlines, recorded as a baseline on a first sync.
+    """
+
+    @staticmethod
+    def _client(reply):
+        from unittest.mock import patch
+
+        from worsaga.client import MoodleClient
+        from worsaga.config import MoodleConfig
+
+        client = MoodleClient(MoodleConfig(
+            url=SITE, token="fake-test-token-not-a-real-credential",
+            userid=USERID,
+        ))
+        # As the site-info request would have left it: an account that
+        # can be written for, so nothing but the reply decides the outcome.
+        client._userid = USERID
+        return client, patch.object(client, "call", return_value=reply)
+
+    @pytest.mark.parametrize(
+        "reply", [{}, {"warnings": []}, None, "x", 7], ids=repr,
+    )
+    def test_the_client_says_so(self, reply):
+        from worsaga.client import MoodleResponseError
+
+        client, answered = self._client(reply)
+        with answered, pytest.raises(MoodleResponseError, match="course"):
+            client.get_courses()
+
+    def test_an_empty_list_is_still_no_courses(self):
+        client, answered = self._client([])
+        with answered:
+            assert client.get_courses() == []
+
+    @pytest.mark.parametrize("reply", [{}, {"warnings": []}], ids=repr)
+    def test_no_category_is_synced_from_it(self, cache_path, reply):
+        client, answered = self._client(reply)
+        with answered:
+            result = run_sync(client, cache_path=cache_path)
+        assert result["outcome"] == "failed"
+        for stats in result["categories"].values():
+            assert stats["synced"] is False
+            assert stats["baseline"] is False
+        assert [w for w in result["warnings"] if w.startswith("courses:")]
+
+
 class TestGetRecentChanges:
     def test_returns_recorded_changes_with_filters(self, cache_path):
         client = _FakeClient()

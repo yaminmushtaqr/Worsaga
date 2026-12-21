@@ -121,7 +121,9 @@ class _FakeTransport:
         self.calls.append((wsfunction, params))
         if wsfunction == "core_webservice_get_site_info":
             return _FakeResponse(json.dumps({"userid": self.userid}).encode())
-        if wsfunction == "core_enrol_get_users_courses" and self.courses:
+        if wsfunction == "core_enrol_get_users_courses":
+            # A list, as Moodle sends it, even for an account with no
+            # courses: anything else is a reply the client refuses.
             return _FakeResponse(json.dumps(self.courses).encode())
         return _FakeResponse(self.payload)
 

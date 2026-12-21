@@ -57,6 +57,43 @@ def normalize_forums(
     return records
 
 
+class DiscussionListingError(ValueError):
+    """A discussion reply that is not a listing of discussions."""
+
+
+def _strict_discussions(payload: Any, forum_id: int) -> list[dict[str, Any]]:
+    """Return the discussions *payload* lists, or raise if it lists none.
+
+    A reply with no list of discussions in it (a warnings-only envelope,
+    ``{}``, ``null``) is not a forum without discussions, and neither is
+    a list whose entries have no id to tell them apart: the snapshot is
+    keyed by that id, and every discussion without one would be the same
+    discussion, numbered zero. The id is read as a forum's or an
+    assignment's is (:func:`worsaga.assignments._child_id`).
+    """
+    discussions = payload.get("discussions") if isinstance(payload, dict) else None
+    if not isinstance(discussions, list):
+        raise DiscussionListingError(
+            f"the reply for forum {forum_id} held no list of discussions, so "
+            "it was not read as a forum with none"
+        )
+    unnamed = sum(
+        1 for discussion in discussions
+        if not isinstance(discussion, dict) or _child_id(
+            discussion.get(
+                "discussion", discussion.get("id", discussion.get("discussionid")),
+            )
+        ) is None
+    )
+    if unnamed:
+        raise DiscussionListingError(
+            f"the reply for forum {forum_id} listed {unnamed} "
+            f"{'discussion' if unnamed == 1 else 'discussions'} without an id "
+            "that names one, so no discussion was read from it"
+        )
+    return discussions
+
+
 def normalize_forum_discussions(
     payload: dict[str, Any],
     *,
@@ -64,9 +101,21 @@ def normalize_forum_discussions(
     forum_id: int,
     forum_name: str = "",
     base_url: str = "",
+    strict: bool = False,
 ) -> list[dict[str, Any]]:
-    """Normalize Moodle forum discussion payloads."""
-    discussions = payload.get("discussions", []) if isinstance(payload, dict) else []
+    """Normalize Moodle forum discussion payloads.
+
+    *strict* raises :class:`DiscussionListingError` for a reply that is
+    not a listing of discussions (see :func:`_strict_discussions`), for a
+    snapshot that must not be taken from one. Otherwise such a reply, or
+    the entries in it that are not discussions, read as nothing.
+    """
+    if strict:
+        discussions = _strict_discussions(payload, forum_id)
+    else:
+        discussions = (
+            payload.get("discussions", []) if isinstance(payload, dict) else []
+        )
     records: list[dict[str, Any]] = []
     for discussion in discussions if isinstance(discussions, list) else []:
         if not isinstance(discussion, dict):

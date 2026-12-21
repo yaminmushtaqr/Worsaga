@@ -870,12 +870,15 @@ def _fetch_forum_discussions(
 
     def _fetch_forum(forum: dict[str, Any]) -> list[dict[str, Any]]:
         course_id = forum.get("course_id") or 0
+        # Strict, as the listing is: a reply with no discussions in it
+        # fails the category rather than recording a forum with none.
         discussions = normalize_forum_discussions(
             client._get_forum_discussions(forum["forum_id"]),
             course_id=course_id,
             forum_id=forum["forum_id"],
             forum_name=forum.get("name", ""),
             base_url=client.base_url,
+            strict=True,
         )
         for discussion in discussions:
             discussion["course_shortname"] = course_names.get(
