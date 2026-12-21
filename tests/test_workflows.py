@@ -445,6 +445,14 @@ class TestTheShippedWorkflows:
         assert any(path[2:] == ("runs-on",) for path, _ in seen)
 
 
+def _script(step: dict[tuple[str, ...], str]) -> list[str]:
+    """Return the lines of one step's script that are commands, not comments."""
+    return [
+        line for line in step.get(("run",), "").splitlines()
+        if line and not line.startswith("#")
+    ]
+
+
 class TestThePublishingWorkflow:
     def test_the_audited_digests_are_stored_before_the_project_runs(self):
         """The manifest says which bytes were cleared; it has to stay true.
@@ -452,41 +460,97 @@ class TestThePublishingWorkflow:
         The build job goes on to install the project and run its tests,
         and all of that runs as the user who owns the manifest. So the
         manifest is stored as an artifact in the step straight after the
-        audit, where nothing from the tree has run yet, and the job that
-        publishes checks the distributions against that stored copy.
+        audit, where nothing from the tree has run yet. What the job that
+        publishes does with that stored copy is the next test.
         """
         text = (WORKFLOWS / "publish.yml").read_text(encoding="utf-8")
-        steps = {
-            job: [
-                (path[3:], line, scalar)
-                for path, line, scalar, _ in _scalars(text)
-                if path[:3] == ("jobs", job, "steps")
-            ]
-            for job in ("build", "publish")
-        }
+        build = [
+            (path[3:], line, scalar)
+            for path, line, scalar, _ in _scalars(text)
+            if path[:3] == ("jobs", "build", "steps")
+        ]
         audited = next(
-            line for path, line, scalar in steps["build"]
+            line for path, line, scalar in build
             if path == ("run",) and "audit_public_release.sh" in scalar
         )
         stored = next(
-            line for path, line, scalar in steps["build"]
+            line for path, line, scalar in build
             if path == ("with", "name") and scalar == "release-digests"
         )
 
         assert audited < stored
         between = [
-            (path, scalar) for path, line, scalar in steps["build"]
+            (path, scalar) for path, line, scalar in build
             if audited < line < stored and path in (("run",), ("uses",))
         ]
         assert len(between) == 1
         assert between[0][0] == ("uses",) and "upload-artifact" in between[0][1]
-        assert ("with", "name") in {
-            path for path, _, scalar in steps["publish"] if scalar == "release-digests"
-        }
+
+    def test_nothing_is_published_until_it_matches_the_stored_digests(self):
+        """Fetch both, compare them, and only then publish: in that order.
+
+        Each half of this can be lost without the file looking wrong. A
+        comparison that runs after the upload, one whose command has
+        become a comment, and one that reads a manifest nothing fetched
+        all leave a job that still has a step called "Verify". So the
+        steps are read in the order they run, the names and paths of the
+        two artifacts are followed from the job that stores them to the
+        job that fetches them, and the command is looked for among the
+        lines of the script that are commands.
+        """
+        text = (WORKFLOWS / "publish.yml").read_text(encoding="utf-8")
+        jobs = _jobs("publish.yml")
+        build, publish = jobs["build"], jobs["publish"]
+        top = {path: scalar for path, _, scalar, _ in _scalars(text)}
+        manifest = '"$RUNNER_TEMP/$DIGESTS_NAME"'
+
+        # No step of the publishing job is optional or allowed to fail.
+        for step in publish:
+            assert ("if",) not in step and ("continue-on-error",) not in step
+
+        # What the build job stores, and where it takes each from.
         assert any(
-            path == ("run",) and 'sha256sum -c "$digests"' in scalar
-            for path, _, scalar in steps["publish"]
+            step.get(("run",), "").endswith(f"--dist-only --manifest {manifest}")
+            for step in build
         )
+        stored = {
+            step[("with", "name")]: step[("with", "path")]
+            for step in build if "upload-artifact" in step.get(("uses",), "")
+        }
+        assert stored == {
+            "release-digests": "${{ runner.temp }}/${{ env.DIGESTS_NAME }}",
+            "release-distributions": "dist/",
+        }
+
+        # What the publishing job fetches, and where it puts each: the
+        # manifest lands under the name the comparison reads it by.
+        fetched = {
+            step[("with", "name")]: (index, step[("with", "path")])
+            for index, step in enumerate(publish)
+            if "download-artifact" in step.get(("uses",), "")
+        }
+        assert {name: path for name, (_, path) in fetched.items()} == {
+            "release-digests": "${{ runner.temp }}",
+            "release-distributions": "dist/",
+        }
+        assert "/" not in top[("env", "DIGESTS_NAME")]
+
+        compared = [
+            index for index, step in enumerate(publish)
+            if _script(step)[:2] == [f"digests={manifest}", 'sha256sum -c "$digests"']
+        ]
+        published = [
+            index for index, step in enumerate(publish)
+            if "gh-action-pypi-publish" in step.get(("uses",), "")
+        ]
+        assert len(compared) == 1 and len(published) == 1
+        # The shell GitHub calls "bash" stops at the first command that
+        # fails; one written out by hand need not.
+        assert publish[compared[0]].get(("shell",), "bash") == "bash"
+        assert max(index for index, _ in fetched.values()) < compared[0]
+        # Publishing is the last thing the job does, straight after the
+        # comparison, with nothing in between to change what was compared.
+        assert published[0] == compared[0] + 1 == len(publish) - 1
 
 
 class TestMisplacedContexts:
