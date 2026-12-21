@@ -2660,6 +2660,8 @@ def cmd_watch(args: argparse.Namespace) -> None:
     token_is_fixed = args.token is not None or bool(
         os.environ.get("WORSAGA_TOKEN")
     )
+    # Whether a cycle of this watch has worked with the token it holds.
+    token_has_worked = False
 
     def _reload_client(previous: dict) -> MoodleClient:
         """Build the client again from the configuration as it is now.
@@ -2669,20 +2671,23 @@ def cmd_watch(args: argparse.Namespace) -> None:
         left running must then use the corrected ones, not wake up and
         present the token Moodle rejected.
         """
-        rejected_here = (
-            previous.get("failure_class") == "auth"
-            # A refusal by the circuit made no request, so it says
-            # nothing about the token this watch holds: the circuit may
-            # have been opened by another token, before this one was set.
-            and not previous.get("circuit_open")
+        outlived = previous.get("failure_class") == "auth" and (
+            # This watch presented the token and Moodle said no.
+            not previous.get("circuit_open")
+            # Or another process was told no after the token had worked
+            # here. Whichever token that was, this one is from before the
+            # rejection, and it is the same one far more often than not.
+            # A circuit already open when the watch started is different:
+            # the token may have been corrected since, so it gets its try.
+            or token_has_worked
         )
-        if token_is_fixed and rejected_here:
+        if token_is_fixed and outlived:
             raise ValueError(
-                "Moodle rejected the token this watch was started with, "
-                "and a token given with --token, --token-stdin or "
-                "WORSAGA_TOKEN cannot be corrected while the watch runs. "
-                "Stop this watch and start it again with working "
-                "credentials (no request was made)"
+                "Moodle rejected the credentials for this site while this "
+                "watch was running, and the token it was started with "
+                "(--token, --token-stdin or WORSAGA_TOKEN) cannot be "
+                "corrected while it runs. Stop this watch and start it "
+                "again with working credentials (no request was made)"
             )
         fresh = _client(args)
         if fresh.base_url != site:
@@ -2708,6 +2713,9 @@ def cmd_watch(args: argparse.Namespace) -> None:
         print("Sync cycle started...", file=sys.stderr, flush=True)
 
     def _on_cycle(result: dict) -> None:
+        nonlocal token_has_worked
+        if result.get("outcome") in ("success", "partial"):
+            token_has_worked = True
         if structured:
             # A clean stream contract: NDJSON (one compact object per
             # line) for JSON, explicit document separators for YAML.

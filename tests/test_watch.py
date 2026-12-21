@@ -962,6 +962,28 @@ class TestCredentialsAreReadAgainAfterARejection:
         # And the circuit the manual sync closed has stayed closed.
         assert syncstate.circuit_state(SITE) is None
 
+    def test_a_token_that_worked_before_the_rejection_is_not_presented_after(
+        self, capsys, monkeypatch,
+    ):
+        # The scheduled job, not this watch, is the one Moodle said no
+        # to. The watch only ever sees the circuit. Its token is still
+        # the one from before, so once a manual sync closes the circuit
+        # it must not be the thing that opens it again.
+        monkeypatch.setenv("WORSAGA_TOKEN", "fixed-at-startup")
+        events = iter([
+            lambda: syncstate.record_outcome(SITE, "failed", failure_class="auth"),
+            lambda: syncstate.record_outcome(SITE, "success"),
+        ])
+        client = _OfflineClient()
+        status = self._cli(
+            [client, client, client], "--cycles", "3",
+            sleep=lambda s: next(events)(),
+        )
+        assert status == 0                      # the first cycle worked
+        assert client.course_fetches == 1
+        assert "Stop this watch and start it again" in capsys.readouterr().err
+        assert syncstate.circuit_state(SITE) is None
+
     def test_a_circuit_opened_before_the_watch_started_does_not_condemn_its_token(
         self, capsys, monkeypatch,
     ):
