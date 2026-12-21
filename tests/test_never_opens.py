@@ -37,6 +37,12 @@ _LAUNCHING_WORDS = (
     "webbrowser", "open -a", "cmd /c", "cmd.exe /c",
 )
 
+#: Words that may appear in one named module because it only prints them.
+#: ``autosync.render_command`` shows the user, on Windows, a PowerShell
+#: line they can paste to run the scheduled command themselves; Worsaga
+#: never executes that text (the scheduler is given an argv list).
+_SHOWN_NOT_RUN = {("autosync.py", "start-process")}
+
 _OS_LAUNCHERS = {"startfile", "system", "popen"}
 _OS_LAUNCHER_PREFIXES = ("spawn", "exec", "posix_spawn")
 
@@ -112,7 +118,7 @@ def _launches(source, name="<source>"):
         ):
             lowered = node.value.lower()
             for word in _LAUNCHING_WORDS:
-                if word in lowered:
+                if word in lowered and (name, word) not in _SHOWN_NOT_RUN:
                     problems.append(f"{where} spells {word!r}")
     return problems
 
