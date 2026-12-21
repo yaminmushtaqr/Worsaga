@@ -1029,6 +1029,32 @@ class TestWhatTheChecksFindIsNotPrinted:
         assert memory_store.entries == {entry: self.TOKEN}
         assert self.TOKEN not in out + err
 
+    def test_removing_the_file_alone_is_not_offered_for_a_store_entry(
+        self, memory_store, monkeypatch, capsys, tmp_path,
+    ):
+        """The file in use only points to the store. Deleting that file
+        alone leaves the token in the store, and Worsaga's own file leads
+        the next run straight back to it: the entry has to go."""
+        self._owned(
+            monkeypatch,
+            {"url": SITE, "userid": 42, "token_store": "keyring"},
+        )
+        entry = credstore.entry_name(SITE, 42)
+        memory_store.entries[entry] = self.TOKEN
+        other = tmp_path / "other.json"
+        other.write_text(json.dumps(
+            {"url": SITE, "userid": 42, "token_store": "keyring"},
+        ))
+
+        code, out, _ = _run(
+            ["--creds-path", str(other), "--json", "logout"], capsys,
+        )
+
+        assert code == 1
+        error = json.loads(out)["error"]
+        assert "credential manager, or the file" not in error
+        assert "Remove that entry" in error
+
     def test_a_copy_written_in_worsagas_own_file_is_still_a_second_token(
         self, memory_store, monkeypatch, capsys, tmp_path,
     ):
@@ -1113,7 +1139,7 @@ class TestWhatTheChecksFindIsNotPrinted:
         error = " ".join(result["error"].split())
         # The entry in use, said once, and the copy in the file.
         assert error.count(f"'{entry[0]}' for '{entry[1]}'") == 1
-        assert "the one a run uses" in error
+        assert "uses before the file's own copy" in error
         assert 'the "token" entry' in error
         assert "not the one in use" not in error
         assert result["revoke_url"] == TOKEN_PAGE

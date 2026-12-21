@@ -2679,17 +2679,22 @@ def _token_sources(
         elif pointed and not empty and copy:
             detail = (
                 f"{theirs_text} points to a token in the operating system's "
-                f"credential store ({where}), the one a run uses whenever "
-                "the store has it, and holds a token of its own in its "
-                "\"token\" entry as well. Remove both yourself: that entry "
-                "with your system's credential manager, and the \"token\" "
-                "entry from the file, or the file"
+                f"credential store ({where}), which a run reading this file "
+                "uses before the file's own copy, and holds a token of its "
+                "own in its \"token\" entry as well. Remove both yourself: "
+                "that entry with your system's credential manager, and the "
+                "\"token\" entry from the file, or the file"
             )
         elif pointed and not copy:
+            # Deleting the file alone would leave the token in the store,
+            # where Worsaga's own config file can lead the next run
+            # straight back to it.
             detail = (
                 f"{theirs_text} points to a token in the operating system's "
-                f"credential store ({where}). Remove that entry with your "
-                "system's credential manager, or the file, yourself"
+                f"credential store ({where}). Remove that entry yourself "
+                "with your system's credential manager; deleting the file "
+                "alone leaves the token in the store. Delete the file too "
+                "if it is no longer wanted"
             )
         else:
             detail = (
