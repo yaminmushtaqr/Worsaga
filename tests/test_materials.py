@@ -1,9 +1,13 @@
 """Tests for course content traversal and material discovery."""
 
+import urllib.parse
+
 import pytest
 
 from worsaga.materials import (
     _sanitize_filename,
+    _token_free_url_key,
+    build_course_contents,
     extract_materials,
     extract_week_number,
     get_section_materials,
@@ -339,6 +343,123 @@ class TestExtractMaterials:
         folder_files = [m for m in materials if m["module_id"] == 1021]
         assert len(folder_files) == 2
         assert {m["file_name"] for m in folder_files} == {"reading1.pdf", "reading2.pdf"}
+
+
+# ── The key a material is stored and compared under ──────────────
+
+
+#: A credential-shaped value, assembled from pieces: the release audit
+#: fails on a literal run of thirty-two hex characters in a tracked file.
+KEY_SECRET = "0f1e" + "2d3c4b5a" * 3 + "6978"
+
+
+def _key_as_it_was(url: str) -> str:
+    """The key exactly as it used to be computed — the yardstick.
+
+    Kept here rather than trusted from memory, because these keys are
+    stored: a row written under one key and looked up under another is a
+    material that silently "disappeared" and "reappeared".
+    """
+    parsed = urllib.parse.urlparse(str(url or ""))
+    query = urllib.parse.urlencode([
+        (key, value)
+        for key, value in urllib.parse.parse_qsl(
+            parsed.query, keep_blank_values=True,
+        )
+        if key.lower() not in {"token", "wstoken"}
+    ])
+    return urllib.parse.urlunparse(
+        ("", "", parsed.path, "", query, "")
+    ) or str(url or "")
+
+
+class TestTokenFreeUrlKey:
+    @pytest.mark.parametrize("url", [
+        "https://moodle.example.com/pluginfile.php/0/week1_slides.pdf",
+        "https://moodle.example.com/pluginfile.php/0/a.pdf?forcedownload=1",
+        "https://moodle.example.com/pluginfile.php/0/a.pdf?forcedownload=1"
+        f"&token={KEY_SECRET}",
+        f"https://moodle.example.com/pluginfile.php/0/a.pdf?wstoken={KEY_SECRET}",
+        "https://moodle.example.com/mod/url/view.php?id=1002",
+        "https://moodle.example.com/mod/page/view.php?id=7#section-2",
+        "https://moodle.example.com/",
+        f"https://moodle.example.com/?token={KEY_SECRET}",
+        # A link to a bare site root: no path, no query, and the one
+        # ordinary shape that takes the fallback.
+        "https://www.example.org",
+        "https://www.example.org:8443",
+        "HTTPS://WWW.Example.ORG",
+        "http://127.0.0.1:8000",
+        "www.example.org",
+        "/pluginfile.php/0/relative.pdf",
+        "mailto:tutor@example.org",
+        "",
+    ])
+    def test_an_ordinary_url_keeps_the_key_it_always_had(self, url):
+        assert _token_free_url_key(url) == _key_as_it_was(url)
+
+    @pytest.mark.parametrize("url,key", [
+        (f"https://www.example.org?token={KEY_SECRET}", "https://www.example.org"),
+        (f"https://www.example.org?wstoken={KEY_SECRET}&token={KEY_SECRET}",
+         "https://www.example.org"),
+        (f"https://www.example.org?token={KEY_SECRET}#top",
+         "https://www.example.org"),
+        (f"https://www.example.org#access_token={KEY_SECRET}",
+         "https://www.example.org"),
+        (f"https://reader:{KEY_SECRET}@www.example.org",
+         "https://www.example.org"),
+        (f"https://{KEY_SECRET}@www.example.org:8443?token={KEY_SECRET}",
+         "https://www.example.org:8443"),
+        (f"?token={KEY_SECRET}", ""),
+        (f"#{KEY_SECRET}", ""),
+    ])
+    def test_a_url_that_is_only_a_credential_is_not_its_own_key(self, url, key):
+        """No path, and no query once the token is dropped.
+
+        That described a bare site root — and equally a root with nothing
+        on it *but* a token, which is the case the raw-URL fallback handed
+        back whole.
+        """
+        assert KEY_SECRET in _key_as_it_was(url)        # the premise
+        assert _token_free_url_key(url) == key
+        assert KEY_SECRET not in _token_free_url_key(url)
+
+    def test_no_stored_key_carries_the_token_of_a_root_link(self):
+        """Through both builders, which is where the key is actually made."""
+        sections = [{
+            "id": 300, "name": "General", "section": 0,
+            "modules": [
+                {
+                    "id": 3001, "name": "Reading list", "modname": "url",
+                    "url": f"https://www.example.org?token={KEY_SECRET}",
+                },
+                {
+                    "id": 3002, "name": "Handout", "modname": "resource",
+                    "contents": [{
+                        **_make_file("handout.pdf"),
+                        "fileurl": f"https://files.example.org?token={KEY_SECRET}",
+                    }],
+                },
+            ],
+        }]
+        keys = [m["dedupe_key"] for m in extract_materials(sections, COURSE_ID)]
+        keys += [
+            file["dedupe_key"]
+            for section in build_course_contents(sections, COURSE_ID)
+            for module in section["modules"]
+            for file in module.get("files", [])
+        ]
+        assert keys == [
+            "3001::https://www.example.org",
+            "3002:handout.pdf:https://files.example.org",
+            "3002:handout.pdf:https://files.example.org",
+        ]
+
+    def test_two_root_links_in_one_module_still_get_two_keys(self):
+        """Guards the guard: the fallback must still tell hosts apart."""
+        assert _token_free_url_key("https://a.example.org") != (
+            _token_free_url_key("https://b.example.org")
+        )
 
 
 # ── get_section_materials ────────────────────────────────────────

@@ -163,8 +163,26 @@ def _build_material(
 
 
 def _token_free_url_key(url: str) -> str:
-    """Return a stable URL-derived key without Moodle token parameters."""
-    parsed = urllib.parse.urlparse(str(url or ""))
+    """Return a stable URL-derived key without Moodle token parameters.
+
+    Normally the path and what is left of the query. A URL with neither —
+    a link to a bare site root, which is an ordinary thing for a "URL"
+    activity to point at — has to be keyed by something else, and that
+    something is the URL **cut at its first ``?`` or ``#``, with any
+    user-info removed**.
+
+    It used to be the URL as given, on the reasoning that there was
+    nothing in it to strip. But "no path, and no query once the token is
+    dropped" is also exactly what ``https://host?token=…`` looks like, so
+    the one case that fell back to the raw URL was the one whose whole
+    content was the credential — and this key is stored, compared across
+    syncs, and replayed in change records. Rebuilding from the front of
+    the string keeps every key an ordinary root link ever had
+    (``https://example.org`` is still its own key, byte for byte) while
+    leaving the query, the fragment and the user-info no way in.
+    """
+    raw = str(url or "")
+    parsed = urllib.parse.urlparse(raw)
     query = urllib.parse.urlencode([
         (key, value)
         for key, value in urllib.parse.parse_qsl(
@@ -172,9 +190,14 @@ def _token_free_url_key(url: str) -> str:
         )
         if key.lower() not in {"token", "wstoken"}
     ])
-    return urllib.parse.urlunparse(
-        ("", "", parsed.path, "", query, "")
-    ) or str(url or "")
+    key = urllib.parse.urlunparse(("", "", parsed.path, "", query, ""))
+    if key:
+        return key
+    front = re.split(r"[?#]", raw, maxsplit=1)[0]
+    scheme, separator, authority = front.partition("//")
+    if separator and "@" in authority:
+        front = f"{scheme}//{authority.rpartition('@')[2]}"
+    return front
 
 
 def _dedupe_location_key(file_info: dict) -> str:
