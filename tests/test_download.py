@@ -21,6 +21,7 @@ from worsaga.materials import (
     extract_material_content,
     extract_materials,
     get_section_materials,
+    material_display_name,
     sections_matching_week,
     select_material,
 )
@@ -643,14 +644,127 @@ class TestADownloadThatWorkedDoesNotRepeatTheNameEither:
         assert result["file_name"] == name
         assert Path(result["local_path"]).name == _sanitize_filename(name)
 
+    #: A value nobody registered: only the parameter around it shows it.
+    STRANGER = "Zq7Wm2Xk9Lp4Vt6R"
+
+    #: (module name, what must not be readable in any name made from it)
+    STANDING_IN = [
+        (f"Notes {NAME_TOKEN}", NAME_TOKEN),
+        (f"Notes {_escaped(NAME_TOKEN, 1)}.txt", NAME_TOKEN),
+        (f"Notes {_escaped(NAME_TOKEN, 2)}.txt", NAME_TOKEN),
+        (f"{_escaped(NAME_TOKEN, 5)}", NAME_TOKEN),
+        (f"https://www.example.org/x?token={STRANGER}", STRANGER),
+        (f"notes?wstoken%3D{STRANGER}.txt", STRANGER),
+        (f"notes?to%6Ben={STRANGER}.txt", STRANGER),
+    ]
+    STANDING_IN_IDS = [
+        "as written", "escaped once", "escaped twice", "five deep",
+        "a link with a token parameter", "separator escaped",
+        "parameter name escaped",
+    ]
+
+    @pytest.mark.parametrize("module_name,secret", STANDING_IN, ids=STANDING_IN_IDS)
     def test_a_module_name_standing_in_for_a_file_name_is_scrubbed_too(
-        self, tmp_path,
+        self, tmp_path, module_name, secret,
     ):
+        """Scrubbed, and then made into a file name; not the other way.
+
+        Making it a file name turns ``%`` and ``=`` into ``_``. Done
+        first, that left nothing for the scrub to recognise, and a name
+        on disk the token could be read back out of.
+        """
         material = self._material("")
-        material["module_name"] = f"Notes {NAME_TOKEN}"
+        material["module_name"] = module_name
+        saved = download_material(self._client(), material, output_dir=tmp_path)
+        read = extract_material_content(self._client(b"plain text"), material)
+        surfaces = (
+            saved["file_name"], Path(saved["local_path"]).name, read["filename"],
+        )
+        for surface in surfaces:
+            assert not _gives_up(surface, secret), surface
+            # Flattening turns ``%`` into ``_``, which hides an escaped
+            # name from a decoder and from nobody else.
+            assert not _gives_up(surface.replace("_", "%"), secret), surface
+        assert os.listdir(tmp_path) == [Path(saved["local_path"]).name]
+
+    @pytest.mark.parametrize("module_name,saved_as", [
+        ("Week 1 notes", "Week_1_notes"),
+        ("Reading list (2024).pdf", "Reading_list__2024_.pdf"),
+        ("100% done", "100__done"),
+        ("", "download"),
+    ])
+    def test_an_ordinary_module_name_is_flattened_as_it_always_was(
+        self, tmp_path, module_name, saved_as,
+    ):
+        """Guards the guard."""
+        material = self._material("")
+        material["module_name"] = module_name
         result = download_material(self._client(), material, output_dir=tmp_path)
-        assert not _gives_up(result["file_name"], NAME_TOKEN)
-        assert not _gives_up(Path(result["local_path"]).name, NAME_TOKEN)
+        assert result["file_name"] == saved_as
+        assert Path(result["local_path"]).name == saved_as
+
+    @pytest.mark.parametrize("name,listed,file_type", [
+        ("token=answer.txt", "token=***.txt", "txt"),
+        ("lexer_token=int.txt", "lexer_token=***.txt", "txt"),
+        ("x%3Fwstoken%3Dabcdef.txt", "x%3Fwstoken%3D***.txt", "txt"),
+        (f"notes-{NAME_TOKEN}.txt", "notes-***.txt", "txt"),
+    ])
+    def test_a_name_struck_in_place_keeps_its_extension(
+        self, tmp_path, name, listed, file_type,
+    ):
+        """The value of a parameter runs to the end of the name.
+
+        Striking it took the extension too, and a file a compilers course
+        really has stopped being a text file: type "unknown", no pages.
+        """
+        text = b"Integer literals and their tokens."
+        read = extract_material_content(self._client(text), self._material(name))
+        assert read["filename"] == listed
+        assert read["file_type"] == file_type
+        assert read["pages"] and not read["warnings"]
+        saved = download_material(
+            self._client(text), self._material(name), output_dir=tmp_path,
+        )
+        assert saved["file_name"] == listed
+        assert Path(saved["local_path"]).suffix == ".txt"
+
+    @pytest.mark.parametrize("name,listed", [
+        (f"token=abc.{_escaped(NAME_TOKEN, 2)}", "token=***"),
+        ("token=answer.tar gz", "token=*** gz"),
+        ("token=answer.p-d", "token=***"),
+        ("token=answer", "token=***"),
+    ], ids=["the hiding place", "not plain", "not plain either", "none"])
+    def test_only_a_plain_extension_is_put_back(self, tmp_path, name, listed):
+        result = download_material(
+            self._client(), self._material(name), output_dir=tmp_path,
+        )
+        assert result["file_name"] == listed
+
+
+class TestWhatAProgressLineMayCallAMaterial:
+    """The name printed before a download starts is read like any other."""
+
+    @pytest.fixture(autouse=True)
+    def _configured(self):
+        MoodleConfig(url="https://moodle.example.com", token=NAME_TOKEN)
+
+    @pytest.mark.parametrize("field", ["file_name", "module_name"])
+    @pytest.mark.parametrize("depth", range(8))
+    def test_it_never_holds_the_token(self, field, depth):
+        material = {field: f"notes-{_escaped(NAME_TOKEN, depth)}.pdf"}
+        shown = material_display_name(material)
+        assert not _gives_up(shown, NAME_TOKEN)
+        assert shown.endswith(".pdf")
+
+    @pytest.mark.parametrize("material,shown", [
+        ({"file_name": "week1_slides.pdf", "module_name": "Slides"}, "week1_slides.pdf"),
+        ({"file_name": "", "module_name": "Week 1 notes"}, "Week 1 notes"),
+        ({"file_name": "100%25 done.pdf"}, "100%25 done.pdf"),
+        ({"file_name": "lexer_token=int.txt"}, "lexer_token=***.txt"),
+        ({}, "download"),
+    ])
+    def test_an_ordinary_name_is_shown_as_it_is(self, material, shown):
+        assert material_display_name(material) == shown
 
 
 # ── _sanitize_filename ──────────────────────────────────────────

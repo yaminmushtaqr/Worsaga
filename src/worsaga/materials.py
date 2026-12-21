@@ -27,7 +27,12 @@ from worsaga.models import (
     course_module_record,
     course_section_record,
 )
-from worsaga.redact import decoded_readings, redact_server_text, redact_url
+from worsaga.redact import (
+    MAX_SERVER_TEXT_CHARS,
+    decoded_readings,
+    redact_server_text,
+    redact_url,
+)
 from worsaga.secureio import ensure_private_dir, open_new_private_file
 
 if TYPE_CHECKING:
@@ -166,19 +171,46 @@ def _build_material(
     return record
 
 
-def _names_a_credential(name: str) -> bool:
-    """Whether a query parameter called *name* carries a credential.
+#: The parameters whose value is a Moodle credential: the two its file
+#: URLs take, and the two its own pages put in links.
+_CREDENTIAL_NAMES = frozenset({"token", "wstoken", "access_token", "sesskey"})
 
-    The vocabulary :mod:`worsaga.redact` strips at every output boundary
-    — a name ending in ``token`` or ``sesskey`` — read at every depth of
-    percent-encoding, because ``%74oken`` is the same parameter to
-    whoever receives it. A name still changing when the reader stops is
-    counted as one.
+
+def _names_a_credential(name: str) -> bool:
+    """Whether a parameter called *name* is one of Moodle's credentials.
+
+    One of :data:`_CREDENTIAL_NAMES` exactly, in any case. Not "any name
+    ending in ``token``", which this once was: ``pageToken`` and
+    ``nextToken`` are how a paginated link says which page it is, so two
+    different links lost what told them apart, got one key, and the
+    second was dropped from the listing. Every other parameter is part
+    of the link. If its value is a credential all the same, that is
+    struck where the key is printed and where it is stored, like any
+    other text.
+
+    The name is read at every depth of percent-encoding, because
+    ``%74oken`` is the same parameter to whoever receives it. One still
+    changing when the reader stops, or too long to be read at all, is
+    counted as a credential: nothing can be said for it.
     """
+    if len(name) > MAX_SERVER_TEXT_CHARS:
+        return True
     readings, settled = decoded_readings(name, plus=True)
     return not settled or any(
-        reading.strip().lower().endswith(("token", "sesskey"))
-        for reading in readings
+        reading.strip().lower() in _CREDENTIAL_NAMES for reading in readings
+    )
+
+
+def _holds_a_named_credential(text: str) -> bool:
+    """Whether any ``name=value`` piece of *text* is named as a credential.
+
+    For the parts of a URL the query parser does not take apart: path
+    parameters, a fragment, and whatever follows a ``;`` in an authority.
+    """
+    return any(
+        _names_a_credential(piece.partition("=")[0])
+        for piece in re.split(r"[&;]", text)
+        if "=" in piece
     )
 
 
@@ -209,13 +241,20 @@ def _token_free_url_key(url: str) -> str:
     content was the credential — and this key is stored, compared across
     syncs, and replayed in change records.
 
-    So the raw URL is kept only when it is safe as it stands: no
-    user-info, and nothing the server-text scrub would touch. That is
-    every ordinary root link, a fragment and all, byte for byte.
-    Otherwise as much of the front of it as is safe is kept — the scheme
-    and host, when they are — followed by :func:`_opaque_url_key`, so two
-    links that differ only in what had to be left out are still two
-    links.
+    So the raw URL is kept only when it is safe as it stands: nothing
+    was left out of it on the way here, it has no user-info, and the
+    server-text scrub would not touch it. That is every ordinary root
+    link, a fragment and all, byte for byte. Otherwise as much of the
+    front of it as is safe is kept — the scheme and host, when they are
+    — followed by :func:`_opaque_url_key`, so two links that differ only
+    in what had to be left out are still two links.
+
+    Once a credential has been left out, the URL as given is never the
+    answer, whatever the scrub makes of it. The scrub looks for a
+    narrower set of spellings than the reading that found the
+    credential, so asking it whether the whole link was safe to hand
+    back was asking the wrong judge: ``?token%20=…`` passed. What is
+    kept then is put together from the parsed pieces instead.
 
     Never raises. This runs for every link in a course, and one a
     lecturer mistyped must not end the listing for all of them; the
@@ -233,27 +272,38 @@ def _token_free_url_key(url: str) -> str:
 def _url_key(raw: str) -> str:
     """:func:`_token_free_url_key`, for a URL the parser accepts."""
     parsed = urllib.parse.urlparse(raw)
-    query = urllib.parse.urlencode([
-        (key, value)
-        for key, value in urllib.parse.parse_qsl(
-            parsed.query, keep_blank_values=True,
-        )
-        if not _names_a_credential(key)
-    ])
-    key = urllib.parse.urlunparse(("", "", parsed.path, "", query, ""))
+    pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+    wanted = [(key, value) for key, value in pairs if not _names_a_credential(key)]
+    key = urllib.parse.urlunparse(
+        ("", "", parsed.path, "", urllib.parse.urlencode(wanted), ""),
+    )
     if key:
         return key
 
-    whole = raw
-    if "@" in parsed.netloc:
-        whole = raw.replace(
-            parsed.netloc, parsed.netloc.rpartition("@")[2], 1,
-        )
-    front = re.split(r"[;?#]", whole, maxsplit=1)[0]
-    for kept in (whole, front, ""):
+    host = parsed.netloc.rpartition("@")[2]
+    left_out = (
+        len(wanted) != len(pairs)
+        or "@" in parsed.netloc
+        or _holds_a_named_credential(parsed.params)
+        or _holds_a_named_credential(parsed.fragment)
+        or _holds_a_named_credential(host.partition(";")[2])
+    )
+    if left_out:
+        # From the parsed pieces, never by cutting the raw text: the
+        # parser drops a tab or a newline from an authority, and then
+        # the authority it reports is not a substring of what was given.
+        front = host.partition(";")[0]
+        if front:
+            front = f"{parsed.scheme}://{front}" if parsed.scheme else f"//{front}"
+        candidates = (front, "")
+    else:
+        candidates = (raw, re.split(r"[;?#]", raw, maxsplit=1)[0], "")
+    for kept in candidates:
         if redact_server_text(kept, withheld="") == kept:
             break
-    return raw if kept == raw else f"{kept}{_opaque_url_key(raw)}"
+    if kept == raw and not left_out:
+        return raw
+    return f"{kept}{_opaque_url_key(raw)}"
 
 
 def _dedupe_location_key(file_info: dict) -> str:
@@ -626,21 +676,42 @@ def _repeatable_file_name(file_name: str, *, fallback: str) -> str:
 
     A credential in the name as written is struck out in place, and the
     rest of the name still says what it said. One that only shows when
-    the name is decoded costs the whole name, which becomes *fallback* —
-    with the extension carried over when it is a plain one, because the
-    extension is what picks the parser for the file's contents.
+    the name is decoded costs the whole name, which becomes *fallback*.
+
+    Either way a plain extension is carried over, because the extension
+    is what picks the parser for the file's contents. Striking a
+    parameter's value takes everything up to the end of the name with
+    it: ``lexer_token=int.txt``, which is a file a compilers course
+    really has, came out as ``lexer_token=***`` and then would not
+    extract.
     """
     name = str(file_name or "")
     cleaned = redact_server_text(name, withheld="")
-    if cleaned:
-        return cleaned
     suffix = os.path.splitext(name)[1]
     if not (
         _PLAIN_SUFFIX_RE.fullmatch(suffix)
         and redact_server_text(suffix, withheld="") == suffix
     ):
         suffix = ""
-    return f"{fallback}{suffix}"
+    if not cleaned:
+        return f"{fallback}{suffix}"
+    if not cleaned.endswith(suffix):
+        return f"{cleaned}{suffix}"
+    return cleaned
+
+
+def material_display_name(material: dict, *, fallback: str = "download") -> str:
+    """Return what a progress line may call *material*.
+
+    Its file name, or the module's name when it has none, through the
+    same scrub the saved file and the returned record get
+    (:func:`_repeatable_file_name`), with the same *fallback* for a name
+    that cannot be shown. A line printed before the download starts is
+    still a line somebody reads, and it used to quote the name exactly
+    as the server sent it.
+    """
+    name = material.get("file_name") or material.get("module_name") or ""
+    return _repeatable_file_name(name, fallback=fallback)
 
 
 def _available_path(path: Path) -> Path:
@@ -830,12 +901,20 @@ def download_material(
             "invalid_url", "Material has no file_url - cannot download.",
         )
 
+    # Scrubbed once, before the name becomes a path or a field of the
+    # result, and before anything else is done to it. A module's name
+    # standing in for a file name (URL-type modules may lack one) is then
+    # flattened into something a file can be called, in that order:
+    # flattening turns ``%`` and ``=`` into ``_``, after which an escaped
+    # token is no longer anything the scrub can read, and still is to
+    # anyone who puts the ``%`` back.
     file_name = material.get("file_name", "")
-    if not file_name:
-        # URL-type modules may lack a filename
-        file_name = _sanitize_filename(material.get("module_name", ""))
-    # Once, before the name becomes a path or a field of the result.
-    file_name = _repeatable_file_name(file_name, fallback="download")
+    if file_name:
+        file_name = _repeatable_file_name(file_name, fallback="download")
+    else:
+        file_name = _sanitize_filename(_repeatable_file_name(
+            material.get("module_name", ""), fallback="download",
+        ))
 
     data = client.download_file(file_url)
     if data is None:
@@ -929,13 +1008,19 @@ def extract_material_content(
             "invalid_url", "Material has no file_url - cannot extract.",
         )
 
+    # Once, before the name reaches the extractor or the result; and a
+    # module's name standing in for one is scrubbed before it is
+    # flattened, as in :func:`download_material`.
     file_name = material.get("file_name", "")
-    if not file_name:
+    if file_name:
+        file_name = _repeatable_file_name(file_name, fallback="material")
+    else:
         file_name = _sanitize_filename(
-            material.get("module_name", ""), fallback="material",
+            _repeatable_file_name(
+                material.get("module_name", ""), fallback="material",
+            ),
+            fallback="material",
         )
-    # Once, before the name reaches the extractor or the result.
-    file_name = _repeatable_file_name(file_name, fallback="material")
 
     data = client.download_file(file_url)
     if data is None:

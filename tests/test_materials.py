@@ -436,8 +436,8 @@ class TestTokenFreeUrlKey:
         (f"https://www.example.org?access_token={KEY_SECRET}",
          "https://www.example.org"),
         (f"https://www.example.org?sesskey={KEY_SECRET}", "https://www.example.org"),
-        (f"https://www.example.org?X-Api-Token={KEY_SECRET}",
-         "https://www.example.org"),
+        (f"https://www.example.org?SessKey={KEY_SECRET}", "https://www.example.org"),
+        (f"https://www.example.org?WSTOKEN={KEY_SECRET}", "https://www.example.org"),
         # And the same names behind percent-escapes.
         (f"https://www.example.org?%74oken={KEY_SECRET}", "https://www.example.org"),
         (f"https://www.example.org?%2574oken={KEY_SECRET}",
@@ -489,14 +489,14 @@ class TestTokenFreeUrlKey:
          "/mod/url/view.php?id=5"),
         (f"https://moodle.example.com/mod/url/view.php?id=5&+wstoken={KEY_SECRET}",
          "/mod/url/view.php?id=5"),
-        (f"https://moodle.example.com/a.pdf?X-Amz-Security-Token={KEY_SECRET}&v=2",
+        (f"https://moodle.example.com/a.pdf?Access_Token={KEY_SECRET}&v=2",
          "/a.pdf?v=2"),
         (f"https://moodle.example.com/a.pdf;token={KEY_SECRET}?v=2", "/a.pdf?v=2"),
     ])
     def test_a_credential_under_any_of_its_names_is_dropped_from_the_key(
         self, url, key,
     ):
-        """The names the output boundary strips, at any depth of escaping."""
+        """Moodle's own four names, in any case, at any depth of escaping."""
         assert KEY_SECRET in _key_as_it_was(url) or ";" in url   # the premise
         assert _token_free_url_key(url) == key
 
@@ -504,10 +504,106 @@ class TestTokenFreeUrlKey:
         "https://moodle.example.com/mod/url/view.php?id=5&tokens=3",
         "https://moodle.example.com/mod/url/view.php?id=5&tokenise=1",
         "https://moodle.example.com/mod/url/view.php?key=abc&session=9",
+        # Names that end in the word and are not Moodle's: how a paged
+        # link says which page it is, and other services' own parameters.
+        "https://www.example.org/list?pageToken=first",
+        "https://www.example.org/list?nextPageToken=CAESBQ&max=50",
+        "https://www.example.org/a.pdf?X-Api-Token=abc123&v=2",
+        "https://www.example.org/a.pdf?X-Amz-Security-Token=abc123&v=2",
+        "https://www.example.org/form?csrf_token=abc123",
+        "https://www.example.org?pageToken=first",
+        "https://www.example.org?" + "x" * 33 + "token=abc123",
     ])
     def test_a_name_that_only_resembles_one_is_kept(self, url):
-        """Guards the guard."""
+        """Guards the guard: every other parameter is part of the link."""
         assert _token_free_url_key(url) == _key_as_it_was(url)
+
+    def test_links_that_differ_in_such_a_parameter_are_both_listed(self):
+        """Two pages of one list were one key, and the second vanished."""
+        pages = [
+            "https://www.example.org/list?pageToken=first",
+            "https://www.example.org/list?pageToken=second",
+        ]
+        assert len({_token_free_url_key(page) for page in pages}) == 2
+        sections = [{
+            "id": 300, "name": "General", "section": 0,
+            "modules": [{
+                "id": 3001, "name": "Reading", "modname": "url",
+                "contents": [
+                    {**_make_file("list", ftype="url"), "fileurl": page}
+                    for page in pages
+                ],
+            }],
+        }]
+        materials = extract_materials(sections, COURSE_ID)
+        assert [m["file_url"] for m in materials] == pages
+
+    #: A credential nobody registered. With one that is registered, the
+    #: scrub for known secrets catches a link handed back whole, and the
+    #: test passes for the wrong reason.
+    STRANGER = "Zq7Wm2Xk9Lp4Vt6R"
+
+    @pytest.mark.parametrize("url,front", [
+        ("https://www.example.org?token={}", "https://www.example.org"),
+        ("https://www.example.org?token%20={}", "https://www.example.org"),
+        ("https://www.example.org?token+={}", "https://www.example.org"),
+        ("https://www.example.org?+wstoken={}", "https://www.example.org"),
+        ("https://www.example.org?to\tken={}", "https://www.example.org"),
+        ("https://www.example.org?TOKEN={}", "https://www.example.org"),
+        ("https://www.example.org?%2574oken%2520={}", "https://www.example.org"),
+        ("https://www.example.org?" + "%25" * 9000 + "={}", "https://www.example.org"),
+        ("https://reader:{}@www.example.org", "https://www.example.org"),
+        ("https://reader:{}@exa\tmple.org", "https://example.org"),
+        ("https://reader:{}\t@www.example.org", "https://www.example.org"),
+        ("https://reader:{}\n@www.example.org:8443", "https://www.example.org:8443"),
+        ("//reader:{}@www.example.org", "//www.example.org"),
+        ("https://www.example.org;token%20={}", "https://www.example.org"),
+        ("https://www.example.org;v=2;sesskey+={}", "https://www.example.org"),
+        ("https://www.example.org#token%20={}", "https://www.example.org"),
+        ("https://www.example.org#a=1&access_token+={}", "https://www.example.org"),
+        ("?token%20={}", ""),
+        (";token+={}", ""),
+    ], ids=[
+        "plain", "space after the name", "plus after the name",
+        "plus before the name", "tab inside the name", "capitals",
+        "escaped twice", "name too long to read", "user-info",
+        "tab in the host", "tab in the user-info", "newline and a port",
+        "no scheme", "after the host", "second after the host",
+        "fragment", "second in the fragment", "query alone",
+        "path parameter alone",
+    ])
+    def test_what_was_left_out_is_never_handed_back(self, url, front):
+        """Once a credential is left out, the link as given is not the key.
+
+        The fallback used to ask the scrub whether the whole link was
+        safe, and the scrub reads fewer spellings of a parameter name
+        than the check that had just removed it.
+        """
+        link = url.format(self.STRANGER)
+        key = _token_free_url_key(link)
+        assert re.fullmatch(re.escape(front) + r"~[0-9a-f]{16}", key), key
+        assert not _gives_up(key, self.STRANGER)
+        assert _token_free_url_key(link) == key          # stable
+        other = _token_free_url_key(url.format(self.STRANGER[::-1]))
+        assert other != key                              # and still its own
+
+    def test_a_parameter_name_too_long_to_read_is_not_decoded(self, monkeypatch):
+        """It is counted as a credential unread, like the rest of the bound."""
+        from worsaga import materials
+        from worsaga.redact import MAX_SERVER_TEXT_CHARS
+
+        lengths = []
+        real = materials.decoded_readings
+
+        def _watched(text, **options):
+            lengths.append(len(text))
+            return real(text, **options)
+
+        monkeypatch.setattr(materials, "decoded_readings", _watched)
+        name = "%25" * (MAX_SERVER_TEXT_CHARS + 1)
+        key = _token_free_url_key(f"https://moodle.example.com/x?{name}=1&v=2")
+        assert key == "/x?v=2"
+        assert lengths and max(lengths) <= MAX_SERVER_TEXT_CHARS
 
     #: Links the standard library will not parse, or cannot re-encode. The
     #: first is the one whose complaint quotes the authority, user-info
