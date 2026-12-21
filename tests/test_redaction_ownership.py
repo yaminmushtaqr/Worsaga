@@ -320,13 +320,15 @@ class TestLogHooks:
         assert f"request {REDACTED}" in sink.getvalue()
         assert REDACTED in root_sink.getvalue()
 
-    @pytest.mark.parametrize("given_as", ["extra", "argument"])
+    @pytest.mark.parametrize("given_as", ["extra", "argument", "message"])
     def test_an_object_whose_repr_holds_a_secret_is_not_kept(self, given_as):
         """Its text was looked at and its representation was not.
 
         A decode error says what it could not decode only in its
         representation, and a format can ask for that (``%r``): the
-        object was kept whole because its text was clean.
+        object was kept whole because its text was clean. So it was when
+        it was the message itself, which a format shows with
+        ``%(msg)r``.
         """
         remember_secret(TOKEN)
         problem = UnicodeDecodeError(
@@ -334,17 +336,22 @@ class TestLogHooks:
         )
         assert TOKEN not in str(problem) and TOKEN in repr(problem)
         logger, handler, sink = _quiet_logger("host.quiet")
-        handler.setFormatter(logging.Formatter("%(message)s %(detail)r"))
+        handler.setFormatter(logging.Formatter("%(message)s %(detail)r %(msg)r"))
         try:
             with install_log_redaction():
                 if given_as == "extra":
                     logger.warning("decode", extra={"detail": problem})
-                else:
+                elif given_as == "argument":
                     logger.warning("decode %r", problem, extra={"detail": ""})
+                else:
+                    logger.error(problem, extra={"detail": ""})
         finally:
             _drop(logger, handler)
         assert TOKEN not in sink.getvalue()
         assert TOKEN[:12] not in sink.getvalue()
+        if given_as == "message":
+            # Still said, as the text it gives.
+            assert str(problem) in sink.getvalue()
 
     def test_a_record_whose_arguments_do_not_fit_is_withheld(self, capsys):
         """Not left to the handler, which reports it with its arguments."""

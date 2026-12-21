@@ -1506,6 +1506,11 @@ def _clean_record(record: logging.LogRecord) -> None:
         record.args = tuple(_fit_value(arg) for arg in args)
     elif isinstance(args, Mapping):
         record.args = {key: _fit_value(arg) for key, arg in args.items()}
+    if not isinstance(record.msg, str):
+        # An object logged as the message itself, as ``logger.error(exc)``
+        # does. A format can show it as it is (``%(msg)r``) as well as the
+        # text it interpolates to, and its representation can say more.
+        record.msg = _fit_value(record.msg)
     message = record.getMessage()
     cleaned = fit_to_leave(message)
     if cleaned != message:
