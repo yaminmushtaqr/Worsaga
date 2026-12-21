@@ -2385,7 +2385,14 @@ class MoodleClient:
         )
 
     def get_popup_notifications(self, unread_only: bool = False) -> dict:
-        """Return popup notifications without marking them read."""
+        """Return the newest popup notifications without marking them read.
+
+        *unread_only* does not change the request. Moodle's function takes
+        a recipient, an order, a limit and an offset and nothing else, so
+        there is no read-state filter to send, and the caller filters what
+        comes back (:func:`worsaga.messages.get_notifications`). The policy
+        for the function lists exactly the four parameters sent here.
+        """
         return self.call(
             "message_popup_get_popup_notifications",
             newestfirst=1,
@@ -2394,7 +2401,15 @@ class MoodleClient:
         )
 
     def get_messages(self, since_time: int | None = None) -> dict:
-        """Return messages visible to the authenticated user."""
+        """Return the newest messages addressed to the authenticated user.
+
+        *since_time* does not change the request. Moodle's function filters
+        by recipient, sender, type and read state, orders and pages, and
+        has no time parameter, so there is no cut-off to send, and the
+        caller filters what comes back
+        (:func:`worsaga.messages.get_messages`). The policy for the
+        function lists exactly the seven parameters sent here.
+        """
         params = {
             "useridfrom": 0,
             "type": "conversations",

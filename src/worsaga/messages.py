@@ -119,7 +119,12 @@ def _unread(records: list[dict[str, Any]], unread_only: bool) -> list[dict[str, 
 
 
 def get_notifications(client: MoodleClient, unread_only: bool = False) -> list[dict[str, Any]]:
-    """Return popup notifications without marking them read."""
+    """Return popup notifications without marking them read.
+
+    *unread_only* is applied here, to what came back: Moodle's function has
+    no read-state filter to ask for. The newest 100 notifications are
+    fetched either way, so an unread one older than those is not returned.
+    """
     payload = client.get_popup_notifications(unread_only=unread_only)
     return _unread(normalize_notifications(payload), unread_only)
 
@@ -148,7 +153,12 @@ def get_notifications_without_forum_posts(
 
 
 def get_messages(client: MoodleClient, since_days: int | None = None) -> list[dict[str, Any]]:
-    """Return inbox messages without marking them read."""
+    """Return inbox messages without marking them read.
+
+    *since_days* is applied here, to what came back: Moodle's function has
+    no time filter to ask for. The newest 100 messages are fetched either
+    way, so a window holding more than that returns only its newest 100.
+    """
     since_time = None
     if since_days is not None:
         since_time = int(time.time()) - since_days * 86400

@@ -1092,6 +1092,46 @@ class TestClientConvenienceMethods:
         assert mock_call.call_args.kwargs["useridfrom"] == 0
         assert mock_call.call_args.kwargs["read"] == 2
 
+    @pytest.mark.parametrize("wsfunction,fetch", [
+        ("message_popup_get_popup_notifications",
+         lambda c: c.get_popup_notifications()),
+        ("message_popup_get_popup_notifications",
+         lambda c: c.get_popup_notifications(unread_only=True)),
+        ("core_message_get_messages", lambda c: c.get_messages()),
+        ("core_message_get_messages", lambda c: c.get_messages(since_time=123)),
+    ])
+    def test_mailbox_requests_send_exactly_what_the_policy_lists(
+        self, client, wsfunction, fetch,
+    ):
+        """One request shape per function, whatever the caller asked for.
+
+        Moodle gives the notification function no read-state filter and
+        the message function no time filter, so neither argument has
+        anything to add to the request; the callers filter what comes
+        back. And the policy lists what is sent and nothing besides, so
+        there is no spare parameter for a raw ``call()`` to use.
+        """
+        transport = _FakeTransport(userid=7)
+        with patch("worsaga.client._open_url", side_effect=transport):
+            fetch(client)
+        sent = _feature_params(transport, wsfunction)
+        assert set(sent) == ALLOWED_FUNCTION_POLICIES[wsfunction]["params"]
+        assert transport.functions.count(wsfunction) == 1
+
+    def test_mailbox_requests_ask_for_the_newest_hundred_and_no_more(self, client):
+        transport = _FakeTransport(userid=7)
+        with patch("worsaga.client._open_url", side_effect=transport):
+            client.get_popup_notifications(unread_only=True)
+            client.get_messages(since_time=123)
+        notifications = _feature_params(
+            transport, "message_popup_get_popup_notifications",
+        )
+        messages = _feature_params(transport, "core_message_get_messages")
+        assert (notifications["newestfirst"], notifications["limit"],
+                notifications["offset"]) == (["1"], ["100"], ["0"])
+        assert (messages["newestfirst"], messages["limitnum"],
+                messages["limitfrom"]) == (["1"], ["100"], ["0"])
+
     def test_get_messages_wire_params_carry_verified_userid(self, client):
         transport = _FakeTransport(userid=7)
         with patch("worsaga.client._open_url", side_effect=transport):
