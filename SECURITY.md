@@ -31,8 +31,10 @@ left in a shell history, or read off a shared machine:
    keys** → **Reset** on the relevant service. This is the only step that
    actually stops the token working; everything else is cleanup.
 2. **Remove the local copies.** `worsaga logout` takes the token out of
-   Worsaga's configuration file and prints the address of the page in step
-   1; it contacts nobody, which is why step 1 is still yours to do. If the
+   wherever Worsaga keeps it — the operating system's credential store,
+   Worsaga's configuration file, or both — says which, and prints the
+   address of the page in step 1; it contacts nobody, which is why step 1
+   is still yours to do. If the
    token was supplied through `WORSAGA_TOKEN` or a credentials file of your
    own (`WORSAGA_CREDS_PATH`, `--creds-path`), Worsaga cannot remove it:
    `logout` says where it is and exits 1, and you remove it there — a shell
@@ -60,10 +62,36 @@ worthless.
 - Treat your Moodle token like a password. Worsaga never asks for your
   university password itself — see
   [Worsaga never asks for your password](README.md#worsaga-never-asks-for-your-password).
-- Credentials are stored in a local plaintext JSON config file, with
-  owner-only file permissions where the OS supports them. **Anyone with
-  access to your OS user account can read it.** OS-keychain storage may be
-  offered later.
+- **Where the token is kept.** With the optional `secure` extra installed
+  (`pipx install "worsaga[mcp,secure]"` or `pip install "worsaga[secure]"`),
+  `worsaga setup` keeps the token in the operating system's credential
+  store — Windows Credential Manager, the macOS Keychain, or a Secret
+  Service keyring on Linux — and the config file holds only the site
+  address and user id. Without it, the token is kept in the config file in
+  **plain text**, and setup says so in as many words. **Anyone with access
+  to your OS user account can read a plain-text token**, and so can any
+  program you run. A token already in the file moves into the store with
+  `worsaga setup --move-to-keyring`; `worsaga doctor` says where the token
+  is, and warns when it is kept in two places. If the extra is installed
+  but the store cannot be used (a locked keychain, a Linux session with no
+  Secret Service), setup stops and asks rather than falling back to plain
+  text on its own. On Windows the entry is kept on this machine only, not
+  roamed with the profile.
+- **File permissions.** The config file and every store Worsaga writes are
+  owner-only: mode `0600` (directories `0700`) on Linux and macOS. On
+  Windows, which has no such modes, each file and directory Worsaga creates
+  gets its own access list — full control for your account, SYSTEM and
+  Administrators, nothing inherited — so a folder that lets other users or
+  groups read its contents does not pass that on. Where Windows cannot
+  apply one (a FAT or exFAT drive, some network shares) Worsaga prints a
+  warning and the file keeps its folder's permissions. The config file is
+  in `%LOCALAPPDATA%\worsaga\worsaga\config.json`, inside your user
+  profile. Files and folders written by older versions inherited the
+  profile's permissions — which include any group another program has
+  added to your profile — and keep them until Worsaga writes the file again
+  (the config file, the state records) or opens it (the cache and the
+  index). Downloaded files already on disk, and the folders themselves,
+  keep what they inherited.
 - Prefer the guided `worsaga setup` flow.
 - Do not paste `worsaga --json` output publicly if it includes course, grade,
   message, material, or internal Moodle information.

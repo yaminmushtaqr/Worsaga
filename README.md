@@ -49,7 +49,30 @@ worsaga setup
 ```
 
 The guided setup prompts for your Moodle site URL, API token, and user ID,
-verifies the connection, and saves credentials locally. Then check your
+verifies the connection, and saves credentials locally. Where the token goes
+depends on one optional extra:
+
+- **With the `secure` extra** (`pipx install "worsaga[mcp,secure]"`, or
+  `pip install "worsaga[secure]"`), the token is kept in the operating
+  system's credential store — Windows Credential Manager, the macOS
+  Keychain, or a Secret Service keyring such as GNOME Keyring or KWallet on
+  Linux — and the config file holds only the site address and user id.
+- **Without it**, the token is kept in the config file in plain text, and
+  setup says so, names the file, and says how to get the credential store
+  instead. If you install the extra later, `worsaga setup --move-to-keyring`
+  moves the token across: it is written to the store and read back before
+  it is removed from the file, and nothing is sent to Moodle.
+
+`--save-to file` keeps the token in the config file even when a store is
+available, and `--save-to keyring` refuses to save anywhere else. If the
+extra is installed but the store cannot be used — a locked keychain, or a
+Linux session with no Secret Service, which is common for headless
+machines and scheduled jobs — setup stops and asks (or, run
+non-interactively, exits until you add `--save-to file`), rather than
+falling back to plain text on its own. A scheduled sync (`worsaga auto-sync`)
+reads the token the same way, so on a machine where the scheduler runs jobs
+outside your desktop session — a Linux timer with no Secret Service to
+reach, for instance — keep the token in the file. Then check your
 connection and start exploring:
 
 ```bash
@@ -127,16 +150,29 @@ Credentials are resolved in this order:
    - `$WORSAGA_CREDS_PATH` (if set)
    - Platform-native config directory (see below)
 
+   A config file written by setup with the `secure` extra installed says
+   `"token_store": "keyring"` instead of holding a token, and the token is
+   read from the credential store entry for its site and user id (service
+   `worsaga:<site address>`, user `user id <n>`). If a file holds a token
+   *and* points to the store, the store's is used and `worsaga doctor` says
+   there are two.
+
 ### How to supply the token
 
 In order of preference:
 
 1. **`worsaga setup`** — the interactive prompt. The token is never echoed and
-   is saved to the config file below.
+   is saved to the operating system's credential store with the `secure`
+   extra, or to the config file below without it (see [Setup](#setup)).
 2. **A credentials file** — written by `setup`, or maintained yourself. It is
-   created readable only by you (`0600` on Linux and macOS; on Windows it
-   inherits your user profile's permissions) and is replaced atomically, so it
-   always holds either the old contents or the new ones, never a mixture.
+   created readable only by you and is replaced atomically, so it always
+   holds either the old contents or the new ones, never a mixture. On Linux
+   and macOS that is mode `0600`. On Windows, Worsaga gives every file and
+   folder it creates an access list of its own: full control for your
+   account, SYSTEM and Administrators, and nothing inherited from the folder
+   it is in. A drive with no Windows permissions (FAT, exFAT, some network
+   shares) cannot have one; Worsaga then warns, and the file keeps the
+   folder's permissions.
 3. **`WORSAGA_TOKEN`** — the environment variable, for CI and containers.
 4. **`--token-stdin`** — for scripts that hold the token in a password
    manager or secret store:
@@ -175,10 +211,16 @@ The config directory follows each OS's conventions via `platformdirs`:
 `~/.config/worsaga/` on Linux, `~/Library/Application Support/worsaga/` on
 macOS, and `%LOCALAPPDATA%\worsaga\worsaga\` on Windows — that is
 `AppData\Local`, not `AppData\Roaming`, so the token is not swept into a
-roaming profile that follows you onto other machines. Run `worsaga config`
-to see the paths that are actually in use on your machine, or
-`worsaga config --json` for machine-readable output. Every local store is
-listed in [What Worsaga stores](#what-worsaga-stores).
+roaming profile that follows you onto other machines. (A token in Windows
+Credential Manager is kept on this machine only too.) Files there inherit
+your profile's permissions unless Worsaga sets its own, which it does for
+everything it writes from this release on; a config file written by an
+older version, which inherited them, is given its own the next time Worsaga
+rewrites it. Run `worsaga config` to see the paths that are actually in use
+on your machine, and where the token is kept, or `worsaga config --json` for
+machine-readable output; `worsaga doctor` also checks that the token is
+really there. Every local store is listed in
+[What Worsaga stores](#what-worsaga-stores).
 
 ```json
 {
@@ -1007,7 +1049,8 @@ platform-native data directory and `CONFIG` for the config directory:
 
 | What | Where | What it contains | Default state | How to delete it |
 |---|---|---|---|---|
-| Credentials | `CONFIG/config.json` | Moodle URL, **web-service token**, user id | Plaintext JSON, owner-only where the OS supports it | `worsaga logout` removes the token and keeps the URL; also reset the token in Moodle |
+| Credentials | `CONFIG/config.json` | Moodle URL, user id, and the **web-service token** unless it is in the credential store | JSON, owner-only (`0600`; on Windows its own access list); the token in plain text when the `secure` extra is not installed | `worsaga logout` removes the token and keeps the URL; also reset the token in Moodle |
+| Token, with the `secure` extra | The operating system's credential store: service `worsaga:<site address>`, user `user id <n>` | The **web-service token** | Only when setup stored it there | `worsaga logout` (or `purge --config --yes`) |
 | Sync cache | `DATA/cache.db` (`WORSAGA_CACHE_PATH`) | Deadlines, file metadata, grades, forum discussion metadata, recorded change events | Forums excluded from unattended syncs; instructor feedback stored as presence + hash, never text, unless `--store-feedback` | `worsaga purge --cache --yes` |
 | Demo sync cache | `DATA/cache-demo.db` (always beside the sync cache) | Fabricated demo-mode rows only | Only after a `--demo` sync | `worsaga purge --cache --yes` |
 | Search index | `DATA/search.db` (`WORSAGA_INDEX_PATH`) | Extracted page text of your course materials (SQLite FTS5) | Built only when you run `worsaga index` | `worsaga purge --index --yes` |
@@ -1071,8 +1114,13 @@ What that does and does not do:
   directory with a git repository anywhere in it, or a directory that also
   holds another Worsaga store.
 - **The token is separate.** `--all` leaves `config.json` alone. `worsaga
-  logout` (or `purge --config --yes`) removes the token from it and keeps
-  the site address. Neither contacts Moodle, so the token keeps working
+  logout` (or `purge --config --yes`) removes the token from wherever
+  Worsaga keeps it — the credential store entry for this site and account,
+  the config file, or both — says which, and keeps the site address. An
+  entry for another site or account is left alone. If the config file says
+  the token is in the credential store and the store cannot be reached,
+  logout says so and exits 1, and the file keeps saying where the token is.
+  Neither contacts Moodle, so the token keeps working
   until you reset it on the site's *Security keys* page
   (`https://<your-moodle-site>/user/managetoken.php`), which `logout`
   prints the address of. A token supplied through `WORSAGA_TOKEN`, or held
