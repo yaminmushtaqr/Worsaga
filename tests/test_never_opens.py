@@ -46,6 +46,65 @@ _SHOWN_NOT_RUN = {("autosync.py", "start-process")}
 _OS_LAUNCHERS = {"startfile", "system", "popen"}
 _OS_LAUNCHER_PREFIXES = ("spawn", "exec", "posix_spawn")
 
+#: Functions that hand what they are given to the desktop or a shell,
+#: by their full dotted name. Any function of the ``webbrowser`` and
+#: ``pty`` modules counts.
+_LAUNCH_FUNCTIONS = {
+    "os.startfile", "os.system", "os.popen",
+    "click.launch", "click.termui.launch", "click.utils.launch",
+    "asyncio.create_subprocess_shell",
+    "subprocess.getoutput", "subprocess.getstatusoutput",
+}
+_LAUNCH_MODULES = ("webbrowser", "pty")
+
+#: Functions that start the program their first argument names.
+_PROGRAM_STARTERS = {
+    "subprocess.run", "subprocess.Popen", "subprocess.call",
+    "subprocess.check_call", "subprocess.check_output",
+    "asyncio.create_subprocess_exec",
+}
+
+
+def _program_name(value):
+    """The file name of the program at the path *value*, as a desktop reads it."""
+    return value.strip().replace("\\", "/").rsplit("/", 1)[-1].lower()
+
+
+def _is_launch_function(dotted):
+    if dotted in _LAUNCH_FUNCTIONS or dotted.split(".")[0] in _LAUNCH_MODULES:
+        return True
+    module, _, name = dotted.rpartition(".")
+    return module == "os" and name.startswith(_OS_LAUNCHER_PREFIXES)
+
+
+def _aliases(tree):
+    """Map each name an import binds to the dotted name it stands for."""
+    bound = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    bound[alias.asname] = alias.name
+                else:
+                    head = alias.name.split(".")[0]
+                    bound[head] = head
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            for alias in node.names:
+                bound[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+    return bound
+
+
+def _dotted(node, aliases):
+    """The dotted name an expression like ``a.b.c`` stands for, or ``None``."""
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return None
+    parts.append(aliases.get(node.id, node.id))
+    return ".".join(reversed(parts))
+
 
 def _docstrings(tree):
     found = set()
@@ -64,38 +123,41 @@ def _docstrings(tree):
 
 
 def _launches(source, name="<source>"):
-    """Every way *source* could open a file or start a shell, as messages."""
+    """Every way *source* could open a file or start a shell, as messages.
+
+    Names are read through the imports that bound them, so a launcher
+    renamed on import (``from click import launch as show``, ``import os
+    as system_api``) is still the launcher, and a program is recognised
+    by the name of its file whatever directory it is given in.
+    """
     tree = ast.parse(source, name)
     docstrings = _docstrings(tree)
+    aliases = _aliases(tree)
     problems = []
     for node in ast.walk(tree):
         where = f"{name}:{getattr(node, 'lineno', '?')}"
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name.split(".")[0] in ("webbrowser", "pty"):
+                if alias.name.split(".")[0] in _LAUNCH_MODULES:
                     problems.append(f"{where} imports {alias.name}")
         elif isinstance(node, ast.ImportFrom):
             module = (node.module or "").split(".")[0]
-            if module in ("webbrowser", "pty"):
+            if module in _LAUNCH_MODULES:
                 problems.append(f"{where} imports from {node.module}")
-            if module == "os":
-                for alias in node.names:
-                    if alias.name in _OS_LAUNCHERS or alias.name.startswith(
-                        _OS_LAUNCHER_PREFIXES,
-                    ):
-                        problems.append(f"{where} imports os.{alias.name}")
+            for alias in node.names:
+                if _is_launch_function(f"{node.module}.{alias.name}"):
+                    problems.append(f"{where} imports {node.module}.{alias.name}")
         elif isinstance(node, ast.Attribute):
-            if node.attr == "startfile" or node.attr == "create_subprocess_shell":
+            dotted = _dotted(node, aliases)
+            if node.attr in ("startfile", "create_subprocess_shell"):
                 problems.append(f"{where} uses .{node.attr}")
-            elif (
-                isinstance(node.value, ast.Name) and node.value.id == "os"
-                and (
-                    node.attr in _OS_LAUNCHERS
-                    or node.attr.startswith(_OS_LAUNCHER_PREFIXES)
-                )
-            ):
-                problems.append(f"{where} uses os.{node.attr}")
+            elif dotted and _is_launch_function(dotted):
+                problems.append(f"{where} uses {dotted}")
         elif isinstance(node, ast.Call):
+            dotted = _dotted(node.func, aliases) or ""
+            if dotted != getattr(node.func, "id", None) and _is_launch_function(dotted):
+                # A bare name that an import bound to a launcher.
+                problems.append(f"{where} calls {dotted}")
             for keyword in node.keywords:
                 if (
                     keyword.arg == "shell"
@@ -105,11 +167,19 @@ def _launches(source, name="<source>"):
                     )
                 ):
                     problems.append(f"{where} passes shell=")
+            first = node.args[0] if node.args else None
+            if (
+                (dotted in _PROGRAM_STARTERS or _is_launch_function(dotted))
+                and isinstance(first, ast.Constant)
+                and isinstance(first.value, str)
+                and _program_name(first.value) in _LAUNCHERS
+            ):
+                problems.append(f"{where} starts {first.value!r}")
         elif isinstance(node, (ast.List, ast.Tuple)) and node.elts:
             first = node.elts[0]
             if (
                 isinstance(first, ast.Constant) and isinstance(first.value, str)
-                and first.value.lower() in _LAUNCHERS
+                and _program_name(first.value) in _LAUNCHERS
             ):
                 problems.append(f"{where} builds a command for {first.value!r}")
         elif (
@@ -148,6 +218,24 @@ def test_nothing_in_the_source_can_open_a_file():
         "import asyncio\nasyncio.create_subprocess_shell(command)\n",
         "SCRIPT = \"Start-Process -FilePath '{path}'\"\n",
         "SCRIPT = \"Invoke-Item '{path}'\"\n",
+        # Launch helpers, and every one of the above under another name.
+        "import click\nclick.launch(path)\n",
+        "import click\nclick.launch(path, locate=True)\n",
+        "from click import launch as show\nshow(path)\n",
+        "import click.termui as terminal\nterminal.launch(path)\n",
+        "import os as system_api\nsystem_api.system('open ' + path)\n",
+        "import os as x\nx.startfile(path)\n",
+        "from os import system as sh\nsh(command)\n",
+        "import webbrowser as wb\nwb.open_new_tab(url)\n",
+        "import subprocess as sp\nsp.getoutput(command)\n",
+        # A program named by its path, whatever directory it is in.
+        "from subprocess import run as invoke\ninvoke(['/usr/bin/open', path])\n",
+        "import subprocess as sp\nsp.Popen(('/usr/bin/xdg-open', path))\n",
+        "import subprocess\n"
+        "subprocess.run([r'C:\\Windows\\explorer.exe', path])\n",
+        "import subprocess\nsubprocess.run(['START', path])\n",
+        "import os\nos.execv('/usr/bin/open', ['open', path])\n",
+        "import asyncio\nasyncio.create_subprocess_exec('xdg-open', path)\n",
     ],
 )
 def test_the_check_would_catch_it(snippet):
@@ -162,6 +250,51 @@ def test_the_check_leaves_ordinary_code_alone():
         "subprocess.run(['notify-send', '--', title, body], shell=False)\n"
         "with open(path, 'rb') as handle:\n    data = handle.read()\n"
     ) == []
+
+
+def test_renaming_on_import_is_not_itself_a_launch():
+    # The same names, under other names, doing what Worsaga does with them.
+    assert _launches(
+        "import os as system_api\n"
+        "import subprocess as sp\n"
+        "from click import echo as say\n"
+        "from subprocess import run as invoke\n"
+        "say(system_api.path.join(a, b))\n"
+        "sp.run(['/usr/bin/notify-send', '--', title], check=False)\n"
+        "invoke(['schtasks', '/Query'])\n"
+        "MESSAGES = ('Start the sync now', 'Open the folder')\n"
+    ) == []
+
+
+def test_no_worsaga_module_holds_a_launcher_under_its_own_name():
+    # The run below patches the launchers on their own modules. A name a
+    # module bound with "from ... import" would still point at the
+    # original, so the patch would not see it; nothing may do that.
+    import importlib
+    import sys
+
+    for path in sorted(SRC.rglob("*.py")):
+        importlib.import_module(
+            "worsaga." + ".".join(path.relative_to(SRC).with_suffix("").parts)
+            if path.stem != "__init__" else "worsaga",
+        )
+    launchers = {
+        id(getattr(module, name))
+        for module, names in (
+            (subprocess, ("run", "Popen", "call", "check_call", "check_output")),
+            (webbrowser, ("open", "open_new", "open_new_tab")),
+            (os, ("startfile", "system", "popen")),
+        )
+        for name in names if hasattr(module, name)
+    }
+    held = [
+        f"{module_name}.{name}"
+        for module_name, module in list(sys.modules.items())
+        if module_name == "worsaga" or module_name.startswith("worsaga.")
+        for name, value in vars(module).items()
+        if id(value) in launchers
+    ]
+    assert held == []
 
 
 def test_downloading_starts_nothing(tmp_path, monkeypatch, capsys):
