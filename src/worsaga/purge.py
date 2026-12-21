@@ -1464,25 +1464,37 @@ def _store_shape(path: Path) -> dict[str, Any] | None:
     each table with its column names, and the version its ``meta`` table
     records. ``None`` when there is no file; ``StoreUnreadableError``
     when there is one and this could not be read from it.
+
+    A full-text table in a format this SQLite does not know cannot even
+    say what its columns are. Its columns are then ``None``, and
+    ``text_unreadable`` says why: whose documents the index holds is
+    still read from its other tables, which is what decides how it may
+    be purged (:func:`_store_target`).
     """
+    text_unreadable = None
     try:
         conn = cache_store._open_read_only(path)
         if conn is None:
             return None
         try:
-            objects: dict[str, tuple[str, frozenset[str]]] = {}
+            objects: dict[str, tuple[str, frozenset[str] | None]] = {}
             for kind, name in conn.execute(
                 "SELECT type, name FROM sqlite_master"
                 " WHERE type IN ('table', 'view', 'trigger')"
                 " AND name NOT LIKE 'sqlite!_%' ESCAPE '!'"
             ).fetchall():
-                columns: frozenset[str] = frozenset()
+                columns: frozenset[str] | None = frozenset()
                 if kind == "table":
-                    columns = frozenset(
-                        str(row[0]) for row in conn.execute(
-                            "SELECT name FROM pragma_table_info(?)", (name,),
+                    try:
+                        columns = frozenset(
+                            str(row[0]) for row in conn.execute(
+                                "SELECT name FROM pragma_table_info(?)", (name,),
+                            )
                         )
-                    )
+                    except sqlite3.Error as exc:
+                        if not textindex._is_fts_format_error(exc):
+                            raise
+                        columns, text_unreadable = None, str(exc)
                 objects[str(name)] = (str(kind), columns)
             version = cache_store._stored_version(conn, "schema_version")
         finally:
@@ -1495,16 +1507,23 @@ def _store_shape(path: Path) -> dict[str, Any] | None:
             needs_writable_open=cache_store._needs_writable_open(exc),
             damaged=cache_store._is_damage(exc),
         ) from exc
-    return {"objects": objects, "version": version}
+    return {
+        "objects": objects, "version": version,
+        "text_unreadable": text_unreadable,
+    }
 
 
-def _not_its_own(kind: str, objects: dict[str, tuple[str, frozenset[str]]]) -> str | None:
+def _not_its_own(
+    kind: str, objects: dict[str, tuple[str, frozenset[str] | None]],
+) -> str | None:
     """Say what in a database Worsaga did not make, or None if nothing.
 
     Every object has to be one of the tables a store of *kind* is made
     of, column for column. A table that only shares a name with one —
     ``documents`` in somebody's notes — is not Worsaga's, and neither is
-    a view or a trigger, which Worsaga never creates.
+    a view or a trigger, which Worsaga never creates. A full-text table
+    whose columns this SQLite cannot read is known by its name, as its
+    shadow tables are; the tables beside it are still compared.
     """
     own = _own_columns(kind)
     strangers = [
@@ -1515,6 +1534,7 @@ def _not_its_own(kind: str, objects: dict[str, tuple[str, frozenset[str]]]) -> s
         name for name, (otype, columns) in objects.items()
         if otype == "table" and name in own
         and own[name] is not None and columns != own[name]
+        and not (columns is None and kind == "index" and name == "pages")
     ]
     parts = []
     if strangers:
@@ -1625,7 +1645,13 @@ def _survey(path: Path, kind: str) -> dict[str, Any]:
         if exc.damaged or exc.needs_writable_open:
             return {"state": "unreadable", "reason": reason}
         return {"state": "unreachable", "reason": reason}
-    return {"state": "readable", "counts": counts}
+    # A full-text table this SQLite cannot read still leaves whose
+    # documents these are known, and no page of theirs can be deleted
+    # one by one: such an index can only go as a whole file.
+    return {
+        "state": "readable", "counts": counts,
+        "text_unreadable": shape["text_unreadable"],
+    }
 
 
 def _new_store_target(
@@ -1806,6 +1832,23 @@ def _store_target(
     if not remaining:
         target["removal"] = "whole_file"
         target["actions"] = whole_file
+    elif selected and survey.get("text_unreadable"):
+        # Refused here, so that the listing says it, rather than met as
+        # SQLite's own error part-way through the run.
+        needed = sorted({
+            "--quarantined" if group["kind"] == "quarantined"
+            else "--all-accounts"
+            for group in remaining
+        })
+        for group in groups:
+            group["selected"] = False
+        return _refused(target, (
+            f"this SQLite (version {sqlite3.sqlite_version}) cannot read its "
+            "full-text tables, which are in a newer format, so it cannot "
+            "remove some of its documents and keep the rest. Nothing in it "
+            f"was touched. Add {' and '.join(needed)} to remove the whole "
+            "file, then run 'worsaga index' to build it again."
+        ))
     elif selected:
         target["removal"] = "rows"
         for group in selected:

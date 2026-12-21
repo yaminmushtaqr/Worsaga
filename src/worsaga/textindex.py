@@ -297,9 +297,11 @@ def _fts_format_message() -> str:
         "newer format. An index built with SQLite 3.42 or later, where "
         "Worsaga turns on secure deletion, cannot be read by an older one. "
         "Nothing in it was changed. Delete it and build it again with this "
-        "SQLite: run 'worsaga purge --index --yes' (add --all-accounts if "
-        "it also holds another account's documents, which this SQLite "
-        "cannot read either), then 'worsaga index'."
+        "SQLite: run 'worsaga purge --index --yes', then 'worsaga index'. "
+        "This SQLite cannot remove one account's documents and keep the "
+        "rest either, so if the index also holds another account's, or "
+        "older ones no account can read, the purge says which of "
+        "--all-accounts and --quarantined to add."
     )
 
 
@@ -464,7 +466,10 @@ class TextIndexStore:
             )
             return
         try:
-            # Still inside the transaction that read the marker.
+            # Still inside the transaction that read the marker, and
+            # before anything is written: an index this SQLite cannot
+            # read is left exactly as it was found.
+            self._refuse_unreadable_fts()
             for statement in _statements(_SCHEMA):
                 self._conn.execute(statement)
             try:
@@ -506,25 +511,29 @@ class TextIndexStore:
         except BaseException:
             _abandon(self._conn)
             raise
-        self._refuse_unreadable_fts()
         self._namespace_legacy_documents()
 
     def _refuse_unreadable_fts(self) -> None:
         """Raise :class:`IndexFormatError` if this SQLite cannot read ``pages``.
 
-        Nothing above touches the full-text table's contents, so an index
-        in a format this SQLite does not know opens without complaint and
-        fails at the first search, or at the first document a build
-        writes, in SQLite's words ("run 'rebuild'"), which name a command
-        nobody using Worsaga can run. One read that returns no rows finds
-        out now. Any other failure of that read is left to the operation
-        that would have met it anyway.
+        Opening touches nothing of the full-text table's contents, so an
+        index in a format this SQLite does not know would open without
+        complaint and fail at the first search, or at the first document
+        a build writes, in SQLite's words ("run 'rebuild'"), which name a
+        command nobody using Worsaga can run. One read that returns no
+        rows finds out first, before any table is created or any option
+        set: setting secure deletion is itself a write into the full-text
+        table, and fails in those same words. Any other failure of that
+        read is left to the operation that would have met it anyway, and
+        a file with no full-text table yet has nothing to read. The
+        caller closes the connection.
         """
+        if not self._has_table("pages"):
+            return
         try:
             self._conn.execute("SELECT 1 FROM pages LIMIT 0").fetchall()
         except sqlite3.Error as exc:
             if _is_fts_format_error(exc):
-                self._conn.close()
                 raise IndexFormatError(_fts_format_message()) from exc
             logger.debug("the search index's full-text table: %s", exc)
 
@@ -555,7 +564,9 @@ class TextIndexStore:
         thing set, where this SQLite has it and the index does not, is
         FTS5's ``secure-delete`` option, which the ordinary constructor
         sets too: without it a removed page's words stay readable in the
-        full-text structures, and removing them is the point.
+        full-text structures, and removing them is the point. An index
+        whose full-text table this SQLite cannot read raises
+        :class:`IndexFormatError` before that, with nothing set.
         """
         store = cls.__new__(cls)
         store.path = Path(path)
@@ -573,6 +584,7 @@ class TextIndexStore:
             store.refuses_writes = _NEWER_SCHEMA_REFUSAL.format(path=store.path)
             return store
         try:
+            store._refuse_unreadable_fts()
             if (
                 sqlite3.sqlite_version_info >= (3, 42, 0)
                 and store._has_table("pages")

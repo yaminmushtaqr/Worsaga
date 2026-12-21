@@ -88,6 +88,47 @@ def test_opening_says_what_happened_and_how_to_fix_it(broken):
     _check_message(str(caught.value), broken)
 
 
+def _raw(index_path, *statements):
+    conn = sqlite3.connect(index_path, isolation_level=None)
+    try:
+        for statement in statements:
+            conn.execute(statement)
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("opener", [TextIndexStore, TextIndexStore.open_for_removal])
+def test_an_index_without_secure_deletion_set_says_the_same(broken, opener):
+    """Setting the option is a write into the full-text table, which
+    this SQLite refuses in its own words; the format is asked first."""
+    _raw(broken, "DELETE FROM pages_config WHERE k = 'secure-delete'")
+    before = broken.read_bytes()
+
+    with pytest.raises(IndexFormatError) as caught:
+        opener(broken)
+
+    _check_message(str(caught.value), broken)
+    assert broken.read_bytes() == before
+
+
+def test_opening_creates_nothing_in_an_index_it_cannot_read(broken):
+    """"Nothing in it was changed" has to be true when it is said."""
+    _raw(broken, "DROP TABLE extraction_failures")
+    before = broken.read_bytes()
+
+    with pytest.raises(IndexFormatError):
+        TextIndexStore(broken)
+
+    assert broken.read_bytes() == before
+    conn = sqlite3.connect(broken)
+    try:
+        assert conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name = 'extraction_failures'"
+        ).fetchone() is None
+    finally:
+        conn.close()
+
+
 def test_a_search_says_the_same(broken):
     with pytest.raises(IndexFormatError) as caught:
         search_text_index(SITE, "gradient", index_path=broken)
@@ -130,6 +171,74 @@ def test_the_mcp_build_passes_the_words_and_no_path(broken, monkeypatch):
     assert result["write_refused"] is True
     assert len(result["warnings"]) == 1
     _check_message(result["warnings"][0], broken)
+
+
+class TestTheAdvisedPurge:
+    """'worsaga purge --index --yes' is what the message says to run."""
+
+    @pytest.fixture(autouse=True)
+    def _this_account(self, broken, monkeypatch, tmp_path):
+        from worsaga import autosync
+
+        monkeypatch.setenv("WORSAGA_INDEX_PATH", str(broken))
+        monkeypatch.setenv("WORSAGA_URL", SITE)
+        monkeypatch.setenv("WORSAGA_USERID", str(USERID))
+        monkeypatch.setattr(
+            autosync, "autosync_record_path", lambda: tmp_path / "autosync.json",
+        )
+        monkeypatch.setattr(autosync, "autosync_status", lambda: {"state": "absent"})
+
+    def _run(self, argv, capsys):
+        from worsaga.cli import main
+
+        code = 0
+        try:
+            main(argv)
+        except SystemExit as exc:
+            code = exc.code or 0
+        return code, " ".join(capsys.readouterr().out.split())
+
+    def test_it_removes_an_index_of_this_account_alone(self, broken, capsys):
+        code, out = self._run(["purge", "--index", "--yes"], capsys)
+
+        assert code == 0, out
+        assert not broken.exists()
+
+    @pytest.mark.parametrize("owner, flag", [
+        ("nobody", "--quarantined"), ("another account", "--all-accounts"),
+    ])
+    def test_one_holding_more_says_what_to_add_and_changes_nothing(
+        self, broken, owner, flag, capsys,
+    ):
+        """Keeping some documents means deleting the others' pages, which
+        this SQLite cannot do; the listing says so, not SQLite mid-run."""
+        from worsaga.principal import scope_key
+
+        # An older document under a bare site no stamp names, or one
+        # filed under another user id of this site.
+        key = (
+            "https://old.test.invalid" if owner == "nobody"
+            else scope_key(SITE, USERID + 1)
+        )
+        _raw(broken, (
+            "INSERT INTO documents (site, doc_key, course_id, fingerprint,"
+            f" page_count, indexed_at) VALUES ('{key}', 'old:1', 1, 'fp', 0, 1)"
+        ))
+        before = broken.read_bytes()
+
+        code, out = self._run(["purge", "--index"], capsys)
+        assert code == 0
+        assert f"Add {flag} to remove the whole file" in out
+
+        code, out = self._run(["purge", "--index", "--yes"], capsys)
+        assert code == 1
+        assert broken.read_bytes() == before
+        assert f"Add {flag} to remove the whole file" in out
+        assert "rebuild'" not in out
+
+        code, _ = self._run(["purge", "--index", flag, "--yes"], capsys)
+        assert code == 0
+        assert not broken.exists()
 
 
 def test_the_command_line_says_it_and_exits_one(broken, monkeypatch, capsys):
