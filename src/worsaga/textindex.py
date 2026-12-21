@@ -2520,7 +2520,8 @@ def search_text_index(
                 "command line never verifies one, so keep each account's "
                 "index in a file of its own (WORSAGA_INDEX_PATH), or remove "
                 "every account's documents with 'worsaga purge --index "
-                "--all-accounts' and index again. Through the MCP server, a "
+                "--all-accounts --yes' and index again. Through the MCP "
+                "server, a "
                 "sync earlier in the same session verifies the account.",
                 store.path, site,
             )

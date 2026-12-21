@@ -632,7 +632,9 @@ class TestSyncGuard:
         ]
         # Not a command that cannot help: a fresh read would be as unsure.
         assert "Run 'worsaga sync'" not in said
-        assert "WORSAGA_CACHE_PATH" in said and "--all-accounts" in said
+        assert "WORSAGA_CACHE_PATH" in said
+        # Without --yes the purge only says what it would remove.
+        assert "'worsaga purge --cache --all-accounts --yes'" in said
 
     def test_an_empty_cache_is_not_reported_as_ambiguous(
         self, tmp_path, caplog,
@@ -762,7 +764,8 @@ class TestIndexGuard:
             if "more than one Moodle account" in record.getMessage()
         ]
         assert "Run 'worsaga index'" not in said
-        assert "WORSAGA_INDEX_PATH" in said and "--all-accounts" in said
+        assert "WORSAGA_INDEX_PATH" in said
+        assert "'worsaga purge --index --all-accounts --yes'" in said
 
     def test_unverified_build_writes_nothing_into_a_bound_index(
         self, tmp_path, caplog,

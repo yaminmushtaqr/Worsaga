@@ -2166,7 +2166,8 @@ def _warn_if_ambiguous(cache: CacheStore, site: str) -> None:
             "nothing rather than guess whose history to show. A read from "
             "the command line never verifies one, so keep each account's "
             "cache in a file of its own (WORSAGA_CACHE_PATH), or remove "
-            "every account's rows with 'worsaga purge --cache --all-accounts' "
+            "every account's rows with 'worsaga purge --cache --all-accounts "
+            "--yes' "
             "and sync again. Through the MCP server, a sync earlier in the "
             "same session verifies the account.", site,
         )
