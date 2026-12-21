@@ -1060,15 +1060,49 @@ class TestMacosSuccessIsWhatLaunchdLists:
             raise OSError(28, "No space left on device")
 
         monkeypatch.setattr(autosync, "_replace_file", _full)
+        record_before = autosync.autosync_record_path().read_bytes()
         with patch.object(autosync, "_run", side_effect=launchctl):
             result = install_autosync(60)
+            asked = list(launchctl.calls)
+            status = autosync_status()
         assert result["installed"] is False
         assert "No space left on device" in result["error"]
-        assert launchctl.calls == []
+        assert asked == []
         assert launchctl.loaded is True
         assert previous.read_bytes() == self.PREVIOUS
         assert "scheduler was not changed" in result["error"]
         assert "holds the new one" not in result["error"]
+        # The thirty-minute job runs on, and so does what is known of it.
+        assert result.get("record_stale", False) is False
+        assert "record_error" not in result
+        assert autosync.autosync_record_path().read_bytes() == record_before
+        assert not autosync._stale_record_path().exists()
+        assert status["record_stale"] is False
+        assert status["record"]["interval_minutes"] == 30
+
+    def test_a_record_that_cannot_be_put_back_is_still_called_stale(
+        self, previous, monkeypatch,
+    ):
+        launchctl = _QuietLaunchctl(loaded=True)
+
+        def _full(path, data):
+            raise OSError(28, "No space left on device")
+
+        real_replace = autosync.os.replace
+
+        def _no_way_back(source, destination):
+            if Path(destination) == autosync.autosync_record_path():
+                raise PermissionError(13, "Permission denied")
+            return real_replace(source, destination)
+
+        monkeypatch.setattr(autosync, "_replace_file", _full)
+        monkeypatch.setattr(autosync.os, "replace", _no_way_back)
+        with patch.object(autosync, "_run", side_effect=launchctl):
+            result = install_autosync(60)
+        assert result["installed"] is False
+        assert result["record_stale"] is True
+        assert "invalidated" in result["record_error"]
+        assert autosync._stale_record_path().exists()
 
     def test_a_folder_that_cannot_be_made_stops_nothing(
         self, plist, monkeypatch,

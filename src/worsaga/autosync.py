@@ -417,6 +417,21 @@ def _stage_existing_record() -> tuple[bool, str | None]:
     return True, None
 
 
+def _unstage_record() -> bool:
+    """Put back the record :func:`_stage_existing_record` moved aside.
+
+    For a reinstall that stopped before the scheduler was asked anything:
+    the entry it would have replaced is still the one registered, and the
+    record says what it is. False when it could not be put back, which
+    leaves it marked stale, as before.
+    """
+    try:
+        os.replace(_stale_record_path(), autosync_record_path())
+    except OSError:
+        return False
+    return True
+
+
 def _local_client(demo: bool = False) -> Any | None:
     """Build the configured (or demo) client, or None if that fails.
 
@@ -1058,7 +1073,10 @@ def install_autosync(
                 # launchd has not been asked anything yet: an agent loaded
                 # before runs on from its own file. Undoing a later
                 # failure unloads first, which here stopped a working
-                # scheduled sync over a write that never happened.
+                # scheduled sync over a write that never happened. Its
+                # record still describes it, so that goes back too.
+                if record_staged and _unstage_record():
+                    record_staged = False
                 _mark_scheduler_failure(
                     f"{str(exc) or type(exc).__name__}; the new agent file "
                     "could not be written, so the scheduler was not changed"
