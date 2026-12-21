@@ -91,6 +91,7 @@ from __future__ import annotations
 
 import functools
 import json
+import math
 import os
 import sqlite3
 import sys
@@ -239,12 +240,14 @@ def _report_own_version(server: Any) -> bool:
     its initialization options. A release that renames either should cost
     this server its version string and nothing else, so anything
     unexpected here is a ``False`` and never an exception at import, which
-    for a stdio server is start-up.
+    for a stdio server is start-up. That covers the looking as well as
+    the setting: ``hasattr`` only swallows ``AttributeError``, and an
+    attribute that has become a property can raise anything.
     """
-    low_level = getattr(server, "_mcp_server", None)
-    if low_level is None or not hasattr(low_level, "version"):
-        return False
     try:
+        low_level = getattr(server, "_mcp_server", None)
+        if low_level is None or not hasattr(low_level, "version"):
+            return False
         low_level.version = __version__
     except Exception:
         return False
@@ -361,12 +364,18 @@ def _bounded(
     """Return *value* as an int clamped to ``[minimum, maximum]``.
 
     A value that is not a usable integer at all (``None``, a string, a
-    bool) falls back to *default* rather than raising: the argument
-    schema already types these, and a tool that answers usefully to a
-    malformed number is better than one that surfaces a validation
-    traceback to an agent mid-task.
+    bool, a float that is not a finite number) falls back to *default*
+    rather than raising: the argument schema already types these, and a
+    tool that answers usefully to a malformed number is better than one
+    that surfaces a validation traceback to an agent mid-task. Over MCP
+    the schema refuses most of them before this runs; the fallback is
+    what a caller inside this process meets.
     """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    if isinstance(value, float) and not math.isfinite(value):
+        # int() raises on these, and neither end of the range is a
+        # better reading of "not a number" than the default is.
         return default
     return max(minimum, min(maximum, int(value)))
 
@@ -935,6 +944,30 @@ def _numeric_course_id(course_id: int | str | None) -> int | None:
         return int(str(course_id).strip()) or None
     except ValueError:
         return None
+
+
+def _means_all_courses(course_id: int | str | None) -> bool:
+    """Whether *course_id* is the "all courses" sentinel in any spelling.
+
+    ``0`` is the documented one, and an agent sends it as ``"0"`` about
+    as often: the argument takes a short-code too, so a string is a
+    natural thing to send. Read as a course name, ``"0"`` went to the
+    enrolled-course list to be looked up and came back not found, from a
+    tool whose whole point there is to make no request.
+    """
+    if course_id is None:
+        return True
+    if isinstance(course_id, bool):
+        return False
+    if isinstance(course_id, int):
+        return course_id == 0
+    text = str(course_id).strip()
+    if not text:
+        return True
+    try:
+        return int(text) == 0
+    except ValueError:
+        return False
 
 
 @tool(
@@ -2190,8 +2223,10 @@ def build_search_index(
     refusal = _index_build_refusal(client)
     if refusal is None:
         # ``0`` is this tool's documented "all enrolled courses" sentinel,
-        # not a course id to resolve.
-        resolved, error = _resolve_course_arg(client, course_id or None)
+        # not a course id to resolve, however it is spelled.
+        resolved, error = _resolve_course_arg(
+            client, None if _means_all_courses(course_id) else course_id,
+        )
         if error is not None:
             return error
     try:
@@ -2282,8 +2317,8 @@ def search_text(
     # built enrolment-scoped, so filtering by id cannot widen what it holds,
     # and resolving the id would break this tool's no-network contract.
     resolved = _numeric_course_id(course_id)
-    if resolved is None:
-        resolved, error = _resolve_course_arg(client, course_id or None)
+    if resolved is None and not _means_all_courses(course_id):
+        resolved, error = _resolve_course_arg(client, course_id)
         if error is not None:
             return error
     try:

@@ -1648,6 +1648,88 @@ class TestServerIdentity:
 
         assert mcp_server._report_own_version(_Wrapper()) is False
 
+    def test_a_lookup_that_raises_is_not_an_error_either(self):
+        """An attribute that became a property can raise anything at all,
+        and looking for it is as much a part of start-up as setting it."""
+
+        class _VersionRaises:
+            @property
+            def version(self):
+                raise RuntimeError("not available before the server starts")
+
+        class _Wrapper:
+            _mcp_server = _VersionRaises()
+
+        class _LowLevelRaises:
+            @property
+            def _mcp_server(self):
+                raise RuntimeError("no low-level server yet")
+
+        assert mcp_server._report_own_version(_Wrapper()) is False
+        assert mcp_server._report_own_version(_LowLevelRaises()) is False
+
+
+class TestAllCoursesSentinel:
+    """``0`` means every course, and an agent sends it as ``"0"`` too."""
+
+    def _offline_demo(self):
+        from worsaga.demo import DemoMoodleClient
+
+        class _Offline(DemoMoodleClient):
+            def get_courses(self):
+                raise AssertionError("the course list was fetched")
+
+        return _Offline()
+
+    @pytest.mark.parametrize("spelling", [0, "0", " 0 ", "00", "", None])
+    def test_search_text_reads_every_spelling_as_all_courses_offline(
+        self, spelling,
+    ):
+        with patch.object(mcp_server, "_get_client", return_value=_demo()):
+            mcp_server.build_search_index("ECON101", max_files=1)
+        with patch.object(
+            mcp_server, "_get_client", return_value=self._offline_demo(),
+        ):
+            result = mcp_server.search_text("elasticity", course_id=spelling)
+        assert "error_code" not in result
+        assert result["index"]["documents"] == 1
+
+    def test_a_host_sending_the_string_gets_the_same_answer(self):
+        with patch.object(mcp_server, "_get_client", return_value=_demo()):
+            mcp_server.build_search_index("ECON101", max_files=1)
+        with patch.object(
+            mcp_server, "_get_client", return_value=self._offline_demo(),
+        ):
+            result = call_through_a_client(
+                mcp_server, "search_text",
+                {"query": "elasticity", "course_id": "0"},
+            )
+        assert result.isError is False
+        assert "error_code" not in result.structuredContent
+        assert result.structuredContent["index"]["documents"] == 1
+
+    def test_a_short_code_is_still_looked_up(self):
+        with patch.object(mcp_server, "_get_client", return_value=_demo()):
+            result = mcp_server.search_text("elasticity", course_id="NOPE999")
+        assert result["error_code"] == "course_not_found"
+
+    @pytest.mark.parametrize("spelling", [0, "0", " 0 ", ""])
+    def test_build_search_index_reads_it_the_same_way(self, spelling):
+        seen = {}
+
+        def _capture(client, *, course_id=None, week=None, max_files=0,
+                     refusal=None):
+            seen["course_id"] = course_id
+            return {}
+
+        with patch.object(mcp_server, "_build_text_index", _capture), \
+                patch.object(
+                    mcp_server, "_get_client",
+                    return_value=self._offline_demo()):
+            result = mcp_server.build_search_index(course_id=spelling)
+        assert "error_code" not in result
+        assert seen["course_id"] is None
+
 
 # ── ISSUE 3: extract_material response is deterministically bounded ────
 

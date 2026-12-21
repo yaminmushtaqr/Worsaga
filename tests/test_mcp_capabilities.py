@@ -1534,6 +1534,33 @@ class TestInputCaps:
             True, default=3, minimum=0, maximum=100,
         ) == 3
 
+    @pytest.mark.parametrize(
+        "value", [float("nan"), float("inf"), float("-inf")],
+    )
+    def test_a_float_that_is_no_number_falls_back_too(self, value):
+        """``int()`` raises on all three; none of them is a request for a bound."""
+        assert mcp_server._bounded(
+            value, default=14, minimum=0, maximum=100,
+        ) == 14
+        seen = {}
+
+        def _capture(client, *, lookahead_days, **kwargs):
+            seen["days"] = lookahead_days
+            return []
+
+        with patch.object(mcp_server, "get_upcoming_deadlines", _capture), \
+                patch.object(mcp_server, "_get_client", return_value=object()):
+            mcp_server.get_deadlines(value)
+        assert seen["days"] == 14
+
+    def test_a_finite_float_is_still_clamped(self):
+        assert mcp_server._bounded(
+            7.9, default=14, minimum=0, maximum=100,
+        ) == 7
+        assert mcp_server._bounded(
+            1e12, default=14, minimum=0, maximum=100,
+        ) == 100
+
     def test_caps_hold_with_every_capability_enabled(self, server_with):
         """Enabling a capability must not relax any bound."""
         server = server_with("all")
