@@ -2605,6 +2605,72 @@ def export_study_pack(
     return result
 
 
+#: What the install record holds that is about neither this machine nor
+#: an account: when and how the job was registered, and for which site.
+#: A field the record gains later is not shown until it is listed here or
+#: below, so nobody has to remember this copy exists for it to stay safe.
+_AUTOSYNC_RECORD_FIELDS = (
+    "platform", "method", "interval_minutes", "jitter_seconds",
+    "installed_at", "site",
+)
+
+#: What it holds that names local files, shown only for a job the
+#: scheduler really lists.
+_AUTOSYNC_REGISTRATION_FIELDS = ("command",)
+
+_AUTOSYNC_RECORD_SET_ASIDE = (
+    "The local auto-sync record was set aside by an install that did not "
+    "finish, so the interval and command it held are not available."
+)
+_AUTOSYNC_RECORD_UNREADABLE = (
+    "The local auto-sync record could not be read or is not valid, so the "
+    "interval and command it holds are not available."
+)
+
+
+def _scheduled_sync_for_a_host(status: dict[str, Any]) -> dict[str, Any]:
+    """Return the scheduled-sync status as a tool may hand it on.
+
+    A copy: ``worsaga auto-sync status`` prints the report it was made
+    from, whole, to the person whose machine it is. Three things in that
+    report are not for a host.
+
+    The record of an install names the Moodle account it was made for,
+    by user id. After the user signs in as somebody else that is another
+    person's identifier, and nothing an agent does with this check needs
+    it either way, so it is never shown.
+
+    The record's command, and on macOS the path of the launchd file, are
+    local paths. They are the registration, and reporting a registration
+    is what the check is for - but only when there is one. With no job
+    listed they are a path under the user's home directory offered for
+    nothing: macOS reports where the file *would* be, and a record
+    outlives the job it described.
+
+    And a record that could not be read says so in the operating
+    system's words, which name the record file. That is replaced by one
+    of two fixed sentences, whether a job is registered or not.
+    """
+    shown = dict(status)
+    registered = shown.get("installed") is True
+    record = shown.get("record")
+    if isinstance(record, dict):
+        fields = _AUTOSYNC_RECORD_FIELDS + (
+            _AUTOSYNC_REGISTRATION_FIELDS if registered else ()
+        )
+        shown["record"] = {
+            name: record[name] for name in fields if name in record
+        }
+    if shown.get("record_error"):
+        shown["record_error"] = (
+            _AUTOSYNC_RECORD_SET_ASIDE if shown.get("record_stale")
+            else _AUTOSYNC_RECORD_UNREADABLE
+        ) + " 'worsaga auto-sync status' prints the detail in the user's terminal."
+    if not registered:
+        shown.pop("plist", None)
+    return shown
+
+
 @tool(
     annotations=_annotations(title="Scheduled sync status", open_world=False),
 )
@@ -2621,12 +2687,17 @@ def get_autosync_status() -> dict[str, Any]:
     ``worsaga auto-sync install`` / ``worsaga auto-sync remove``
     (both support ``--dry-run``).
 
-    Where a sync is registered, the result reports the registration
-    itself, which names local files: the command the scheduler runs and,
-    on macOS, its launchd file. That is what this check is for, and it
-    goes wherever this result goes.
+    Where a sync is registered (``installed`` is true), the result
+    reports the registration itself, which names local files: the
+    command the scheduler runs and, on macOS, its launchd file. That is
+    what this check is for, and it goes wherever this result goes. Where
+    none is registered no local path is reported, even if a record of an
+    earlier install is still there. The Moodle account an install was
+    made for is never reported, and a record that could not be read is
+    said to be unreadable without naming it; ``worsaga auto-sync status``
+    shows the user all of that in their own terminal.
     """
-    return _autosync_status()
+    return _scheduled_sync_for_a_host(_autosync_status())
 
 
 @tool(

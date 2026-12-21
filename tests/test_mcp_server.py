@@ -1763,6 +1763,137 @@ class TestUnreadableStores:
             assert not {"cache_path", "index_path"} & set(result)
 
 
+class TestScheduledSyncStatusForAHost:
+    """``get_autosync_status`` hands on a copy of what the command line
+    prints, without the parts that are another account's or a path
+    offered for nothing."""
+
+    def _report(self, tmp_path, **changes):
+        python = tmp_path / "venv" / "bin" / "python"
+        report = {
+            "platform": "macos",
+            "installed": False,
+            "state": "absent",
+            "record": {
+                "platform": "macos", "method": "launchd",
+                "interval_minutes": 60, "jitter_seconds": 0,
+                "command": [str(python), "-m", "worsaga.cli", "sync"],
+                "installed_at": 1_700_000_000,
+                "site": "https://moodle.test.invalid",
+                "principal_userid": 999,
+                "something_a_later_version_adds": str(tmp_path / "later"),
+            },
+            "record_stale": False,
+            "method": "launchd",
+            "plist": str(tmp_path / "LaunchAgents" / "worsaga.plist"),
+            "plist_exists": False,
+        }
+        report.update(changes)
+        return report
+
+    def _status(self, report):
+        with patch.object(mcp_server, "_autosync_status", lambda: report):
+            return mcp_server.get_autosync_status()
+
+    def test_with_nothing_registered_no_path_and_no_account_is_reported(
+        self, tmp_path,
+    ):
+        report = self._report(tmp_path)
+
+        status = self._status(report)
+
+        assert status["installed"] is False and status["state"] == "absent"
+        assert "plist" not in status and status["plist_exists"] is False
+        assert status["record"] == {
+            "platform": "macos", "method": "launchd", "interval_minutes": 60,
+            "jitter_seconds": 0, "installed_at": 1_700_000_000,
+            "site": "https://moodle.test.invalid",
+        }
+        assert "999" not in json.dumps(status)
+        assert _names_no_local_path(status, tmp_path)
+        # A copy: what the command line prints from is as it was.
+        assert report["record"]["principal_userid"] == 999
+        assert "plist" in report and "command" in report["record"]
+
+    def test_a_scheduler_that_could_not_be_asked_counts_as_nothing_registered(
+        self, tmp_path,
+    ):
+        status = self._status(self._report(tmp_path, state="unknown"))
+        assert _names_no_local_path(status, tmp_path)
+        assert "command" not in status["record"]
+
+    def test_a_registered_job_reports_its_registration_and_not_its_account(
+        self, tmp_path,
+    ):
+        report = self._report(tmp_path, installed=True, state="installed")
+
+        status = self._status(report)
+
+        assert status["record"]["command"] == report["record"]["command"]
+        assert status["plist"] == report["plist"]
+        assert "principal_userid" not in status["record"]
+        assert "999" not in json.dumps(status)
+        assert "something_a_later_version_adds" not in status["record"]
+
+    @pytest.mark.parametrize("installed", [True, False])
+    @pytest.mark.parametrize("stale,says", [
+        (False, "could not be read"), (True, "set aside"),
+    ])
+    def test_a_record_that_could_not_be_read_is_not_named(
+        self, installed, stale, says, tmp_path,
+    ):
+        record_file = tmp_path / "data" / "autosync.json"
+        as_the_system_says_it = str(
+            PermissionError(13, "Permission denied", str(record_file)),
+        )
+        report = self._report(
+            tmp_path, record=None, record_stale=stale, installed=installed,
+            state="installed" if installed else "absent",
+            record_error=f"cannot read local auto-sync record: {as_the_system_says_it}",
+        )
+        del report["plist"]
+
+        status = self._status(report)
+
+        assert says in status["record_error"]
+        assert "'worsaga auto-sync status'" in status["record_error"]
+        assert _names_no_local_path(status, tmp_path)
+        assert record_file.name not in json.dumps(status)
+
+    def test_the_real_report_for_a_leftover_record(self, tmp_path, monkeypatch):
+        """The scheduler lists no job; a record of one is still on disk."""
+        import subprocess
+
+        from worsaga import autosync
+
+        record_file = tmp_path / "data" / "autosync.json"
+        record_file.parent.mkdir()
+        record_file.write_text(json.dumps({
+            "platform": "windows", "method": "schtasks",
+            "interval_minutes": 60, "jitter_seconds": 0,
+            "command": [str(tmp_path / "python.exe"), "-m", "worsaga.cli", "sync"],
+            "installed_at": 1_700_000_000,
+            "site": "https://moodle.test.invalid",
+            "principal_userid": 999,
+        }))
+        monkeypatch.setattr(autosync, "autosync_record_path", lambda: record_file)
+        monkeypatch.setattr(
+            autosync, "_run",
+            lambda command: subprocess.CompletedProcess(command, 0, "", ""),
+        )
+
+        printed = autosync.autosync_status()
+        status = mcp_server.get_autosync_status()
+
+        assert status["installed"] is False
+        assert status["record"]["interval_minutes"] == 60
+        assert "999" not in json.dumps(status)
+        assert _names_no_local_path(status, tmp_path)
+        # The command line still reports all of it.
+        assert printed["record"]["principal_userid"] == 999
+        assert printed["record"]["command"][0] == str(tmp_path / "python.exe")
+
+
 class TestMissingConfiguration:
     """``get_changes`` makes no request, so it is often the first tool an
     unconfigured server is asked to run. Its answer is a result."""
