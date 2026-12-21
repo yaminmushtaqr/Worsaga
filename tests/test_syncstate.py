@@ -1102,6 +1102,127 @@ class TestARejectionIsRecordedWhateverTheCacheDoes:
         assert manual["write_refused"] is True
         assert read_site_state(SITE)["last_outcome"] == "failed"
 
+    SERVICE_OFF = MoodleRequestError("off", errorcode="servicenotavailable")
+
+    @pytest.fixture
+    def a_full_disk(self, monkeypatch):
+        """Every new SQLite connection may hold one page and no more.
+
+        Creating the cache's tables needs more than that, so this is a
+        disk that fills up while the schema is being written.
+        """
+        import sqlite3
+
+        real_connect = sqlite3.connect
+
+        def connect(*args, **kwargs):
+            conn = real_connect(*args, **kwargs)
+            conn.execute("PRAGMA max_page_count = 1")
+            return conn
+
+        monkeypatch.setattr(sqlite3, "connect", connect)
+
+    @pytest.fixture
+    def a_writer_that_will_not_let_go(self, monkeypatch):
+        """Another connection takes the write lock just before the sync does.
+
+        It keeps it for longer than the (shortened) busy timeout, so the
+        sync's own ``BEGIN IMMEDIATE`` is refused, the way it is when
+        another process holds a write transaction open.
+        """
+        import sqlite3
+
+        from worsaga import cache as cache_module
+
+        monkeypatch.setattr(cache_module, "_BUSY_TIMEOUT_MS", 50)
+        real_begin = CacheStore.begin_immediate
+        holders = []
+
+        def begin_immediate(self):
+            holder = sqlite3.connect(self.path, isolation_level=None)
+            holder.execute("BEGIN IMMEDIATE")
+            holders.append(holder)
+            return real_begin(self)
+
+        monkeypatch.setattr(CacheStore, "begin_immediate", begin_immediate)
+        yield
+        for holder in holders:
+            holder.execute("ROLLBACK")
+            holder.close()
+
+    @pytest.fixture
+    def a_commit_that_fails(self, monkeypatch):
+        import sqlite3
+
+        def commit(self):
+            raise sqlite3.OperationalError("disk I/O error")
+
+        monkeypatch.setattr(CacheStore, "commit", commit)
+
+    @pytest.mark.parametrize("rejection, klass", [
+        (REJECTED, "auth"), (SERVICE_OFF, "service_disabled"),
+    ])
+    @pytest.mark.parametrize("failing", [
+        "a_full_disk", "a_writer_that_will_not_let_go", "a_commit_that_fails",
+    ])
+    def test_a_storage_error_in_the_cache_does_not_lose_the_rejection(
+        self, request, tmp_path, failing, rejection, klass,
+    ):
+        # The account was verified and every fetch was then refused, so
+        # the run goes to the cache to record that the account exists.
+        # The cache failing there, at any step, must still leave the
+        # verdict where the next unattended run will read it.
+        from worsaga.synclock import lock_path
+
+        request.getfixturevalue(failing)
+        cache_path = tmp_path / "cache.db"
+        result = run_sync(_FakeClient(fail=rejection), cache_path=cache_path)
+        assert result["outcome"] == "failed"
+        assert result["failure_class"] == klass
+        assert result["write_refused"] is True
+        assert any(
+            "nothing was written to the local cache" in warning
+            for warning in result["warnings"]
+        )
+        state = read_site_state(SITE)
+        assert state["circuit_open"] is True
+        assert state["failure_class"] == klass
+        assert circuit_state(SITE) is not None
+        assert not lock_path(SITE, cache_path).exists()
+
+    def test_what_a_failed_commit_left_is_rolled_back(
+        self, tmp_path, a_commit_that_fails,
+    ):
+        from worsaga.principal import scope_key
+
+        cache_path = tmp_path / "cache.db"
+        run_sync(_FakeClient(fail=self.REJECTED), cache_path=cache_path)
+        # The account was bound inside the transaction that did not
+        # commit; the store must not have kept half of it.
+        with CacheStore(cache_path) as store:
+            assert store.get_principal(scope_key(SITE, 4242)) is None
+
+    def test_a_store_that_will_not_close_after_its_commit_keeps_the_run(
+        self, tmp_path, monkeypatch,
+    ):
+        import sqlite3
+
+        real_close = CacheStore.close
+
+        def close(self):
+            real_close(self)
+            raise sqlite3.OperationalError("disk I/O error")
+
+        monkeypatch.setattr(CacheStore, "close", close)
+        result = run_sync(_FakeClient(), cache_path=tmp_path / "cache.db")
+        # The rows were committed before the handle failed to close, so
+        # this run synced, and it is recorded once, as that.
+        assert result["outcome"] == "success"
+        assert "write_refused" not in result
+        state = read_site_state(SITE)
+        assert state["last_outcome"] == "success"
+        assert state["consecutive_failures"] == 0
+
     def test_a_broken_state_directory_too_still_ends_in_an_outcome(
         self, tmp_path, monkeypatch,
     ):

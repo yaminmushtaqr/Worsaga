@@ -82,12 +82,14 @@ from __future__ import annotations
 import logging
 import os
 import re
+import sqlite3
 import time
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from worsaga.cache import (
     CacheStore,
+    StoreRefusedError,
     StoreUnreadableError,
     cache_path_for,
     default_cache_path,
@@ -1168,16 +1170,24 @@ def _run_sync_locked(
         # fetched and none of it can be written, which is the same
         # answer as a cache that refuses, in the cache's own words.
         return _refused(str(exc), _resolved_cache_path(cache_path))
-    except OSError as exc:
-        # The file or its directory cannot be created or opened at all.
-        # The same answer again, and for the same reason it has to be an
-        # answer rather than an exception: the run still has an outcome,
-        # and everything that acts on outcomes reads it from the record.
+    except _STORAGE_ERRORS as exc:
+        # The file or its directory cannot be created or opened at all,
+        # or the store's tables could not be made in it (a disk that
+        # filled up while they were written). The same answer again, and
+        # for the same reason it has to be an answer rather than an
+        # exception: the run still has an outcome, and everything that
+        # acts on outcomes reads it from the record.
         return _refused(
-            f"the cache could not be opened ({exc.strerror or exc})",
+            f"the cache could not be opened ({_storage_error_text(exc)})",
             _resolved_cache_path(cache_path),
         )
-    with opened as cache:
+
+    def _write_rows(cache: CacheStore) -> dict[str, Any] | None:
+        """Diff and write this run in one transaction, and commit it.
+
+        Returns the finished result of a run that ends without writing,
+        or None once the rows are committed.
+        """
         # Asked again of the store itself, which is the authority (the
         # look above can be overtaken by another process), and asked
         # before the write lock rather than under it: a transaction on a
@@ -1351,7 +1361,36 @@ def _run_sync_locked(
                 "outcome": outcome,
             })
         cache.commit()
-        resolved_path = str(cache.path)
+        return None
+
+    ended: dict[str, Any] | None = None
+    committed = False
+    try:
+        with opened as cache:
+            ended = _write_rows(cache)
+            committed = ended is None
+    except _STORAGE_ERRORS as exc:
+        if ended is None and not committed:
+            # A full disk, a write lock another process would not give
+            # up, a commit that failed: whatever the transaction held was
+            # rolled back as the store closed, and the run is answered
+            # like any other that wrote nothing. What it found out about
+            # the credentials is in *failures*, and reaches the record
+            # through this answer as it would have through a clean one.
+            return _refused(
+                f"the cache could not be written ({_storage_error_text(exc)})",
+                str(opened.path),
+            )
+        # Only closing the store failed, after the run was settled: its
+        # rows are committed, or it ended before writing and has already
+        # been recorded. Neither is undone by a handle that would not
+        # close.
+        logger.warning(
+            "could not close the local sync cache at %s: %s",
+            opened.path, _storage_error_text(exc),
+        )
+    if ended is not None:
+        return ended
 
     return _finish({
         "site": site,
@@ -1360,8 +1399,26 @@ def _run_sync_locked(
         "selected_categories": list(selected),
         "changes": changes,
         "warnings": warnings,
-        "cache_path": resolved_path,
+        "cache_path": str(opened.path),
     })
+
+
+#: What the cache phase of a sync can fail with that is the store's
+#: trouble rather than a bug: SQLite's own errors, the operating system's,
+#: and a store that refuses to be written.
+_STORAGE_ERRORS = (sqlite3.Error, OSError, StoreRefusedError)
+
+
+def _storage_error_text(exc: BaseException) -> str:
+    """Return a storage failure in the words of whoever reported it.
+
+    ``str()`` of an ``OSError`` repeats the file name, which every message
+    built from this already gives; the system's own wording is the part
+    worth reading.
+    """
+    if isinstance(exc, OSError) and exc.strerror:
+        return exc.strerror
+    return str(exc) or type(exc).__name__
 
 
 def _stored_record(old: dict[str, Any]) -> dict[str, Any] | None:
