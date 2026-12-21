@@ -420,6 +420,13 @@ class _Environment:
             encoding="utf-8",
         )
 
+    def uv_receipt(self, *names, text=None):
+        """Write uv's record of a tool environment holding *names*."""
+        if text is None:
+            listed = ", ".join(f'{{ name = "{name}" }}' for name in names)
+            text = f"[tool]\nrequirements = [{listed}]\n"
+        (self.prefix / "uv-receipt.toml").write_text(text, encoding="utf-8")
+
     def facts(self, **overrides):
         facts = {
             "package_dir": self.package_dir,
@@ -529,22 +536,115 @@ class TestUpdateCommand:
         assert install["method"] == "unknown"
         assert advice["command"] is None
 
+    @pytest.mark.parametrize(
+        ("package", "suffix"), [("other", ""), ("worsaga", "-test")],
+    )
+    def test_a_readable_pipx_record_that_does_not_name_this_copy_rules_pipx_out(
+        self, tmp_path, package, suffix,
+    ):
+        # The environment is called "worsaga", so "pipx upgrade worsaga"
+        # names it, but pipx's record says it holds something else, and
+        # that is what the command would upgrade.
+        env = _Environment(tmp_path, name="worsaga")
+        env.pipx_record(package, suffix=suffix)
+        install, advice = self._advice(env.facts())
+        assert install["method"] == "unknown"
+        assert _commands(advice) == []
+
     # -- uv ---------------------------------------------------------
+
+    #: What `uv tool install "worsaga[mcp]"` records, trimmed.
+    UV_RECEIPT = (
+        "[tool]\n"
+        'requirements = [{ name = "worsaga", extras = ["mcp"] }]\n'
+        "entrypoints = [\n"
+        '    { name = "worsaga", install-path = "/home/a/.local/bin/worsaga",'
+        ' from = "worsaga" },\n'
+        "]\n\n[tool.options]\n"
+    )
 
     def test_uv_tool(self, tmp_path):
         # uv keeps each tool in a directory named after it, with a receipt.
         env = _Environment(tmp_path, name="worsaga", installer="uv\n")
-        (env.prefix / "uv-receipt.toml").write_text("[tool]\n", encoding="utf-8")
+        env.uv_receipt(text=self.UV_RECEIPT)
         install, advice = self._advice(env.facts())
         assert install["method"] == "uv-tool"
         assert advice["command"] == "uv tool upgrade worsaga"
         assert advice["installed"] == "Installed with uv tool."
 
     def test_uv_tool_installed_alongside_another_tool(self, tmp_path):
+        # `uv tool install llm-host --with worsaga`: the receipt names both,
+        # and upgrading the tool upgrades what it was installed with.
         env = _Environment(tmp_path, name="llm-host", installer="uv\n")
-        (env.prefix / "uv-receipt.toml").write_text("[tool]\n", encoding="utf-8")
+        env.uv_receipt("llm-host", "Worsaga")
         _install, advice = self._advice(env.facts())
         assert advice["command"] == "uv tool upgrade llm-host"
+
+    def test_an_older_receipt_lists_its_requirements_as_text(self, tmp_path):
+        env = _Environment(tmp_path, name="worsaga", installer="uv\n")
+        env.uv_receipt(text='[tool]\nrequirements = ["worsaga[mcp]>=0.8"]\n')
+        install, advice = self._advice(env.facts())
+        assert install["method"] == "uv-tool"
+        assert advice["command"] == "uv tool upgrade worsaga"
+
+    @pytest.mark.parametrize("name", ["llm-host", "worsaga"])
+    def test_another_tools_uv_environment_does_not_prove_an_install(
+        self, tmp_path, name,
+    ):
+        # Put there with `uv pip install --python`, say. Upgrading the
+        # tool rebuilds its environment from the receipt, which has no
+        # Worsaga in it, so Worsaga would be gone afterwards.
+        env = _Environment(tmp_path, name=name, installer="uv\n")
+        env.uv_receipt("llm-host")
+        install, advice = self._advice(env.facts())
+        assert install["method"] == "unknown"
+        assert "no record of Worsaga" in install["reason"]
+        assert install["reason"] in advice["notes"]
+        assert _commands(advice) == []
+
+    @pytest.mark.parametrize(
+        "receipt",
+        ["not toml [[", "", "[tool]\n", "[tool]\nrequirements = 3\n",
+         "tool = 1\n", "[tool]\nrequirements = [3]\n", "\xff\xfe"],
+    )
+    @pytest.mark.parametrize("name", ["llm-host", "worsaga"])
+    def test_a_uv_receipt_that_cannot_be_read_is_not_guessed_at(
+        self, tmp_path, receipt, name,
+    ):
+        env = _Environment(tmp_path, name=name, installer="uv\n")
+        (env.prefix / "uv-receipt.toml").write_bytes(receipt.encode("latin-1"))
+        install, advice = self._advice(env.facts())
+        assert install["method"] == "unknown"
+        assert "could not be read" in install["reason"]
+        # Neither pip nor pipx upgrades uv's environment, and uv's own
+        # command names it only if that is what it is called.
+        assert _commands(advice) == (
+            ["uv tool upgrade worsaga"] if name == "worsaga" else []
+        )
+
+    def test_without_a_toml_reader_the_receipt_is_not_guessed_at(
+        self, tmp_path, monkeypatch,
+    ):
+        # Python 3.10 has no tomllib.
+        monkeypatch.setitem(sys.modules, "tomllib", None)
+        env = _Environment(tmp_path, name="worsaga", installer="uv\n")
+        env.uv_receipt(text=self.UV_RECEIPT)
+        install, advice = self._advice(env.facts())
+        assert install["method"] == "unknown"
+        assert _commands(advice) == ["uv tool upgrade worsaga"]
+
+    @pytest.mark.parametrize("name", ["-x", "--help"])
+    def test_a_tool_name_read_as_an_option_is_never_written_into_a_command(
+        self, tmp_path, name,
+    ):
+        uv = _Environment(tmp_path / "uv", name=name, installer="uv\n")
+        uv.uv_receipt(name, "worsaga")
+        pipx = _Environment(tmp_path / "pipx", name=name)
+        pipx.pipx_record(name, injected=["worsaga"])
+        for env in (uv, pipx):
+            install, advice = self._advice(env.facts())
+            assert install["method"] == "unknown"
+            assert not any(name in command for command in _commands(advice))
 
     # -- virtual environments ---------------------------------------
 
@@ -605,6 +705,18 @@ class TestUpdateCommand:
         assert install["method"] == "user"
         assert advice["command"] == _PIP_USER
         assert "user site-packages" in advice["installed"]
+
+    def test_a_user_install_uv_made_gets_pips_user_command(self, tmp_path):
+        # uv's command for an interpreter installs into its own
+        # site-packages, a second copy beside this one, which would go on
+        # shadowing it from the user directory.
+        env = _Environment(tmp_path, venv=False, installer="uv\n")
+        env.move_package_to(env.user_site)
+        install, advice = self._advice(env.facts())
+        assert (install["method"], install["installer"]) == ("user", "uv")
+        assert advice["command"] == _PIP_USER
+        assert not any(command.startswith("uv ") for command in _commands(advice))
+        assert any("pip" in note for note in advice["notes"])
 
     def test_system_site_packages(self, tmp_path):
         env = _Environment(tmp_path, venv=False)
@@ -757,6 +869,31 @@ class TestUpdateCommand:
         ]
         assert all(option["label"].startswith("if that was ")
                    for option in advice["options"])
+
+    def test_when_it_cannot_tell_on_windows_pip_is_given_once_per_shell(self):
+        # The path of the Python needs quoting, and cmd and PowerShell
+        # quote it differently, so pip is offered once for each.
+        from worsaga import cli
+
+        python = r"C:\Program Files\Python313\python.exe"
+        unknown = {"method": "unknown", "installer": "", "environment": "",
+                   "location": ""}
+        advice = cli._upgrade_advice(unknown, python=python, os_name="nt")
+        pip = "if that was pip, into the Python that runs this copy"
+        assert advice["options"] == [
+            {"label": "if that was pipx", "command": "pipx upgrade worsaga"},
+            {"label": "if that was uv tool", "command": "uv tool upgrade worsaga"},
+            {"label": f"{pip}, in PowerShell",
+             "command": f"& '{python}' -m pip install --upgrade \"worsaga[mcp]\""},
+            {"label": f"{pip}, in cmd",
+             "command": f'"{python}" -m pip install --upgrade "worsaga[mcp]"'},
+        ]
+        ruled_out = cli._upgrade_advice(
+            {**unknown, "ruled_out": "pip"}, python=python, os_name="nt",
+        )
+        assert _commands(ruled_out) == [
+            "pipx upgrade worsaga", "uv tool upgrade worsaga",
+        ]
 
     def test_a_python_something_else_manages_gets_no_pip_command_when_unsure(
         self, tmp_path,

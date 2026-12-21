@@ -1321,13 +1321,48 @@ def _metadata_text(distribution: object, name: str) -> str:
 _UNSET: object = object()
 
 #: What a pipx or uv tool environment may be called and still be written
-#: into a command as it stands.
-_TOOL_NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+#: into a command as it stands. Not starting with a hyphen, which the
+#: command would read as an option.
+_TOOL_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
 
 def _same_distribution(name: object) -> bool:
     """Whether *name* is Worsaga's, however an installer spelt it."""
     return isinstance(name, str) and re.sub(r"[-_.]+", "-", name).lower() == "worsaga"
+
+
+def _uv_tool_requirements(receipt: Path) -> list[str] | None:
+    """Return the packages uv's *receipt* says its tool environment holds.
+
+    The tool itself and anything installed ``--with`` it, which is what
+    ``uv tool upgrade`` rebuilds the environment from. ``None`` when the
+    receipt cannot be read: missing, not TOML, not the shape uv writes,
+    or read by a Python with no TOML parser in its standard library
+    (3.10), which is not guessed at either.
+    """
+    try:
+        import tomllib
+    except ImportError:
+        return None
+    try:
+        requirements = tomllib.loads(receipt.read_text(encoding="utf-8"))[
+            "tool"
+        ]["requirements"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if not isinstance(requirements, list):
+        return None
+    names = []
+    for entry in requirements:
+        if isinstance(entry, dict):
+            entry = entry.get("name")
+        elif isinstance(entry, str):
+            # Older receipts write each one as a requirement string.
+            entry = re.match(r"\s*([A-Za-z0-9._-]*)", entry).group(1)
+        if not isinstance(entry, str) or not entry:
+            return None
+        names.append(entry)
+    return names
 
 
 def _install_dirs(environment: Path, *, described: bool) -> list[Path]:
@@ -1449,8 +1484,9 @@ def _detect_install(
     - ``pipx``: the copy is in an environment pipx manages, and pipx's own
       record (``pipx_metadata.json``) names Worsaga as its main package or
       as one injected into it (``injected`` is then ``yes``).
-    - ``uv-tool``: the copy is in an environment ``uv tool install`` made
-      (``uv-receipt.toml``).
+    - ``uv-tool``: the copy is in an environment ``uv tool install`` made,
+      and uv's record of it (``uv-receipt.toml``) names Worsaga as the
+      tool or as installed with it.
     - ``venv``: the copy is in any other virtual environment.
     - ``user``: the copy is in the per-user site-packages directory of an
       interpreter that is not a virtual environment's.
@@ -1593,7 +1629,15 @@ def _detect_install(
                     "its record of what is installed there could not be read."
                 )
                 return details
-            if not _TOOL_NAME_RE.fullmatch(name) or name.lower() != str(expected).lower():
+            # A record that can be read and does not establish this copy
+            # rules pipx out too: "pipx upgrade" upgrades what it records.
+            details["ruled_out"] = "pip pipx uv-tool"
+            if not _TOOL_NAME_RE.fullmatch(name):
+                details["reason"] = (
+                    f"pipx manages the environment at {environment}, "
+                    "whose name could not be written into a command."
+                )
+            elif name.lower() != str(expected).lower():
                 details["reason"] = (
                     f"pipx manages the environment at {environment}, but "
                     "its record does not match that environment's name."
@@ -1609,14 +1653,35 @@ def _detect_install(
                 )
         elif (environment / "uv-receipt.toml").is_file():
             name = environment.name
-            if _TOOL_NAME_RE.fullmatch(name):
+            # uv's tool environment, so neither pip nor pipx is how it is
+            # upgraded, and "uv tool upgrade worsaga" names a different
+            # one unless that is what this one is called.
+            details["ruled_out"] = (
+                "pip pipx" if name.lower() == "worsaga" else "pip pipx uv-tool"
+            )
+            requirements = _uv_tool_requirements(environment / "uv-receipt.toml")
+            if requirements is None:
+                details["reason"] = (
+                    f"uv manages the tool environment at {environment}, but "
+                    "its record of what is installed there could not be read."
+                )
+                return details
+            # As for pipx: what uv records is what it upgrades, and it
+            # rebuilds the environment from that record, leaving out
+            # anything put there some other way.
+            details["ruled_out"] = "pip pipx uv-tool"
+            if not any(_same_distribution(entry) for entry in requirements):
+                details["reason"] = (
+                    f"uv manages the tool environment at {environment} for "
+                    "another package, and has no record of Worsaga in it."
+                )
+            elif _TOOL_NAME_RE.fullmatch(name):
                 details.update(method="uv-tool", tool=name)
             else:
                 details["reason"] = (
                     f"uv manages the tool environment at {environment}, "
                     "whose name could not be written into a command."
                 )
-                details["ruled_out"] = "pip pipx uv-tool"
         elif in_venv:
             details["method"] = "venv"
         else:
@@ -1776,7 +1841,7 @@ def _upgrade_advice(
                 "that tool's commands."
             )
         else:
-            if installer == "uv":
+            if installer == "uv" and method != "user":
                 # An environment uv filled may have no pip in it at all.
                 advice["command"], advice["options"] = _with_interpreter(
                     python, "uv pip install --python ", f' --upgrade "{spec}"',
@@ -1784,6 +1849,12 @@ def _upgrade_advice(
                 )
             else:
                 advice["command"], advice["options"] = pip_command, pip_options
+                if installer == "uv":
+                    advice["notes"].append(
+                        "This is pip's command: uv's would install into that "
+                        "Python's own site-packages, beside this copy rather "
+                        "than over it. It needs pip in that Python."
+                    )
             lead = "To upgrade, run" if installer else "If that was pip, run"
             if advice["command"]:
                 advice["how"] = f"{lead}:"
@@ -1840,6 +1911,14 @@ def _upgrade_advice(
             for way, label, command in candidates
             if command and way not in ruled_out
         ]
+        if pip_command is None and "pip" not in ruled_out:
+            # No one spelling of the interpreter's path is safe in every
+            # shell, so pip is offered once for each that has one.
+            advice["options"] += [
+                {"label": f"{candidates[2][1]}, {option['label']}",
+                 "command": option["command"]}
+                for option in pip_options
+            ]
         advice["how"] = (
             "Upgrade it with whichever tool you installed it with. The "
             "usual ones:" if advice["options"]
