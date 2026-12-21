@@ -2577,11 +2577,14 @@ class MoodleClient:
         def _read(response) -> bytes:
             if max_bytes is None:
                 return _whole(response, response.read())
-            declared = _header_value(response, "Content-Length") or ""
-            if declared.isdigit() and int(declared) > max_bytes:
+            # The same length the completeness check goes by: one that a
+            # transfer coding overrides says nothing about the size, and
+            # the bounded read below judges the body itself.
+            announced = _announced_length(response)
+            if announced is not None and announced > max_bytes:
                 raise DownloadError(
                     "oversize",
-                    f"'{name}' is {int(declared)} bytes, over the "
+                    f"'{name}' is {announced} bytes, over the "
                     f"{max_bytes} byte limit; skipped.",
                 )
             chunk = response.read(max_bytes + 1)

@@ -1407,6 +1407,33 @@ class TestDownloadFile:
             )
         assert data == expected
 
+    def test_a_length_that_is_not_binding_does_not_decide_the_limit(
+        self, client,
+    ):
+        """Chunked: the body is five bytes, whatever the header claims."""
+        raw = _http_reply(
+            b"5\r\nhello\r\n0\r\n\r\n",
+            headers={"Transfer-Encoding": "chunked", "Content-Length": "999"},
+        )
+        with patch("worsaga.client._open_url", return_value=_parsed(raw)):
+            data = client.download_file(
+                "https://moodle.example.com/pluginfile.php/123/deck.pptx",
+                max_bytes=8,
+            )
+        assert data == b"hello"
+
+    def test_a_binding_length_over_the_limit_is_still_refused_unread(
+        self, client,
+    ):
+        raw = _http_reply(b"x" * 24, headers={"Content-Length": "999"})
+        with patch("worsaga.client._open_url", return_value=_parsed(raw)):
+            with pytest.raises(DownloadError, match="999 bytes") as exc_info:
+                client.download_file(
+                    "https://moodle.example.com/pluginfile.php/123/deck.pptx",
+                    max_bytes=8,
+                )
+        assert exc_info.value.code == "oversize"
+
 
 def _http_reply(body: bytes, *, headers: dict) -> bytes:
     """Return an HTTP/1.1 200 reply as it would arrive on the wire."""
@@ -3776,14 +3803,14 @@ class TestAParserComplaintNeverLeavesTheClient:
 
         A superscript two is a "digit" to ``str.isdigit`` and not a
         number to ``int`` — and it is one byte of Latin-1, so a server
-        can put it in ``Content-Length``.
+        can put it in ``Content-Length``. It is no length the download
+        goes by, for the size limit as for completeness, so nothing
+        tries to read it as one; the bounded read judges the body.
         """
         response = _FakeResponse(b"data", headers={"Content-Length": "\u00b2"})
         with patch("worsaga.client._open_url", return_value=response):
-            with pytest.raises(DownloadError) as exc_info:
-                hex_token_client.download_file(MOODLE_FILE)
-        assert exc_info.value.code == "network"
-        _assert_nothing_chained(exc_info.value)
+            data = hex_token_client.download_file(MOODLE_FILE)
+        assert data == b"data"
 
     def test_an_unparsable_file_url_has_a_name_and_a_category(
         self, hex_token_client,
