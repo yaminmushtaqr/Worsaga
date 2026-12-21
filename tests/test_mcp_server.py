@@ -1160,11 +1160,66 @@ class TestSecondAccountMcp:
             store.commit()
         with patch.object(mcp_server, "_get_client", return_value=client):
             result = mcp_server.sync_now()
+        assert set(result) == {"error", "error_code"}
         assert result["error_code"] == "principal_mismatch"
-        assert "999" in result["error"]
+        self._assert_names_neither_account_nor_file(result, tmp_path)
+
+    def test_a_tampered_index_stamp_is_one_too(self, tmp_path, monkeypatch):
+        from worsaga.principal import principal_meta_key, scope_key
+        from worsaga.textindex import TextIndexStore, demo_index_path
+
+        client = _demo()
+        mine = scope_key(client.base_url, client.verified_userid)
+        with TextIndexStore(demo_index_path()) as store:
+            store.bind_principal(mine, client.verified_userid)
+            store._conn.execute(
+                "INSERT INTO meta (key, value) VALUES (?, ?)"
+                " ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                (principal_meta_key(mine), "999"),
+            )
+        with patch.object(mcp_server, "_get_client", return_value=client):
+            searched = mcp_server.search_text("elasticity")
+            built = mcp_server.build_search_index(max_files=1)
+        for result in (searched, built):
+            assert set(result) == {"error", "error_code"}
+            assert result["error_code"] == "principal_mismatch"
+            self._assert_names_neither_account_nor_file(result, tmp_path)
+
+    def _assert_names_neither_account_nor_file(self, result, tmp_path):
+        """Which store and what to do, and nothing about whose or where.
+
+        The other account's user id is somebody else's identifier, and the
+        path is this user's home directory; neither is the host's to have.
+        """
+        message = result["error"]
+        assert "different Moodle account" in message
+        assert "'worsaga config'" in message
+        assert not any(character.isdigit() for character in message)
+        assert "/" not in message and "\\" not in message
+        assert _names_no_local_path(result, tmp_path)
 
 
-# ── A store this build cannot read answers in the tool's own shape ─────
+# ── A store this build cannot use answers in the tool's own shape ──────
+
+
+def call_through_a_client(server, name, arguments=None):
+    """Call one tool the way a host does: a real client session.
+
+    Arguments are validated against the tool's schema and the answer
+    comes back as a protocol result, so ``isError`` and the structured
+    content are what a host would see. *server* is the module, because
+    the capability tests reload it.
+    """
+    import anyio
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    async def _call():
+        async with create_connected_server_and_client_session(
+            server.mcp._mcp_server,
+        ) as session:
+            return await session.call_tool(name, arguments or {})
+
+    return anyio.run(_call)
 
 
 def _store_from_a_newer_worsaga(path):
@@ -1187,58 +1242,152 @@ def _file_digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-class TestUnreadableStores:
-    """The default tools that open a store, on one a newer Worsaga wrote.
+def _names_no_local_path(value, *roots):
+    """Whether nothing in *value* spells a path under any of *roots*.
 
-    The stores raise their own refusal for that. Left to travel, it
-    reached the client as FastMCP's ``isError`` string, which an agent
-    cannot branch on and which is not what any other expected failure
-    here looks like.
+    Each root is tried as given and resolved, since the two differ where
+    the temporary directory sits behind a symbolic link.
+    """
+    rendered = json.dumps(value, default=str)
+    spellings = set()
+    for root in roots:
+        for path in (root, root.resolve()):
+            spellings.add(str(path))
+            spellings.add(path.as_posix())
+            # The form a path takes once it has been through json.dumps.
+            spellings.add(json.dumps(str(path))[1:-1])
+    return not any(spelling in rendered for spelling in spellings)
+
+
+#: The default tools that open a store, with the variable that places the
+#: store and the code they answer with when it cannot be used.
+_STORE_TOOLS = [
+    ("get_changes", {}, "WORSAGA_CACHE_PATH", "cache_unavailable"),
+    ("search_text", {"query": "elasticity"}, "WORSAGA_INDEX_PATH",
+     "index_unavailable"),
+]
+
+
+class TestUnreadableStores:
+    """The default tools that open a store, on one this build cannot use.
+
+    The stores raise for that, in words written for the command line.
+    Left to travel, the failure reached the client as FastMCP's
+    ``isError`` string, which an agent cannot branch on, and its text
+    named the file by its full path.
     """
 
-    def _assert_plain_refusal(self, error, path):
-        assert set(error) == {"error", "error_code"}
-        assert error["error_code"] in mcp_server.ERROR_CODES
-        message = error["error"]
-        assert "newer Worsaga" in message
-        assert "Traceback" not in message
-        # The one path in it is the store's own, which the message has
-        # always named so the user knows which file is meant. Nothing
-        # else in it is a path: no source file, no second location.
-        assert message.count(str(path)) == 1
-        rest = message.replace(str(path), "")
-        assert "/" not in rest and "\\" not in rest
+    def _call(self, name, arguments):
+        with patch.object(mcp_server, "_get_client", return_value=_FakeClient()):
+            return getattr(mcp_server, name)(**arguments)
 
-    def test_get_changes_reports_a_cache_it_cannot_read(
-        self, tmp_path, monkeypatch,
+    def _only_error(self, result):
+        """The error record, out of the list a list-returning tool wraps it in."""
+        if isinstance(result, list):
+            assert len(result) == 1
+            result = result[0]
+        return result
+
+    def _assert_plain_refusal(self, error, path, *, code, says):
+        assert set(error) == {"error", "error_code"}
+        assert error["error_code"] == code
+        assert code in mcp_server.ERROR_CODES
+        message = error["error"]
+        assert says in message
+        assert "Traceback" not in message
+        # It says where to look, and is not itself a place: no path of
+        # any kind, the store's own included.
+        assert "'worsaga config'" in message
+        assert "/" not in message and "\\" not in message
+        assert _names_no_local_path(error, path, path.parent)
+
+    @pytest.mark.parametrize("name,arguments,variable,code", _STORE_TOOLS)
+    def test_a_store_from_a_newer_worsaga_is_reported_and_left_alone(
+        self, name, arguments, variable, code, tmp_path, monkeypatch,
     ):
-        path = tmp_path / "newer-cache.db"
+        path = tmp_path / "newer.db"
         _store_from_a_newer_worsaga(path)
-        monkeypatch.setenv("WORSAGA_CACHE_PATH", str(path))
+        monkeypatch.setenv(variable, str(path))
         digest = _file_digest(path)
 
-        with patch.object(mcp_server, "_get_client", return_value=_FakeClient()):
-            result = mcp_server.get_changes()
+        error = self._only_error(self._call(name, arguments))
 
-        assert isinstance(result, list) and len(result) == 1
-        assert result[0]["error_code"] == "cache_unavailable"
-        self._assert_plain_refusal(result[0], path)
+        self._assert_plain_refusal(error, path, code=code, says="newer Worsaga")
         assert _file_digest(path) == digest
 
-    def test_the_refusal_is_a_result_through_the_real_call_path(
-        self, tmp_path, monkeypatch,
+    @pytest.mark.parametrize("name,arguments,variable,code", _STORE_TOOLS)
+    def test_a_file_that_is_not_a_database_is_reported(
+        self, name, arguments, variable, code, tmp_path, monkeypatch,
     ):
-        """What a client receives: a tool result, not a tool failure."""
-        import asyncio
+        path = tmp_path / "damaged.db"
+        path.write_bytes(b"this was a database once " * 400)
+        monkeypatch.setenv(variable, str(path))
+        digest = _file_digest(path)
 
-        path = tmp_path / "newer-cache.db"
-        _store_from_a_newer_worsaga(path)
-        monkeypatch.setenv("WORSAGA_CACHE_PATH", str(path))
+        error = self._only_error(self._call(name, arguments))
+
+        self._assert_plain_refusal(
+            error, path, code=code, says="could not be opened",
+        )
+        assert _file_digest(path) == digest
+
+    @pytest.mark.parametrize("name,arguments,variable,code", _STORE_TOOLS)
+    def test_a_directory_where_the_store_should_be_is_reported(
+        self, name, arguments, variable, code, tmp_path, monkeypatch,
+    ):
+        path = tmp_path / "a-folder.db"
+        path.mkdir()
+        monkeypatch.setenv(variable, str(path))
+
+        error = self._only_error(self._call(name, arguments))
+
+        self._assert_plain_refusal(
+            error, path, code=code, says="could not be opened",
+        )
+        assert path.is_dir() and list(path.iterdir()) == []
+
+    @pytest.mark.parametrize("name,arguments,variable,code", _STORE_TOOLS)
+    def test_a_store_this_user_may_not_read_is_reported(
+        self, name, arguments, variable, code, tmp_path, monkeypatch,
+    ):
+        path = tmp_path / "locked.db"
+        monkeypatch.setenv(variable, str(path))
+
+        def _denied(target, **kwargs):
+            raise PermissionError(13, "Permission denied", str(target))
+
+        # Both stores are opened through the one helper that makes the
+        # file private first, and that is where a file this user may not
+        # touch is refused.
+        with patch("worsaga.cache.ensure_private_file", _denied):
+            error = self._only_error(self._call(name, arguments))
+
+        self._assert_plain_refusal(
+            error, path, code=code, says="could not be opened",
+        )
+
+    @pytest.mark.parametrize("name,arguments,variable,code", _STORE_TOOLS)
+    def test_the_answer_is_a_result_and_not_a_failed_call(
+        self, name, arguments, variable, code, tmp_path, monkeypatch,
+    ):
+        """What a host receives, through a real client session."""
+        path = tmp_path / "damaged.db"
+        path.write_bytes(b"this was a database once " * 400)
+        monkeypatch.setenv(variable, str(path))
 
         with patch.object(mcp_server, "_get_client", return_value=_FakeClient()):
-            result = asyncio.run(mcp_server.mcp.call_tool("get_changes", {}))
+            result = call_through_a_client(mcp_server, name, arguments)
 
-        assert "cache_unavailable" in json.dumps(result, default=str)
+        assert result.isError is False
+        structured = result.structuredContent
+        # A list-returning tool's structured content is wrapped once more.
+        error = self._only_error(structured.get("result", structured))
+        self._assert_plain_refusal(
+            error, path, code=code, says="could not be opened",
+        )
+        assert _names_no_local_path(
+            [block.text for block in result.content], path, path.parent,
+        )
 
     def test_get_changes_still_replays_a_newer_cache_it_can_read(
         self, tmp_path, monkeypatch,
@@ -1273,20 +1422,157 @@ class TestUnreadableStores:
 
         assert [event["title"] for event in events] == ["Week 2 notes"]
 
-    def test_search_text_reports_an_index_it_cannot_read(
+    def test_what_the_index_says_about_its_engine_is_passed_on(
         self, tmp_path, monkeypatch,
     ):
-        path = tmp_path / "newer-search.db"
-        _store_from_a_newer_worsaga(path)
-        monkeypatch.setenv("WORSAGA_INDEX_PATH", str(path))
+        """Only the index's account of the *file* is replaced.
+
+        An SQLite without full-text search is a fact about this Python,
+        and the index's sentence about it is the only one there is.
+        """
+        from worsaga.textindex import TextIndexError
+
+        def _no_fts(*args, **kwargs):
+            raise TextIndexError("This Python's SQLite lacks the FTS5 extension.")
+
+        with patch.object(mcp_server, "_search_text_index", _no_fts):
+            result = self._call("search_text", {"query": "elasticity"})
+
+        assert result == {
+            "error": "This Python's SQLite lacks the FTS5 extension.",
+            "error_code": "index_unavailable",
+        }
+
+    def test_the_scheduled_sync_check_reads_past_a_cache_it_cannot_open(
+        self, tmp_path, monkeypatch,
+    ):
+        """The third default tool that looks at a store, and it only looks."""
+        import subprocess
+
+        from worsaga import autosync
+
+        path = tmp_path / "damaged.db"
+        path.write_bytes(b"this was a database once " * 400)
+        monkeypatch.setenv("WORSAGA_CACHE_PATH", str(path))
         digest = _file_digest(path)
+        monkeypatch.setattr(
+            autosync, "autosync_record_path", lambda: tmp_path / "autosync.json",
+        )
+        monkeypatch.setattr(
+            autosync, "_run",
+            lambda command: subprocess.CompletedProcess(command, 0, "", ""),
+        )
 
-        with patch.object(mcp_server, "_get_client", return_value=_FakeClient()):
-            result = mcp_server.search_text("elasticity")
+        status = mcp_server.get_autosync_status()
 
-        assert result["error_code"] == "index_unavailable"
-        self._assert_plain_refusal(result, path)
+        assert "error_code" not in status
+        assert "last_sync_at" not in status
         assert _file_digest(path) == digest
+
+    def test_a_sync_a_newer_cache_refuses_does_not_say_where_the_cache_is(
+        self, tmp_path, monkeypatch,
+    ):
+        path = tmp_path / "newer-cache.db"
+        _store_from_a_newer_worsaga(path)
+        monkeypatch.setenv("WORSAGA_CACHE_PATH", str(path))
+
+        with patch.object(mcp_server, "_get_client", return_value=_demo()):
+            result = mcp_server.sync_now()
+
+        assert result["outcome"] == "failed" and result["write_refused"] is True
+        assert "cache_path" not in result
+        refusal = " ".join(result["warnings"])
+        assert "newer Worsaga" in refusal and "'worsaga config'" in refusal
+        assert _names_no_local_path(result, path, tmp_path)
+
+    def test_a_build_a_newer_index_refuses_does_not_say_where_the_index_is(
+        self, tmp_path, monkeypatch,
+    ):
+        from worsaga.textindex import demo_index_path
+
+        path = demo_index_path()
+        _store_from_a_newer_worsaga(path)
+
+        with patch.object(mcp_server, "_get_client", return_value=_demo()):
+            result = mcp_server.build_search_index(max_files=1)
+
+        assert result["outcome"] == "failed"
+        assert result["failure_reason"] == "write_refused"
+        assert "index_path" not in result
+        refusal = " ".join(result["warnings"])
+        assert "newer Worsaga" in refusal and "'worsaga config'" in refusal
+        assert _names_no_local_path(result, path, tmp_path)
+
+    @pytest.mark.parametrize("kind", ["damaged", "directory"])
+    def test_a_sync_or_build_that_cannot_open_its_store_does_not_say_where(
+        self, kind, tmp_path, monkeypatch,
+    ):
+        """The two tools that write a store report one they cannot read as
+        the outcome of the run; what they report must not name the file."""
+        from worsaga.textindex import demo_index_path
+
+        cache_path = tmp_path / "unusable-cache.db"
+        monkeypatch.setenv("WORSAGA_CACHE_PATH", str(cache_path))
+        for path in (cache_path, demo_index_path()):
+            if kind == "damaged":
+                path.write_bytes(b"this was a database once " * 400)
+            else:
+                path.mkdir()
+
+        with patch.object(mcp_server, "_get_client", return_value=_demo()):
+            synced = mcp_server.sync_now()
+            built = mcp_server.build_search_index(max_files=1)
+
+        for result in (synced, built):
+            assert result["outcome"] == "failed"
+            assert result["write_refused"] is True
+            assert not {"cache_path", "index_path"} & set(result)
+            assert "'worsaga config'" in " ".join(result["warnings"])
+            assert _names_no_local_path(result, tmp_path)
+
+    def test_a_working_sync_and_search_do_not_say_where_the_stores_are(
+        self, tmp_path,
+    ):
+        with patch.object(mcp_server, "_get_client", return_value=_demo()):
+            synced = mcp_server.sync_now()
+            built = mcp_server.build_search_index(max_files=1)
+            found = mcp_server.search_text("elasticity")
+
+        assert synced["outcome"] == "success"
+        assert built["files_indexed"] == 1
+        assert found["index"]["documents"] == 1
+        for result in (synced, built, found):
+            assert _names_no_local_path(result, tmp_path)
+            assert not {"cache_path", "index_path"} & set(result)
+
+
+class TestMissingConfiguration:
+    """``get_changes`` makes no request, so it is often the first tool an
+    unconfigured server is asked to run. Its answer is a result."""
+
+    def _unconfigure(self, monkeypatch):
+        for name in ("WORSAGA_URL", "WORSAGA_TOKEN", "WORSAGA_USERID"):
+            monkeypatch.delenv(name, raising=False)
+
+    def test_get_changes_answers_in_its_own_shape(self, monkeypatch, tmp_path):
+        self._unconfigure(monkeypatch)
+
+        result = mcp_server.get_changes()
+
+        assert isinstance(result, list) and len(result) == 1
+        assert set(result[0]) == {"error", "error_code"}
+        assert result[0]["error_code"] == "auth"
+        assert "not configured" in result[0]["error"]
+        # Nothing was opened on the way to saying so.
+        assert not (tmp_path / "cache.db").exists()
+
+    def test_a_host_receives_it_as_a_result(self, monkeypatch):
+        self._unconfigure(monkeypatch)
+
+        result = call_through_a_client(mcp_server, "get_changes")
+
+        assert result.isError is False
+        assert result.structuredContent["result"][0]["error_code"] == "auth"
 
 
 # ── What the server says it is ─────────────────────────────────────────

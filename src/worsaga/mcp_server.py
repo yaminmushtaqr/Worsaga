@@ -92,6 +92,7 @@ from __future__ import annotations
 import functools
 import json
 import os
+import sqlite3
 import sys
 from typing import Any, Callable, get_origin
 
@@ -102,7 +103,11 @@ from mcp.types import ToolAnnotations
 from worsaga import __version__
 from worsaga.assignments import get_assignment_status as _get_assignment_status
 from worsaga.assignments import get_assignments as _get_assignments
-from worsaga.cache import StoreRefusedError, sanitize_payload
+from worsaga.cache import (
+    StoreRefusedError,
+    StoreUnreadableError,
+    sanitize_payload,
+)
 from worsaga.calendar import get_calendar_events as _get_calendar_events
 from pathlib import Path
 
@@ -168,6 +173,7 @@ from worsaga.studypack import write_study_pack as _write_study_pack
 from worsaga.summaries import build_weekly_summary, format_bullets
 from worsaga.textindex import (
     INDEX_MAX_FILES_PER_RUN,
+    IndexUnreadableError,
     TextIndexError,
     build_refusal as _index_build_refusal,
     build_text_index as _build_text_index,
@@ -274,12 +280,17 @@ ERROR_CODES = (
     # as a withheld tool is not, and the message names the capability.
     "invalid_categories",
     "invalid_output_dir",   # output_dir escaped the downloads directory
-    "index_unavailable",    # local search index could not be opened
-    # the local sync cache was written by a newer Worsaga and does not
-    # hold what this one reads, so get_changes has nothing it can show
+    # A local store this call needed could not be used: the search index
+    # (index_unavailable) or the sync cache (cache_unavailable) was
+    # written by a newer Worsaga and does not hold what this one reads, or
+    # could not be opened at all - a damaged file, something else at its
+    # path, a file this user may not read. The message says which, and
+    # never where the file is; see _store_problem.
+    "index_unavailable",
     "cache_unavailable",
     # a local store (sync cache / search index) belongs to a different
-    # Moodle account than the one this server is authenticated as
+    # Moodle account than the one this server is authenticated as. The
+    # message names neither that account nor the file.
     "principal_mismatch",
     # another Worsaga process (a watch loop, the scheduled auto-sync, a
     # second agent) already held this site's sync lock, so sync_now made
@@ -641,6 +652,128 @@ def registered_tool_names() -> tuple[str, ...]:
     if manager is None:  # pragma: no cover - depends on the mcp version
         return ()
     return tuple(sorted(registered.name for registered in manager.list_tools()))
+
+
+# ─────────────────────────────────────────────────────────────────
+# WHAT A RESULT SAYS ABOUT THIS MACHINE
+#
+# A tool result goes to whichever host the server is connected to, and
+# from there wherever that host sends it. A path under a home directory
+# carries the account name of the person at the keyboard and the layout of
+# their disk, and another Moodle account's user id is somebody else's
+# identifier. A result names a local file only where the file is what the
+# caller asked for - a download, a study pack, the credentials file the
+# connection check reports, the scheduled command the auto-sync check
+# reports. Everything else says what is wrong and sends the user to
+# ``worsaga config``, which prints the locations in their own terminal.
+# The command line is unaffected: there the reader is the user.
+# ─────────────────────────────────────────────────────────────────
+
+#: Store -> (what a message calls it, the variable that moves it).
+_STORES: dict[str, tuple[str, str]] = {
+    "cache": ("sync cache", "WORSAGA_CACHE_PATH"),
+    "index": ("search index", "WORSAGA_INDEX_PATH"),
+}
+
+#: What a store's own path becomes inside a message that quoted it.
+_STORE_LOCATION = "its configured location ('worsaga config' prints it)"
+
+_STORE_PROBLEMS: dict[str, str] = {
+    "newer": (
+        "The local {label} was written by a newer Worsaga than this server "
+        "and does not hold what this version reads, so it was left "
+        "untouched and there is nothing from it to show. Run the newer "
+        "Worsaga, or give this server a file of its own with {env}."
+    ),
+    "unopenable": (
+        "The local {label} could not be opened: the file may be damaged, "
+        "in use by another program, or not one this user may read. "
+        "Nothing was read from it. If another Worsaga command is running, "
+        "let it finish and try again."
+    ),
+    "other_account": (
+        "The local {label} holds data filed under a different Moodle "
+        "account than the one this server is signed in as, and Worsaga "
+        "does not mix two accounts in one store. Nothing was read or "
+        "written. Remove the file and rebuild it for this account, or "
+        "give each account a file of its own with {env}."
+    ),
+}
+
+_STORE_PROBLEM_CODES: dict[tuple[str, str], str] = {
+    ("cache", "newer"): "cache_unavailable",
+    ("cache", "unopenable"): "cache_unavailable",
+    ("cache", "other_account"): "principal_mismatch",
+    ("index", "newer"): "index_unavailable",
+    ("index", "unopenable"): "index_unavailable",
+    ("index", "other_account"): "principal_mismatch",
+}
+
+
+def _store_problem(store: str, problem: str) -> dict[str, Any]:
+    """Return the structured error for a local store a call could not use.
+
+    The wording is fixed here and not taken from the exception. What the
+    stores raise is written for the command line: it names the file by
+    its full path, and a mismatch names the other account's user id.
+    Neither belongs in a tool result (see the note above), so the result
+    says which store, what is wrong with it, and where the user can look.
+    """
+    label, env = _STORES[store]
+    message = _STORE_PROBLEMS[problem].format(label=label, env=env)
+    return {
+        "error": (
+            f"{message} Run 'worsaga config' to see where the file is; "
+            f"this server reads {env} from its own environment, so the "
+            "location is that value when its host sets one."
+        ),
+        "error_code": _STORE_PROBLEM_CODES[store, problem],
+    }
+
+
+def _index_problem(client: MoodleClient, exc: TextIndexError) -> dict[str, Any]:
+    """Return the structured error for a :class:`TextIndexError`.
+
+    The index raises one family of exception for three different things.
+    A file it could not read at all and an index a newer Worsaga wrote
+    are reported in this module's own words, because the index's words
+    for them include its path. Anything else it raises - an SQLite built
+    without full-text search, a query the engine rejected - describes the
+    engine and not the machine, and is the only account of what went
+    wrong, so it is passed on as it is.
+    """
+    if isinstance(exc, IndexUnreadableError):
+        return _store_problem("index", "unopenable")
+    if _index_build_refusal(client) is not None:
+        return _store_problem("index", "newer")
+    return {"error": str(exc), "error_code": "index_unavailable"}
+
+
+def _replace_text(value: Any, old: str, new: str) -> Any:
+    """Return *value* with *old* replaced by *new* in every string in it."""
+    if isinstance(value, str):
+        return value.replace(old, new)
+    if isinstance(value, dict):
+        return {key: _replace_text(item, old, new) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_replace_text(item, old, new) for item in value]
+    return value
+
+
+def _without_store_path(result: Any, key: str) -> Any:
+    """Return a sync or index result without the store path under *key*.
+
+    The orchestrators report which file they used, which is what the
+    command line prints. The field is dropped here, and the same path is
+    taken out of any message in the result that quotes it - a run a
+    newer store refused says which file refused it - and replaced with
+    where to look.
+    """
+    if not isinstance(result, dict) or key not in result:
+        return result
+    trimmed = {name: value for name, value in result.items() if name != key}
+    path = str(result[key] or "")
+    return _replace_text(trimmed, path, _STORE_LOCATION) if path else trimmed
 
 
 def _course_not_found(exc: CourseNotFoundError) -> dict[str, Any]:
@@ -1290,6 +1423,12 @@ def download_material(
     If multiple materials match, returns a structured error with a
     candidate list so the caller can refine with *match* or *index*.
 
+    The result's ``local_path`` is the saved file's absolute path on this
+    machine, because an agent working here has to be able to open it; a
+    refused *output_dir* names the downloads directory for the same
+    reason. These are real local paths, and they go wherever this result
+    goes.
+
     Parameters
     ----------
     course_id : int | str
@@ -1405,8 +1544,9 @@ def extract_material(
     Fetches the file with authenticated credentials and returns its
     text page by page (slide by slide for PPTX) — each page carries
     ``text``, ``image_count``, ``has_low_text_density``, and
-    ``warnings``. Nothing is written to disk; use ``download_material()``
-    when you need the file itself.
+    ``warnings``. Nothing is written to disk, so the result names no
+    local path; use ``download_material()`` when you need the file
+    itself, which does return one.
 
     The whole response is deterministically bounded to about
     130,000 characters. To achieve that without discarding content, the
@@ -1632,15 +1772,15 @@ def sync_now(
                 None if store_feedback is None else bool(store_feedback)
             ),
         )
-    except PrincipalMismatchError as exc:
-        return {"error": str(exc), "error_code": "principal_mismatch"}
+    except PrincipalMismatchError:
+        return _store_problem("cache", "other_account")
     if result.get("outcome") == "skipped":
         return {
             "error": (result.get("warnings") or ["another sync is running"])[0],
             "error_code": "sync_in_progress",
             "site": result.get("site", ""),
         }
-    return result
+    return _without_store_path(result, "cache_path")
 
 
 def _category_not_replayed(
@@ -1720,8 +1860,12 @@ def get_changes(
     this tool did not already have.
 
     A cache written by a newer Worsaga than this one is left untouched;
-    if it does not hold what this version reads, the result is
-    ``{"error", "error_code": "cache_unavailable"}``.
+    if it does not hold what this version reads, or the cache cannot be
+    opened at all (a damaged file, a file this user may not read), the
+    result is ``{"error", "error_code": "cache_unavailable"}``. Without
+    configured credentials it is ``{"error", "error_code": "auth"}``.
+    Neither message says where the file is: ``worsaga config`` tells the
+    user that.
 
     Parameters
     ----------
@@ -1738,7 +1882,13 @@ def get_changes(
     wanted = str(category or "").strip().lower()
     if wanted and wanted not in visible:
         return [_category_not_replayed(wanted, visible)]
-    client = _get_client()
+    try:
+        client = _get_client()
+    except ValueError as exc:
+        # Credentials are not configured. Nothing is read from the cache
+        # without knowing whose it is, and that is an answer about the
+        # server's state, in this tool's shape, not a failed call.
+        return [{"error": str(exc), "error_code": "auth"}]
     try:
         # The read ``worsaga changes`` makes, with one difference: the
         # categories this profile includes go with it to the store, which
@@ -1761,8 +1911,13 @@ def get_changes(
             # from what it holds.
             principal=known_principal(client),
         )
-    except StoreRefusedError as exc:
-        return [{"error": str(exc), "error_code": "cache_unavailable"}]
+    except (StoreUnreadableError, sqlite3.Error, OSError):
+        # The cache says so itself when it cannot read the file. For the
+        # rest: nothing else happens in that call, no request and no
+        # other file, so a database or filesystem error is the cache.
+        return [_store_problem("cache", "unopenable")]
+    except StoreRefusedError:
+        return [_store_problem("cache", "newer")]
 
 
 @tool(
@@ -1850,20 +2005,23 @@ def build_search_index(
         if error is not None:
             return error
     try:
-        return _build_text_index(
-            client,
-            course_id=resolved or None,
-            week=week or None,
-            max_files=_bounded(
-                max_files, default=INDEX_MAX_FILES_PER_RUN,
-                minimum=1, maximum=INDEX_MAX_FILES_PER_RUN,
+        return _without_store_path(
+            _build_text_index(
+                client,
+                course_id=resolved or None,
+                week=week or None,
+                max_files=_bounded(
+                    max_files, default=INDEX_MAX_FILES_PER_RUN,
+                    minimum=1, maximum=INDEX_MAX_FILES_PER_RUN,
+                ),
+                refusal=refusal,
             ),
-            refusal=refusal,
+            "index_path",
         )
-    except PrincipalMismatchError as exc:
-        return {"error": str(exc), "error_code": "principal_mismatch"}
+    except PrincipalMismatchError:
+        return _store_problem("index", "other_account")
     except TextIndexError as exc:
-        return {"error": str(exc), "error_code": "index_unavailable"}
+        return _index_problem(client, exc)
     except ValueError as exc:
         return {"error": str(exc)}
 
@@ -1908,8 +2066,10 @@ def search_text(
     and the first open of an index an older Worsaga built files its
     documents under the account that fetched them. An index written by a
     newer Worsaga than this one is left untouched; if it does not hold
-    what this version reads, the result is ``{"error", "error_code":
-    "index_unavailable"}``.
+    what this version reads, or the index cannot be opened at all, the
+    result is ``{"error", "error_code": "index_unavailable"}``. The
+    message does not say where the file is: ``worsaga config`` tells the
+    user that.
 
     Parameters
     ----------
@@ -1937,21 +2097,29 @@ def search_text(
         if error is not None:
             return error
     try:
-        return _search_text_index(
-            client.base_url,
-            query,
-            course_id=resolved or None,
-            limit=_bounded(
-                limit, default=20, minimum=1, maximum=MAX_SEARCH_LIMIT,
+        return _without_store_path(
+            _search_text_index(
+                client.base_url,
+                query,
+                course_id=resolved or None,
+                limit=_bounded(
+                    limit, default=20, minimum=1, maximum=MAX_SEARCH_LIMIT,
+                ),
+                # Only an identity this server already verified, so the
+                # no-network contract above still holds.
+                principal=known_principal(client),
             ),
-            # Only an identity this server already verified, so the
-            # no-network contract above still holds.
-            principal=known_principal(client),
+            "index_path",
         )
-    except PrincipalMismatchError as exc:
-        return {"error": str(exc), "error_code": "principal_mismatch"}
+    except PrincipalMismatchError:
+        return _store_problem("index", "other_account")
     except TextIndexError as exc:
-        return {"error": str(exc), "error_code": "index_unavailable"}
+        return _index_problem(client, exc)
+    except (sqlite3.Error, OSError):
+        # The course filter was resolved above; all that is left in this
+        # call is opening the index and asking it, so a database or
+        # filesystem error here is the index itself.
+        return _store_problem("index", "unopenable")
 
 
 @tool(
@@ -1978,7 +2146,9 @@ def export_study_pack(
     downloads directory. The response reports the written ``path`` and
     pack metadata; set ``include_markdown=True`` to also return the
     full Markdown inline. No tokens or authenticated URLs appear in
-    the pack or the response.
+    the pack or the response. ``path`` is the pack's absolute path on
+    this machine, so that an agent working here can open it: a real
+    local path, which goes wherever this result goes.
 
     Parameters
     ----------
@@ -2061,6 +2231,11 @@ def get_autosync_status() -> dict[str, Any]:
     deliberately CLI only — direct the user to
     ``worsaga auto-sync install`` / ``worsaga auto-sync remove``
     (both support ``--dry-run``).
+
+    Where a sync is registered, the result reports the registration
+    itself, which names local files: the command the scheduler runs and,
+    on macOS, its launchd file. That is what this check is for, and it
+    goes wherever this result goes.
     """
     return _autosync_status()
 
