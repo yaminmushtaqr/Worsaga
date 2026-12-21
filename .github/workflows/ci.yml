@@ -243,9 +243,14 @@ jobs:
           uv sync --locked --all-extras
           uv pip install "${{ matrix.mcp-spec }}"
           uv pip check
-      - name: Report resolved mcp version
+      # Not only printed: the job stops unless the environment the tests
+      # are about to run in holds a release the selection allows. If the
+      # install above ever landed somewhere else, or a later step put the
+      # lock's release back, the tests would pass on the wrong mcp and
+      # this job would go on saying the floor works.
+      - name: Check the mcp release under test is the selected one
         run: |
-          uv run --no-sync python -c "from importlib.metadata import version; print('mcp', version('mcp'))"
+          uv run --no-sync python -c "import sys; from importlib.metadata import version; from packaging.requirements import Requirement; wanted = Requirement(sys.argv[1]); found = version(wanted.name); print(wanted.name, found); sys.exit(0 if wanted.specifier.contains(found) else f'{found} is not {wanted}')" "${{ matrix.mcp-spec }}"
       - name: Run pytest
         run: uv run --no-sync python -m pytest -q
 

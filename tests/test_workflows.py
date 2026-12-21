@@ -32,11 +32,13 @@ to be written plainly, or bring its rule with it.
 from __future__ import annotations
 
 import hashlib
+import importlib.metadata
 import io
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 from pathlib import Path
 
@@ -963,6 +965,28 @@ class TestWhatTheJobsInstall:
             'uv pip install "${{ matrix.mcp-spec }}"',
             "uv pip check",
         ]
+        # And the tests do not start until the environment has been
+        # asked which mcp it holds, and the answer is the one selected.
+        (check,) = [line for line in commands if "specifier.contains" in line]
+        opening, closing = 'uv run --no-sync python -c "', '" "${{ matrix.mcp-spec }}"'
+        assert check.startswith(opening) and check.endswith(closing)
+        assert commands.index(check) < commands.index(
+            "uv run --no-sync python -m pytest -q"
+        )
+        # The check is a line of Python, so it is run: against a package
+        # this environment certainly holds, at the version it holds and
+        # at one it does not. Nothing in it is anything the shell would
+        # rewrite on the way, so what runs here is what runs there.
+        code = check[len(opening):-len(closing)]
+        assert not set(code) & set('"$`\\')
+        held = importlib.metadata.version("pytest")
+        for selected, accepted in ((f"pytest=={held}", True), ("pytest==0.0.1", False)):
+            result = subprocess.run(
+                [sys.executable, "-c", code, selected],
+                capture_output=True, text=True,
+            )
+            assert (result.returncode == 0) is accepted, result.stderr
+            assert result.stdout.strip() == f"pytest {held}"
 
 
 class TestTheLintJob:
