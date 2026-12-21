@@ -20,9 +20,10 @@ import zipfile
 from pathlib import PurePosixPath
 from xml.etree import ElementTree as ET
 
-# Re-exported: this is where the helper lived first, and callers import it
-# from here.
-from worsaga.controls import cut_text, strip_control_sequences
+# Re-exported: this is where the stripper lived first, and callers import
+# it from here.
+from worsaga.controls import strip_control_sequences
+from worsaga.redact import cut_to_leave
 
 
 # ── Constants ────────────────────────────────────────────────────
@@ -614,7 +615,9 @@ def extract_file_text(
     text = strip_control_sequences(text)
     if clean:
         text = clean_text(text, aggressive=aggressive)
-    return cut_text(text, max_chars) if max_chars else text
+    # Cut with the helper that redacts the whole text first: a secret cut
+    # in half is one nothing further out can recognise.
+    return cut_to_leave(text, max_chars) if max_chars else text
 
 
 # ── Structured per-page extraction ───────────────────────────────
@@ -806,7 +809,7 @@ def extract_file_structured(
                 truncated = True
                 break
             if len(text) > budget:
-                text = cut_text(text, budget)
+                text = cut_to_leave(text, budget)
                 truncated = True
             budget -= len(text)
         result["pages"].append({

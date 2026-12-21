@@ -199,6 +199,7 @@ from worsaga.notices import announce_third_party_collection
 from worsaga.principal import PrincipalMismatchError, known_principal
 from worsaga.redact import (
     RedactingStream,
+    cut_to_leave,
     install_log_redaction,
     redact_payload,
     redact_text,
@@ -1964,7 +1965,9 @@ def _bound_extract_response(
         page = pages[idx]
         text = page.get("text", "")
         if len(text) > 200:
-            page["text"] = text[: len(text) // 2]
+            # Redacted before it is cut, and never cut inside a flag or
+            # the redaction marker (see cut_to_leave).
+            page["text"] = cut_to_leave(text, len(text) // 2)
             truncated = True
         else:
             page["text"] = ""

@@ -91,7 +91,7 @@ import traceback
 import urllib.parse
 from typing import Any, Iterable, Iterator, Sequence
 
-from worsaga.controls import split_unfinished, strip_control_sequences
+from worsaga.controls import cut_text, split_unfinished, strip_control_sequences
 
 #: What a redacted value is replaced with. Says nothing about the
 #: original — not its length, not a prefix — so a captured transcript
@@ -332,6 +332,49 @@ def _fit_to_leave(text: str, secrets: Iterable[str] | None) -> str:
     if stripped is cleaned:
         return cleaned
     return redact_text(stripped, secrets=secrets)
+
+
+def cut_to_leave(
+    text: str,
+    limit: int,
+    *,
+    marker: str = "",
+    secrets: Iterable[str] | None = None,
+) -> str:
+    """Return *text* fit to leave, in at most *limit* characters.
+
+    Every place that shortens somebody else's text to fit - a table
+    column, a preview, an extraction budget, a response cap - cuts with
+    this, because the order is the whole point. A registered secret is
+    recognised only whole, so a cut made first can keep most of one where
+    no later pass will ever match it: a file named after the token, cut
+    to a 30-character column, printed 27 of its 32 characters. So the
+    whole value is redacted first, then stripped of control sequences and
+    redacted again (:func:`_fit_to_leave`), and only then cut.
+
+    The cut never ends part-way through the redaction marker, where a
+    lone ``*`` or ``**`` would read as part of the text, nor part-way
+    through a flag (:func:`worsaga.controls.cut_text`). Text that fits is
+    returned whole. Otherwise *marker*, if given, is appended to show the
+    loss and counts toward *limit*; a *limit* with no room for it gets a
+    plain cut.
+    """
+    fitted = _fit_to_leave(str(text), secrets)
+    if len(fitted) <= limit:
+        return fitted
+    if len(marker) >= limit:
+        marker = ""
+    end = max(0, limit - len(marker))
+    while True:
+        end = len(cut_text(fitted, end))
+        inside = [
+            start for start in range(max(0, end - len(REDACTED) + 1), end)
+            if fitted.startswith(REDACTED, start)
+        ]
+        if not inside:
+            break
+        end = inside[0]
+    return fitted[:end] + marker
 
 
 def redact_payload(

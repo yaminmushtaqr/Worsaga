@@ -22,6 +22,7 @@ from worsaga.redact import (
     REDACTED,
     STREAM_HOLD_CHARS,
     RedactingStream,
+    cut_to_leave,
     redact_payload,
     remember_secret,
 )
@@ -549,3 +550,160 @@ def test_a_tools_error_message_is_cleaned_like_its_result():
         assert "ECON101" in str(exc_info.value)
     finally:
         mcp_server.ALL_TOOLS.remove("boundary_probe")
+
+
+# ── A cut never shows part of a secret ───────────────────────────
+
+#: Shaped like a Moodle token: 32 lower-case hex characters. Assembled
+#: from pieces so that no tracked file holds such a run.
+TOKEN_LIKE = "0f1e2d3c" + "4b5a6978" + "8796a5b4" + "c3d2e1f0"
+
+
+def _longest_piece(text, secret=TOKEN_LIKE):
+    """The longest run of *secret*'s characters, in order, found in *text*."""
+    longest = 0
+    for start in range(len(secret)):
+        for end in range(len(secret), start + longest, -1):
+            if secret[start:end] in text:
+                longest = end - start
+                break
+    return longest
+
+
+class SecretNamedDemoClient(DemoMoodleClient):
+    """The demo site with a file named after the configured token.
+
+    A course site cannot know the token, so this is the accident rather
+    than the attack: a file saved under a name that happens to be one, or
+    pasted into a name. Either way the name is printed in a column too
+    narrow for it.
+    """
+
+    #: Long enough to be halved by the extraction response cap, with the
+    #: token straddling where the last halving falls (see the test).
+    PAGE = "\u00e9" * 12_473 + TOKEN_LIKE + "\u00e9" * (100_000 - 12_505)
+
+    def get_course_contents(self, course_id):
+        sections = super().get_course_contents(course_id)
+        for section in sections:
+            if "Week 3" in section.get("name", ""):
+                section["modules"].append({
+                    "id": 990002, "name": "Elasticity handout",
+                    "modname": "resource",
+                    "contents": [{
+                        "type": "file", "filename": f"{TOKEN_LIKE}.txt",
+                        "fileurl": f"{self.base_url}/pluginfile.php/named.txt",
+                        "filesize": len(self.PAGE), "timemodified": 1000,
+                        "mimetype": "text/plain",
+                    }],
+                })
+        return sections
+
+    def download_file(self, fileurl, **kwargs):
+        if fileurl.endswith("/named.txt"):
+            return self.PAGE.encode()
+        return super().download_file(fileurl, **kwargs)
+
+
+class TestASecretIsRedactedBeforeItIsCut:
+    def test_the_materials_table_does_not_print_most_of_the_token(
+        self, monkeypatch, capsys,
+    ):
+        # The file column is 30 wide. Cut first, the name kept 27 of the
+        # token's 32 characters and the stream, which recognises a secret
+        # only whole, printed them.
+        monkeypatch.setenv("WORSAGA_TOKEN", TOKEN_LIKE)
+        with patch.object(cli, "DemoMoodleClient", SecretNamedDemoClient):
+            main(["--demo", "materials", "ECON101", "--week", "3"])
+        out = capsys.readouterr().out
+        assert f"{REDACTED}.txt" in out
+        assert _longest_piece(out) < 6, out
+
+    def test_the_extraction_response_cap_does_not_keep_part_of_the_token(self):
+        # Each "\u00e9" is six characters of JSON, so the cap halves the page
+        # 100,000 -> 50,000 -> 25,000 -> 12,500 characters, and the last
+        # cut falls 27 characters into the token.
+        remember_secret(TOKEN_LIKE)
+        client = SecretNamedDemoClient()
+        with patch.object(mcp_server, "_get_client", return_value=client):
+            result = mcp_server.extract_material(
+                "ECON101", "3", match="handout", clean=False,
+            )
+        assert "error" not in result, result
+        assert any("truncated" in warning for warning in result["warnings"])
+        assert _longest_piece(json.dumps(result)) < 6
+
+    @pytest.mark.parametrize(
+        ("tool", "arguments"),
+        [(name, arguments) for name, calls in _TOOL_ARGUMENTS.items()
+         for arguments in calls],
+        ids=[f"{name}-{n}" for name, calls in _TOOL_ARGUMENTS.items()
+             for n in range(len(calls))],
+    )
+    def test_no_tool_returns_part_of_the_token(self, tool, arguments, tmp_path):
+        remember_secret(TOKEN_LIKE)
+        client = SecretNamedDemoClient()
+        with patch.object(mcp_server, "_get_client", return_value=client), \
+             patch.object(mcp_server, "default_downloads_dir", return_value=tmp_path):
+            if tool in ("get_changes", "search_text"):
+                mcp_server.sync_now()
+                mcp_server.build_search_index(course_id="ECON101")
+            result = getattr(mcp_server, tool)(**arguments)
+        assert _longest_piece(json.dumps(result, default=str)) < 6
+
+
+class TestCutToLeave:
+    def test_a_secret_is_redacted_before_the_cut(self):
+        text = f"Lecture {TOKEN_LIKE} slides"
+        for limit in range(1, len(text) + 1):
+            cut = cut_to_leave(text, limit, secrets=[TOKEN_LIKE])
+            assert len(cut) <= limit
+            assert _longest_piece(cut) < 6, (limit, cut)
+
+    def test_the_cut_never_ends_inside_the_marker(self):
+        fitted = f"ab {REDACTED} cd"
+        for limit in range(1, 12):
+            cut = cut_to_leave(f"ab {TOKEN_LIKE} cd", limit, secrets=[TOKEN_LIKE])
+            assert fitted.startswith(cut)
+            # Either the whole marker or none of it.
+            assert cut.count("*") in (0, len(REDACTED)), (limit, cut)
+
+    def test_the_cut_never_ends_inside_a_flag(self):
+        text = f"ab {SCOTLAND} cd"
+        for limit in range(1, len(text) + 1):
+            cut = cut_to_leave(text, limit)
+            assert _obeyed(cut) == [], (limit, cut)
+
+    def test_the_marker_counts_toward_the_limit(self):
+        assert cut_to_leave("abcdefgh", 6, marker="...") == "abc..."
+        assert cut_to_leave("abcdefgh", 8, marker="...") == "abcdefgh"
+        # No room for the marker: a plain cut.
+        assert cut_to_leave("abcdefgh", 3, marker="...") == "abc"
+
+    def test_text_that_fits_after_redaction_is_not_marked_as_cut(self):
+        text = f"{TOKEN_LIKE}.pdf"
+        assert cut_to_leave(text, 30, marker="...", secrets=[TOKEN_LIKE]) == (
+            f"{REDACTED}.pdf"
+        )
+
+    def test_a_preview_is_redacted_before_it_is_cut(self):
+        from worsaga.models import clean_text
+
+        remember_secret(TOKEN_LIKE)
+        # The token straddles the 180-character preview limit.
+        body = "x" * 160 + " " + TOKEN_LIKE + " and the rest of the message"
+        preview = clean_text(body, limit=180)
+        assert len(preview) <= 180 and preview.endswith("...")
+        assert _longest_piece(preview) < 6, preview
+
+    def test_an_extraction_budget_is_applied_after_redaction(self):
+        from worsaga.extraction import extract_file_structured, extract_file_text
+
+        remember_secret(TOKEN_LIKE)
+        data = ("word " * 20 + TOKEN_LIKE + " and more words after it").encode()
+        # The budget falls 27 characters into the token.
+        budget = len("word " * 20) + 27
+        flat = extract_file_text(data, "notes.txt", max_chars=budget, clean=False)
+        pages = extract_file_structured(data, "notes.txt", max_chars=budget, clean=False)
+        assert _longest_piece(flat) < 6, flat
+        assert _longest_piece(json.dumps(pages)) < 6, pages

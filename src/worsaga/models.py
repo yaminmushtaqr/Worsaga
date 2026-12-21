@@ -6,8 +6,8 @@ import html
 import re
 from typing import Any
 
-from worsaga.controls import cut_text, strip_control_sequences
-from worsaga.redact import redact_text, redact_url
+from worsaga.controls import strip_control_sequences
+from worsaga.redact import cut_to_leave, redact_text, redact_url
 from worsaga.time_utils import timestamp_to_display, timestamp_to_iso
 
 
@@ -93,12 +93,17 @@ def clean_text(value: Any, *, limit: int | None = None) -> str:
       this has to remove;
     - the collapse is last, because a control that stood between two words
       leaves a break for it to tidy.
+
+    With *limit*, text longer than that is cut to at most *limit*
+    characters, ``...`` included, and redacted before the cut
+    (:func:`worsaga.redact.cut_to_leave`): a secret cut in half is one no
+    later pass can recognise.
     """
     text = _TAG_RE.sub(" ", str(value or ""))
     text = _without_controls(html.unescape(text))
     text = re.sub(r"\s+", " ", text).strip()
     if limit is not None and len(text) > limit:
-        return cut_text(text, max(0, limit - 1)).rstrip() + "..."
+        return cut_to_leave(text, limit, marker="...")
     return text
 
 

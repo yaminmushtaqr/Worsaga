@@ -7,7 +7,7 @@ import json
 from collections.abc import Iterable, Sequence
 from typing import Any
 
-from worsaga.controls import cut_text, strip_control_sequences
+from worsaga.redact import cut_to_leave
 
 
 def wants_structured(args: Any) -> bool:
@@ -58,18 +58,15 @@ def truncate_cell(value: Any, width: int) -> str:
     ``UnicodeEncodeError`` on legacy Windows consoles). Columns three
     characters or narrower have no room for the marker and are hard-cut.
 
-    The cell is one line of a table, so the value is stripped of control
-    sequences first and what line breaks it had become spaces: a name
-    holding a newline or a carriage return would otherwise start a row of
-    its own, or draw over the row it is in. The cut is made on the
-    stripped text and cannot end part-way through a sequence.
+    The cell is one line of a table, so what line breaks the value had
+    become spaces: a name holding a newline or a carriage return would
+    otherwise start a row of its own, or draw over the row it is in. The
+    value is redacted and stripped of control sequences before it is cut,
+    never after (:func:`worsaga.redact.cut_to_leave`): a name holding a
+    secret, cut first, would show most of it where nothing could still
+    recognise it.
     """
-    text = " ".join(strip_control_sequences(str(value)).split("\n"))
-    if len(text) <= width:
-        return text
-    if width <= 3:
-        return cut_text(text, width)
-    return cut_text(text, width - 3) + "..."
+    return " ".join(cut_to_leave(str(value), width, marker="...").split("\n"))
 
 
 def format_table(rows: Iterable[dict[str, Any]], columns: Sequence[tuple[str, str, int]]) -> str:
