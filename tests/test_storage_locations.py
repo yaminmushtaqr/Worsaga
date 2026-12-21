@@ -433,6 +433,58 @@ class TestSecretsAreKnownBeforeAnythingWarns:
         assert token not in out + err
 
 
+class TestDemoConfigNamesOnlyWhatDemoModeUses:
+    """``--demo config`` answered with the real configuration's places.
+
+    It did not read the config file's contents, but it looked for the
+    file and said whether there was one, and named the real config
+    folder, cache, index and state directory - none of which a demo uses.
+    """
+
+    @pytest.fixture
+    def config_file_not_looked_for(self, monkeypatch):
+        from worsaga import cli
+
+        def _looked(*args, **kwargs):
+            raise AssertionError("demo mode looked for the config file")
+
+        monkeypatch.setattr(cli, "_find_config_file", _looked)
+
+    @pytest.mark.parametrize("how", ["flag", "env"])
+    def test_structured(self, capsys, monkeypatch, config_file_not_looked_for, how):
+        from worsaga.cache import demo_cache_path
+        from worsaga.textindex import demo_index_path
+
+        if how == "env":
+            monkeypatch.setenv("WORSAGA_DEMO", "1")
+        argv = ["--json", "config"] if how == "env" else [
+            "--demo", "--json", "config",
+        ]
+        code, out, _ = _run(argv, capsys)
+        payload = json.loads(out)
+        assert code == 0
+        assert payload["demo"] is True
+        assert payload["cache_path"] == str(demo_cache_path())
+        assert payload["index_path"] == str(demo_index_path())
+        assert payload["downloads_dir"] == str(default_downloads_dir())
+        for real in ("config_path", "config_dir", "state_dir", "found"):
+            assert real not in payload
+        for real in (default_cache_path(), default_index_path(),
+                     default_state_dir(), config.DEFAULT_CONFIG_PATH):
+            assert str(real) not in out
+
+    def test_human(self, capsys, config_file_not_looked_for):
+        from worsaga.cache import demo_cache_path
+
+        code, out, _ = _run(["--demo", "config"], capsys)
+        assert code == 0
+        assert str(demo_cache_path()) in out
+        assert "Config file" not in out and "No config file" not in out
+        for real in (default_cache_path(), default_state_dir(),
+                     config.DEFAULT_CONFIG_PATH):
+            assert str(real) not in out
+
+
 class TestDoctorListsThemToo:
     def test_not_in_demo_mode(self, capsys):
         """The listing reads the config file, which demo mode never does."""

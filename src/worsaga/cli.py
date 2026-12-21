@@ -92,6 +92,7 @@ from worsaga.cache import (
     cache_path_for,
     course_matcher,
     default_cache_path,
+    demo_cache_path,
 )
 
 from worsaga.deadlines import get_upcoming_deadlines
@@ -179,6 +180,7 @@ from worsaga.textindex import (
     INDEX_MAX_FILES_PER_RUN,
     build_text_index,
     default_index_path,
+    demo_index_path,
     search_text_index,
 )
 from worsaga.sync import (
@@ -4059,17 +4061,59 @@ def cmd_doctor(args: argparse.Namespace) -> None:
     _print_retention(retention)
 
 
+def _config_in_demo_mode(args: argparse.Namespace, os_name: str) -> None:
+    """What ``config`` says in demo mode: the places a demo uses, only.
+
+    Its own cache and index, beside the real ones, and the downloads
+    directory a demo download is saved in. Nothing of the real
+    configuration: the config file is not looked for, so whether there is
+    one is not said, and the real config folder, cache, index and state
+    directory, none of which a demo touches, are not named.
+    """
+    downloads_dir = default_downloads_dir()
+    cache_path = demo_cache_path()
+    index_path = demo_index_path()
+    retention = _retention_settings()
+    if _emit_data(args, {
+            "demo": True,
+            "downloads_dir": str(downloads_dir),
+            "cache_path": str(cache_path),
+            "index_path": str(index_path),
+            "os": os_name,
+            "token": dict(_DEMO_TOKEN_REPORT),
+            "locations": [],
+            "locations_note": _DEMO_LOCATIONS_NOTE,
+            "retention": retention,
+        }):
+        return
+    print("Demo mode: the demo's own stores, and where its downloads go.")
+    print(f"Downloads:   {downloads_dir}")
+    print(f"Cache:       {cache_path}")
+    print(f"Index:       {index_path}")
+    print(f"OS:          {os_name}")
+    print()
+    _print_token_report(_DEMO_TOKEN_REPORT)
+    print()
+    print(_DEMO_LOCATIONS_NOTE)
+    print()
+    _print_retention(retention)
+
+
 def cmd_config(args: argparse.Namespace) -> None:
     import platform as _platform
 
+    os_name = _platform.system().lower()  # "linux", "windows", "darwin"
+    if _demo_mode(args):
+        # Before anything is looked at: demo mode reads neither the real
+        # config file nor the credential store, and names none of the
+        # real configuration's places.
+        _config_in_demo_mode(args, os_name)
+        return
     creds_path = getattr(args, "creds_path", None)
-    demo = _demo_mode(args)
     # Before any location is resolved: an override that is refused is
     # quoted back in a warning, and one holding a stored token would be
-    # printed as written if the token were not yet known. Demo mode reads
-    # neither the config file nor the credential store.
-    if not demo:
-        remember_stored_tokens(creds_path)
+    # printed as written if the token were not yet known.
+    remember_stored_tokens(creds_path)
     unknown = None
     try:
         found = _find_config_file(creds_path)
@@ -4087,7 +4131,6 @@ def cmd_config(args: argparse.Namespace) -> None:
             found = found.resolve()
         except OSError:
             pass
-    os_name = _platform.system().lower()  # "linux", "windows", "darwin"
 
     # Every store Worsaga writes, resolved as this machine and this
     # environment actually resolve it. A default location nobody can find
@@ -4098,22 +4141,16 @@ def cmd_config(args: argparse.Namespace) -> None:
     cache_path = default_cache_path()
     index_path = default_index_path()
     state_dir = default_state_dir()
-    if demo:
-        # Demo mode reads neither the real config file nor the credential
-        # store: the listing below reads the one, the token report both.
-        locations: list[dict] = []
-        token_report = dict(_DEMO_TOKEN_REPORT)
-    else:
-        # The same places again, with what the one-line answers above
-        # leave out: whether anything is there, how big it is, what moves
-        # it, the files that sit beside it, and the ones no variable above
-        # names (the demo-mode stores, the auto-sync record).
-        locations = storage_locations(creds_path=creds_path)
-        # Where the token is kept, as the configuration says it is. Reads
-        # no secret: 'worsaga doctor' asks the store itself.
-        token_report = describe_token(
-            token=getattr(args, "token", None), creds_path=creds_path,
-        )
+    # The same places again, with what the one-line answers above leave
+    # out: whether anything is there, how big it is, what moves it, the
+    # files that sit beside it, and the ones no variable above names (the
+    # demo-mode stores, the auto-sync record).
+    locations = storage_locations(creds_path=creds_path)
+    # Where the token is kept, as the configuration says it is. Reads no
+    # secret: 'worsaga doctor' asks the store itself.
+    token_report = describe_token(
+        token=getattr(args, "token", None), creds_path=creds_path,
+    )
     retention = _retention_settings()
 
     if _emit_data(args, {
@@ -4127,7 +4164,6 @@ def cmd_config(args: argparse.Namespace) -> None:
             "os": os_name,
             "token": token_report,
             "locations": locations,
-            **({"demo": True, "locations_note": _DEMO_LOCATIONS_NOTE} if demo else {}),
             "retention": retention,
         }):
         return
@@ -4148,10 +4184,7 @@ def cmd_config(args: argparse.Namespace) -> None:
     print()
     _print_token_report(token_report)
     print()
-    if demo:
-        print(_DEMO_LOCATIONS_NOTE)
-    else:
-        _print_locations(locations)
+    _print_locations(locations)
     print()
     _print_retention(retention)
     print(
