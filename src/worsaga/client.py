@@ -2361,7 +2361,17 @@ class MoodleClient:
                 f"{unnamed} of its {len(result)} courses with no id that "
                 "names a course, so the list was not read as complete."
             )
-        return result
+        # An id sent as digits is read here, once, as the number it names.
+        # The index, the resolver and the sync's enrolment accounting all
+        # compare a course's id with ``==`` against a number, and "7" is
+        # not 7 to them: the course was listed and then not found, and the
+        # list was not taken as the whole enrolment. A course so spelt is
+        # copied rather than changed, so the reply itself is left as sent.
+        return [
+            course if isinstance(course["id"], int)
+            else {**course, "id": _listed_course_id(course["id"])}
+            for course in result
+        ]
 
     def get_assignments(self, course_id: int) -> dict:
         """Return assignments for a single course."""

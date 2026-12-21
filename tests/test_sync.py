@@ -627,7 +627,27 @@ class TestACourseListThatIsNotOne:
     def test_courses_that_are_all_named_are_read(self, reply):
         client, answered = self._client(reply)
         with answered:
-            assert client.get_courses() == reply
+            assert client.get_courses() == [
+                {**course, "id": int(course["id"])} for course in reply
+            ]
+
+    def test_an_id_sent_as_digits_is_read_as_its_number_once(self):
+        """Every reader of the list gets the number, not the digits.
+
+        The sync's enrolment accounting took a list holding "7" as not
+        the whole enrolment, so no course was ever marked as left. The
+        reply itself is not changed: the course is copied.
+        """
+        from worsaga.sync import complete_enrolment
+
+        sent = {"id": "7", "shortname": "ECON101"}
+        client, answered = self._client([sent, {"id": 12, "shortname": "CS210"}])
+        with answered:
+            courses = client.get_courses()
+        assert [course["id"] for course in courses] == [7, 12]
+        assert sent == {"id": "7", "shortname": "ECON101"}
+        assert client.enrolled_course_ids() == frozenset({7, 12})
+        assert complete_enrolment(courses) == {7: "ECON101", 12: "CS210"}
 
     @pytest.mark.parametrize(
         "reply", [{}, {"warnings": []}, [{}],

@@ -505,6 +505,44 @@ class TestBuildTextIndex:
                 DemoMoodleClient(), course_id=999999, index_path=index_path,
             )
 
+    @pytest.mark.parametrize("named", ["1", 1, "T101"], ids=repr)
+    def test_a_course_the_site_lists_by_digits_is_indexed(
+        self, index_path, named,
+    ):
+        """A course id sent as "1" is the course asked for as 1.
+
+        Through the real client, whose course list accepts an id spelt
+        in digits: the course was listed, resolved, and then reported as
+        no enrolled course with that id.
+        """
+        from unittest.mock import patch
+
+        from worsaga.client import MoodleClient
+        from worsaga.config import MoodleConfig
+
+        files = _MutableClient()
+        client = MoodleClient(MoodleConfig(url=SITE, token="fake", userid=USERID))
+        client._userid = USERID
+        client.download_file = files.download_file
+
+        def _call(function, **params):
+            if function == "core_enrol_get_users_courses":
+                return [{"id": "1", "shortname": "T101", "fullname": "Testing"}]
+            assert function == "core_course_get_contents"
+            assert params == {"courseid": 1}
+            return files.get_course_contents(1)
+
+        with patch.object(client, "call", side_effect=_call):
+            result = build_text_index(
+                client, course=named, index_path=index_path,
+            )
+        assert [c["course_id"] for c in result["courses"]] == [1]
+        assert result["files_indexed"] == 2
+        assert search_text_index(
+            SITE, "gradient", index_path=index_path, course_id=1,
+            principal=USERID,
+        )["hits"]
+
     def test_no_token_leak_in_results(self, index_path):
         client = DemoMoodleClient()
         result = build_text_index(client, index_path=index_path)
