@@ -1272,13 +1272,24 @@ def _names_no_local_path(value, *roots):
     compared as separators: every run of them, on both sides, counts as
     one. Each root is tried as given and resolved, since the two differ
     where the temporary directory sits behind a symbolic link.
+
+    And ``json.dumps`` writes every character beyond ASCII as an escape,
+    so a home directory named ``Zoë`` is not in its rendering as written.
+    The value is rendered both ways and each root is looked for both
+    ways, as written and as ``json.dumps`` escapes it.
     """
-    rendered = _one_separator(json.dumps(value, default=str))
-    spellings = {
-        _one_separator(str(path))
-        for root in roots for path in (root, root.resolve())
+    renderings = {
+        _one_separator(json.dumps(value, default=str, ensure_ascii=ascii_only))
+        for ascii_only in (True, False)
     }
-    return not any(spelling in rendered for spelling in spellings)
+    spellings = {
+        _one_separator(spelling)
+        for root in roots for path in (root, root.resolve())
+        for spelling in (str(path), json.dumps(str(path))[1:-1])
+    }
+    return not any(
+        spelling in rendered for spelling in spellings for rendered in renderings
+    )
 
 
 def _denied(target, *args, **kwargs):
@@ -1333,6 +1344,23 @@ class TestThePathCheckItself:
     def test_it_passes_what_names_no_place(self, tmp_path):
         assert _names_no_local_path(
             {"error": "Run 'worsaga config' to see where the file is."}, tmp_path,
+        )
+
+    def test_it_sees_a_home_directory_named_beyond_ascii(self, tmp_path):
+        """``json.dumps`` writes every character beyond ASCII as an escape,
+        so a root looked for only as it is written was never found, and a
+        result naming it passed."""
+        home = tmp_path / "Zo\u00eb"
+        path = home / "tmp" / "cache.db"
+        as_the_system_says_it = str(
+            PermissionError(13, "Permission denied", str(path)),
+        )
+
+        assert not _names_no_local_path(as_the_system_says_it, home)
+        assert not _names_no_local_path({"warnings": [f"at {path}"]}, home)
+        assert not _names_no_local_path([path.as_posix()], home)
+        assert _names_no_local_path(
+            {"error": "Run 'worsaga config' to see where the file is."}, home,
         )
 
 
