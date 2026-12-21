@@ -1856,9 +1856,16 @@ class CacheStore:
         self.close()
 
     def close(self) -> None:
-        if self._conn.in_transaction:
-            self._conn.execute("ROLLBACK")
-        self._conn.close()
+        # Closed whether or not the rollback works: a failed ROLLBACK
+        # (a disk that has gone away) used to leave the connection open,
+        # holding its lock on the file. SQLite rolls back an unfinished
+        # transaction when the connection closes in any case, and the
+        # rollback's own error still reaches the caller.
+        try:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+        finally:
+            self._conn.close()
 
     # ── Transactions ──────────────────────────────────────────────
 

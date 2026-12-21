@@ -330,6 +330,37 @@ class TestCacheStore:
             pass
         assert path.is_file()
 
+    def test_a_rollback_that_fails_still_closes_the_file(self, tmp_path):
+        """A ROLLBACK that raises (a disk gone away) used to leave the
+        connection open, holding its write lock on the file."""
+        store = self._store(tmp_path)
+        store.begin_immediate()
+        connection = store._conn
+
+        class _RollbackFails:
+            in_transaction = True
+
+            def execute(self, sql, *args):
+                if sql == "ROLLBACK":
+                    raise sqlite3.OperationalError("disk I/O error")
+                return connection.execute(sql, *args)
+
+            def close(self):
+                connection.close()
+
+        store._conn = _RollbackFails()
+        with pytest.raises(sqlite3.OperationalError, match="disk I/O"):
+            store.close()
+        with pytest.raises(sqlite3.ProgrammingError):
+            connection.execute("SELECT 1")
+        # And another writer can have the file at once.
+        other = sqlite3.connect(tmp_path / "cache.db", timeout=0)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            other.execute("ROLLBACK")
+        finally:
+            other.close()
+
     def test_upsert_and_get_items_roundtrip(self, tmp_path):
         with self._store(tmp_path) as store:
             store.upsert_item(
