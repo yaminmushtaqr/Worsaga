@@ -1713,6 +1713,56 @@ class TestWhatAnArchiveMayHold:
         assert CREDENTIAL not in _printed(result)
         assert PASSED not in result.stdout
 
+    def test_a_member_that_never_arrives_fails_on_any_file_system(self, tmp_path):
+        """The disk is compared with the list everywhere, not only on Windows.
+
+        Where names are kept as given, nothing that passes the checks on
+        the member list fails to arrive, so a member's bytes are sent
+        nowhere here as it is written, the way a file system that maps one
+        name onto another would send them somewhere else. That member is
+        the one with the credential in it: without the comparison it is
+        never read, and the run passes.
+        """
+        worktree = _worktree(tmp_path)
+        dist = _dist(worktree)
+        _sdist(dist)
+        _wheel_of(dist, INIT_PY, ("demo/lost.py", CREDENTIAL_LINE.encode(), None))
+        lose = tmp_path / "lose.py"
+        lose.write_text(
+            "import builtins, os, runpy, sys\n"
+            "opened = builtins.open\n"
+            "def lose(file, mode='r', *args, **kwargs):\n"
+            "    if mode == 'xb' and os.path.basename(file) == 'lost.py':\n"
+            "        return opened(os.devnull, 'wb')\n"
+            "    return opened(file, mode, *args, **kwargs)\n"
+            "builtins.open = lose\n"
+            "sys.argv = sys.argv[1:]\n"
+            "runpy.run_path(sys.argv[0], run_name='__main__')\n",
+            encoding="utf-8",
+        )
+        python = Path(sys.executable).as_posix()
+        shims = _shims(
+            tmp_path,
+            python='case "$1" in */unpack.py)\n'
+            f'    exec "{python}" "{lose.as_posix()}" "$@" ;;\n'
+            "esac\n"
+            f'exec "{python}" "$@"\n',
+        )
+
+        result = _run(
+            worktree, "--dist-only", "--manifest", "digests.txt", shims=shims,
+        )
+
+        assert result.returncode == 1
+        lines = result.stderr.splitlines()
+        assert lines[lines.index(REFUSED_WHEEL) - 1] == (
+            "     what is on disk is not what the archive lists: 1 "
+            "member(s) did not arrive under their own names and 0 "
+            "file(s) are there unlisted"
+        )
+        assert not (worktree / "digests.txt").exists()
+        assert PASSED not in result.stdout
+
 
 def _second_compressed_stream() -> bytes:
     hidden = _tar(_member("demo-1.0/notes.txt", CREDENTIAL_LINE.encode()))
@@ -1899,11 +1949,18 @@ class TestBytesThatAreNotAMember:
                     _deflated(plain) + CREDENTIAL_LINE.encode(),
                     honest,
                 ),
-                # A stream that goes on past the length it declares.
+                # A stream that goes on past the length it declares, with
+                # the checksum of all of it: only the length is wrong.
                 (
-                    "demo/short.py",
+                    "demo/long.py",
                     _deflated(plain + CREDENTIAL_LINE.encode()),
-                    honest,
+                    {**honest, "crc": zlib.crc32(plain + CREDENTIAL_LINE.encode())},
+                ),
+                # The length it declares, and a checksum that is not of it.
+                (
+                    "demo/miscounted.py",
+                    _deflated(plain),
+                    {**honest, "crc": zlib.crc32(b"something else\n")},
                 ),
                 ("demo/noted.py", plain, {"comment": CREDENTIAL.encode()}),
                 (
@@ -1917,7 +1974,9 @@ class TestBytesThatAreNotAMember:
 
         assert result.returncode == 1
         lines = result.stderr.splitlines()
-        for name in ("padded", "short"):
+        # One entry for each way of being wrong, so that no comparison
+        # can be taken away with another still catching its entry.
+        for name in ("padded", "long", "miscounted"):
             assert (
                 f"     demo/{name}.py: its compressed bytes do not end where "
                 "its record says"
@@ -2042,18 +2101,23 @@ class TestUnexpectedArtifactSet:
         assert not (worktree / "digests.txt").exists()
         assert PASSED not in result.stdout
 
-    def test_a_second_sdist_or_wheel_fails(self, tmp_path):
+    def test_a_second_sdist_fails(self, tmp_path):
+        """Beside one wheel, so that the count of wheels has nothing to say.
+
+        With a second wheel as well, the count of sdists could go unasked
+        and the run would fail all the same. A second wheel beside one
+        sdist is the failing audit among the tests of the manifest.
+        """
         worktree = _worktree(tmp_path)
         dist = _dist(worktree)
         _sdist(dist)
         _sdist(dist, "demo-0.9.tar.gz")
         _wheel(dist)
-        _wheel(dist, "demo-0.9-py3-none-any.whl")
 
         result = _run(worktree, "--dist-only")
 
         assert result.returncode == 1
-        assert "2 sdist(s) and 2 wheel(s)" in result.stderr
+        assert "2 sdist(s) and 1 wheel(s)" in result.stderr
         assert "expected exactly one sdist and one wheel" in result.stderr
         assert PASSED not in result.stdout
 
