@@ -31,7 +31,13 @@ to be written plainly, or bring its rule with it.
 
 from __future__ import annotations
 
+import hashlib
+import io
+import os
 import re
+import shutil
+import subprocess
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -644,3 +650,429 @@ class TestWhatCannotBeRead:
         assert len(problems) == 1, problems
         assert expected in problems[0]
         assert problems[0].endswith("which this check cannot read")
+
+
+# ── What the workflows are relied on to do ───────────────────────────
+#
+# None of this can run a workflow. What it can do is ask of every workflow
+# the things the existing ones already do, so that a new file cannot be
+# added without them, and hold in place each line that something else
+# rests on: the flag that makes a stale lock an error, the depth of the
+# clone a history scan reads, the extras a smoke test installs. Where a
+# step is a script, the script itself is run.
+
+GITHUB = WORKFLOWS.parent
+DEPENDABOT = GITHUB / "dependabot.yml"
+PYPROJECT = GITHUB.parent / "pyproject.toml"
+_ALL = sorted(path.name for path in WORKFLOWS.glob("*.y*ml"))
+
+_PINNED = re.compile(r"uses: [\w.-]+/[\w./-]+@[0-9a-f]{40} # v\d+(\.\d+){0,2}")
+
+
+def _read(name: str) -> str:
+    return (WORKFLOWS / name).read_text(encoding="utf-8")
+
+
+def _step_lines(text: str) -> list[int]:
+    """The line each step of each job starts on."""
+    lines: list[int] = []
+    inside = None
+    for number, raw in enumerate(text.splitlines(), 1):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if stripped == "steps:":
+            inside = indent
+        elif inside is not None and indent <= inside:
+            inside = None
+        elif inside is not None and indent == inside + 2 and stripped[:2] == "- ":
+            lines.append(number)
+    return lines
+
+
+def _jobs(name: str) -> dict[str, list[dict[tuple[str, ...], str]]]:
+    """Each job's steps, in order, each as ``{keys below the step: text}``."""
+    text = _read(name)
+    starts = _step_lines(text)
+    found: dict[str, dict[int, dict[tuple[str, ...], str]]] = {}
+    for path, line, scalar, _ in _scalars(text):
+        if path[:1] == ("jobs",) and path[2:3] == ("steps",):
+            start = max(number for number in starts if number <= line)
+            found.setdefault(path[1], {}).setdefault(start, {})[path[3:]] = scalar
+    return {
+        job: [steps[start] for start in sorted(steps)]
+        for job, steps in found.items()
+    }
+
+
+def _around_the_steps(name: str, job: str) -> list[tuple[tuple[str, ...], str]]:
+    """What a job says outside its steps: its name, env, matrix and so on."""
+    return [
+        (path[2:], scalar)
+        for path, _, scalar, _ in _scalars(_read(name))
+        if path[:2] == ("jobs", job) and path[2:3] != ("steps",)
+    ]
+
+
+def _commands(name: str, job: str) -> list[str]:
+    """Every line of every script a job runs, without blanks and comments."""
+    return [
+        line
+        for step in _jobs(name)[job]
+        for line in step.get(("run",), "").splitlines()
+        if line and not line.startswith("#")
+    ]
+
+
+def _triggers(text: str) -> set[str]:
+    """The events a workflow starts on, from an ``on:`` written as a block."""
+    events: set[str] = set()
+    inside = False
+    for raw in text.splitlines():
+        if raw.startswith("on:"):
+            inside = raw.strip() == "on:"
+        elif inside and raw[:1] not in ("", " ", "#"):
+            inside = False
+        elif inside:
+            match = re.match(r"  ([a-z_]+):", raw)
+            if match:
+                events.add(match.group(1))
+    return events
+
+
+def _optional_dependencies() -> str:
+    """That table of pyproject.toml, as text: Python 3.10 has no TOML parser."""
+    text = PYPROJECT.read_text(encoding="utf-8")
+    return re.search(
+        r"^\[project\.optional-dependencies\]\n(.*?)^\[", text, re.S | re.M,
+    ).group(1)
+
+
+def _find_bash() -> str | None:
+    """A bash that can read this checkout at the path Python knows it by.
+
+    On Windows the first ``bash`` on PATH is often WSL's, which cannot
+    open a ``C:/`` path at all; the one that ships with Git can.
+    """
+    candidates = [shutil.which("bash")]
+    for variable in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        root = os.environ.get(variable)
+        if root:
+            candidates.append(str(Path(root) / "Git" / "bin" / "bash.exe"))
+    for candidate in candidates:
+        if not candidate or not Path(candidate).exists():
+            continue
+        try:
+            probe = subprocess.run(
+                [candidate, "-c", 'test -d "$1"', "bash", WORKFLOWS.as_posix()],
+                capture_output=True,
+                timeout=60,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if probe.returncode == 0:
+            return candidate
+    return None
+
+
+@pytest.fixture(scope="module")
+def bash():
+    found = _find_bash()
+    if found is None or shutil.which("git") is None:
+        pytest.skip("needs git, and a bash that can read this checkout")
+    return found
+
+
+def _run_step(bash, script, tmp_path, cwd, env, **stand_ins):
+    """Run one step's script as a runner does, with stand-ins for commands.
+
+    GitHub runs a ``shell: bash`` step as ``bash --noprofile --norc -eo
+    pipefail``. The stand-ins are put ahead of the real commands from
+    inside bash, because the bash found on Windows puts its own tools
+    ahead of whatever PATH it was handed.
+    """
+    shims = tmp_path / "shims"
+    shims.mkdir(exist_ok=True)
+    for command, body in stand_ins.items():
+        path = shims / command
+        path.write_text("#!/bin/sh\n" + body, encoding="utf-8", newline="\n")
+        path.chmod(0o755)
+    step = tmp_path / "step.sh"
+    step.write_text(script + "\n", encoding="utf-8", newline="\n")
+    return subprocess.run(
+        [
+            bash, "-c",
+            'shims=$(cd "$1" && pwd) || exit 99; shift; '
+            'PATH="$shims:$PATH" exec bash --noprofile --norc -eo pipefail "$@"',
+            "bash", shims.as_posix(), step.as_posix(),
+        ],
+        cwd=cwd,
+        env={**os.environ, **env},
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=120,
+    )
+
+
+def _history(repo: Path) -> dict[str, list[str]]:
+    """Make a repository with a long branch in it; return its commits.
+
+    ``base`` is two commits on main. ``proposed`` is what a pull request
+    from the branch would propose: forty commits on the branch itself,
+    one of them a merge, and the two commits that merge brought in from a
+    third branch. ``later`` is a commit main gained after the branch left
+    it. Forty is the point -- a list of a pull request's commits arrives
+    thirty to a page.
+    """
+    stream: list[str] = []
+    count = 0
+
+    def commit(ref: str, parent: int | None = None, merge: int | None = None) -> int:
+        nonlocal count
+        count += 1
+        message = f"commit {count}"
+        stream.extend([
+            f"commit refs/heads/{ref}",
+            f"mark :{count}",
+            "committer A Student <student@example.invalid> "
+            f"{1700000000 + count} +0000",
+            f"data {len(message)}",
+            message,
+        ])
+        if parent is not None:
+            stream.append(f"from :{parent}")
+        if merge is not None:
+            stream.append(f"merge :{merge}")
+        stream.append("")
+        return count
+
+    first = commit("main")
+    base = [first, commit("main", parent=first)]
+    side = [commit("side", parent=base[-1])]
+    side.append(commit("side", parent=side[-1]))
+    topic = [commit("topic", parent=base[-1])]
+    for number in range(39):
+        topic.append(
+            commit("topic", parent=topic[-1], merge=side[-1] if number == 19 else None)
+        )
+    later = [commit("main", parent=base[-1])]
+
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    marks = repo.parent / "marks"
+    subprocess.run(
+        ["git", "init", "--quiet", str(repo)], check=True, capture_output=True, env=env,
+    )
+    subprocess.run(
+        ["git", "fast-import", "--quiet", f"--export-marks={marks}"],
+        cwd=repo, check=True, capture_output=True, env=env,
+        input="\n".join(stream).encode(),
+    )
+    ids = dict(
+        line.lstrip(":").split() for line in marks.read_text().splitlines()
+    )
+    return {
+        "base": [ids[str(mark)] for mark in base],
+        "proposed": [ids[str(mark)] for mark in side + topic],
+        "tip": [ids[str(topic[-1])]],
+        "later": [ids[str(mark)] for mark in later],
+    }
+
+
+# Stands in for the scanner: it writes down what it was asked, and which
+# commits `git log` gives for the options it was handed -- split on spaces,
+# which is how the scanner itself passes them on.
+_SCANNER = (
+    'for argument in "$@"; do\n'
+    '  printf \'%s\\n\' "$argument" >> "$SEEN/arguments"\n'
+    '  case "$argument" in\n'
+    '    --log-opts=*) git log --format=%H ${argument#--log-opts=} > "$SEEN/commits" ;;\n'
+    "  esac\n"
+    "done\n"
+)
+
+
+class TestTheSecretScan:
+    def _step(self, marker: str) -> dict[tuple[str, ...], str]:
+        (step,) = [
+            step
+            for step in _jobs("ci.yml")["secret-scan"]
+            if marker in step.get(("run",), "")
+        ]
+        return step
+
+    def _scanned(self, bash, tmp_path, repo, **event) -> tuple[set[str], list[str]]:
+        seen = tmp_path / "seen"
+        seen.mkdir()
+        env = {
+            "EVENT_NAME": "", "PR_BASE": "", "PR_HEAD": "",
+            "PUSH_BEFORE": "", "PUSH_AFTER": "",
+            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+            "SEEN": seen.as_posix(),
+            **event,
+        }
+        result = _run_step(
+            bash, self._step("gitleaks git")[("run",)], tmp_path, repo, env,
+            gitleaks=_SCANNER,
+        )
+
+        assert result.returncode == 0, result.stderr
+        return (
+            set((seen / "commits").read_text().split()),
+            (seen / "arguments").read_text().splitlines(),
+        )
+
+    def test_all_of_history_is_fetched(self):
+        """The default clone is one commit deep, and a range of it is empty."""
+        checkout = _jobs("ci.yml")["secret-scan"][0]
+
+        assert "actions/checkout@" in checkout[("uses",)]
+        assert checkout[("with", "fetch-depth")] == "0"
+
+    def test_the_two_ends_of_the_range_are_the_ones_the_event_names(self):
+        steps = _jobs("ci.yml")["secret-scan"]
+        scan = self._step("gitleaks git")
+
+        assert {path[1]: value for path, value in scan.items() if path[0] == "env"} == {
+            "EVENT_NAME": "${{ github.event_name }}",
+            "PR_BASE": "${{ github.event.pull_request.base.sha }}",
+            "PR_HEAD": "${{ github.event.pull_request.head.sha }}",
+            "PUSH_BEFORE": "${{ github.event.before }}",
+            "PUSH_AFTER": "${{ github.sha }}",
+        }
+        # The checkout is the only action in the job: no action decides
+        # what is scanned, and nothing asks the API for a list of commits.
+        assert [("uses",) in step for step in steps] == [True, False, False]
+        script = "\n".join(_commands("ci.yml", "secret-scan"))
+        for narrowing in (
+            "--first-parent", "--no-merges", "--max-count", "--since",
+            "per_page", "api.github.com", "gh api", "GITHUB_TOKEN",
+        ):
+            assert narrowing not in script
+
+    def test_every_commit_of_a_long_pull_request_is_scanned(self, bash, tmp_path):
+        """All forty-two, the two that came in through a merge included."""
+        commits = _history(tmp_path / "repo")
+
+        scanned, arguments = self._scanned(
+            bash, tmp_path, tmp_path / "repo",
+            EVENT_NAME="pull_request",
+            PR_BASE=commits["base"][-1],
+            PR_HEAD=commits["tip"][0],
+        )
+
+        assert len(commits["proposed"]) == 42
+        assert scanned == set(commits["proposed"])
+        assert arguments[0] == "git"
+        # The log of a public repository is public.
+        assert "--redact" in arguments
+
+    def test_every_commit_of_a_push_is_scanned(self, bash, tmp_path):
+        commits = _history(tmp_path / "repo")
+
+        scanned, _ = self._scanned(
+            bash, tmp_path, tmp_path / "repo",
+            EVENT_NAME="push",
+            PUSH_BEFORE=commits["base"][0],
+            PUSH_AFTER=commits["tip"][0],
+        )
+
+        assert scanned == {commits["base"][1], *commits["proposed"]}
+
+    @pytest.mark.parametrize(
+        "event",
+        [
+            # A new branch: the commit before it is the all-zero id.
+            pytest.param(
+                {"EVENT_NAME": "push", "PUSH_BEFORE": "0" * 40}, id="new-branch",
+            ),
+            # A forced push: the old tip is not in the clone any more.
+            pytest.param(
+                {"EVENT_NAME": "push", "PUSH_BEFORE": "1" * 40}, id="old-tip-gone",
+            ),
+            pytest.param({"EVENT_NAME": "push"}, id="no-start-named"),
+            pytest.param({"EVENT_NAME": "pull_request"}, id="no-base-named"),
+            pytest.param({"EVENT_NAME": "workflow_dispatch"}, id="no-range-at-all"),
+        ],
+    )
+    def test_with_no_usable_start_everything_is_scanned(self, bash, tmp_path, event):
+        """The fallback reads more than was asked for, never less."""
+        commits = _history(tmp_path / "repo")
+        ends = {"PUSH_AFTER": commits["tip"][0], "PR_HEAD": commits["tip"][0]}
+
+        scanned, _ = self._scanned(
+            bash, tmp_path, tmp_path / "repo", **{**ends, **event},
+        )
+
+        assert scanned == {
+            *commits["base"], *commits["proposed"], *commits["later"],
+        }
+
+    def test_the_scanner_is_one_version_with_its_digest_written_down(self):
+        install = self._step("sha256sum")
+        script = install[("run",)]
+
+        assert re.fullmatch(r"\d+\.\d+\.\d+", install[("env", "GITLEAKS_VERSION")])
+        assert re.fullmatch(r"[0-9A-F]{64}", install[("env", "GITLEAKS_SHA256")])
+        assert (
+            "https://github.com/gitleaks/gitleaks/releases/download/"
+            "v${GITLEAKS_VERSION}/${archive}"
+        ) in script
+
+    @pytest.mark.parametrize("tampered", [False, True], ids=["as-published", "altered"])
+    def test_the_scanner_is_unpacked_only_if_its_digest_matches(
+        self, bash, tmp_path, tampered,
+    ):
+        """An archive that is not the published one is never opened or run."""
+        tools = subprocess.run(
+            [bash, "-c", "command -v sha256sum && command -v tar"],
+            capture_output=True,
+        )
+        if tools.returncode:
+            pytest.skip("this bash has no sha256sum or no tar")
+
+        def archive(body: bytes) -> bytes:
+            packed = io.BytesIO()
+            with tarfile.open(fileobj=packed, mode="w:gz") as tar:
+                member = tarfile.TarInfo("gitleaks")
+                member.size = len(body)
+                member.mode = 0o755
+                tar.addfile(member, io.BytesIO(body))
+            return packed.getvalue()
+
+        published = archive(b"#!/bin/sh\nexit 0\n")
+        delivered = tmp_path / "delivered.tar.gz"
+        delivered.write_bytes(
+            archive(b"#!/bin/sh\necho altered\n") if tampered else published
+        )
+        runner = tmp_path / "runner"
+        runner.mkdir()
+        path_file = tmp_path / "github-path"
+
+        result = _run_step(
+            bash, self._step("sha256sum")[("run",)], tmp_path, tmp_path,
+            {
+                "RUNNER_TEMP": runner.as_posix(),
+                "GITHUB_PATH": path_file.as_posix(),
+                "GITLEAKS_VERSION": "0.0.0",
+                "GITLEAKS_SHA256": hashlib.sha256(published).hexdigest().upper(),
+                "DELIVERED": delivered.as_posix(),
+            },
+            curl=(
+                'while [ "$#" -gt 0 ]; do\n'
+                '  if [ "$1" = "--output" ]; then cp "$DELIVERED" "$2"; fi\n'
+                "  shift\n"
+                "done\n"
+            ),
+        )
+
+        unpacked = runner / "gitleaks-bin" / "gitleaks"
+        if tampered:
+            assert result.returncode != 0
+            assert not unpacked.exists()
+            assert not path_file.exists()
+        else:
+            assert result.returncode == 0, result.stderr
+            assert unpacked.is_file()
+            assert path_file.read_text().strip().endswith("gitleaks-bin")
