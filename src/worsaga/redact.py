@@ -159,6 +159,30 @@ _PARAM_RE = re.compile(
     r"(?=$|[\s\"'<>&#]|%26|%2526|%23|%2523)"
 )
 
+#: A parameter value that is already the marker with a plain file
+#: extension after it, which the parameter rule leaves as it is. That is
+#: how a listing shows a course file named like a parameter, struck in
+#: place with its extension kept (``lexer_token=***.txt``), and without
+#: this every later pass - the CLI's stream, the MCP result - read the
+#: marker and the extension as the value and took the extension away.
+#: Nothing in it can be a credential: the marker says nothing, and a
+#: value this rule strikes becomes the marker alone, so a real value
+#: never comes out in this shape. The extension is the shape a listing
+#: keeps (a dot and up to ten letters or digits), and punctuation that
+#: ends a sentence or a bracket may follow it, because a name is quoted
+#: in prose: ``Downloading lexer_token=***.txt...``.
+_STRUCK_NAME_RE = re.compile(
+    re.escape(REDACTED) + r"\.[A-Za-z0-9]{1,10}[.,;:!?)\]]*"
+)
+
+#: Every beginning of a struck name, the empty one included: what one
+#: looks like when a stream has delivered only part of it (see
+#: :func:`_apply_rules`).
+_STRUCK_NAME_START_RE = re.compile(
+    rf"{re.escape(REDACTED[0])}{{0,{len(REDACTED)}}}"
+    rf"|{re.escape(REDACTED)}\.[A-Za-z0-9]{{0,10}}[.,;:!?)\]]*"
+)
+
 #: A percent escape, for generating the lower-case spelling of an encoded
 #: secret. ``urllib`` emits upper-case hex; PHP, some JavaScript, and
 #: hand-written links emit lower-case.
@@ -302,11 +326,74 @@ def redact_text(text: str, *, secrets: Iterable[str] | None = None) -> str:
 
 def _strip(text: str, forms: Sequence[str]) -> str:
     """Apply both rules to *text*, given the spellings already worked out."""
+    return _apply_rules(text, forms, arriving=False)[0]
+
+
+def _apply_rules(
+    text: str, forms: Sequence[str], *, arriving: bool,
+) -> tuple[str, bool]:
+    """Apply both rules to *text*; with *arriving*, as a stream's buffer.
+
+    A buffer the stream holder redacts may stop part-way through a
+    parameter value, and *arriving* says so. Two things follow:
+
+    - a value at the very end that could still grow into a struck name -
+      ``***``, ``***.t`` - is left as it is, for the next write, or the
+      final drain, to decide with the rest of it in view;
+    - the second item returned says whether the buffer ended in a value
+      that *was* struck, which may be only the start of a real value
+      (see :meth:`_HoldingRedactor._joined`).
+
+    Without *arriving* the text is whole, and the second item is False.
+
+    A registered secret is replaced by a stand-in while the parameter rule
+    runs, and by the marker only after it. A struck name is kept because
+    its marker was already in the text; one this pass has just written in
+    place of a secret is not that, and ``token=<secret>.pdf`` is a value
+    to strike whole, as it always was.
+    """
     cleaned = text
+    stand_in = ""
     for form in forms:
         if form and form in cleaned:
-            cleaned = cleaned.replace(form, REDACTED)
-    return _PARAM_RE.sub(rf"\1\2{REDACTED}", cleaned)
+            stand_in = stand_in or _stand_in(text)
+            cleaned = cleaned.replace(form, stand_in)
+    keep_names = stand_in != REDACTED
+    ends_struck = False
+
+    def _strike(match: re.Match[str]) -> str:
+        nonlocal ends_struck
+        value = match.group(3)
+        at_end = arriving and match.end() == len(match.string)
+        if keep_names and (
+            _STRUCK_NAME_RE.fullmatch(value)
+            or (at_end and _STRUCK_NAME_START_RE.fullmatch(value))
+        ):
+            return match.group(0)
+        if at_end:
+            ends_struck = True
+        return f"{match.group(1)}{match.group(2)}{REDACTED}"
+
+    cleaned = _PARAM_RE.sub(_strike, cleaned)
+    if stand_in and stand_in != REDACTED:
+        cleaned = cleaned.replace(stand_in, REDACTED)
+    return cleaned, ends_struck
+
+
+def _stand_in(text: str) -> str:
+    """Return a character *text* does not contain, to mark a replaced secret.
+
+    From the private-use area, which no rule here gives a meaning: to the
+    parameter pattern it is a character of a value, as the marker is. A
+    text holding every one of them gets the marker itself, and
+    :func:`_apply_rules` then keeps no struck name in it rather than risk
+    keeping one it wrote.
+    """
+    for code in range(0xE000, 0xF900):
+        char = chr(code)
+        if char not in text:
+            return char
+    return REDACTED
 
 
 def fit_to_leave(text: str, *, secrets: Iterable[str] | None = None) -> str:
@@ -623,14 +710,19 @@ class _HoldingRedactor:
     position irrelevant, because by then every complete occurrence has
     already collapsed to :data:`REDACTED` — and re-scanning the held tail
     on the next write is harmless, since redaction is idempotent on its
-    own output (``***`` matches nothing, and ``name=***AAAA`` collapses
-    back to ``name=***``).
+    own output (``***`` matches nothing, ``name=***AAAA`` collapses back
+    to ``name=***``, and a struck name, ``name=***.txt``, is kept).
 
     What can still be mid-arrival at the cut is bounded by the hold: a
     partial secret is at most one spelling long, and a partial parameter
     *name* at most :data:`_PARAM_PREFIX_MAX` plus the keyword. A partial
     parameter *value* cannot straddle at all — the pattern's terminator
-    accepts end-of-input, so an unfinished value has already been replaced.
+    accepts end-of-input, so an unfinished value has already been replaced,
+    and the rest of it is replaced with it when it arrives (see
+    :meth:`_joined` for the one shape that needs help to be). The one
+    value left as it is at the end of a buffer is the start of a struck
+    name (``name=***.t``), which holds nothing to hide and is decided
+    whole once the rest of it is in.
 
     The held tail is bounded, so a caller streaming megabytes without a
     newline does not accumulate them here. :meth:`drain` returns whatever
@@ -640,6 +732,36 @@ class _HoldingRedactor:
     def __init__(self, secrets: Sequence[str] | None = None):
         self._secrets = None if secrets is None else tuple(secrets)
         self._pending = ""
+        #: Whether what is held ends in a parameter value that was struck
+        #: because the buffer ended inside it.
+        self._value_open = False
+
+    def _joined(self, text: str) -> str:
+        """Return what is held with *text* after it, as the next buffer.
+
+        A value struck because the buffer ended inside it may still be
+        arriving: ``token=abc`` held as ``token=***``, and then ``.txt``.
+        Joined as they stand, that reads as a struck name, which the
+        parameter rule keeps - so the end of a real value would be printed
+        that whole text would have hidden. One more marker character goes
+        between the two. It reads as part of the value, so the value is
+        still one match; four marker characters are no start of a struck
+        name, so the rule cannot keep it; and the rule replaces it
+        together with the rest of the value, so it is never emitted.
+        """
+        joint = REDACTED[0] if self._value_open else ""
+        return f"{self._pending}{joint}{text}"
+
+    def _redact(self, text: str, *, arriving: bool = True) -> str:
+        """Redact a whole buffer, noting whether it ends in a struck value.
+
+        *arriving* is False for the last of the text, when nothing more is
+        coming and it is read as whole text is.
+        """
+        cleaned, self._value_open = _apply_rules(
+            text, _forms(self._secrets), arriving=arriving,
+        )
+        return cleaned
 
     def _hold_size(self) -> int:
         longest = max(
@@ -666,7 +788,7 @@ class _HoldingRedactor:
         Redaction runs on the whole buffer first and the cut is chosen on
         the *cleaned* text, so nothing that matched can be split by it.
         """
-        cleaned = redact_text(self._pending + text, secrets=self._secrets)
+        cleaned = self._redact(self._joined(text))
         cut = 0
         if self._newline_is_a_boundary():
             cut = cleaned.rfind("\n") + 1
@@ -674,6 +796,7 @@ class _HoldingRedactor:
         if len(cleaned) - cut > hold:
             cut = len(cleaned) - hold
         self._pending = cleaned[cut:]
+        self._value_open = self._value_open and bool(self._pending)
         return cleaned[:cut]
 
     def drain(self) -> str:
@@ -684,6 +807,7 @@ class _HoldingRedactor:
         correct on its own terms rather than on its caller's.
         """
         pending, self._pending = self._pending, ""
+        self._value_open = False
         return redact_text(pending, secrets=self._secrets) if pending else ""
 
 
@@ -737,11 +861,12 @@ class _HoldingCleaner(_HoldingRedactor):
         self.keep_controls = False
         self.finished = False
 
-    def _redact(self, text: str) -> str:
+    def _redact(self, text: str, *, arriving: bool = True) -> str:
         if not self.finished:
-            return redact_text(text, secrets=self._secrets)
+            return super()._redact(text, arriving=arriving)
         # The exact-secret rule alone, which only ever replaces the
         # secret's own characters.
+        self._value_open = False
         for form in _forms(self._secrets):
             if form and form in text:
                 text = text.replace(form, REDACTED)
@@ -754,7 +879,7 @@ class _HoldingCleaner(_HoldingRedactor):
         return redact_text(stripped, secrets=self._secrets)
 
     def feed(self, text: str) -> str:
-        buffer = self._redact(self._pending + text)
+        buffer = self._redact(self._joined(text))
         cut = 0
         if self._newline_is_a_boundary():
             cut = buffer.rfind("\n") + 1
@@ -765,6 +890,7 @@ class _HoldingCleaner(_HoldingRedactor):
             if space != -1:
                 cut = space + 1
         emit, self._pending = buffer[:cut], buffer[cut:]
+        self._value_open = self._value_open and bool(self._pending)
         if self.keep_controls or self.finished:
             return emit
         emit, unfinished = split_unfinished(emit)
@@ -774,8 +900,9 @@ class _HoldingCleaner(_HoldingRedactor):
     def drain(self) -> str:
         pending, self._pending = self._pending, ""
         if not pending:
+            self._value_open = False
             return ""
-        pending = self._redact(pending)
+        pending = self._redact(pending, arriving=False)
         if self.keep_controls or self.finished:
             return pending
         return self._strip(pending)

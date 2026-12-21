@@ -17,7 +17,9 @@ The *regression* tests cover the specific paths that were found leaking:
 a token read from standard input, a value split across writes, the binary
 ``.buffer`` beneath a text stream, a mapping *key*, an argument-validation
 failure inside FastMCP, a logged exception, the traceback of an exception
-nothing expected, and the storage boundary.
+nothing expected, and the storage boundary. And one that leaked nothing
+but cost a file its name: a name struck in place, which every later pass
+used to cut short.
 """
 
 import asyncio
@@ -31,16 +33,20 @@ import sys
 import time
 import urllib.parse
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 from worsaga import redact
+from worsaga.materials import material_display_name
 from worsaga.redact import (
     MAX_DECODE_PASSES,
     MAX_SERVER_TEXT_CHARS,
     REDACTED,
+    RedactingBytesStream,
     RedactingStream,
     decoded_readings,
+    fit_to_leave,
     install_log_redaction,
     known_secrets,
     redact_payload,
@@ -3120,3 +3126,195 @@ class TestACutColumnNeverShowsPartOfTheToken:
         name = "Lecture slides " + "x" * 60
         overview = summarize_modules([{"name": name, "modname": "resource"}])
         assert overview == f"Slides: {name[:50]}"
+
+
+# ── A file name struck in place, and every later pass ─────────────
+
+#: Names a listing is given, and the name it shows for each.
+LISTED = [
+    ("lexer_token=int.txt", "lexer_token=***.txt"),
+    ("token=answer.txt", "token=***.txt"),
+    ("x%3Fwstoken%3Dabcdef.txt", "x%3Fwstoken%3D***.txt"),
+    (f"notes-{HEX_SENTINEL}.txt", "notes-***.txt"),
+    ("week1_slides.pdf", "week1_slides.pdf"),
+]
+
+#: Names and links as they come, credential-shaped or not.
+CORPUS = [
+    *(raw for raw, _ in LISTED),
+    *(shown for _, shown in LISTED),
+    "token=abc.txt",
+    "see token=abc.txt and more",
+    "token=***.",
+    "token=***.tar.gz",
+    "token=***.abcdefghijk",
+    "sesskey=***.p-d",
+    f"token=***.{HEX_SENTINEL}",
+    "100%25 done.pdf",
+    f"https://moodle.example.edu/webservice/pluginfile.php/1/a.pdf?token={HEX_SENTINEL}",
+    f"https://moodle.example.edu/pluginfile.php/1/a.pdf?token={HEX_SENTINEL}.pdf&x=1",
+    "https://moodle.example.edu/x.php?wstoken=SOMEONEELSE&a=1",
+    "https://moodle.example.edu/go?next=https%3A%2F%2Fmoodle.example.edu"
+    "%2Ff.php%3Ftoken%3DHIDEME%26p%3D2",
+    "go?u=x%253Ftoken%253DHIDEME%2526p%253D2",
+    "https://moodle.example.edu/pluginfile.php/1/lexer_token=int.txt?forcedownload=1",
+    "https://moodle.example.edu/mod/resource/view.php?id=7&sesskey=abc123XYZ0#top",
+    "a\x1b[31m token=red\x1b[0m.txt",
+]
+
+#: Every later pass a struck name meets on its way out.
+PASSES = {
+    "redact_text": redact_text,
+    "fit_to_leave": fit_to_leave,
+    "redact_server_text": redact_server_text,
+    "redact_payload": redact_payload,
+}
+
+
+def _streamed(*pieces: str) -> str:
+    sink = io.StringIO()
+    stream = RedactingStream(sink)
+    for piece in pieces:
+        stream.write(piece)
+    stream.flush()
+    return sink.getvalue()
+
+
+def _streamed_bytes(*pieces: str) -> str:
+    sink = io.BytesIO()
+    stream = RedactingBytesStream(sink)
+    for piece in pieces:
+        stream.write(piece.encode())
+    stream.flush()
+    return sink.getvalue().decode()
+
+
+class TestRedactingAgainChangesNothing:
+    @pytest.fixture(autouse=True)
+    def _armed(self):
+        remember_secret(HEX_SENTINEL)
+
+    @pytest.mark.parametrize("name", list(PASSES))
+    @pytest.mark.parametrize("text", CORPUS)
+    def test_redacting_twice_is_redacting_once(self, name, text):
+        once = PASSES[name](text)
+        assert PASSES[name](once) == once
+        assert HEX_SENTINEL not in once
+
+    @pytest.mark.parametrize("raw,shown", LISTED)
+    def test_the_listing_shows_a_struck_name_with_its_extension(self, raw, shown):
+        assert material_display_name({"file_name": raw}) == shown
+
+    @pytest.mark.parametrize("name", list(PASSES))
+    @pytest.mark.parametrize("raw,shown", LISTED)
+    def test_a_struck_name_survives_every_later_pass(self, name, raw, shown):
+        assert PASSES[name](shown) == shown
+
+    @pytest.mark.parametrize("line", [
+        "Downloading {}...\n",
+        "saved ({}), and {}.\n",
+        "{}\n",
+    ])
+    @pytest.mark.parametrize("raw,shown", LISTED)
+    def test_a_struck_name_survives_the_streams(self, raw, shown, line):
+        """Quoted in prose, with the punctuation a sentence puts after it."""
+        text = line.format(shown, shown)
+        assert _streamed(text) == text
+        assert _streamed_bytes(text) == text
+
+    @pytest.mark.parametrize("text,once", [
+        ("token=abc.txt", "token=***"),
+        ("see token=abc.txt now", "see token=*** now"),
+        ("token=answer.tar.gz", "token=***"),
+        (f"token={HEX_SENTINEL}.pdf", "token=***"),
+        (f"token=***.{HEX_SENTINEL}", "token=***"),
+        ("token=***.", "token=***"),
+        ("token=***.abcdefghijk", "token=***"),
+        ("sesskey=***.p-d", "sesskey=***"),
+        ("token=****.txt", "token=***"),
+        ("token=abc.txt...", "token=***"),
+        ("token=***.txt.pdf", "token=***"),
+    ])
+    def test_a_real_value_is_struck_whole_as_it_always_was(self, text, once):
+        """Only the marker the text already held, and a plain extension.
+
+        A value this rule strikes becomes the marker alone, so nothing it
+        strikes can come out looking like a struck name - and a secret
+        replaced in the same pass, with an extension after it, is still a
+        value to strike whole.
+        """
+        assert redact_text(text) == once
+
+    @pytest.mark.parametrize("text", [
+        "see token=abc.txt now\n",
+        "see lexer_token=***.txt now\n",
+        "Extracting lexer_token=***.txt...\n",
+        "Extracting token=abc.txt...\n",
+        "end token=abc.txt",
+        "end lexer_token=***.txt",
+        "x%3Fwstoken%3D***.txt rest\n",
+        f"u?token={HEX_SENTINEL}.pdf x",
+        "token=***. rest\n",
+        "token=*abc.txt",
+        "a token= b\n",
+    ])
+    def test_split_anywhere_a_value_reads_as_it_would_whole(self, text):
+        """However a value arrives, the stream decides it as one piece.
+
+        ``token=abc`` then ``.txt`` must not read as a struck name, and
+        ``lexer_token=*`` then ``**.txt`` must not lose its extension.
+        """
+        whole = fit_to_leave(text)
+        for cut in range(len(text) + 1):
+            head, tail = text[:cut], text[cut:]
+            assert _streamed(head, tail) == whole, cut
+            assert _streamed(head, "", tail) == whole, cut
+            assert _streamed_bytes(head, tail) == redact_text(text), cut
+
+
+# ── A struck name at the CLI's and the MCP server's surfaces ──────
+
+
+def _client_offering(file_name: str):
+    client = MagicMock()
+    client.base_url = "https://moodle.example.com"
+    client.get_courses.return_value = [
+        {"id": 42, "shortname": "ECON101", "fullname": "Economics 100"},
+    ]
+    client.get_course_contents.return_value = [{
+        "id": 1, "name": "Week 1", "section": 1,
+        "modules": [{
+            "id": 13, "name": "Lexer notes", "modname": "resource",
+            "contents": [{
+                "type": "file",
+                "filename": file_name,
+                "fileurl": "https://moodle.example.com/pluginfile.php/0/x.txt",
+                "filesize": 10,
+                "mimetype": "text/plain",
+                "timemodified": 1700000000,
+            }],
+        }],
+    }]
+    client.download_file.return_value = b"Integer literals and their tokens."
+    return client
+
+
+class TestAStruckNameAtTheSurfaces:
+    def test_the_cli_prints_it_with_its_extension(self, capsys):
+        from worsaga.cli import main
+
+        client = _client_offering("lexer_token=int.txt")
+        with patch("worsaga.cli._client", return_value=client):
+            main(["--json", "extract", "42", "--week", "1"])
+        captured = capsys.readouterr()
+        assert "Extracting lexer_token=***.txt..." in captured.err
+        assert json.loads(captured.out)["filename"] == "lexer_token=***.txt"
+
+    def test_the_mcp_result_carries_it_with_its_extension(self, monkeypatch):
+        pytest.importorskip("mcp")
+        from worsaga import mcp_server
+
+        client = _client_offering("lexer_token=int.txt")
+        monkeypatch.setattr(mcp_server, "_get_client", lambda: client)
+        result = mcp_server.extract_material(42, "1", index=0)
+        assert result["filename"] == "lexer_token=***.txt"
