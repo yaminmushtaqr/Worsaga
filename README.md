@@ -869,6 +869,14 @@ none of its text. A download that failed, including one whose connection
 ended before the whole file arrived, leaves no such record and is tried
 again by the next build.
 
+An index built where Python's SQLite is 3.42 or later cannot be read by an
+older SQLite: Worsaga turns on SQLite's secure deletion for the index, and
+from 3.42 the first deletion made that way (an updated or removed file)
+changes the format of its full-text tables. Opening such an
+index with an older Python (another installation, or another machine
+sharing the file) says so and changes nothing; delete it and build it again
+there with `worsaga purge --index --yes` and `worsaga index`.
+
 `worsaga study-pack` exports a single Markdown document for a teaching week:
 deterministic study notes, a materials overview, and the full extracted
 per-page content of the section's supported files (up to eight; a larger

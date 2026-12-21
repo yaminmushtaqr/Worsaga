@@ -251,6 +251,47 @@ class IndexUnreadableError(TextIndexError):
     the file, so nothing is written to it.
     """
 
+class IndexFormatError(TextIndexError):
+    """Raised when this SQLite cannot read the index's full-text tables.
+
+    What an SQLite older than 3.42 meets in an index a newer one built:
+    from 3.42 on, the secure deletion this index turns on rewrites the
+    full-text tables in a format older versions refuse. The message says
+    so and how to rebuild, and names no file, so a tool result can pass
+    it on as it is (see :func:`_fts_format_message`).
+    """
+
+
+#: How SQLite's full-text extension refuses a table in a format it does
+#: not know. Reproduced with SQLite 3.36 reading an index 3.49 had
+#: written with secure deletion on ("found 5, expected 4"), and with a
+#: current SQLite reading a format newer than its own ("found 6, expected
+#: 4 or 5"): the same error class, from the same check, either way.
+_FTS_FORMAT_ERROR = "invalid fts5 file format"
+
+
+def _is_fts_format_error(exc: BaseException) -> bool:
+    """Whether *exc* is SQLite refusing the full-text tables' format."""
+    return isinstance(exc, sqlite3.Error) and _FTS_FORMAT_ERROR in str(exc).lower()
+
+
+def _fts_format_message() -> str:
+    """Say what is wrong with an index this SQLite cannot read, and the fix.
+
+    No path, deliberately: the MCP server passes an index's own message
+    on to a host only when it names no place.
+    """
+    return (
+        "the search index cannot be read by the SQLite this Python uses "
+        f"(version {sqlite3.sqlite_version}): its full-text tables are in a "
+        "newer format. An index built with SQLite 3.42 or later, where "
+        "Worsaga turns on secure deletion, cannot be read by an older one. "
+        "Nothing in it was changed. Delete it and build it again with this "
+        "SQLite: run 'worsaga purge --index --yes' (add --all-accounts if "
+        "it also holds another account's documents, which this SQLite "
+        "cannot read either), then 'worsaga index'."
+    )
+
 
 def write_refusal(path: str | Path | None = None) -> str | None:
     """Why the index at *path* would refuse a write, or None if it would not.
@@ -455,7 +496,27 @@ class TextIndexStore:
         except BaseException:
             _abandon(self._conn)
             raise
+        self._refuse_unreadable_fts()
         self._namespace_legacy_documents()
+
+    def _refuse_unreadable_fts(self) -> None:
+        """Raise :class:`IndexFormatError` if this SQLite cannot read ``pages``.
+
+        Nothing above touches the full-text table's contents, so an index
+        in a format this SQLite does not know opens without complaint and
+        fails at the first search, or at the first document a build
+        writes, in SQLite's words ("run 'rebuild'"), which name a command
+        nobody using Worsaga can run. One read that returns no rows finds
+        out now. Any other failure of that read is left to the operation
+        that would have met it anyway.
+        """
+        try:
+            self._conn.execute("SELECT 1 FROM pages LIMIT 0").fetchall()
+        except sqlite3.Error as exc:
+            if _is_fts_format_error(exc):
+                self._conn.close()
+                raise IndexFormatError(_fts_format_message()) from exc
+            logger.debug("the search index's full-text table: %s", exc)
 
     def _secure_delete_is_on(self) -> bool:
         """Whether this index already has FTS5's secure-delete option set.
@@ -1384,6 +1445,8 @@ class TextIndexStore:
         try:
             rows = self._conn.execute(sql, params).fetchall()
         except sqlite3.OperationalError as exc:
+            if _is_fts_format_error(exc):
+                raise IndexFormatError(_fts_format_message()) from exc
             if self.refuses_writes is not None and _is_missing_schema(exc):
                 raise TextIndexError(
                     self._unreadable_refusal.format(path=self.path)
@@ -1757,9 +1820,9 @@ def build_text_index(
 
     try:
         opened = TextIndexStore(index_path)
-    except IndexUnreadableError as exc:
-        # Readable a moment ago and not now; the courses were fetched for
-        # nothing, and nothing is written.
+    except (IndexUnreadableError, IndexFormatError) as exc:
+        # Readable a moment ago and not now, or never by this SQLite; the
+        # courses were fetched for nothing, and nothing is written.
         return _refused(str(exc))
     with opened as store:
         # Before the first document is written, and read here rather than
@@ -2068,6 +2131,7 @@ def search_text_index(
 
 __all__ = [
     "INDEX_MAX_FILES_PER_RUN",
+    "IndexFormatError",
     "IndexUnreadableError",
     "TextIndexError",
     "TextIndexStore",
