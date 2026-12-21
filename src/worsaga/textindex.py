@@ -95,7 +95,7 @@ from worsaga.cache import (
     stored_schema_version,
 )
 from worsaga.client import DownloadError, MoodleWriteAttemptError
-from worsaga.config import _absolute_override
+from worsaga.config import _absolute_override, _resolved
 from worsaga.demo import DEMO_BASE_URL
 from worsaga.extraction import (
     MAX_TEXT_PER_FILE,
@@ -354,7 +354,7 @@ def default_index_path() -> Path:
         return override
     # resolve() so every process derives the same absolute path, exactly
     # as the cache, downloads, and state defaults do.
-    return (Path(platformdirs.user_data_dir(_APP_NAME)) / "search.db").resolve()
+    return _resolved(Path(platformdirs.user_data_dir(_APP_NAME)) / "search.db")
 
 
 def demo_index_path(path: Path | None = None) -> Path:

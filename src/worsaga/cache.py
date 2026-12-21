@@ -97,7 +97,7 @@ from typing import Any, Callable, Iterator
 
 import platformdirs
 
-from worsaga.config import _absolute_override, load_feedback_key
+from worsaga.config import _absolute_override, _resolved, load_feedback_key
 from worsaga.grademeta import (
     DEMO_FEEDBACK_KEY,
     GRADE_FINGERPRINT_VERSION,
@@ -837,7 +837,7 @@ def default_cache_path() -> Path:
     # resolve() for the same reason the downloads and state defaults do
     # it: the sync locks are named after this path, and every process on
     # the machine must derive the same name.
-    return (Path(platformdirs.user_data_dir(_APP_NAME)) / "cache.db").resolve()
+    return _resolved(Path(platformdirs.user_data_dir(_APP_NAME)) / "cache.db")
 
 
 def demo_sibling(path: str | Path) -> Path:

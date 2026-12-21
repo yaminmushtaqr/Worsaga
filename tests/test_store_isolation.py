@@ -21,3 +21,22 @@ def test_the_scheduled_sync_files_are_the_tests_own(tmp_path):
         autosync._linux_unit_dir(),
     ):
         assert Path(path).resolve().is_relative_to(tmp_path.resolve()), path
+
+
+def test_a_default_store_path_survives_a_link_loop(monkeypatch):
+    """Python 3.10 to 3.12 raise RuntimeError from resolve() for a link
+    that leads back to itself; the default store paths fall back to the
+    unresolved name, as every other default location does."""
+    from pathlib import Path as _Path
+
+    from worsaga import cache, textindex
+
+    def _loop(self, *args, **kwargs):
+        raise RuntimeError(f"Symlink loop from {str(self)!r}")
+
+    monkeypatch.delenv("WORSAGA_CACHE_PATH", raising=False)
+    monkeypatch.delenv("WORSAGA_INDEX_PATH", raising=False)
+    monkeypatch.setattr(_Path, "resolve", _loop)
+
+    assert cache.default_cache_path().name == "cache.db"
+    assert textindex.default_index_path().name == "search.db"
