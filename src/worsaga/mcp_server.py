@@ -1319,7 +1319,10 @@ def _no_local_path_in(record: logging.LogRecord) -> None:
     no place and are kept. A line given none - one already put together,
     to strike a secret out of it - is answered as a result's warning is
     (:func:`_with_no_local_path`). A traceback that names a place is not
-    said.
+    said. Nor is the folder of the module that logged it, which a host's
+    formatter gives with ``%(pathname)s``: that is where Worsaga is
+    installed, often under the user's own account, so the record keeps
+    the file's name only, as ``%(filename)s`` already gives it.
 
     Every record a logger under ``worsaga`` makes while the server serves
     (:func:`main`), as the session's log record factory makes it, so no
@@ -1343,6 +1346,8 @@ def _no_local_path_in(record: logging.LogRecord) -> None:
         text = getattr(record, field, None)
         if text and _still_names_a_place(text):
             setattr(record, field, _TRACE_NOT_SAID)
+    if isinstance(record.pathname, str):
+        record.pathname = os.path.basename(record.pathname)
 
 
 def _for_a_host(result: Any, store: str, client: Any, *, path_key: str) -> Any:

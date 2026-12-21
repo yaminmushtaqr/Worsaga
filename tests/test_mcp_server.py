@@ -2099,6 +2099,65 @@ class TestUnreadableStores:
         default_index_path()
         assert "private-relative" in capsys.readouterr().err
 
+    def test_where_worsaga_is_installed_is_not_in_a_record_either(
+        self, tmp_path, monkeypatch, caplog, capsys,
+    ):
+        """A host's formatter may give each line the file that logged it.
+        That is where Worsaga is installed, under the account of whoever
+        installed it: a Worsaga module's record names its file only, while
+        the server serves, and in full outside a session."""
+        import logging
+        import os
+        import sys
+        from pathlib import Path
+
+        import worsaga
+        from worsaga import principal
+
+        installed = os.path.dirname(principal.__file__)
+        assert installed == os.path.dirname(worsaga.__file__)
+
+        def _quarantine():
+            principal.report_quarantine(
+                groups=1, store_label="sync cache",
+                store_path=str(tmp_path / "cache.db"), rebuild="worsaga sync",
+            )
+
+        shown = logging.Formatter("%(pathname)s|%(filename)s|%(message)s")
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(shown)
+        root = logging.getLogger()
+        root.addHandler(handler)
+        try:
+            _, _, stderr = self._logged_in_a_session(
+                monkeypatch, caplog, capsys, _quarantine,
+            )
+            served = [
+                record for record in caplog.records
+                if record.name == "worsaga.principal"
+            ]
+            with caplog.at_level(logging.WARNING, logger="worsaga"):
+                caplog.clear()
+                _quarantine()
+            unserved = [
+                record for record in caplog.records
+                if record.name == "worsaga.principal"
+            ]
+            capsys.readouterr()
+        finally:
+            root.removeHandler(handler)
+
+        assert served and unserved
+        for record in served:
+            assert shown.format(record).startswith("principal.py|principal.py|")
+        assert "principal.py|principal.py|Quarantined 1 group(s)" in stderr
+        assert installed not in stderr
+        assert installed.replace("\\", "/") not in stderr
+        # The command line logs it in full, for the person who can open it.
+        assert all(
+            Path(record.pathname) == Path(principal.__file__) for record in unserved
+        )
+
     @pytest.mark.parametrize("kind", ["damaged", "directory"])
     def test_a_sync_or_build_that_cannot_open_its_store_does_not_say_where(
         self, kind, tmp_path, monkeypatch,
