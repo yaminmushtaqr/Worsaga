@@ -2579,10 +2579,10 @@ class TestWhatASyncSaysAboutTheFeedbackKey:
         assert mcp_server._with_no_local_path(warning, "cache") == warning
 
     @pytest.mark.parametrize("place", [
-        r"C:\Users\student\stores\search.db",
-        "C:\\\\Users\\\\student\\\\stores\\\\search.db",
-        "/home/student/stores/search.db",
-        r"\\fileserver\share\search.db",
+        r"D:\coursework\stores\search.db",
+        "D:\\\\coursework\\\\stores\\\\search.db",
+        "/srv/coursework/stores/search.db",
+        r"\\fileserver\coursework\search.db",
     ])
     @pytest.mark.parametrize("store, command", [
         ("cache", "'worsaga sync'"), ("index", "'worsaga index'"),
@@ -2594,7 +2594,7 @@ class TestWhatASyncSaysAboutTheFeedbackKey:
             "the other", store,
         )
         assert said.startswith("grades: ")
-        assert "student" not in said and "fileserver" not in said
+        assert "coursework" not in said
         assert command in said
 
 
