@@ -36,6 +36,29 @@ Redaction is deliberately blunt. It can flatten an innocent
 ``token=value`` in extracted lecture text, which is the right way round:
 a printed secret cannot be un-printed.
 
+Text a server chose is read more than one way
+---------------------------------------------
+Both rules compare *spellings*, and a server is free to hand a secret
+back in one that is on no list: every character percent-escaped whether
+it needed it or not, and that escaped again. A Moodle token is thirty-two
+hex characters, so it has exactly one literal spelling, and ``%61%62…``
+matches nothing while being one decode away from the token.
+
+So the short strings a server chooses and a message then repeats — a file
+name, a declared content type, an error code and its text, a link — go
+through :func:`redact_server_text`, which applies the two rules to the
+text as written *and* to every reading :func:`decoded_readings` finds
+beneath it. A match as written is replaced in place, as it always was. A
+match that only appears once the text is decoded cannot be cut out of the
+text as written, so the whole string is withheld; so is text still
+changing when the decoder stops, because nothing can be promised about
+it. The stream, log, tool-result and storage boundaries keep the literal
+rules alone: they see whole documents of legitimately percent-encoded
+prose, and withholding one of those for what it *might* decode to would
+trade a leak nobody has shown for output nobody could use. So the deeper
+reading happens where each such string first becomes text, which is also
+the only place that still knows the string is a server's.
+
 What the streamed form guarantees
 ---------------------------------
 :class:`RedactingStream` redacts a stream arriving in arbitrary pieces,
@@ -90,6 +113,15 @@ MIN_SECRET_LENGTH = 8
 #: parameter *name*, which :data:`_PARAM_PREFIX_MAX` bounds to a few dozen
 #: characters. This number is the floor for both.
 STREAM_HOLD_CHARS = 512
+
+#: How many times :func:`decoded_readings` percent-decodes a string before
+#: it stops. Honest nesting is shallow — a link carried in another link's
+#: query is encoded twice, and three layers is already unusual — so eight
+#: leaves real text far inside the bound while keeping the work per string
+#: small and fixed. The number never has to be large enough to *read*
+#: hostile input: text still changing at the bound is treated by every
+#: caller as if it held a credential.
+MAX_DECODE_PASSES = 8
 
 #: Longest identifier prefix allowed before ``token``/``sesskey``. Bounded
 #: on purpose, and not for tidiness: an unbounded ``[A-Za-z0-9_-]*`` makes
@@ -310,14 +342,99 @@ def redact_payload(
     return payload
 
 
+def decoded_readings(text: str) -> tuple[tuple[str, ...], bool]:
+    """Return *text* as written and under each further percent-decoding.
+
+    ``(readings, converged)``. The first reading is *text* itself and each
+    one after it is the previous one unquoted once more, stopping at the
+    first pass that changes nothing. *converged* says that such a pass was
+    reached within :data:`MAX_DECODE_PASSES`; when it is False the last
+    reading is still not the bottom, and a caller must treat the text as
+    unread rather than as clean.
+
+    The mirror of :func:`secret_forms`, needed for the same reason from
+    the other side. ``secret_forms`` asks "how might this secret be
+    written?", and for a real Moodle token — thirty-two hex characters —
+    the answer is one spelling, because there is nothing in it that
+    ``quote`` escapes. But text from a server may percent-encode
+    characters that never needed it: ``%61%61…`` is a valid spelling of a
+    token that matches no form at all, and it is exactly the shape a proxy
+    or plugin reflecting a request back with aggressive encoding produces.
+    So the text is read every way the far end might read it, rather than
+    asking :func:`secret_forms` to enumerate spellings without end.
+
+    Shared by everything that asks the question: the scrub for
+    server-chosen text (:func:`redact_server_text`) and the Moodle
+    client's redirect policy, which must *decide* on exactly the readings
+    its refusal message is forbidden to print.
+    """
+    readings = [text]
+    for _ in range(MAX_DECODE_PASSES):
+        decoded = urllib.parse.unquote(readings[-1])
+        if decoded == readings[-1]:
+            return tuple(readings), True
+        readings.append(decoded)
+    return tuple(readings), urllib.parse.unquote(readings[-1]) == readings[-1]
+
+
+def redact_server_text(
+    text: str,
+    *,
+    secrets: Iterable[str] | None = None,
+    withheld: str = REDACTED,
+) -> str:
+    """Return server-chosen *text* safe to repeat, or *withheld*.
+
+    For the short strings a server picks and Worsaga then quotes in a
+    message or a record: a file name, a content type, an error code, a
+    link. Three outcomes:
+
+    - **Nothing found at any depth** — *text* comes back untouched,
+      percent signs and all. Reading deeper is for *finding* a credential,
+      never for rewriting what is shown: ``100%25.pdf`` is a file name.
+    - **A match in the text as written** — replaced in place by
+      :func:`redact_text`, exactly as before, so the rest of the string
+      still says what it said.
+    - **A match only in a decoded reading, or text still changing at the
+      bound** — *withheld* is returned instead of any of it. There is no
+      span of the text as written that corresponds to "the token" once it
+      is three escapes deep and possibly escaped unevenly, and a string
+      that will not settle is one nothing can be promised about.
+
+    The deeper readings are taken of the text *after* the literal pass, so
+    a value that pass already replaced is not found a second time and
+    mistaken for something only decoding reveals.
+
+    *withheld* is the caller's, because what stands in for a missing piece
+    depends on the piece: ``(file)`` for a name, an empty string for a
+    link nobody should follow.
+    """
+    if not isinstance(text, str) or not text:
+        return text
+    cleaned = redact_text(text, secrets=secrets)
+    readings, converged = decoded_readings(cleaned)
+    if not converged:
+        return withheld
+    for reading in readings[1:]:
+        if redact_text(reading, secrets=secrets) != reading:
+            return withheld
+    return cleaned
+
+
 def redact_url(value: Any) -> str:
     """Return a Moodle-supplied URL with any credential parameter stripped.
 
     Used by the record factories for the ``view_url`` fields Moodle fills
     in itself (a notification ``contexturl``, a calendar event link),
     which are copied through verbatim and can carry a ``token=``.
+
+    A link whose credential only shows once it is decoded — a parameter
+    name written ``%74oken``, a value escaped three times over — cannot be
+    repaired, so it comes back empty: these fields are optional, and no
+    link is a better answer than one that carries a credential to
+    whoever follows it.
     """
-    return redact_text(str(value or ""))
+    return redact_server_text(str(value or ""), withheld="")
 
 
 class _HoldingRedactor:
@@ -702,16 +819,19 @@ def remove_log_redaction() -> None:
 
 
 __all__ = [
+    "MAX_DECODE_PASSES",
     "MIN_SECRET_LENGTH",
     "REDACTED",
     "STREAM_HOLD_CHARS",
     "RedactingBytesStream",
     "RedactingLogFilter",
     "RedactingStream",
+    "decoded_readings",
     "forget_secrets",
     "install_log_redaction",
     "known_secrets",
     "redact_payload",
+    "redact_server_text",
     "redact_text",
     "redact_url",
     "remember_secret",

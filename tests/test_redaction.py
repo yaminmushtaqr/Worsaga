@@ -35,11 +35,14 @@ import pytest
 
 from worsaga import redact
 from worsaga.redact import (
+    MAX_DECODE_PASSES,
     REDACTED,
     RedactingStream,
+    decoded_readings,
     install_log_redaction,
     known_secrets,
     redact_payload,
+    redact_server_text,
     redact_text,
     redact_url,
     remember_secret,
@@ -69,6 +72,40 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 
 def _lower_escapes(text: str) -> str:
     return _PCT.sub(lambda match: match.group(0).lower(), text)
+
+
+def _escaped(text: str, depth: int, *, upper: bool = False) -> str:
+    """Return *text* percent-encoded *depth* times, every character escaped.
+
+    The first layer escapes every character, including the ones nothing
+    would normally escape (``%61`` for ``a``); each further layer escapes
+    the escapes. Depth 0 is the text as it stands.
+    """
+    if depth <= 0:
+        return text
+    digits = "%{:02X}" if upper else "%{:02x}"
+    spelled = "".join(digits.format(byte) for byte in text.encode())
+    for _ in range(depth - 1):
+        spelled = spelled.replace("%", "%25")
+    return spelled
+
+
+#: Depths the sweeps walk: as written, the layers the literal rules always
+#: knew, and on past the bound the decoder stops at.
+ENCODING_DEPTHS = tuple(range(MAX_DECODE_PASSES + 4))
+
+
+def _gives_up(text: str, secret: str) -> bool:
+    """Whether *text* yields *secret* under any amount of percent-decoding."""
+    reading = str(text)
+    for _ in range(64):
+        if secret in reading:
+            return True
+        decoded = urllib.parse.unquote(reading)
+        if decoded == reading:
+            return False
+        reading = decoded
+    raise AssertionError("the text was still decoding after 64 passes")
 
 
 @pytest.fixture
@@ -668,6 +705,130 @@ class TestLogRedaction:
         assert sink.getvalue().count("plain") == 1
 
 
+# ── Text a server chose, read more than one way ───────────────────
+
+
+class TestDecodedReadings:
+    def test_plain_text_has_one_reading(self):
+        assert decoded_readings("lecture-04.pdf") == (("lecture-04.pdf",), True)
+
+    def test_each_layer_is_its_own_reading(self):
+        readings, converged = decoded_readings("a%252520b")
+        assert readings == ("a%252520b", "a%2520b", "a%20b", "a b")
+        assert converged is True
+
+    def test_a_percent_sign_that_is_not_an_escape_settles_at_once(self):
+        assert decoded_readings("100% done") == (("100% done",), True)
+        assert decoded_readings("100%25 done") == (
+            ("100%25 done", "100% done"), True,
+        )
+
+    @pytest.mark.parametrize("depth", ENCODING_DEPTHS)
+    def test_the_bound_is_exactly_the_number_of_layers_read(self, depth):
+        readings, converged = decoded_readings(_escaped("x y", depth))
+        assert converged is (depth <= MAX_DECODE_PASSES)
+        assert len(readings) == min(depth, MAX_DECODE_PASSES) + 1
+        if converged:
+            assert readings[-1] == "x y"
+
+    def test_the_work_is_bounded_whatever_the_input(self):
+        # A megabyte of escapes nested past the bound costs a fixed number
+        # of passes over it, not one per layer.
+        import time
+
+        blob = _escaped("ab", MAX_DECODE_PASSES + 30) * 2_000
+        start = time.perf_counter()
+        readings, converged = decoded_readings(blob)
+        assert time.perf_counter() - start < 5.0
+        assert converged is False
+        assert len(readings) == MAX_DECODE_PASSES + 1
+
+
+class TestRedactServerText:
+    """Literal matches are cut out; decoded-only matches cost the string."""
+
+    def test_clean_text_comes_back_untouched(self, armed):
+        for text in (
+            "lecture-04.pdf", "100%25.pdf", "a%2520b", "text/html; charset=utf-8",
+            "see https://moodle.example.edu/a%20b?next=%2Fmy%2F",
+        ):
+            assert redact_server_text(text) == text
+
+    def test_a_literal_match_is_replaced_in_place(self, armed):
+        assert redact_server_text(f"notes-{SENTINEL}.pdf") == (
+            f"notes-{REDACTED}.pdf"
+        )
+        assert redact_server_text("x.php?wstoken=SOMEONEELSES&a=1") == (
+            f"x.php?wstoken={REDACTED}&a=1"
+        )
+
+    @pytest.mark.parametrize("upper", [False, True])
+    @pytest.mark.parametrize("depth", ENCODING_DEPTHS)
+    def test_no_depth_of_escaping_survives(self, depth, upper):
+        remember_secret(HEX_SENTINEL)
+        spelled = _escaped(HEX_SENTINEL, depth, upper=upper)
+        cleaned = redact_server_text(f"notes-{spelled}.pdf")
+        assert not _gives_up(cleaned, HEX_SENTINEL)
+        if depth == 0:
+            assert cleaned == f"notes-{REDACTED}.pdf"
+        else:
+            assert cleaned == REDACTED
+
+    @pytest.mark.parametrize("depth", ENCODING_DEPTHS)
+    def test_a_secret_with_characters_that_really_are_escaped(self, depth):
+        """The spellings ``urlencode`` produces, and every layer over them."""
+        remember_secret(ESCAPED_SENTINEL)
+        spelled = ESCAPED_SENTINEL
+        for _ in range(depth):
+            spelled = urllib.parse.quote(spelled, safe="")
+        cleaned = redact_server_text(f"leak {spelled} end")
+        assert not _gives_up(cleaned, ESCAPED_SENTINEL)
+
+    @pytest.mark.parametrize("depth", ENCODING_DEPTHS)
+    def test_an_escaped_parameter_name_is_found_too(self, depth):
+        spelled = _escaped("wstoken=SOMEONEELSESVALUE", depth)
+        cleaned = redact_server_text(f"x.php?{spelled}&a=1")
+        assert not _gives_up(cleaned, "SOMEONEELSESVALUE")
+
+    def test_text_still_changing_at_the_bound_is_withheld(self):
+        deep = _escaped("nothing secret here", MAX_DECODE_PASSES + 1)
+        assert redact_server_text(deep) == REDACTED
+        settled = _escaped("nothing secret here", MAX_DECODE_PASSES)
+        assert redact_server_text(settled) == settled
+
+    def test_the_caller_chooses_what_stands_in(self):
+        remember_secret(HEX_SENTINEL)
+        hidden = _escaped(HEX_SENTINEL, 3)
+        assert redact_server_text(hidden, withheld="(file)") == "(file)"
+        assert redact_server_text(hidden, withheld="") == ""
+
+    def test_explicit_secrets_are_used_instead_of_the_registry(self):
+        redact.forget_secrets()
+        hidden = _escaped(HEX_SENTINEL, 3)
+        assert redact_server_text(hidden) == hidden
+        assert redact_server_text(hidden, secrets=(HEX_SENTINEL,)) == REDACTED
+
+    def test_a_value_the_literal_pass_replaced_is_not_found_twice(self):
+        """Idempotent on its own output, encoded delimiters and all.
+
+        The deeper readings are taken of the text *after* the literal
+        pass. Taken of the original they would find ``token=`` again one
+        layer down and withhold a string that had already been repaired.
+        """
+        for text in (
+            "x.php?token=abc%26next%3Dpage",
+            "go?u=x%253Ftoken%253DHIDEME%2526p%253D2",
+            "a.php?sesskey=abc123&returnurl=%2Fcourse%2Fview.php%3Fid%3D3",
+        ):
+            cleaned = redact_server_text(text)
+            assert REDACTED in cleaned and cleaned != REDACTED, cleaned
+            assert redact_server_text(cleaned) == cleaned
+
+    def test_non_strings_and_empty_text_pass_through(self):
+        assert redact_server_text("") == ""
+        assert redact_server_text(None) is None
+
+
 # ── The record-layer gaps this closed ─────────────────────────────
 
 
@@ -716,6 +877,60 @@ class TestRecordUrlFields:
 
     def test_redact_url_handles_none(self):
         assert redact_url(None) == ""
+
+    @pytest.mark.parametrize("depth", ENCODING_DEPTHS)
+    def test_a_link_whose_token_is_escaped_is_never_handed_on(self, depth):
+        remember_secret(HEX_SENTINEL)
+        spelled = _escaped(HEX_SENTINEL, depth)
+        for link in (
+            f"https://moodle.example.edu/mod/x/view.php?id=9&key={spelled}",
+            f"https://moodle.example.edu/tokenpluginfile.php/{spelled}/1/f.pdf",
+        ):
+            assert not _gives_up(redact_url(link), HEX_SENTINEL)
+
+    @pytest.mark.parametrize("depth", range(1, max(ENCODING_DEPTHS) + 1))
+    def test_a_link_with_an_escaped_parameter_name_is_withheld(self, depth):
+        """``%74oken=`` is ``token=`` to whoever follows the link."""
+        spelled = _escaped("token", depth) + "=LEAKEDVIEWURL1"
+        link = f"https://moodle.example.edu/cal.php?{spelled}"
+        assert redact_url(link) == ""
+
+    def test_a_withheld_link_reaches_no_record(self):
+        from worsaga.calendar import normalize_calendar_events
+        from worsaga.messages import normalize_notifications
+        from worsaga.models import forum_discussion_record
+
+        remember_secret(HEX_SENTINEL)
+        hidden = _escaped(HEX_SENTINEL, 3)
+        link = f"https://moodle.example.edu/go.php?next={hidden}"
+
+        events = normalize_calendar_events({"events": [{
+            "id": 3, "name": "Lecture", "timestart": 1_800_000_000, "url": link,
+        }]})
+        notes = normalize_notifications({"notifications": [{
+            "id": 1, "subject": "Graded", "contexturl": link,
+        }]})
+        forum = forum_discussion_record(
+            course_id=1, forum_id=2, forum_name="Announcements",
+            discussion_id=3, name="Welcome", view_url=link,
+        )
+        for view_url in (
+            events[0]["view_url"], notes[0]["view_url"], forum["view_url"],
+        ):
+            assert view_url == ""
+
+    @pytest.mark.parametrize("link", [
+        "https://moodle.example.edu/mod/assign/view.php?id=9",
+        "https://moodle.example.edu/mod/resource/view.php?id=4&redirect=1",
+        "https://moodle.example.edu/course/view.php?id=3#section-2",
+        "https://moodle.example.edu/mod/url/view.php?id=7"
+        "&returnurl=%2Fcourse%2Fview.php%3Fid%3D3%26notice%3D100%2525",
+        "https://moodle.example.edu/user/files/100%25%20final.pdf",
+    ])
+    def test_an_ordinary_link_is_handed_on_exactly_as_written(self, link):
+        """Guards the guard: escapes are how links are written."""
+        remember_secret(HEX_SENTINEL)
+        assert redact_url(link) == link
 
 
 class TestClientErrorRedaction:
