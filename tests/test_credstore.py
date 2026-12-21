@@ -458,6 +458,53 @@ class TestReadingSavingDeleting:
         assert "could not be put back" in err
         assert OLD_TOKEN not in err and TOKEN not in err
 
+    @pytest.mark.parametrize("raises", [False, True], ids=["returns", "raises"])
+    def test_what_a_backend_logs_while_it_reads_is_withheld(
+        self, memory_store, monkeypatch, raises,
+    ):
+        """Whether or not anything installed the logging hooks first.
+
+        Nothing has registered the token until the read is over, and the
+        backend logs it on the way: on a logger of its own that does not
+        propagate, in the message, in its arguments and in a field.
+        """
+        import io
+        import logging
+
+        memory_store.entries[(SERVICE, USER)] = TOKEN
+        real_get = memory_store.get_password
+        sink = io.StringIO()
+        handler = logging.StreamHandler(sink)
+        handler.setFormatter(logging.Formatter("%(levelname)s %(message)s %(detail)s"))
+        logger = logging.getLogger("keyring.backends.own")
+        logger.propagate = False
+        logger.addHandler(handler)
+
+        def chatty(service, username):
+            value = real_get(service, username)
+            logger.warning(f"found {value}: %.12s", value, extra={"detail": value})
+            if raises:
+                raise RuntimeError("gone")
+            return value
+
+        monkeypatch.setattr(memory_store, "get_password", chatty)
+        factory = logging.getLogRecordFactory()
+        try:
+            if raises:
+                with pytest.raises(CredentialStoreError):
+                    credstore.read_token(SERVICE, USER)
+            else:
+                assert credstore.read_token(SERVICE, USER) == TOKEN
+        finally:
+            logger.removeHandler(handler)
+            logger.propagate = True
+
+        shown = sink.getvalue()
+        assert shown.startswith("WARNING (log message withheld")
+        assert TOKEN not in shown and TOKEN[:12] not in shown
+        # And the hooks it put on for the read are off again.
+        assert logging.getLogRecordFactory() is factory
+
     def test_the_same_token_again_writes_nothing(self, memory_store):
         memory_store.entries[(SERVICE, USER)] = TOKEN
 

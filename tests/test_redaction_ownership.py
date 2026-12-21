@@ -229,6 +229,61 @@ class TestLogHooks:
         assert "Stack (most recent call last)" in record.stack_info
         assert TOKEN not in sink.getvalue()
 
+    @pytest.mark.parametrize(
+        "call",
+        [
+            lambda log: log.warning("%.24s", TOKEN),
+            lambda log: log.warning("%.24r", TOKEN),
+            lambda log: log.warning("%(t).24s", {"t": TOKEN}),
+            lambda log: log.warning("%.24s", RuntimeError(TOKEN)),
+        ],
+        ids=["text", "repr", "mapping", "object"],
+    )
+    def test_a_format_that_shows_part_of_a_secret_shows_none_of_it(self, call):
+        """A secret is recognised whole, and a precision cuts it first."""
+        remember_secret(TOKEN)
+        logger, handler, sink = _quiet_logger("host.quiet")
+        try:
+            with install_log_redaction():
+                call(logger)
+        finally:
+            _drop(logger, handler)
+        assert TOKEN[:12] not in sink.getvalue()
+        assert REDACTED in sink.getvalue()
+
+    def test_a_field_given_in_extra_is_cleaned_on_any_logger(self):
+        """Added after the record is made, so the factory never saw it."""
+        remember_secret(TOKEN)
+        shows_detail = logging.Formatter("%(message)s %(detail)s")
+        logger, handler, sink = _quiet_logger("host.quiet")
+        handler.setFormatter(shows_detail)
+        root_handler, root_sink = _root_handler()
+        root_handler.setFormatter(shows_detail)
+        try:
+            with install_log_redaction():
+                logger.warning("request", extra={"detail": TOKEN})
+                logging.getLogger("host.loud").warning(
+                    "request", extra={"detail": {"sent": TOKEN}},
+                )
+        finally:
+            _drop(logger, handler)
+            logging.getLogger().removeHandler(root_handler)
+        assert TOKEN not in sink.getvalue() + root_sink.getvalue()
+        assert f"request {REDACTED}" in sink.getvalue()
+        assert REDACTED in root_sink.getvalue()
+
+    def test_a_record_whose_arguments_do_not_fit_is_withheld(self, capsys):
+        """Not left to the handler, which reports it with its arguments."""
+        remember_secret(TOKEN)
+        logger, handler, sink = _quiet_logger("host.quiet")
+        try:
+            with install_log_redaction():
+                logger.warning("%d of %s", "many", TOKEN)
+        finally:
+            _drop(logger, handler)
+        assert "withheld" in sink.getvalue()
+        assert TOKEN not in sink.getvalue() + capsys.readouterr().err
+
     def test_a_record_that_cannot_be_cleaned_is_withheld_not_raised(self):
         logger, handler, sink = _quiet_logger("host.quiet")
         try:

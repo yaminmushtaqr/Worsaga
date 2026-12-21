@@ -61,7 +61,9 @@ hands one back. A backend's exception is restated as
 the message nor the exception chain carries the original. A failure to
 *read* names only the exception's type: the text of one could hold the
 very token being read, before it could be registered. Other failures
-quote the text, scrubbed of every registered secret.
+quote the text, scrubbed of every registered secret. For the same
+reason every log record made while a backend is asked anything is
+withheld whole: a backend may log what it is about to hand back.
 """
 
 from __future__ import annotations
@@ -70,10 +72,11 @@ import hashlib
 import os
 import re
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from worsaga.redact import redact_server_text, remember_secret
+from worsaga.redact import redact_server_text, remember_secret, withholding_records
 
 #: Start of every service name Worsaga stores a token under.
 SERVICE_PREFIX = "worsaga:"
@@ -487,6 +490,19 @@ def _check_entry(service: str, username: str) -> None:
         )
 
 
+def _ask(call: Callable[..., Any], *args: Any) -> Any:
+    """Make one call to the backend, withholding what it logs meanwhile.
+
+    A backend may log what it was given or is about to hand back, or log
+    it and then raise, and a token it is reading is one nothing has
+    registered until the call is over. So every record made while it
+    runs is withheld whole (:func:`worsaga.redact.withholding_records`),
+    whichever logger made it and wherever it was going.
+    """
+    with withholding_records():
+        return call(*args)
+
+
 def _read(
     backend: Any, service: str, username: str, *, what: str = "token",
 ) -> str | None:
@@ -494,7 +510,7 @@ def _read(
     failure = None
     value = None
     try:
-        value = backend.get_password(service, username)
+        value = _ask(backend.get_password, service, username)
     except Exception as exc:  # noqa: BLE001 - restated below, without a chain
         failure = _kind(exc)
     if failure is not None:
@@ -567,7 +583,7 @@ def _entry_persistence(backend: Any, service: str, username: str) -> int | None:
     if not callable(resolve):
         return _UNREAD
     try:
-        found = resolve(service, username)
+        found = _ask(resolve, service, username)
     except Exception:  # noqa: BLE001 - unknown, and said to be
         return _UNREAD
     if found is None:
@@ -591,12 +607,12 @@ def _write(
 ) -> None:
     """Write one entry; with *persistence*, for this write only."""
     if persistence is None or _persist_setting(backend) is None:
-        backend.set_password(service, username, value)
+        _ask(backend.set_password, service, username, value)
         return
     setting = backend.persist
     backend.persist = persistence
     try:
-        backend.set_password(service, username, value)
+        _ask(backend.set_password, service, username, value)
     finally:
         backend.persist = setting
 
@@ -620,14 +636,14 @@ def _drop_displaced(
         return None
     target = compound(username, service)
     try:
-        held = backend.get_password(target, username)
+        held = _ask(backend.get_password, target, username)
         if held is None:
             return None
         remember_secret(held)
         if held != value:
             return None
-        backend.delete_password(target, username)
-        if backend.get_password(target, username) is None:
+        _ask(backend.delete_password, target, username)
+        if _ask(backend.get_password, target, username) is None:
             return None
     except Exception:  # noqa: BLE001 - said below, without the backend's words
         pass
@@ -674,7 +690,7 @@ def _put_back(
         ))
     try:
         if previous is None:
-            backend.delete_password(service, username)
+            _ask(backend.delete_password, service, username)
         else:
             _write(backend, service, username, previous, persistence=persistence)
         after = _read(backend, service, username)
@@ -717,7 +733,7 @@ def _store_and_check(
     """Write *token* and read it back: None when the entry holds it, else why not."""
     name = _backend_name(backend)
     try:
-        backend.set_password(service, username, token)
+        _ask(backend.set_password, service, username, token)
     except NotImplementedError:
         # How a store that only reads refuses; a chain would pass the
         # write on to the next store, which nothing here has checked.
@@ -877,7 +893,7 @@ def delete_token(
         return False
     failure = None
     try:
-        backend.delete_password(service, username)
+        _ask(backend.delete_password, service, username)
     except NotImplementedError:
         failure = "it only reads entries and removes none"
     except Exception as exc:  # noqa: BLE001 - restated below, without a chain

@@ -13,7 +13,9 @@ leave", applied at every boundary where data crosses out of the process:
 - the CLI's stdout/stderr (:class:`RedactingStream`),
 - the MCP tool result, and any exception a tool call raises,
 - every log record made while either of those is running
-  (:func:`install_log_redaction`),
+  (:func:`install_log_redaction`), and every one made while a credential
+  store is asked for a secret, which is withheld whole
+  (:func:`withholding_records`),
 - the local SQLite cache (:func:`worsaga.cache.sanitize_payload`),
 - the record factories that carry a Moodle-supplied URL through.
 
@@ -111,6 +113,7 @@ import re
 import threading
 import traceback
 import urllib.parse
+from collections.abc import Mapping
 from typing import Any, Iterable, Iterator, Sequence
 
 from worsaga.controls import cut_point, split_unfinished, strip_control_sequences
@@ -1338,6 +1341,45 @@ class RedactingBytesStream:
         return getattr(self.__dict__["_stream"], name)
 
 
+#: The attributes every log record has from the start, and the two a
+#: formatter gives it; any other attribute came from a call's ``extra``.
+_RECORD_FIELDS = frozenset(
+    logging.LogRecord("", logging.NOTSET, "", 0, "", (), None).__dict__,
+) | {"message", "asctime"}
+
+#: Set while a credential store is asked to read, write or remove a
+#: secret (:func:`withholding_records`): every record made in this context
+#: meanwhile is withheld whole.
+_withholding: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "worsaga_withholding_records", default=False,
+)
+
+
+@contextlib.contextmanager
+def withholding_records() -> Iterator[None]:
+    """Withhold every log record made in this context while the block runs.
+
+    For a call that can log a secret before anything could register it:
+    a credential-store backend asked for a token may log the value it is
+    about to return, or log it and then raise, and the redactor learns
+    the value only once the call is over. A record made meanwhile, by any
+    logger, keeps its level and its logger's name and says nothing else:
+    its message, arguments, traceback, stack and ``extra`` fields are all
+    replaced. Records other threads make meanwhile are cleaned as usual.
+
+    The logging hooks are installed for the block (shared with any that
+    are already in place, see :func:`install_log_redaction`), so this
+    holds whether or not a command or a session has installed them.
+    """
+    handle = install_log_redaction()
+    marker = _withholding.set(True)
+    try:
+        yield
+    finally:
+        _withholding.reset(marker)
+        handle.remove()
+
+
 class RedactingLogFilter(logging.Filter):
     """Redacts every log record, message and traceback alike.
 
@@ -1358,37 +1400,84 @@ class RedactingLogFilter(logging.Filter):
     redacted, for the same reason the handlers are filtered at all: the
     message quotes what a server said, and a handler holding the original
     stream writes control sequences and direction overrides from it to the
-    terminal as they came. The message as interpolated, the formatted
+    terminal as they came. The arguments, the message as interpolated from
+    them, every field a call added through ``extra``, the formatted
     traceback and the stack are each cleaned. The exception itself is then
     taken off the record, because a handler that draws its traceback from
     the exception object - FastMCP's own does - would otherwise print it
     from there, past everything done here; the handler prints the cleaned
-    traceback text instead.
+    traceback text instead. A record that cannot be cleaned is withheld.
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
-        _clean_record(record)
+        _clean_or_withhold(record)
         return True
+
+
+#: Stands in for a log message that could not be cleaned. Says nothing
+#: about what it replaced.
+_RECORD_WITHHELD = "(log message withheld: it could not be redacted)"
+
+#: Stands in for a log message made while a credential store was asked for
+#: a secret (:func:`withholding_records`).
+_RECORD_WITHHELD_ASKING = (
+    "(log message withheld: it was made while the credential store was "
+    "being read or written)"
+)
+
+#: Stands in for a withheld record's ``extra`` fields, which a formatter
+#: may name and must still find.
+_FIELD_WITHHELD = "(withheld)"
+
+
+def _fit_value(value: Any) -> Any:
+    """*value* as a log record may carry it: its text fit to leave.
+
+    Text is made fit to leave. Anything else is left as it is unless the
+    text it formats as holds something to strike, when that cleaned text
+    stands in for it: a format such as ``%.24s`` shows only the start of
+    what it is given, and a secret cut short there is one no later look
+    at the message can recognise.
+    """
+    if isinstance(value, str):
+        return fit_to_leave(value)
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    text = str(value)
+    cleaned = fit_to_leave(text)
+    return value if cleaned == text else cleaned
 
 
 def _clean_record(record: logging.LogRecord) -> None:
     """Make *record* fit to leave, in place: what every log hook here does.
 
-    The message as interpolated, the formatted traceback and the stack;
-    then the exception itself comes off (see :class:`RedactingLogFilter`).
-    Running it on a record it has already cleaned changes nothing.
+    The arguments before they are interpolated, so a format that shows
+    part of one cannot cut a secret short of being recognised; the
+    message as interpolated; every field ``extra`` gave it; the formatted
+    traceback and the stack; then the exception itself comes off (see
+    :class:`RedactingLogFilter`). Raises when the record cannot be
+    formatted, for the caller to withhold it. A record made while records
+    are withheld (:func:`withholding_records`) is withheld here. Running
+    it on a record it has already cleaned changes nothing.
     """
-    try:
-        message = record.getMessage()
-    except Exception:  # pragma: no cover - a broken record formats later
-        message = None
-    if message is not None:
-        cleaned = fit_to_leave(message)
-        if cleaned != message:
-            record.msg = cleaned
-            # The message is already interpolated; leaving the arguments
-            # would interpolate it a second time.
-            record.args = None
+    if _withholding.get():
+        _withhold(record.__dict__, _RECORD_WITHHELD_ASKING)
+        return
+    args = record.args
+    if isinstance(args, tuple):
+        record.args = tuple(_fit_value(arg) for arg in args)
+    elif isinstance(args, Mapping):
+        record.args = {key: _fit_value(arg) for key, arg in args.items()}
+    message = record.getMessage()
+    cleaned = fit_to_leave(message)
+    if cleaned != message:
+        record.msg = cleaned
+        # The message is already interpolated; leaving the arguments
+        # would interpolate it a second time.
+        record.args = None
+    fields = record.__dict__
+    for name in [name for name in fields if name not in _RECORD_FIELDS]:
+        dict.__setitem__(fields, name, _fit_value(fields[name]))
     if record.exc_info and not record.exc_text:
         record.exc_text = "".join(
             traceback.format_exception(*record.exc_info)
@@ -1400,9 +1489,51 @@ def _clean_record(record: logging.LogRecord) -> None:
         record.stack_info = fit_to_leave(record.stack_info)
 
 
-#: Stands in for a log message that could not be cleaned. Says nothing
-#: about what it replaced.
-_RECORD_WITHHELD = "(log message withheld: it could not be redacted)"
+def _withhold(fields: dict[str, Any], text: str = _RECORD_WITHHELD) -> None:
+    """Replace everything a record's attributes *fields* say with *text*."""
+    for name in [name for name in fields if name not in _RECORD_FIELDS]:
+        dict.__setitem__(fields, name, _FIELD_WITHHELD)
+    for name, value in (
+        ("msg", text), ("args", None), ("exc_info", None),
+        ("exc_text", None), ("stack_info", None),
+    ):
+        dict.__setitem__(fields, name, value)
+
+
+def _clean_or_withhold(record: logging.LogRecord) -> None:
+    """Clean *record*, or withhold it whole when it cannot be cleaned."""
+    try:
+        _clean_record(record)
+    except Exception:
+        _withhold(record.__dict__)
+
+
+class _CleaningRecordDict(dict):
+    """A log record's attributes, cleaning each one ``extra`` adds.
+
+    ``Logger.makeRecord`` gives a record the fields a call passed in
+    ``extra`` after the record factory has returned it, assigning them to
+    the record's ``__dict__`` one item at a time: the one part of making a
+    record that no factory sees, and so the one that reached a handler of
+    a logger that does not propagate as it was given. A record the factory
+    makes carries this dict, so each such field is made fit to leave as it
+    is added (withheld, while records are), whichever handler the record
+    goes to. A field that cannot be cleaned withholds the whole record.
+    Everything else reads and writes it as the plain dict it is.
+    """
+
+    __slots__ = ()
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        if _withholding.get():
+            value = _FIELD_WITHHELD
+        else:
+            try:
+                value = _fit_value(value)
+            except Exception:
+                value = _FIELD_WITHHELD
+                _withhold(self)
+        super().__setitem__(key, value)
 
 
 class _RecordFactory:
@@ -1435,14 +1566,14 @@ class _RecordFactory:
     def __call__(self, *args: Any, **kwargs: Any) -> logging.LogRecord:
         record = self.previous(*args, **kwargs)
         if self.holders:
+            _clean_or_withhold(record)
             try:
-                _clean_record(record)
-            except Exception:
-                record.msg = _RECORD_WITHHELD
-                record.args = None
-                record.exc_info = None
-                record.exc_text = None
-                record.stack_info = None
+                record.__dict__ = _CleaningRecordDict(record.__dict__)
+            except (AttributeError, TypeError):
+                # A record of a host's own kind that keeps no ordinary
+                # attribute dict: its extra fields are cleaned by the
+                # filters alone.
+                pass
         return record
 
 
@@ -1641,4 +1772,5 @@ __all__ = [
     "remember_secret",
     "remove_log_redaction",
     "secret_forms",
+    "withholding_records",
 ]

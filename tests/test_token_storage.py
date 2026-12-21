@@ -50,6 +50,52 @@ def _write(path, **content):
     return path
 
 
+@contextlib.contextmanager
+def _chatty_backend(store, monkeypatch, *, raises=False):
+    """Make *store* log what it reads before handing it back, as a backend may.
+
+    Through a logger that reaches the root's handlers, and through one
+    that does not propagate and has a handler of its own, in the message
+    and in an ``extra`` field the latter's format shows. Yields the
+    lines both handlers emitted.
+    """
+    import logging
+
+    from worsaga.redact import remove_log_redaction
+
+    real_get = store.get_password
+
+    def chatty(service, username):
+        value = real_get(service, username)
+        logging.getLogger("keyring.backends.chatty").warning("returning %s", value)
+        quiet.warning("returning %s", value, extra={"detail": value})
+        if raises:
+            raise RuntimeError("the keychain went away")
+        return value
+
+    lines = []
+
+    class Keep(logging.Handler):
+        def emit(self, record):
+            lines.append(self.format(record))
+
+    root_keep = Keep()
+    quiet_keep = Keep()
+    quiet_keep.setFormatter(logging.Formatter("%(message)s [%(detail)s]"))
+    quiet = logging.getLogger("keyring.backends.quiet")
+    quiet.propagate = False
+    quiet.addHandler(quiet_keep)
+    logging.getLogger().addHandler(root_keep)
+    monkeypatch.setattr(store, "get_password", chatty)
+    try:
+        yield lines
+    finally:
+        logging.getLogger().removeHandler(root_keep)
+        quiet.removeHandler(quiet_keep)
+        quiet.propagate = True
+        remove_log_redaction()
+
+
 def _run(argv, capsys, *, stdin_tty=None):
     code = 0
     try:
@@ -217,49 +263,45 @@ class TestLoadingFromTheStore:
 
         assert STORE_TOKEN in known_secrets()
 
-    def test_what_a_backend_logs_at_server_startup_is_filtered(
-        self, memory_store, no_env_token, config_path, monkeypatch,
+    @pytest.mark.parametrize("raises", [False, True], ids=["returns", "raises"])
+    def test_what_a_backend_logs_at_server_startup_is_withheld(
+        self, memory_store, no_env_token, config_path, monkeypatch, raises,
     ):
-        """The log filter is in place before the store is read."""
+        """The token is in the store alone, so nothing knows it yet.
+
+        The backend logs the value it is about to hand back, or logs it
+        and then fails, on a logger that reaches the root's handlers and
+        on one with a handler of its own, in the message and in a field.
+        """
         pytest.importorskip("mcp")
-        import logging
         import sys
 
         from worsaga import mcp_server
-        from worsaga.redact import remove_log_redaction
 
-        _write(
-            config_path, url=SITE, userid=42, token=FILE_TOKEN,
-            token_store="keyring",
-        )
+        _write(config_path, url=SITE, userid=42, token_store="keyring")
         memory_store.entries[(SERVICE, USER)] = STORE_TOKEN
-        real_get = memory_store.get_password
-
-        def chatty(service, username):
-            logging.getLogger("keyring.backends.chatty").warning(
-                "looking beside %s", FILE_TOKEN,
-            )
-            return real_get(service, username)
-
-        monkeypatch.setattr(memory_store, "get_password", chatty)
-        logged = []
-
-        class Keep(logging.Handler):
-            def emit(self, record):
-                logged.append(record.getMessage())
-
-        keep = Keep()
-        logging.getLogger().addHandler(keep)
         monkeypatch.setattr(mcp_server.mcp, "run", lambda *args, **kwargs: None)
         monkeypatch.setattr(sys, "stderr", sys.stderr)
-        try:
-            mcp_server.main()
-        finally:
-            logging.getLogger().removeHandler(keep)
-            remove_log_redaction()
 
-        assert logged
-        assert not any(FILE_TOKEN in line for line in logged), logged
+        with _chatty_backend(memory_store, monkeypatch, raises=raises) as logged:
+            mcp_server.main()
+
+        assert len(logged) >= 2                              # it did log
+        assert not any(STORE_TOKEN in line for line in logged), logged
+
+    @pytest.mark.parametrize("raises", [False, True], ids=["returns", "raises"])
+    def test_what_a_backend_logs_during_a_command_is_withheld(
+        self, memory_store, no_env_token, config_path, monkeypatch, capsys, raises,
+    ):
+        _write(config_path, url=SITE, userid=42, token_store="keyring")
+        memory_store.entries[(SERVICE, USER)] = STORE_TOKEN
+
+        with _chatty_backend(memory_store, monkeypatch, raises=raises) as logged:
+            _, out, err = _run(["--json", "doctor"], capsys)
+
+        assert len(logged) >= 2
+        assert not any(STORE_TOKEN in line for line in logged), logged
+        assert STORE_TOKEN not in out + err
 
 
 #: Shaped like a Moodle token, and assembled so no tracked file holds one.
