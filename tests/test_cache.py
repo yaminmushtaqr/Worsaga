@@ -546,6 +546,37 @@ class TestCacheStore:
                 )
             ] == ["grade_updated"]
 
+    @pytest.mark.parametrize("column", ["detail", "item_key", "category"])
+    def test_a_value_that_is_not_text_does_not_end_the_read(
+        self, column, tmp_path,
+    ):
+        """SQLite decodes a TEXT value as it fetches the row.
+
+        One that is not valid UTF-8 fails there, before anything here
+        can decide to skip it, so the newest row being damaged used to
+        cost every event behind it.
+        """
+        values = {
+            "category": "'grades'", "item_key": "'g:9'",
+            "detail": "'{\"kind\": \"grade_updated\"}'",
+        }
+        values[column] = "CAST(X'80' AS TEXT)"
+        with self._store(tmp_path) as store:
+            self._feed_with_unreadable_rows_on_top(store)
+            store._conn.execute(
+                "INSERT INTO changes (site, category, item_key, kind, detail,"
+                " detected_at) VALUES ('site', {category}, {item_key},"
+                " 'grade_updated', {detail}, 900)".format(**values),
+            )
+            store.commit()
+
+            assert [
+                c["kind"] for c in store.get_changes("site", limit=1)
+            ] == ["grade_updated"]
+            page = store.get_changes("site", limit=50)
+            assert [c["item_key"] for c in page] == ["g:1", "d:1"]
+            assert [c["category"] for c in page] == ["grades", "deadlines"]
+
     def test_embedded_token_value_never_reaches_disk(self, tmp_path):
         path = tmp_path / "cache.db"
         with CacheStore(path) as store:

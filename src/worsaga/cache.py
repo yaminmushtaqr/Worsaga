@@ -2612,8 +2612,17 @@ class CacheStore:
         The key is passed through :func:`sanitize_key` on the way out as
         well as on the way in, so a row written before keys were scrubbed
         is not replayed with whatever its key held.
+
+        The three columns are fetched as bytes and made into text here.
+        SQLite hands a TEXT value back by decoding it, and one that is
+        not valid UTF-8 fails that conversion while the row is being
+        fetched - which is before this method has the row to skip, so a
+        single such value ended the read for every event behind it.
         """
-        query = "SELECT category, item_key, detail FROM changes WHERE site = ?"
+        query = (
+            "SELECT CAST(category AS BLOB), CAST(item_key AS BLOB),"
+            " CAST(detail AS BLOB) FROM changes WHERE site = ?"
+        )
         params: list[Any] = [scope]
         if since_ts is not None:
             query += " AND detected_at >= ?"
@@ -2635,13 +2644,16 @@ class CacheStore:
         results: list[dict[str, Any]] = []
         cursor = self._conn.execute(query, params)
         try:
-            for row_category, item_key, detail in cursor:
+            for stored_category, stored_key, detail in cursor:
                 change = _decoded(detail)
+                try:
+                    row_category = stored_category.decode("utf-8")
+                    item_key = stored_key.decode("utf-8")
+                except (AttributeError, UnicodeDecodeError):
+                    # A name or a key that is not text: no event either.
+                    change = None
                 if not isinstance(change, dict):
-                    logger.debug(
-                        "skipped a recorded %s change that is not an event",
-                        row_category,
-                    )
+                    logger.debug("skipped a recorded change that is not an event")
                     continue
                 change["category"] = row_category
                 change["item_key"] = sanitize_key(item_key)
