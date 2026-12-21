@@ -108,6 +108,7 @@ from worsaga.principal import (
     resolve_read_scope,
     scope_from_meta_key,
     scope_key,
+    scope_origin,
     scope_principal,
     scopes_for_origin,
 )
@@ -881,12 +882,11 @@ def _last_sync_keys(
     pending rows. Once the migration has run only scopes are consulted,
     and anything it left behind stays invisible here too.
     """
-    known = _known_scopes(conn)
-    stamps = _principal_stamps(conn)
-    candidates = read_candidates(known, stamps)
+    known, stamps, pending = _read_snapshot(conn, _SCOPED_TABLES)
+    candidates = _offline_candidates(known, stamps, pending)
     scope = resolve_read_scope(candidates, site, principal)
     keys = [] if scope is None else [scope]
-    if not _migration_is_pending(conn):
+    if not pending:
         return keys
     origin = canonical_origin(site)
     legacy = sorted(
@@ -903,10 +903,63 @@ def _last_sync_keys(
 
 def _known_scopes(conn: sqlite3.Connection) -> set[str]:
     """Return every key *conn*'s cache holds rows under or has stamped."""
-    rows = conn.execute(
-        " UNION ".join(f"SELECT site FROM {table}" for table in _SCOPED_TABLES)
-    ).fetchall()
-    return {str(row[0]) for row in rows} | set(_principal_stamps(conn))
+    return _read_snapshot(conn, _SCOPED_TABLES)[0]
+
+
+def _read_snapshot(
+    conn: sqlite3.Connection,
+    tables: tuple[str, ...],
+    *,
+    marker: str = SCOPE_MIGRATION_META_KEY,
+    version: int = SCOPE_MIGRATION_VERSION,
+) -> tuple[set[str], dict[str, int | None], bool]:
+    """Return ``(keys, stamps, pending)`` as one moment of the store had them.
+
+    Everything an offline read resolves an account from: every key the
+    *tables* hold rows under or a stamp names, the stamps themselves, and
+    whether the keying migration is still waiting. Shared by both stores.
+
+    Read inside **one** transaction, because the three are only
+    meaningful together. They used to be separate statements, and a
+    migration that committed between them moved a stamp from a legacy
+    key to its scope after the keys had been listed and before the
+    stamps were: the legacy key was then in the list with no stamp
+    against it, counted for nobody, and a store holding two accounts
+    resolved to the other one.
+
+    A caller already inside a transaction is reading one moment as it
+    is, and is left in it.
+    """
+    own = not conn.in_transaction
+    if own:
+        conn.execute("BEGIN")
+    try:
+        stamps = _principal_stamps(conn)
+        rows = conn.execute(
+            " UNION ".join(f"SELECT site FROM {table}" for table in tables)
+        ).fetchall()
+        pending = _migration_is_pending(conn, marker=marker, version=version)
+    finally:
+        if own and conn.in_transaction:
+            conn.execute("COMMIT")
+    return {str(row[0]) for row in rows} | set(stamps), stamps, pending
+
+
+def _offline_candidates(
+    known: set[str], stamps: dict[str, int | None], pending: bool,
+) -> set[str]:
+    """Return the account scopes an offline read has to choose between.
+
+    :func:`worsaga.principal.read_candidates`, with one condition on it:
+    a stamped legacy key stands for the account it is waiting to become
+    only **while the keying migration is pending**. Once that has run,
+    whatever is still under a legacy key was left there on purpose and
+    is read by nothing, and a stamp kept with it is a record of whose it
+    was, not an account with rows to read. Counting it for ever made a
+    store with one account in it look like a store with two, and every
+    offline read of it came back empty.
+    """
+    return read_candidates(known, stamps if pending else {})
 
 
 def _principal_stamps(conn: sqlite3.Connection) -> dict[str, int | None]:
@@ -932,20 +985,47 @@ def _principal_stamps(conn: sqlite3.Connection) -> dict[str, int | None]:
     return stamps
 
 
-def _migration_is_pending(conn: sqlite3.Connection) -> bool:
+def _migration_is_pending(
+    conn: sqlite3.Connection,
+    *,
+    marker: str = SCOPE_MIGRATION_META_KEY,
+    version: int = SCOPE_MIGRATION_VERSION,
+) -> bool:
     """Whether this database has not yet had the per-account keying pass."""
     try:
         row = conn.execute(
-            "SELECT value FROM meta WHERE key = ?", (SCOPE_MIGRATION_META_KEY,),
+            "SELECT value FROM meta WHERE key = ?", (marker,),
         ).fetchone()
     except sqlite3.Error:
         return False
     if row is None:
         return True
     try:
-        return int(str(row[0]).strip()) < SCOPE_MIGRATION_VERSION
+        return int(str(row[0]).strip()) < version
     except (TypeError, ValueError):
         return True
+
+
+def _attributable_legacy_keys(
+    stamps: dict[str, int | None], scope: str,
+) -> list[str]:
+    """Return the legacy keys whose stamp names *scope*'s own account.
+
+    The site-only keys of the same origin that an older Worsaga stamped
+    with the same user id: rows the keying migration files under *scope*
+    when it runs, and whatever it deliberately left behind afterwards.
+    Either way they are that account's, by the store's own record.
+    Nothing for a *scope* that is itself a legacy key.
+    """
+    owner = scope_principal(scope)
+    if owner is None:
+        return []
+    origin = scope_origin(scope)
+    return sorted(
+        key for key, stamped in stamps.items()
+        if stamped == owner and not is_scoped_key(key)
+        and canonical_origin(key) == origin
+    )
 
 
 class CacheStore:
@@ -1624,12 +1704,14 @@ class CacheStore:
     def _read_candidates(self) -> set[str]:
         """Return the scopes an offline read has to choose between.
 
-        See :func:`worsaga.principal.read_candidates`: an account whose
-        rows are still waiting under a stamped legacy key counts, though
-        nothing can be read from it until the keying pass has moved them.
+        See :func:`_offline_candidates`: while the keying pass is still
+        waiting, an account whose rows sit under a stamped legacy key
+        counts, though nothing can be read from it until they are moved.
+        Keys, stamps and the migration's state come from one moment of
+        the store (:func:`_read_snapshot`).
         """
-        return read_candidates(
-            _known_scopes(self._conn), _principal_stamps(self._conn),
+        return _offline_candidates(
+            *_read_snapshot(self._conn, _SCOPED_TABLES),
         )
 
     def scopes_for(self, site: str) -> list[str]:
@@ -1667,6 +1749,15 @@ class CacheStore:
         the same Moodle, the same account on another one — are untouched,
         because they are keyed differently and this deletes by key.
 
+        One thing does go with it: rows still under a legacy key that the
+        store's own stamp attributes to this same account
+        (:func:`_attributable_legacy_keys`). While the keying migration
+        is deferred those are this account's rows that have simply not
+        been moved yet, and left behind they would be filed under the
+        scope the moment the migration ran — an account purged and then
+        put back. Found and deleted inside the same transaction, so the
+        migration cannot land between the two.
+
         Refused on a cache a newer Worsaga wrote. Deleting by a key this
         build constructed assumes the key still means what it meant, which
         is the one assumption that store has withdrawn.
@@ -1674,14 +1765,19 @@ class CacheStore:
         removed = 0
         self._conn.execute("BEGIN IMMEDIATE")
         try:
-            for table in _SCOPED_TABLES:
-                cursor = self._conn.execute(
-                    f"DELETE FROM {table} WHERE site = ?", (scope,),
+            keys = [scope, *_attributable_legacy_keys(
+                _principal_stamps(self._conn), scope,
+            )]
+            for key in keys:
+                for table in _SCOPED_TABLES:
+                    cursor = self._conn.execute(
+                        f"DELETE FROM {table} WHERE site = ?", (key,),
+                    )
+                    removed += max(0, cursor.rowcount)
+                self._conn.execute(
+                    "DELETE FROM meta WHERE key = ?",
+                    (principal_meta_key(key),),
                 )
-                removed += max(0, cursor.rowcount)
-            self._conn.execute(
-                "DELETE FROM meta WHERE key = ?", (principal_meta_key(scope),),
-            )
             self._conn.execute("COMMIT")
         except BaseException:
             self._rollback_quietly()

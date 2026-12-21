@@ -51,6 +51,10 @@ DEMO_SCOPE = scope_key(DEMO_SITE, DEMO_USERID)
 #: implementation back and exercise it.
 _REAL_LOCAL_BINDING = autosync._local_binding
 
+#: The same, for tests that watch a store's statements go by and need a
+#: second connection nothing is watching.
+_REAL_CONNECT = sqlite3.connect
+
 
 class _Principal:
     """Minimal client stand-in with a fixed verified identity."""
@@ -2385,6 +2389,290 @@ class TestRowsStillWaitingToBeKeyedAreAnAccountToo:
         assert get_recent_changes(SITE, cache_path=path, since_ts=0) == []
 
 
+def _another_opener(store_class, path, migration):
+    """Return a call that lets a second process try the keying pass, now.
+
+    A real store object on its own connection, running the real
+    migration, and giving up at once if the database is locked — which
+    is what the migration does anyway: it defers itself and the store
+    opens regardless.
+    """
+    def _try():
+        other = store_class.__new__(store_class)
+        other.path = path
+        other.refuses_writes = None
+        other._is_another_process = True
+        other._conn = _REAL_CONNECT(path, isolation_level=None, timeout=0)
+        try:
+            getattr(other, migration)()
+        finally:
+            other.close()
+
+    return _try
+
+
+def _at_statement(position, action, *, after=()):
+    """Return a trace callback that runs *action* once, mid-way through.
+
+    At the *position*-th statement the watched connection is about to
+    run — counted from the first one, or from the statement after the
+    last of the *after* markers, each of which has to go by in order.
+    """
+    waiting = list(after)
+    state = {"count": 0, "fired": False}
+
+    def _trace(statement):
+        if state["fired"]:
+            return
+        if waiting:
+            if waiting[0] in statement:
+                waiting.pop(0)
+            return
+        state["count"] += 1
+        if state["count"] == position:
+            state["fired"] = True
+            action()
+
+    return _trace
+
+
+class TestAKeyingPassThatLandsMidReadNeverPicksTheOtherAccount:
+    """Keys, stamps and the pass's own state are one moment or nothing.
+
+    Read in separate statements, a keying pass committing between them
+    moved a stamp after the keys had been listed: the legacy key was in
+    the list with nothing against it, counted for nobody, and a store
+    holding two accounts answered with the second one's rows. Whenever
+    the pass lands, the answer has to be the one it is before or after:
+    two accounts, so nothing.
+    """
+
+    POSITIONS = range(1, 9)
+
+    @pytest.mark.parametrize("position", POSITIONS)
+    def test_the_cache(self, tmp_path, monkeypatch, position):
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, principal=41)
+        other = scope_key(SITE, 77)
+        with monkeypatch.context() as patched:
+            defer_the_keying(patched, CacheStore, "_namespace_rows_locked")
+            cache = CacheStore(path)
+        with cache:
+            assert cache.bind_principal(other, 77) is True
+            cache.record_sync_run(other, 400, 500, {})
+            assert cache.read_scope(SITE) is None
+            cache._conn.set_trace_callback(_at_statement(
+                position,
+                _another_opener(CacheStore, path, "_namespace_legacy_rows"),
+            ))
+            assert cache.read_scope(SITE) is None
+
+    @pytest.mark.parametrize("position", POSITIONS)
+    def test_the_last_sync_time(self, tmp_path, monkeypatch, position):
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, principal=41)
+        other = scope_key(SITE, 77)
+        with monkeypatch.context() as patched:
+            defer_the_keying(patched, CacheStore, "_namespace_rows_locked")
+            with CacheStore(path) as cache:
+                assert cache.bind_principal(other, 77) is True
+                cache.record_sync_run(other, 400, 500, {})
+        trace = _at_statement(
+            position,
+            _another_opener(CacheStore, path, "_namespace_legacy_rows"),
+        )
+
+        def _watched(*args, **kwargs):
+            conn = _REAL_CONNECT(*args, **kwargs)
+            conn.set_trace_callback(trace)
+            return conn
+
+        with monkeypatch.context() as patched:
+            patched.setattr(sqlite3, "connect", _watched)
+            assert read_last_sync_at(SITE, path) is None
+
+    @pytest.mark.parametrize("position", POSITIONS)
+    def test_the_index(self, tmp_path, monkeypatch, position):
+        path = tmp_path / "search.db"
+        TestIndexNamespaceMigration()._seed(path, principal=41)
+        other = scope_key(SITE, 77)
+        with monkeypatch.context() as patched:
+            defer_the_keying(
+                patched, TextIndexStore, "_namespace_documents_locked",
+            )
+            store = TextIndexStore(path)
+        with store:
+            assert store.bind_principal(other, 77) is True
+            store.upsert_document(
+                other, "101:theirs", "fp",
+                {"course_id": 101, "file_name": "theirs.pdf"},
+                [(1, "comparative advantage")], now=500,
+            )
+            assert store.read_scope(SITE) is None
+            store._conn.set_trace_callback(_at_statement(
+                position, _another_opener(
+                    TextIndexStore, path, "_namespace_legacy_documents",
+                ),
+            ))
+            assert store.read_scope(SITE) is None
+
+    def test_the_pass_these_tests_interleave_is_the_real_one(self, tmp_path):
+        """The control: left alone, the second opener does migrate."""
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, principal=41)
+        _another_opener(CacheStore, path, "_namespace_legacy_rows")()
+        assert raw_site_keys(path) == {scope_key(SITE, 41)}
+
+
+class TestAStampLeftBehindIsNotAnAccountForEver:
+    """Only while the keying pass is waiting does a legacy stamp count.
+
+    Afterwards whatever is still under a legacy key was left there on
+    purpose and is read by nothing. Its stamp went on standing in for an
+    account all the same, so a store with one account in it looked like
+    a store with two and every offline read came back empty.
+    """
+
+    def test_the_index(self, tmp_path):
+        path = tmp_path / "search.db"
+        with TextIndexStore(path) as store:
+            store.bind_principal(scope_key(SITE, 77), 77)
+            store.upsert_document(
+                scope_key(SITE, 77), "101:theirs", "fp",
+                {"course_id": 101, "file_name": "theirs.pdf"},
+                [(1, "comparative advantage")], now=500,
+            )
+        # The keying pass has run. What follows is what it leaves when a
+        # course had been rebuilt in full: the older copy, stamp kept.
+        TestIndexNamespaceMigration()._seed(path, principal=41)
+
+        with TextIndexStore(path) as store:
+            assert store.quarantined_scopes() == [SITE]
+            assert store.scopes_for(SITE) == [scope_key(SITE, 77)]
+            assert store.read_scope(SITE) == scope_key(SITE, 77)
+        assert search_text_index(SITE, "comparative", index_path=path)["hits"]
+        assert search_text_index(SITE, "elasticity", index_path=path)[
+            "hits"
+        ] == []
+
+    def test_the_cache_and_its_last_sync_time(self, tmp_path):
+        path = tmp_path / "cache.db"
+        scope = scope_key(SITE, 77)
+        with CacheStore(path) as cache:
+            cache.bind_principal(scope, 77)
+            cache.record_sync_run(scope, 400, 500, {})
+        conn = sqlite3.connect(path, isolation_level=None)
+        try:
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES (?, '41')",
+                (principal_meta_key(SITE),),
+            )
+            conn.execute(
+                "INSERT INTO sync_runs (site, started_at, finished_at,"
+                " summary) VALUES (?, 90, 100, '{}')", (SITE,),
+            )
+        finally:
+            conn.close()
+
+        with CacheStore(path) as cache:
+            assert cache.scopes_for(SITE) == [scope]
+            assert cache.read_scope(SITE) == scope
+        assert read_last_sync_at(SITE, path) == 500
+
+
+class TestPurgingAnAccountTakesItsWaitingRowsToo:
+    """A purge during a deferred keying pass used to be undone by it.
+
+    The account's older rows were still under the bare site key, stamped
+    and not yet moved. The purge deleted what was under the scope and
+    left those, and the pass then filed every one of them under the
+    scope it had just emptied.
+    """
+
+    def test_the_index(self, tmp_path, monkeypatch):
+        path = tmp_path / "search.db"
+        scope = scope_key(SITE, 41)
+        _legacy_index(path)
+        client = _CourseFilesClient()
+        del client.files[101]["week2.txt"]
+        with monkeypatch.context() as patched:
+            defer_the_keying(
+                patched, TextIndexStore, "_namespace_documents_locked",
+            )
+            build_text_index(client, index_path=path)
+            with TextIndexStore(path) as store:
+                # Two rebuilt under the scope, three older ones waiting.
+                assert store.purge_scope(scope) == 5
+
+        # The pass lands now, with nothing left for it to bring back.
+        for word in ("elasticity", "marginal", "binary"):
+            assert _hits(path, word) == []
+        with TextIndexStore(path) as store:
+            assert store.known_scopes() == set()
+        conn = sqlite3.connect(path)
+        try:
+            assert conn.execute("SELECT COUNT(*) FROM pages").fetchone()[0] == 0
+        finally:
+            conn.close()
+
+    def test_documents_nobody_is_named_for_are_not_this_account_s_to_purge(
+        self, tmp_path, monkeypatch,
+    ):
+        path = tmp_path / "search.db"
+        _legacy_index(path, stamped=False)
+        with TextIndexStore(path) as store:
+            assert store.purge_scope(scope_key(SITE, 41)) == 0
+            assert store.quarantined_scopes() == [SITE]
+        assert raw_site_keys(path, "documents") == {SITE}
+
+    def test_another_account_s_waiting_documents_are_left(
+        self, tmp_path, monkeypatch,
+    ):
+        path = tmp_path / "search.db"
+        _legacy_index(path)
+        with monkeypatch.context() as patched:
+            defer_the_keying(
+                patched, TextIndexStore, "_namespace_documents_locked",
+            )
+            with TextIndexStore(path) as store:
+                assert store.purge_scope(scope_key(SITE, 77)) == 0
+                assert store.purge_scope(scope_key(OTHER_SITE, 41)) == 0
+        assert _hits(path, "elasticity")
+
+    def test_the_cache(self, tmp_path, monkeypatch):
+        path = tmp_path / "cache.db"
+        scope = scope_key(SITE, 41)
+        seed_legacy_cache(path, principal=41)
+        with monkeypatch.context() as patched:
+            defer_the_keying(patched, CacheStore, "_namespace_rows_locked")
+            with CacheStore(path) as cache:
+                assert cache.bind_principal(scope, 41) is True
+                cache.record_sync_run(scope, 400, 500, {})
+                # One run under the scope, four older rows waiting.
+                assert cache.purge_scope(scope) == 5
+
+        with CacheStore(path) as cache:
+            assert cache.known_scopes() == set()
+        for table in ("items", "changes", "category_syncs", "sync_runs"):
+            assert raw_site_keys(path, table) == set()
+        assert get_recent_changes(
+            SITE, cache_path=path, since_ts=0, principal=41,
+        ) == []
+
+    def test_the_cache_leaves_another_account_s_waiting_rows(
+        self, tmp_path, monkeypatch,
+    ):
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, principal=41)
+        with monkeypatch.context() as patched:
+            defer_the_keying(patched, CacheStore, "_namespace_rows_locked")
+            with CacheStore(path) as cache:
+                assert cache.purge_scope(scope_key(SITE, 77)) == 0
+        assert get_recent_changes(
+            SITE, cache_path=path, since_ts=0, principal=41,
+        )
+
+
 class _CourseFilesClient:
     """An offline Moodle offering two courses of text files to index."""
 
@@ -2587,6 +2875,124 @@ class TestOnlyAFinishedCourseSupersedesItsOlderDocuments:
         assert _hits(path, "elasticity")
         # CS210 was, and is untouched by any of this.
         assert _hits(path, "binary")
+
+    @pytest.mark.parametrize("position", range(1, 13))
+    def test_a_pass_landing_mid_reconciliation_brings_nothing_back(
+        self, tmp_path, monkeypatch, position,
+    ):
+        """Looking, deleting and saying "rebuilt" are one step or none.
+
+        Another opener tries the keying pass at each statement after
+        the build has written and committed ECON101's one remaining
+        file. Whichever side of the reconciliation it lands on, the
+        withdrawn file's text stays out of search.
+        """
+        path = tmp_path / "search.db"
+        _legacy_index(path)
+        client = _CourseFilesClient()
+        del client.files[101]["week2.txt"]
+        real = TextIndexStore._namespace_documents_locked
+
+        def _busy_for_this_process(self):
+            if getattr(self, "_is_another_process", False):
+                return real(self)
+            raise sqlite3.OperationalError("database is locked")
+
+        trace = _at_statement(
+            position,
+            _another_opener(
+                TextIndexStore, path, "_namespace_legacy_documents",
+            ),
+            after=("INSERT INTO documents", "COMMIT"),
+        )
+
+        def _watched(*args, **kwargs):
+            conn = _REAL_CONNECT(*args, **kwargs)
+            conn.set_trace_callback(trace)
+            return conn
+
+        with monkeypatch.context() as patched:
+            patched.setattr(
+                TextIndexStore, "_namespace_documents_locked",
+                _busy_for_this_process,
+            )
+            patched.setattr(sqlite3, "connect", _watched)
+            result = build_text_index(client, index_path=path, course_id=101)
+
+        assert result["outcome"] == "success"
+        assert _hits(path, "marginal") == []
+        assert _hits(path, "elasticity")
+        assert _hits(path, "binary")
+
+    @pytest.mark.parametrize("recorded", [
+        '"101"', "true", "101", '{"101": 1}', "[true]", "[101.0]",
+        '["101"]', '[101, "102"]', "[[101]]", "null", "not json", "",
+    ])
+    def test_a_record_that_is_not_a_list_of_course_ids_is_no_record(
+        self, tmp_path, recorded,
+    ):
+        """It decides which documents are left behind, so it is read strictly."""
+        path = tmp_path / "search.db"
+        scope = scope_key(SITE, 41)
+        with TextIndexStore(path) as store:
+            store._set_meta(f"rebuilt_courses:{scope}", recorded)
+            assert store._rebuilt_courses(scope) == set()
+            store._set_meta(f"rebuilt_courses:{scope}", "[101, 102]")
+            assert store._rebuilt_courses(scope) == {101, 102}
+
+    def test_a_malformed_record_hides_no_course(self, tmp_path, monkeypatch):
+        """The JSON string "11" used to read as course 1, twice over."""
+        path = tmp_path / "search.db"
+        scope = scope_key(SITE, 41)
+        TestIndexNamespaceMigration()._seed(path, principal=41)
+        conn = sqlite3.connect(path, isolation_level=None)
+        try:
+            conn.execute("UPDATE documents SET course_id = 1")
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES (?, ?)",
+                (f"rebuilt_courses:{scope}", '"11"'),
+            )
+        finally:
+            conn.close()
+        with TextIndexStore(path) as store:
+            assert store.quarantined_scopes() == []
+            assert store.stats(scope)["documents"] == 1
+
+    def test_two_builds_finishing_at_once_both_keep_their_claim(
+        self, tmp_path, monkeypatch,
+    ):
+        """The record is read, added to and written back under one lock."""
+        path = tmp_path / "search.db"
+        scope = scope_key(SITE, 41)
+        _legacy_index(path)
+        with monkeypatch.context() as patched:
+            defer_the_keying(
+                patched, TextIndexStore, "_namespace_documents_locked",
+            )
+            first = TextIndexStore(path)
+            second = TextIndexStore(path)
+        turns = []
+
+        def _the_other_build():
+            # Between the first build reading the record and writing it.
+            try:
+                second.record_course_rebuilt(scope, 102)
+                turns.append("recorded")
+            except sqlite3.OperationalError:
+                turns.append("locked out")
+
+        with first, second:
+            second._conn.execute("PRAGMA busy_timeout = 0")
+            first._conn.set_trace_callback(_at_statement(
+                2, _the_other_build, after=("SELECT value FROM meta",),
+            ))
+            first.record_course_rebuilt(scope, 101)
+            first._conn.set_trace_callback(None)
+            assert turns, "the second build never got its turn"
+            if turns == ["locked out"]:
+                # Which, with a real wait instead of none, is "went second".
+                second.record_course_rebuilt(scope, 102)
+            assert first._rebuilt_courses(scope) == {101, 102}
 
     def test_a_build_that_ran_out_of_budget_hides_nothing_it_did_not_fetch(
         self, tmp_path, monkeypatch,

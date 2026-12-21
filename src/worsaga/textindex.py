@@ -69,11 +69,14 @@ import platformdirs
 from worsaga.cache import (
     StoreUnreadableError,
     _abandon,
+    _attributable_legacy_keys,
     _is_missing_schema,
     _mutates,
+    _offline_candidates,
     _open_read_only,
     _open_store,
     _principal_stamps,
+    _read_snapshot,
     _reads,
     _statements,
     sanitize_key,
@@ -96,7 +99,6 @@ from worsaga.principal import (
     is_scoped_key,
     known_principal,
     principal_meta_key,
-    read_candidates,
     report_quarantine,
     report_superseded,
     resolve_read_scope,
@@ -622,11 +624,21 @@ class TextIndexStore:
         if row is None:
             return set()
         try:
-            return {int(course_id) for course_id in json.loads(row[0])}
+            recorded = json.loads(row[0])
         except (TypeError, ValueError, RecursionError):
-            # Unreadable evidence is no evidence: the documents are
-            # adopted, which is what happens to every other course.
+            recorded = None
+        # Exactly what :meth:`record_course_rebuilt` writes, or nothing.
+        # This is the evidence that lets a course's older documents be
+        # left behind, so anything else is no evidence and the documents
+        # are adopted, as every other course's are. Read loosely, the
+        # JSON string ``"12"`` was courses 1 and 2 and ``true`` was
+        # course 1, neither of which anything had rebuilt.
+        if not isinstance(recorded, list) or not all(
+            isinstance(course_id, int) and not isinstance(course_id, bool)
+            for course_id in recorded
+        ):
             return set()
+        return set(recorded)
 
     @_mutates
     def record_course_rebuilt(self, scope: str, course_id: int) -> None:
@@ -644,7 +656,24 @@ class TextIndexStore:
         Recorded only while the keying pass is still waiting. Once it has
         run there are no legacy documents left for the answer to matter
         to, and an ordinary build writes nothing here.
+
+        The record is a list read, added to and written back, so it is
+        done under the write lock: two builds finishing different courses
+        at once used to read the same list and each write it back with
+        only their own course added. A build should not call this at all
+        but :meth:`reconcile_course`, which makes the claim in the same
+        transaction as the reconciliation the claim rests on.
         """
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._record_rebuilt_locked(scope, course_id)
+            self._conn.execute("COMMIT")
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def _record_rebuilt_locked(self, scope: str, course_id: int) -> None:
+        """:meth:`record_course_rebuilt` inside the caller's transaction."""
         if not self._keying_is_pending():
             return
         rebuilt = self._rebuilt_courses(scope) | {int(course_id)}
@@ -690,12 +719,15 @@ class TextIndexStore:
     def _read_candidates(self) -> set[str]:
         """Return the scopes an offline search has to choose between.
 
-        See :func:`worsaga.principal.read_candidates`: an account whose
-        documents are still waiting under a stamped legacy key counts.
+        See :func:`worsaga.cache._offline_candidates`: while the keying
+        pass is still waiting, an account whose documents sit under a
+        stamped legacy key counts. Keys, stamps and the migration's
+        state come from one moment of the store.
         """
-        return read_candidates(
-            self.known_scopes(), _principal_stamps(self._conn),
-        )
+        return _offline_candidates(*_read_snapshot(
+            self._conn, ("documents",),
+            marker=SCOPE_MIGRATION_META_KEY, version=SCOPE_MIGRATION_VERSION,
+        ))
 
     def scopes_for(self, site: str) -> list[str]:
         """Return the accounts' scopes this index holds for *site*."""
@@ -734,24 +766,41 @@ class TextIndexStore:
         no search can reach them once their document is gone, and no later
         purge can find them either: unreachable text that nothing can
         remove, which is the one outcome a purge must never produce.
+
+        Documents still under a legacy key that the store's own stamp
+        attributes to this same account go too, in the same transaction
+        (:func:`worsaga.cache._attributable_legacy_keys`). They are this
+        account's older documents: waiting to be filed under *scope*
+        while the keying pass is deferred, or left behind by it as the
+        stale copy of a course since rebuilt. The purge used to delete
+        the record of which courses had been rebuilt and leave those
+        documents where they were, so the pass then adopted every one of
+        them and a purged account's text was searchable again.
         """
+        removed = 0
         self._conn.execute("BEGIN IMMEDIATE")
         try:
-            removed = self._conn.execute(
-                "SELECT COUNT(*) FROM documents WHERE site = ?", (scope,),
-            ).fetchone()[0]
-            self._conn.execute(
-                "DELETE FROM pages WHERE doc_id IN"
-                " (SELECT id FROM documents WHERE site = ?)", (scope,),
-            )
-            self._conn.execute("DELETE FROM documents WHERE site = ?", (scope,))
-            self._conn.execute(
-                "DELETE FROM meta WHERE key IN (?, ?)",
-                (
-                    principal_meta_key(scope),
-                    f"{REBUILT_COURSES_META_PREFIX}{scope}",
-                ),
-            )
+            keys = [scope, *_attributable_legacy_keys(
+                _principal_stamps(self._conn), scope,
+            )]
+            for key in keys:
+                removed += self._conn.execute(
+                    "SELECT COUNT(*) FROM documents WHERE site = ?", (key,),
+                ).fetchone()[0]
+                self._conn.execute(
+                    "DELETE FROM pages WHERE doc_id IN"
+                    " (SELECT id FROM documents WHERE site = ?)", (key,),
+                )
+                self._conn.execute(
+                    "DELETE FROM documents WHERE site = ?", (key,),
+                )
+                self._conn.execute(
+                    "DELETE FROM meta WHERE key IN (?, ?)",
+                    (
+                        principal_meta_key(key),
+                        f"{REBUILT_COURSES_META_PREFIX}{key}",
+                    ),
+                )
             self._conn.execute("COMMIT")
         except BaseException:
             self._conn.execute("ROLLBACK")
@@ -995,24 +1044,53 @@ class TextIndexStore:
         once :meth:`scrub_keys` has moved whatever an earlier Worsaga
         stored under another key. The build runs that first.
         """
-        keep_keys = {sanitize_key(key) for key in keep_keys}
-        rows = self._conn.execute(
-            "SELECT id, doc_key FROM documents"
-            " WHERE site = ? AND course_id = ?",
-            (scope, int(course_id)),
-        ).fetchall()
-        stale = [(doc_id,) for doc_id, doc_key in rows
-                 if doc_key not in keep_keys]
-        if not stale:
-            return 0
+        return self.reconcile_course(scope, course_id, keep_keys)
+
+    @_mutates
+    def reconcile_course(
+        self,
+        scope: str,
+        course_id: int,
+        keep_keys: set[str],
+        *,
+        complete: bool = False,
+    ) -> int:
+        """Reconcile one course against *keep_keys*, and say so if *complete*.
+
+        :meth:`delete_missing`, and — when the caller's build has every
+        file the course offers in the index — the claim
+        :meth:`record_course_rebuilt` makes, in **one** write
+        transaction that also does the looking.
+
+        The three used to be separate: list the course's documents,
+        delete the stale ones, then record the course as rebuilt. A
+        keying pass that landed in between adopted the course's older
+        documents after the list had been made, so the withdrawn ones
+        among them were never seen and never deleted, and the record
+        arrived too late to have left them behind. Under one lock the
+        pass comes either before — and what it adopted is in the list
+        and reconciled — or after, and finds the record.
+
+        Returns the number of documents removed.
+        """
+        keep = {sanitize_key(key) for key in keep_keys}
         self._conn.execute("BEGIN IMMEDIATE")
         try:
+            rows = self._conn.execute(
+                "SELECT id, doc_key FROM documents"
+                " WHERE site = ? AND course_id = ?",
+                (scope, int(course_id)),
+            ).fetchall()
+            stale = [(doc_id,) for doc_id, doc_key in rows
+                     if doc_key not in keep]
             self._conn.executemany(
                 "DELETE FROM pages WHERE doc_id = ?", stale,
             )
             self._conn.executemany(
                 "DELETE FROM documents WHERE id = ?", stale,
             )
+            if complete:
+                self._record_rebuilt_locked(scope, course_id)
             self._conn.execute("COMMIT")
         except BaseException:
             self._conn.execute("ROLLBACK")
@@ -1530,14 +1608,16 @@ def build_text_index(
                 # budget stopped mid-course), so anything indexed that
                 # is no longer listed was deleted or renamed on Moodle.
                 # Week-scoped builds see only a slice and never delete.
-                removed += store.delete_missing(scope, cid, observed_keys)
-            if course_complete:
-                # Said only now, and only for this course: its documents
-                # are current and complete, so an older copy still
-                # waiting to be re-keyed is stale. Nothing is claimed for
-                # a course this run filtered out, could not fetch, or did
-                # not finish.
-                store.record_course_rebuilt(scope, cid)
+                #
+                # *complete* is said only now, and only for this course:
+                # its documents are current and complete, so an older
+                # copy still waiting to be re-keyed is stale. Nothing is
+                # claimed for a course this run filtered out, could not
+                # fetch, or did not finish. Reconciled and recorded in
+                # one transaction; see :meth:`reconcile_course`.
+                removed += store.reconcile_course(
+                    scope, cid, observed_keys, complete=course_complete,
+                )
             if budget_exhausted:
                 break
 
