@@ -1376,6 +1376,102 @@ class TestThePathCheckItself:
         )
 
 
+class _GradesWithFeedback:
+    """A live-site client whose only gradebook item carries feedback.
+
+    Live, not demo: demo mode digests feedback with a fixed key of its
+    own and never reads the one kept with the configuration.
+    """
+
+    base_url = "https://moodle.test.invalid"
+    verified_userid = 4242
+
+    def get_courses(self):
+        return [{"id": 201, "shortname": "ECON101", "fullname": "Economics"}]
+
+    def get_user_grade_items(self, course_id):
+        return {"usergrades": [{"gradeitems": [
+            {"id": 9, "itemname": "Problem Set 1", "gradeformatted": "70.00",
+             "grademin": 0, "grademax": 100, "feedback": "Well argued."},
+        ]}]}
+
+    def get_assignments_by_courses(self, course_ids):
+        return {"courses": []}
+
+    def get_quizzes(self, course_ids=None):
+        return {"quizzes": []}
+
+
+class TestConfigurationErrorsNameNoLocalFile:
+    """A host is told what is wrong with the configuration, not where it is.
+
+    The command line names the file, because the person reading it is the
+    one who can open it. A host got the same sentence, with a path into
+    the user's home directory in it.
+    """
+
+    @pytest.fixture
+    def another_sites_token(self, monkeypatch):
+        """A config file whose token is for a site other than WORSAGA_URL's."""
+        from worsaga import config
+
+        path = config.DEFAULT_CONFIG_PATH
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "url": "https://another.test.invalid",
+            "token": "stored-token-for-another-site",
+            "userid": 5,
+        }), encoding="utf-8")
+        monkeypatch.delenv("WORSAGA_TOKEN")
+        monkeypatch.setattr(mcp_server, "_client", None)
+        return path
+
+    def test_a_tool_says_why_and_not_where(self, another_sites_token, tmp_path):
+        received = call_through_a_client(mcp_server, "list_courses")
+        assert received.isError is True
+        said = " ".join(
+            getattr(part, "text", "") for part in received.content
+        )
+        assert "WORSAGA_URL names" in said
+        assert "Worsaga's config file" in said
+        assert _names_no_local_path(said, tmp_path)
+        for answer in (mcp_server.get_connection_info(),
+                       mcp_server.get_changes()[0]):
+            assert answer["error_code"] == "auth"
+            assert "WORSAGA_URL names" in answer["error"]
+            assert _names_no_local_path(answer, tmp_path)
+
+    def test_the_command_line_still_names_the_file(
+        self, another_sites_token, capsys,
+    ):
+        from worsaga.cli import main
+
+        with pytest.raises(SystemExit):
+            main(["courses"])
+        assert str(another_sites_token) in capsys.readouterr().err
+
+    @pytest.mark.parametrize(
+        ("categories", "outcome"),
+        [("grades", "failed"), ("grades,deadlines", "partial")],
+    )
+    def test_a_feedback_key_that_cannot_be_read_is_not_located(
+        self, tmp_path, categories, outcome,
+    ):
+        from worsaga.config import feedback_key_path
+
+        # A folder where the key file belongs: there, and not readable as
+        # a file, on every platform.
+        feedback_key_path().mkdir(parents=True)
+        with patch.object(
+            mcp_server, "_get_client", return_value=_GradesWithFeedback(),
+        ):
+            result = mcp_server.sync_now(categories=categories)
+        assert result["outcome"] == outcome
+        (said,) = [w for w in result["warnings"] if "feedback key" in w]
+        assert said.startswith("grades: ")
+        assert _names_no_local_path(result, tmp_path)
+
+
 class TestUnreadableStores:
     """The default tools that open a store, on one this build cannot use.
 

@@ -157,11 +157,13 @@ from worsaga.client import (
     MoodleRateLimitedError,
     MoodleWriteAttemptError,
 )
+from worsaga import config as _config
 from worsaga.config import (
     MoodleConfig,
     _find_config_file,
     _load_config_file,
     default_downloads_dir,
+    feedback_key_path,
 )
 from worsaga.controls import strip_control_sequences
 from worsaga.courses import (
@@ -346,8 +348,60 @@ def _get_client() -> MoodleClient:
                 # system's message is not chained or quoted - it is the
                 # path of a file in the user's home directory.
                 raise ValueError(_CREDENTIALS_UNREADABLE) from None
+            except ValueError as exc:
+                # Why the configuration cannot be used, which a host may
+                # be told, without where it is, which it may not.
+                message = str(exc)
+                shown = _without_config_locations(message)
+                if shown == message:
+                    raise
+                raise ValueError(shown) from None
             _client = MoodleClient(config)
     return _client
+
+
+def _config_locations() -> list[tuple[str, str]]:
+    """Return each configuration location a message can name, with its name.
+
+    Worsaga's own config file, the folder it is in, the feedback key kept
+    beside it, and a credentials file ``WORSAGA_CREDS_PATH`` names. Each in
+    every spelling a message can carry it in: as ``str`` writes it, with
+    the backslashes an operating-system error's ``repr`` doubles, and
+    with forward slashes. Longest first, so a file is named before the
+    folder that holds it.
+    """
+    named: dict[str, str] = {}
+
+    def add(path: Path, name: str) -> None:
+        for spelling in (
+            str(path), str(path).replace("\\", "\\\\"), path.as_posix(),
+        ):
+            if len(spelling) > 3:
+                named.setdefault(spelling, name)
+
+    try:
+        add(feedback_key_path(), "the feedback key file")
+        own = Path(_config.DEFAULT_CONFIG_PATH)
+        add(own, "Worsaga's config file")
+        add(own.parent, "Worsaga's config folder")
+    except (OSError, ValueError, TypeError):
+        pass
+    given = os.environ.get("WORSAGA_CREDS_PATH", "")
+    if given:
+        add(Path(given), "the file WORSAGA_CREDS_PATH names")
+    return sorted(named.items(), key=lambda item: len(item[0]), reverse=True)
+
+
+def _without_config_locations(text: str) -> str:
+    """Return *text* with every configuration location in it named instead.
+
+    For a host: a configuration or feedback-key message says where the
+    file is, which the command line prints for the person who can open
+    it, and which is a path into that person's home directory.
+    """
+    for spelling, name in _config_locations():
+        text = text.replace(spelling, name)
+    return text
 
 
 # The complete, stable vocabulary of ``error_code`` values a tool may return
@@ -1041,6 +1095,17 @@ def _for_a_host(result: Any, store: str, client: Any, *, path_key: str) -> Any:
     if not isinstance(result, dict):
         return result
     shown = {name: value for name, value in result.items() if name != path_key}
+    # A category that failed for want of the feedback key says why in the
+    # key's words, which say where it is kept; the reason is the host's,
+    # the place is not. Failed and partial runs alike.
+    if isinstance(shown.get("warnings"), list):
+        shown["warnings"] = [
+            _without_config_locations(warning)
+            if isinstance(warning, str) else warning
+            for warning in shown["warnings"]
+        ]
+    if isinstance(shown.get("error"), str):
+        shown["error"] = _without_config_locations(shown["error"])
     if shown.get("write_refused"):
         problem = _store_state(store, client)
         said = [str(warning) for warning in shown.get("warnings") or []]
