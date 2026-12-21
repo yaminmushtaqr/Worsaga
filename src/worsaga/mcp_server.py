@@ -2533,7 +2533,7 @@ def get_changes(
     ),
 )
 def build_search_index(
-    course_id: int | str = 0,
+    course_id: int | str | None = 0,
     week: str = "",
     max_files: int = INDEX_MAX_FILES_PER_RUN,
 ) -> dict[str, Any]:
@@ -2589,10 +2589,10 @@ def build_search_index(
 
     Parameters
     ----------
-    course_id : int | str
+    course_id : int | str | None
         Limit indexing to one course — a numeric id or a course short-code
-        (exact match or an unambiguous prefix); ``0`` = all enrolled
-        courses. This tool fetches from Moodle, so the id is confirmed
+        (exact match or an unambiguous prefix); ``0`` or ``null`` = all
+        enrolled courses. This tool fetches from Moodle, so the id is confirmed
         against your enrolled courses: an id or name that is not among them
         returns ``course_not_found``, and an ambiguous prefix returns
         ``course_ambiguous`` with a ``candidates`` list. A string of
@@ -2676,7 +2676,7 @@ def build_search_index(
 )
 def search_text(
     query: str,
-    course_id: int | str = 0,
+    course_id: int | str | None = 0,
     limit: int = 20,
 ) -> dict[str, Any]:
     """Full-text search over indexed material text (local; see course_id).
@@ -2708,9 +2708,10 @@ def search_text(
     ----------
     query : str
         Search terms; all terms must match (AND).
-    course_id : int | str
+    course_id : int | str | None
         Limit hits to one course — a numeric id or a course short-code
-        (exact match or an unambiguous prefix); ``0`` = all courses. A
+        (exact match or an unambiguous prefix); ``0`` or ``null`` = all
+        courses. A
         numeric id filters the local index directly and keeps this tool
         offline; an id that was never indexed simply yields no hits. A
         short-code has to be matched against your enrolled courses, which

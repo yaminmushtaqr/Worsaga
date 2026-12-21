@@ -2292,6 +2292,23 @@ class TestAllCoursesSentinel:
         assert "error_code" not in result.structuredContent
         assert result.structuredContent["index"]["documents"] == 1
 
+    def test_a_host_sending_null_gets_the_same_answer(self):
+        """``None`` meant every course to the function, but the published
+        type had no ``null`` in it, so a host's explicit null was refused
+        by the argument check before the tool ran."""
+        with patch.object(mcp_server, "_get_client", return_value=_demo()):
+            mcp_server.build_search_index("ECON101", max_files=1)
+        with patch.object(
+            mcp_server, "_get_client", return_value=self._offline_demo(),
+        ):
+            result = call_through_a_client(
+                mcp_server, "search_text",
+                {"query": "elasticity", "course_id": None},
+            )
+        assert result.isError is False
+        assert "error_code" not in result.structuredContent
+        assert result.structuredContent["index"]["documents"] == 1
+
     def test_a_short_code_is_still_looked_up(self):
         with patch.object(mcp_server, "_get_client", return_value=_demo()):
             result = mcp_server.search_text("elasticity", course_id="NOPE999")

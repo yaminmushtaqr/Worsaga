@@ -994,6 +994,26 @@ class _ForumWatcher:
         })
 
 
+def test_a_host_may_send_null_for_every_course_to_the_build(server_with):
+    """``None`` meant every course to the function, but the published type
+    had no ``null`` in it, so the argument check refused a host's
+    explicit null before the tool ran."""
+    from test_mcp_server import call_through_a_client
+    from worsaga.demo import DemoMoodleClient
+
+    server = server_with("index")
+    with patch.object(server, "_get_client", return_value=DemoMoodleClient()):
+        result = call_through_a_client(
+            server, "build_search_index", {"course_id": None, "max_files": 1},
+        )
+
+    assert result.isError is False
+    built = result.structuredContent
+    assert "error_code" not in built
+    assert built["outcome"] == "success"
+    assert built["files_indexed"] == 1
+
+
 def _forum_watcher():
     from worsaga.demo import DemoMoodleClient
 
