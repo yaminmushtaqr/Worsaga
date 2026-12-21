@@ -659,6 +659,22 @@ def _and(sentence: str | None) -> str | None:
     return None if sentence is None else f"and {sentence[:1].lower()}{sentence[1:]}"
 
 
+def _warn(text: str) -> None:
+    """Say *text* on stderr if there is one, as well as it can be said.
+
+    Said while an interruption is on its way up. With no stderr,
+    ``print()`` writes to stdout, which for the MCP server is the
+    protocol; and a stream that refuses the write must not put its own
+    error in the interruption's place.
+    """
+    if sys.stderr is None:
+        return
+    try:
+        print(text, file=sys.stderr)
+    except Exception:  # noqa: BLE001 - best effort, the interruption goes on
+        pass
+
+
 def _put_back(
     backend: Any, service: str, username: str, previous: str | None,
     *, written: str, persistence: int | None, label: str = "token",
@@ -838,10 +854,9 @@ def save_token(
             written=token, persistence=restore, label=label,
         )
         if problem is not None:
-            print(
+            _warn(
                 f"Warning: interrupted while storing the {label} in {name}, "
                 f"{problem}",
-                file=sys.stderr,
             )
         raise
     if failure is None:

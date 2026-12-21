@@ -462,6 +462,38 @@ class TestReadingSavingDeleting:
         assert "could not be put back" in err
         assert OLD_TOKEN not in err and TOKEN not in err
 
+    @pytest.mark.parametrize("stderr", ["none", "broken"])
+    def test_that_warning_goes_nowhere_without_somewhere_to_go(
+        self, memory_store, monkeypatch, capsys, stderr,
+    ):
+        """Not onto stdout, which is an MCP server's protocol, and not in
+        place of the interruption when the stream refuses it."""
+        memory_store.entries[(SERVICE, USER)] = OLD_TOKEN
+        attempts = []
+
+        def delete_then_stop(service, username, password):
+            attempts.append(password)
+            memory_store.entries.pop((service, username), None)
+            if len(attempts) == 1:
+                raise KeyboardInterrupt
+            raise RuntimeError("locked")
+
+        class _Refusing:
+            def write(self, text):
+                raise OSError(22, "Invalid argument")
+
+            def flush(self):
+                raise OSError(22, "Invalid argument")
+
+        monkeypatch.setattr(memory_store, "set_password", delete_then_stop)
+        monkeypatch.setattr("sys.stderr", None if stderr == "none" else _Refusing())
+
+        with pytest.raises(KeyboardInterrupt):
+            credstore.save_token(SERVICE, USER, TOKEN)
+
+        monkeypatch.undo()
+        assert capsys.readouterr().out == ""
+
     @pytest.mark.parametrize("raises", [False, True], ids=["returns", "raises"])
     def test_what_a_backend_logs_while_it_reads_is_withheld(
         self, memory_store, monkeypatch, raises,
