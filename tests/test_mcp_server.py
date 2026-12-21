@@ -1977,6 +1977,31 @@ class TestAllCoursesSentinel:
             result = mcp_server.search_text("elasticity", course_id="NOPE999")
         assert result["error_code"] == "course_not_found"
 
+    @pytest.mark.parametrize("blank", ["   ", " ", "\t", " \n "])
+    def test_a_string_of_spaces_is_not_every_course(self, blank):
+        """It was sent, it names nothing, and it must not widen the call."""
+        def _must_not_run(*args, **kwargs):
+            raise AssertionError("a blank course became every course")
+
+        with patch.object(mcp_server, "_get_client", return_value=_demo()), \
+                patch.object(mcp_server, "_build_text_index", _must_not_run), \
+                patch.object(mcp_server, "_search_text_index", _must_not_run):
+            built = mcp_server.build_search_index(course_id=blank)
+            found = mcp_server.search_text("elasticity", course_id=blank)
+
+        assert built["error_code"] == "course_not_found"
+        assert found["error_code"] == "course_not_found"
+
+    def test_spaces_reach_no_course_and_create_no_index(self, tmp_path):
+        """The same with the build left in place: nothing is indexed."""
+        from worsaga.textindex import demo_index_path
+
+        with patch.object(mcp_server, "_get_client", return_value=_demo()):
+            result = mcp_server.build_search_index(course_id="   ", max_files=2)
+
+        assert result["error_code"] == "course_not_found"
+        assert not demo_index_path().exists()
+
     @pytest.mark.parametrize("spelling", [0, "0", " 0 ", ""])
     def test_build_search_index_reads_it_the_same_way(self, spelling):
         seen = {}

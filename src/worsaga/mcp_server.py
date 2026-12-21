@@ -1061,6 +1061,12 @@ def _means_all_courses(course_id: int | str | None) -> bool:
     natural thing to send. Read as a course name, ``"0"`` went to the
     enrolled-course list to be looked up and came back not found, from a
     tool whose whole point there is to make no request.
+
+    The empty string is the other one, being what an argument left out
+    arrives as. A string of nothing but spaces is neither: somebody sent
+    it, it names no course, and reading it as "every course" would turn
+    a slip into the widest request the tool can make. It goes on to be
+    looked up like any other name, and is not found.
     """
     if course_id is None:
         return True
@@ -1068,11 +1074,11 @@ def _means_all_courses(course_id: int | str | None) -> bool:
         return False
     if isinstance(course_id, int):
         return course_id == 0
-    text = str(course_id).strip()
+    text = str(course_id)
     if not text:
         return True
     try:
-        return int(text) == 0
+        return int(text.strip()) == 0
     except ValueError:
         return False
 
