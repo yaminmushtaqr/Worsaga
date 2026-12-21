@@ -32,12 +32,14 @@ No secrets are hardcoded.
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import json
 import os
 import stat
 import sys
-from collections.abc import Iterable
+import time
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -1184,6 +1186,18 @@ def feedback_key_path() -> Path:
     return _key_config_path().with_name(FEEDBACK_KEY_FILE)
 
 
+def feedback_key_lock_path(key_path: Path | None = None) -> Path:
+    """The lock held while the feedback key file is made or replaced.
+
+    Beside the key file (*key_path*, :func:`feedback_key_path` when
+    omitted), so wherever that goes, this goes too. It holds a process
+    id, a time and a random ownership token, never the key, and is gone
+    again once the write is over.
+    """
+    path = feedback_key_path() if key_path is None else Path(key_path)
+    return path.with_name(f"{path.name}.lock")
+
+
 def feedback_key_entry(stored: dict | None) -> tuple[str, str] | None:
     """The credential-store entry the feedback key is in, or None for the file.
 
@@ -1237,64 +1251,101 @@ def _read_key_file(path: Path) -> str | None:
     return text
 
 
-def _place_key_file(path: Path, text: str) -> None:
-    """Put a new key file at *path*, unless one is there already.
+#: How long a feedback-key lock may sit before it is taken for one left by
+#: a process that stopped, where whether that process still runs cannot
+#: be asked (Windows; elsewhere a stopped holder's lock goes at once).
+#: Writing the key takes milliseconds.
+_KEY_LOCK_TTL_SECONDS = 60
 
-    The installation has one key, and two first syncs (of two sites, say,
-    which hold no lock in common) can both find none. Each writes its key
-    whole to a name of its own and then links that into place, which
-    fails for whichever comes second: both then read back, and use, the
-    one that landed. A filesystem with no hard links gets a rename
-    instead, which on Windows fails the same way and elsewhere replaces.
-    The name written first is an unfinished write of the key for as long
-    as it is there, so a logout finds one a crash left.
+#: How often, and how far apart, a sync asks for that lock before it
+#: makes no key on this run: about two seconds in all.
+_KEY_LOCK_ATTEMPTS = 200
+_KEY_LOCK_RETRY_SECONDS = 0.01
+
+
+@contextlib.contextmanager
+def _key_file_lock(path: Path) -> Iterator[None]:
+    """Hold the lock under which the key file at *path* is made or replaced.
+
+    Raises :class:`FeedbackKeyError`, with nothing written, when another
+    process holds it through every attempt or it cannot be made at all:
+    writing without it is how two processes end up with two keys.
     """
-    staging = path.with_name(f"{path.name}.{os.urandom(6).hex()}.tmp")
-    write_private_file(staging, text)
+    # Imported here: the lock module is only needed by a writer.
+    from worsaga.synclock import SKIPPED_UNAVAILABLE, SyncLock
+
+    where = feedback_key_lock_path(path)
+    lock = SyncLock(
+        "worsaga-feedback-key", path, path=where,
+        ttl_seconds=_KEY_LOCK_TTL_SECONDS, required=True,
+    )
+    taken = False
+    for attempt in range(_KEY_LOCK_ATTEMPTS):
+        try:
+            taken = lock.acquire()
+        except OSError as exc:
+            reason = exc.strerror or type(exc).__name__
+            raise FeedbackKeyError(
+                f"the lock {where} could not be taken ({reason}), so no "
+                "feedback key was made"
+            ) from None
+        if taken or lock.skipped_reason == SKIPPED_UNAVAILABLE:
+            break
+        if attempt < _KEY_LOCK_ATTEMPTS - 1:
+            time.sleep(_KEY_LOCK_RETRY_SECONDS)
+    if not taken:
+        if lock.skipped_reason == SKIPPED_UNAVAILABLE:
+            raise FeedbackKeyError(
+                f"the lock {where} could not be made, so no feedback key was "
+                "made"
+            )
+        raise FeedbackKeyError(
+            f"another Worsaga process holds {where} while it writes the "
+            "feedback key, so this run made none; the next sync tries again. "
+            "A lock left by a process that has stopped is cleared within a "
+            "minute"
+        )
     try:
-        os.link(staging, path)
-    except FileExistsError:
-        pass
-    except OSError:
-        try:
-            os.rename(staging, path)
-        except FileExistsError:
-            pass
+        yield
     finally:
-        try:
-            os.unlink(staging)
-        except FileNotFoundError:
-            pass
+        lock.release()
 
 
 def _file_feedback_key(path: Path, *, create: bool) -> bytes | None:
     """Return the key kept in *path*, making one there if it holds none.
 
     Without *create*, None instead of making one.
+
+    The installation has one key, and two first syncs (of two sites, say,
+    which hold no lock in common) can both find none, or both find the
+    same damaged one. Each makes its key under a lock and looks again
+    first, so the second finds the first one's key and uses it. The key
+    is written whole under a name of its own beside *path* and then put
+    in place (:func:`write_private_file`): a reader, which takes no lock,
+    sees the old file or the new one, and a process that stops part-way
+    leaves that one name, which logout finds.
     """
-    text = _read_key_file(path)
-    key = parse_feedback_key(text)
+    key = parse_feedback_key(_read_key_file(path))
     if key is not None or not create:
         return key
-    # Missing or damaged. A damaged key is as good as a lost one, and is
-    # replaced the same way: at the cost of one round of reports.
-    fresh = new_feedback_key()
-    remember_secret(fresh)
-    failure = None
-    try:
-        if text is None:
-            _place_key_file(path, fresh + "\n")
-        else:
+    with _key_file_lock(path):
+        key = parse_feedback_key(_read_key_file(path))
+        if key is not None:
+            return key
+        # Missing or damaged. A damaged key is as good as a lost one, and
+        # is replaced the same way: at the cost of one round of reports.
+        fresh = new_feedback_key()
+        remember_secret(fresh)
+        failure = None
+        try:
             write_private_file(path, fresh + "\n")
-    except OSError as exc:
-        failure = getattr(exc, "strerror", None) or str(exc)
-    if failure is not None:
-        raise FeedbackKeyError(
-            f"a feedback key could not be written to {path} ({failure})"
-        )
-    # Read back rather than trusted: a key another process placed first
-    # is the one every process uses.
-    key = parse_feedback_key(_read_key_file(path))
+        except OSError as exc:
+            failure = getattr(exc, "strerror", None) or str(exc)
+        if failure is not None:
+            raise FeedbackKeyError(
+                f"a feedback key could not be written to {path} ({failure})"
+            )
+        key = parse_feedback_key(_read_key_file(path))
     if key is None:
         raise FeedbackKeyError(
             f"the feedback key written to {path} did not read back"
@@ -1335,23 +1386,24 @@ def _store_feedback_key(
         moving = text.strip() if parse_feedback_key(text) is not None else None
         value = moving or new_feedback_key()
         remember_secret(value)
-        try:
-            # Asked again just before writing, and read back after: two
-            # first syncs (of two sites, which hold no lock in common)
-            # both found none above. The store has no "only if absent",
-            # so two that both write in between still write two keys;
-            # each then uses the one the store kept, and the one that
-            # wrote first has used its own for that run alone.
-            landed = parse_feedback_key(
-                credstore.read_token(service, user, what=FEEDBACK_KEY_WHAT)
-            )
-            if landed is None:
-                credstore.save_token(service, user, value, what=FEEDBACK_KEY_WHAT)
+        # Asked again under the lock the key file is written under, and
+        # read back after: two first syncs (of two sites, which hold no
+        # lock in common otherwise) can both have found none above, and
+        # the store has no "only if absent" to settle which one writes.
+        with _key_file_lock(path):
+            try:
                 landed = parse_feedback_key(
                     credstore.read_token(service, user, what=FEEDBACK_KEY_WHAT)
                 )
-        except credstore.CredentialStoreError as exc:
-            failure = str(exc)
+                if landed is None:
+                    credstore.save_token(
+                        service, user, value, what=FEEDBACK_KEY_WHAT,
+                    )
+                    landed = parse_feedback_key(
+                        credstore.read_token(service, user, what=FEEDBACK_KEY_WHAT)
+                    )
+            except credstore.CredentialStoreError as exc:
+                failure = str(exc)
         if failure is not None:
             raise FeedbackKeyError(
                 "the feedback key could not be kept in the operating "

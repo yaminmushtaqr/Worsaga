@@ -13,14 +13,16 @@ operating system's credential store; the store tests here use the
 suite's in-memory stand-in only.
 """
 
+import errno
 import json
+import os
 import sqlite3
 import time
 from pathlib import Path
 
 import pytest
 
-from worsaga import autosync, config, credstore
+from worsaga import autosync, config, credstore, synclock
 from worsaga.cache import (
     FEEDBACK_KEYED_META_KEY,
     FEEDBACK_UNKEYED_THROUGH_META_KEY,
@@ -246,11 +248,15 @@ class TestTheKeyStaysInsideTheTest:
         monkeypatch.undo()  # what several tests do part-way through
 
         path = config.feedback_key_path()
-        assert path.is_relative_to(tmp_path), path
-        assert not path.is_relative_to(real_dir), path
+        lock = config.feedback_key_lock_path()
+        for place in (path, lock):
+            assert place.is_relative_to(tmp_path), place
+            assert not place.is_relative_to(real_dir), place
 
         written = []
+        locked = []
         real_write = config.write_private_file
+        real_create = synclock.open_new_private_file
 
         def _checked(dest, *args, **kwargs):
             # Refused before anything is written, should the pin ever slip.
@@ -258,13 +264,22 @@ class TestTheKeyStaysInsideTheTest:
             written.append(Path(dest))
             return real_write(dest, *args, **kwargs)
 
+        def _checked_lock(dest, *args, **kwargs):
+            assert Path(dest).is_relative_to(tmp_path), dest
+            locked.append(Path(dest))
+            return real_create(dest, *args, **kwargs)
+
         with pytest.MonkeyPatch.context() as guard:
             guard.setattr(config, "write_private_file", _checked)
+            guard.setattr(synclock, "open_new_private_file", _checked_lock)
             config.load_feedback_key()
 
-        # Written whole under a name of its own beside it, then put in place.
+        # Written whole under a name of its own beside it, then put in place,
+        # with the lock beside it held meanwhile and gone afterwards.
         assert [dest.parent for dest in written] == [path.parent]
+        assert locked == [lock]
         assert path.is_file()
+        assert not lock.exists()
 
 
 class TestTheKeyFile:
@@ -301,25 +316,118 @@ class TestTheKeyFile:
         assert len(key) == 32
         assert path.read_text().strip() == key.hex()
 
-    def test_two_first_syncs_end_with_one_key(self, monkeypatch):
-        """Another process placed its key while this one wrote its own:
-        both use the one that landed, which stays."""
+    @pytest.mark.parametrize(
+        "found", ["none", "none, and no hard links", "a damaged key"],
+    )
+    def test_two_first_syncs_end_with_one_key(self, monkeypatch, found):
+        """Another process put its key in place after this one looked and
+        found none it could use: both use the one that landed, which stays.
+
+        Making a key and replacing a damaged one are done under a lock,
+        after looking again. Before, a filesystem with no hard links fell
+        back to a rename, which everywhere but Windows replaces what is
+        there, and a damaged key was replaced outright: each process went
+        on with the key it wrote.
+        """
         path = config.feedback_key_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if found == "a damaged key":
+            path.write_text("not a key\n")
+        if found == "none, and no hard links":
+            def no_links(*_args, **_kwargs):
+                raise PermissionError(errno.EPERM, "hard links not supported")
+
+            monkeypatch.setattr(os, "link", no_links)
+            # Rename as it is everywhere but Windows: it replaces.
+            monkeypatch.setattr(os, "rename", os.replace)
         theirs = "5a" * 32
-        real_write = config.write_private_file
-        raced = []
+        real_read = config._read_key_file
+        looks = []
 
-        def another_sync_first(dest, text, *args, **kwargs):
-            if not raced:
-                raced.append(dest)
-                real_write(path, theirs + "\n")
-            return real_write(dest, text, *args, **kwargs)
+        def another_sync_meanwhile(where):
+            text = real_read(where)
+            looks.append(text)
+            if len(looks) == 1:
+                # As the other process leaves it: whole, and in place.
+                config.write_private_file(path, theirs + "\n")
+            return text
 
-        monkeypatch.setattr(config, "write_private_file", another_sync_first)
+        monkeypatch.setattr(config, "_read_key_file", another_sync_meanwhile)
 
         assert config.load_feedback_key() == bytes.fromhex(theirs)
         assert path.read_text().strip() == theirs
         assert sorted(p.name for p in path.parent.iterdir()) == [path.name]
+
+    def test_a_key_being_written_elsewhere_is_waited_for(self, monkeypatch):
+        path = config.feedback_key_path()
+        lock = config.feedback_key_lock_path()
+        theirs = "6b" * 32
+        other = synclock.SyncLock("another sync", lock, path=lock, required=True)
+        assert other.acquire()
+        waits = []
+
+        def the_other_one_finishes(_seconds):
+            waits.append(_seconds)
+            if len(waits) == 3:
+                config.write_private_file(path, theirs + "\n")
+                other.release()
+
+        monkeypatch.setattr("time.sleep", the_other_one_finishes)
+
+        assert config.load_feedback_key() == bytes.fromhex(theirs)
+        assert len(waits) == 3
+        assert path.read_text().strip() == theirs
+        assert not lock.exists()
+
+    def test_a_lock_that_is_never_let_go_makes_no_key_and_says_so(
+        self, monkeypatch,
+    ):
+        path = config.feedback_key_path()
+        lock = config.feedback_key_lock_path()
+        other = synclock.SyncLock("another sync", lock, path=lock, required=True)
+        assert other.acquire()
+        monkeypatch.setattr("time.sleep", lambda _seconds: None)
+        try:
+            with pytest.raises(config.FeedbackKeyError, match=r"feedback\.key\.lock"):
+                config.load_feedback_key()
+            assert not path.exists()
+        finally:
+            other.release()
+
+    def test_a_key_write_that_stops_part_way_leaves_what_logout_finds(
+        self, monkeypatch,
+    ):
+        """The key is written whole under another name, then put in place.
+
+        A process that stops in between leaves the key in that file, and
+        the listing logout and purge work from has to name it. The write
+        used to add a second temporary name to the first, which the
+        listing did not know.
+        """
+        from worsaga import purge, secureio
+
+        created = []
+        real_create = secureio.open_new_private_file
+
+        def recording(target, *args, **kwargs):
+            created.append(Path(target))
+            return real_create(target, *args, **kwargs)
+
+        monkeypatch.setattr(secureio, "open_new_private_file", recording)
+        key = config.load_feedback_key()
+        monkeypatch.undo()
+
+        assert created
+        for name in created:
+            name.write_text(key.hex() + "\n")  # what a stopped write leaves
+        (entry,) = [
+            location for location in purge.storage_locations()
+            if location["name"] == "feedback_key"
+        ]
+        listed = {
+            Path(item["path"]) for item in entry["files"] if item["exists"]
+        }
+        assert set(created) <= listed
 
     def test_a_config_file_that_cannot_be_read_makes_no_key(self):
         """It says whether the key is in the credential store or beside it,
@@ -505,6 +613,32 @@ class TestTheKeyInTheCredentialStore:
 
         assert config.load_feedback_key() == bytes.fromhex(theirs)
         assert memory_store.entries[key_entry] == theirs
+
+    def test_a_key_being_put_there_elsewhere_is_waited_for(
+        self, memory_store, monkeypatch,
+    ):
+        """The store has no "only if absent", so the lock the file uses
+        decides here too: a sync that finds another one writing waits for
+        it and uses its key, rather than writing a second one over it."""
+        token_entry, key_entry = self._pointing(monkeypatch)
+        memory_store.entries[token_entry] = self.TOKEN
+        theirs = "6b" * 32
+        lock = config.feedback_key_lock_path()
+        other = synclock.SyncLock("another sync", lock, path=lock, required=True)
+        assert other.acquire()
+
+        def the_other_one_finishes(_seconds):
+            memory_store.entries[key_entry] = theirs
+            other.release()
+
+        monkeypatch.setattr("time.sleep", the_other_one_finishes)
+
+        try:
+            assert config.load_feedback_key() == bytes.fromhex(theirs)
+        finally:
+            other.release()
+        assert memory_store.entries[key_entry] == theirs
+        assert ("set", *key_entry) not in memory_store.calls
 
     def test_a_store_that_cannot_be_reached_is_said(
         self, unusable_store, monkeypatch,
