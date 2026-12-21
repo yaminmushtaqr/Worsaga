@@ -2281,6 +2281,19 @@ class CacheStore:
         fault cannot be mistaken for a bad row either.
         """
         try:
+            version = fingerprint_version(fingerprint)
+            if version is not None and version >= GRADE_FINGERPRINT_VERSION:
+                # Written with the key (a sync asked to keep the words),
+                # so its digest is the keyed one already, and the keying
+                # pass will not look at this row again. Only the words go:
+                # digesting them afresh here would put a plain digest back
+                # for good.
+                kept = {
+                    field: value for field, value in payload.items()
+                    if field != "feedback"
+                }
+                text = self._encode_row(kept)
+                return None if text is None else (text, fingerprint)
             faithful = fingerprint == legacy_grade_fingerprint(payload)
             scrubbed = scrub_feedback(payload)
             text = self._encode_row(scrubbed)

@@ -534,6 +534,50 @@ class TestACacheFromBeforeTheKey:
         ) == []
 
 
+class TestTheScrubAndTheKeyingMarkersApart:
+    """Each one-time pass is recorded on its own, and either record can be
+    lost; neither pass run again may undo what the other did."""
+
+    def _kept_words(self, cache_path):
+        run_sync(
+            _Gradebook(), cache_path=cache_path, categories="grades",
+            store_feedback=True,
+        )
+        assert _rows(cache_path)["101:9"]["payload"]["feedback"] == FIRST
+        return config.load_feedback_key()
+
+    def _set_meta(self, cache_path, key, value):
+        conn = sqlite3.connect(cache_path, isolation_level=None)
+        try:
+            conn.execute("UPDATE meta SET value = ? WHERE key = ?", (value, key))
+        finally:
+            conn.close()
+
+    def test_scrubbing_again_keeps_the_keyed_digest(self, cache_path):
+        from worsaga.cache import FEEDBACK_SCRUB_META_KEY
+
+        key = self._kept_words(cache_path)
+        self._set_meta(cache_path, FEEDBACK_SCRUB_META_KEY, "damaged")
+
+        row = _rows(cache_path)["101:9"]
+
+        assert "feedback" not in row["payload"]
+        assert row["payload"]["feedback_hash"] == feedback_hash(FIRST, key)
+        assert row["fingerprint"].startswith(CURRENT)
+        assert _plain_digests(cache_path) == []
+
+    def test_keying_again_leaves_a_keyed_row_alone(self, cache_path):
+        self._kept_words(cache_path)
+        self._set_meta(cache_path, FEEDBACK_KEYED_META_KEY, "damaged")
+        query = "SELECT item_key, fingerprint, payload FROM items"
+        before = _raw(cache_path, query)
+
+        with CacheStore(cache_path):
+            pass
+
+        assert _raw(cache_path, query) == before
+
+
 # ── Losing the key ────────────────────────────────────────────────
 
 
