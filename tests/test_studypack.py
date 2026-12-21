@@ -1244,6 +1244,50 @@ class TestTextThatCannotBeEncoded:
         assert path.read_text(encoding="utf-8") == "# Pack\n\nbad\\ud800 text\n"
         assert [p.name for p in tmp_path.iterdir()] == ["pack.md"]
 
+    def test_every_field_of_the_result_can_be_sent(self, tmp_path):
+        # The Markdown was made writable; the fields beside it were not, so
+        # the MCP layer failed to encode the tool's result after the pack
+        # had already been saved.
+        from worsaga import mcp_server
+
+        client = _PackClient(
+            {"odd\ud800.txt": _PLAIN_TEXT},
+            shortname="AA101\udfff", fullname="Testing \ud83d 101",
+            section_name="Week 1 \ud83d",
+        )
+        with patch.object(mcp_server, "_get_client", return_value=client), \
+             patch.object(mcp_server, "default_downloads_dir",
+                          return_value=tmp_path):
+            result = mcp_server.export_study_pack(1, "1", include_markdown=True)
+        assert "error" not in result, result
+        json.dumps(result, ensure_ascii=False).encode("utf-8")
+        assert result["files"][0]["file_name"] == "odd\\ud800.txt"
+
+    def test_the_server_sends_the_result_as_utf8(self, tmp_path):
+        # Through FastMCP's own serialisation, which is where it failed.
+        import asyncio
+
+        from worsaga import mcp_server
+
+        client = _PackClient({"odd\ud800.txt": _PLAIN_TEXT})
+        with patch.object(mcp_server, "_get_client", return_value=client), \
+             patch.object(mcp_server, "default_downloads_dir",
+                          return_value=tmp_path), \
+             patch.object(mcp_server, "ACTIVE_CAPABILITIES",
+                          frozenset({"materials"})):
+            server = mcp_server.RedactingFastMCP("pack-probe")
+            server.tool()(mcp_server.export_study_pack)
+            content = asyncio.run(server.call_tool(
+                "export_study_pack", {"course_id": 1, "week": "1"},
+            ))
+        texts = [
+            item.text for item in
+            (content[0] if isinstance(content, tuple) else content)
+        ]
+        for text in texts:
+            text.encode("utf-8")
+        assert json.loads(texts[0])["files"][0]["file_name"] == "odd\\ud800.txt"
+
     @pytest.mark.parametrize("error", [ValueError("boom"), KeyboardInterrupt()])
     def test_a_failed_write_of_any_kind_leaves_no_empty_file(
         self, tmp_path, error,
@@ -1264,3 +1308,23 @@ class TestFileNameFromTheWeekLabel:
         assert study_pack_filename("AA101\x1b]0;t\x07", 3) == (
             "AA101-week-3-study-pack.md"
         )
+
+    def test_a_credential_is_redacted_before_the_name_is_flattened(self):
+        # Flattening turns "?" and "=" into underscores, after which no
+        # rule recognises a parameter, so the value used to be spelt out.
+        name = study_pack_filename("A?token=CLASSVALUE", "1&sesskey=WEEKVALUE")
+        assert "CLASSVALUE" not in name and "WEEKVALUE" not in name
+        assert name.startswith("A_token_") and "-week-1_sesskey_" in name
+
+    def test_a_pack_for_such_a_course_is_saved_under_a_redacted_name(
+        self, tmp_path,
+    ):
+        from worsaga import mcp_server
+
+        client = _PackClient({"notes.txt": _PLAIN_TEXT}, shortname="A?token=CLASSVALUE")
+        with patch.object(mcp_server, "_get_client", return_value=client), \
+             patch.object(mcp_server, "default_downloads_dir",
+                          return_value=tmp_path):
+            result = mcp_server.export_study_pack(1, "1")
+        assert "CLASSVALUE" not in result["suggested_filename"]
+        assert [p.name for p in tmp_path.iterdir()] == [result["suggested_filename"]]

@@ -65,7 +65,7 @@ from worsaga.controls import encodable_text, strip_control_sequences
 from worsaga.extraction import MAX_TEXT_PER_FILE, extract_file_structured
 from worsaga.materials import _reserve_path, _sanitize_filename
 from worsaga.models import clean_text, plain_text
-from worsaga.redact import REDACTED, redact_text
+from worsaga.redact import REDACTED, fit_to_leave, redact_text
 from worsaga.secureio import ensure_private_dir, write_private_file
 from worsaga.sections import (
     WeekNotFoundError,
@@ -231,14 +231,13 @@ def fenced_block(text: str) -> list[str]:
 
 def study_pack_filename(course_label: str, week: int | str) -> str:
     """Return a filesystem-safe study pack filename."""
-    # Stripped first: the name sanitiser turns what it does not allow into
-    # underscores, so the parameters of an escape sequence would otherwise
-    # end up spelt out in the file name.
-    week_part = _sanitize_filename(
-        strip_control_sequences(str(week)), fallback="week",
-    )
+    # Made fit to be shown first - redacted, stripped, redacted again. The
+    # name sanitiser turns what it does not allow into underscores, after
+    # which "?token=VALUE" is "_token_VALUE", which no rule recognises,
+    # and the parameters of an escape sequence would be spelt out.
+    week_part = _sanitize_filename(fit_to_leave(str(week)), fallback="week")
     course_part = _sanitize_filename(
-        strip_control_sequences(str(course_label)), fallback="course",
+        fit_to_leave(str(course_label)), fallback="course",
     )
     return f"{course_part}-week-{week_part}-study-pack.md"
 
@@ -489,19 +488,20 @@ def build_study_pack(
     #
     # The metadata is not Markdown, so it is not escaped, but it is printed
     # and returned like any other record: no field leaves with a control
-    # sequence in it.
+    # sequence in it, and none with a lone surrogate, which the MCP layer
+    # cannot encode - it failed on one after the pack had been saved.
     return sanitize_payload({
         "course_id": course_id,
-        "course_shortname": plain_text(course_shortname),
-        "course_fullname": plain_text(course_fullname),
-        "week": plain_text(week) if isinstance(week, str) else week,
-        "section_name": plain_text(section_name),
+        "course_shortname": _field(course_shortname),
+        "course_fullname": _field(course_fullname),
+        "week": _field(week) if isinstance(week, str) else week,
+        "section_name": _field(section_name),
         "section_type": section_type,
         "summary_method": summary["method"],
-        "bullets": [plain_text(bullet) for bullet in summary["bullets"]],
+        "bullets": [_field(bullet) for bullet in summary["bullets"]],
         "files": [
             {
-                "file_name": plain_text(result.get("filename", "")),
+                "file_name": _field(result.get("filename", "")),
                 "file_size": result.get("file_size", 0),
                 "page_count": len(result.get("pages", [])),
             }
@@ -510,8 +510,13 @@ def build_study_pack(
         "markdown": markdown,
         "generated_at": generated_at,
         "suggested_filename": study_pack_filename(course_label, week),
-        "warnings": [plain_text(warning) for warning in warnings],
+        "warnings": [_field(warning) for warning in warnings],
     })
+
+
+def _field(value: Any) -> str:
+    """Return *value* as a field of a pack's metadata: shown, and writable."""
+    return encodable_text(plain_text(value))
 
 
 def write_study_pack(
