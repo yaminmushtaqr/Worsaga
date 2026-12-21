@@ -6,7 +6,9 @@ asserts the mode Worsaga *asks* for by recording the ``os.open`` /
 ``os.mkdir`` arguments, which is checkable on every platform.
 """
 
+import functools
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -43,7 +45,9 @@ class _OpenRecorder:
     """Record the mode of every *creating* os.open the module performs.
 
     Non-creating opens are ignored: the directory fsync opens a directory
-    read-only, where the mode argument is meaningless.
+    read-only, where the mode argument is meaningless. The POSIX branch
+    is the one recorded, on every platform: Windows creates its files
+    through its own API, with an access list instead of a mode.
     """
 
     def __init__(self, monkeypatch, module=secureio):
@@ -56,6 +60,7 @@ class _OpenRecorder:
             return real_open(path, flags, mode, **kwargs)
 
         monkeypatch.setattr(module.os, "open", spy)
+        monkeypatch.setattr(secureio, "_ON_WINDOWS", False)
 
 
 class TestWritePrivateFile:
@@ -228,6 +233,8 @@ class TestEnsurePrivateDir:
                 modes.append(mode), real_mkdir(path, mode, **kw),
             )[1],
         )
+        # The POSIX branch, on every platform (see _OpenRecorder).
+        monkeypatch.setattr(secureio, "_ON_WINDOWS", False)
         ensure_private_dir(tmp_path / "a" / "b")
         # Both the intermediate and the leaf, not just the leaf, which is
         # all Path.mkdir(parents=True) would have applied the mode to.
@@ -412,16 +419,91 @@ class TestChildEnv:
         assert os.environ["WORSAGA_URL"] == "https://moodle.example.edu"
 
 
-def _aces(path):
-    """``(kind, flags, sid)`` for every entry in *path*'s access list."""
-    import re
+#: The well-known accounts an access list names by alias, by number. Any
+#: other alias is a failure: these tests do not guess who an entry is for.
+_WELL_KNOWN = {
+    "SY": "S-1-5-18", "BA": "S-1-5-32-544", "BU": "S-1-5-32-545",
+    "WD": "S-1-1-0",
+    # OWNER RIGHTS: what Python's own os.mkdir(0o700) grants, and so what
+    # the suite's temporary folders pass down.
+    "OW": "S-1-3-4",
+}
+_SYSTEM, _ADMINISTRATORS, _USERS, _EVERYONE = (
+    _WELL_KNOWN["SY"], _WELL_KNOWN["BA"], _WELL_KNOWN["BU"], _WELL_KNOWN["WD"],
+)
 
-    text = secureio._dacl_text(path) or ""
-    return re.findall(r"\(([^;()]*);([^;()]*);[^;()]*;[^;()]*;[^;()]*;([^;()]*)\)", text)
+
+def _system_tool(name):
+    return str(Path(os.environ.get("SystemRoot", r"C:\Windows"), "System32", name))
 
 
-def _allowed():
-    return {"SY", "BA", *secureio._account_sids()}
+@functools.lru_cache(maxsize=1)
+def _this_user():
+    """The account running the suite, by number, asked of Windows directly.
+
+    Not from the module under test: a mistake in how it finds the account
+    would otherwise be repeated in what the tests expect.
+    """
+    line = subprocess.run(
+        [_system_tool("whoami.exe"), "/user", "/fo", "csv", "/nh"],
+        capture_output=True, text=True, errors="replace", check=True,
+    ).stdout.strip()
+    sid = line.rsplit(",", 1)[-1].strip('"')
+    assert sid.startswith("S-1-5-"), line
+    return sid
+
+
+def _read_list(text):
+    """``(flags, [(type, flags, rights, account number)])`` from SDDL text.
+
+    Fails on anything it does not take apart completely: an entry it
+    skipped is an entry it never checked.
+    """
+    assert text, "no access list was read"
+    whole = re.fullmatch(r"D:([A-Z]*)((?:\([^()]*\))*)", text)
+    assert whole, f"access list not understood: {text}"
+    entries = []
+    for body in re.findall(r"\(([^()]*)\)", whole.group(2)):
+        fields = body.split(";")
+        assert len(fields) == 6 and not fields[3] and not fields[4], (
+            f"entry not understood: {body}"
+        )
+        account = fields[5]
+        if not account.startswith("S-"):
+            assert account in _WELL_KNOWN, f"account not understood: {account}"
+            account = _WELL_KNOWN[account]
+        entries.append((fields[0], fields[1], fields[2], account))
+    return whole.group(1), entries
+
+
+def _entries(path):
+    return _read_list(secureio._dacl_text(path))
+
+
+def _assert_private(path, *, inherit=""):
+    """Exactly full control for SYSTEM, Administrators and this user."""
+    flags, entries = _entries(path)
+    assert "P" in flags, flags
+    assert sorted(entries, key=lambda entry: entry[3]) == sorted(
+        [("A", inherit, "FA", sid)
+         for sid in (_SYSTEM, _ADMINISTRATORS, _this_user())],
+        key=lambda entry: entry[3],
+    )
+
+
+def _make_permissive(folder):
+    """Let the local Users group read whatever is created in *folder*.
+
+    The case that matters: a folder whose list passes read access on to
+    every account on the machine.
+    """
+    folder.mkdir(exist_ok=True)
+    sddl = (
+        f"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{_this_user()})"
+        "(A;OICI;FR;;;BU)"
+    )
+    assert secureio._set_dacl(folder, sddl, protect=True) == 0
+    return folder
 
 
 @windows_only
@@ -432,41 +514,113 @@ class TestWindowsAccessLists:
         dest = write_private_file(tmp_path / "config.json", "x")
 
         assert private_to_this_account(dest) is True
-        assert secureio._dacl_text(dest).startswith("D:P")
-        assert {sid for _, _, sid in _aces(dest)} == _allowed()
+        _assert_private(dest)
 
     def test_it_is_this_processs_user_not_the_files_owner(self, tmp_path):
         """An elevated process can own files as Administrators; the user
         must still be on the list, or they are shut out once unelevated."""
         dest = write_private_file(tmp_path / "config.json", "x")
-        user = secureio._account_sids()[0]
 
-        assert user.startswith("S-1-5-")
-        assert user in {sid for _, _, sid in _aces(dest)}
+        assert _this_user() in {entry[3] for entry in _entries(dest)[1]}
 
     def test_icacls_agrees(self, tmp_path):
-        """The system's own tool, from the system directory, reads it the same."""
+        """The system's own tool, from the system directory, reads it the same.
+
+        Saved as SDDL rather than listed, so the comparison is by account
+        number and access mask, whatever language Windows speaks.
+        """
         dest = write_private_file(tmp_path / "config.json", "x")
-        icacls = Path(os.environ["SystemRoot"], "System32", "icacls.exe")
+        saved = tmp_path / "saved.acl"
 
-        listing = subprocess.run(
-            [str(icacls), str(dest)], capture_output=True, text=True,
-            check=True,
-        ).stdout
+        subprocess.run(
+            [_system_tool("icacls.exe"), str(dest), "/save", str(saved), "/q"],
+            capture_output=True, check=True,
+        )
 
-        entries = [
-            line.replace(str(dest), "").strip()
-            for line in listing.splitlines()
-            if ":(" in line
-        ]
-        assert len(entries) == 3, listing
-        assert not any("(I)" in entry for entry in entries), listing
-        assert any(entry.startswith("NT AUTHORITY\\SYSTEM:(F)") for entry in entries)
-        assert any(entry.startswith("BUILTIN\\Administrators:(F)") for entry in entries)
-        assert any(
-            entry.lower().endswith(f"\\{os.environ['USERNAME'].lower()}:(f)")
-            for entry in entries
-        ), listing
+        name, sddl = saved.read_bytes().decode("utf-16-le").splitlines()[:2]
+        assert name == dest.name
+        flags, entries = _read_list(sddl)
+        assert "P" in flags
+        assert sorted(entries, key=lambda entry: entry[3]) == sorted(
+            [("A", "", "FA", sid)
+             for sid in (_SYSTEM, _ADMINISTRATORS, _this_user())],
+            key=lambda entry: entry[3],
+        )
+
+    def test_a_broad_restricting_sid_is_never_granted(
+        self, tmp_path, monkeypatch,
+    ):
+        """A restricted token can carry Everyone among its restricting SIDs;
+        an allow entry for it would be an allow entry for every account."""
+        import ctypes
+
+        api = secureio._win32()
+        everyone = ctypes.c_void_p()
+        assert api.ConvertStringSidToSidW(_EVERYONE, ctypes.byref(everyone))
+        width = ctypes.sizeof(ctypes.c_void_p)
+        groups = ctypes.create_string_buffer(3 * width)
+        ctypes.c_uint32.from_buffer(groups).value = 1
+        ctypes.c_void_p.from_buffer(groups, width).value = everyone.value
+        real = secureio._token_information
+
+        def with_everyone_restricting(api, token, kind):
+            return groups if kind == 11 else real(api, token, kind)
+
+        monkeypatch.setattr(secureio, "_token_information", with_everyone_restricting)
+        secureio._account_sid.cache_clear()
+        try:
+            dest = write_private_file(tmp_path / "config.json", "x")
+            folder = ensure_private_dir(tmp_path / "made")
+
+            assert _EVERYONE not in {entry[3] for entry in _entries(dest)[1]}
+            assert _EVERYONE not in {entry[3] for entry in _entries(folder)[1]}
+            _assert_private(dest)
+        finally:
+            secureio._account_sid.cache_clear()
+            api.LocalFree(everyone)
+
+    def test_a_new_file_is_private_from_the_moment_it_exists(
+        self, tmp_path, monkeypatch,
+    ):
+        """Tightened afterwards, a file is under its folder's list for a
+        moment, and a handle opened then keeps what it was granted."""
+        folder = _make_permissive(tmp_path / "shared")
+        changed_after = []
+        monkeypatch.setattr(
+            secureio, "_set_dacl",
+            lambda path, sddl, protect: changed_after.append(path) or 0,
+        )
+
+        fd = open_new_private_file(folder / "new.bin")
+        try:
+            # Before a byte is written, and with nothing changed since.
+            _assert_private(folder / "new.bin")
+        finally:
+            os.close(fd)
+        assert changed_after == []
+
+    def test_a_new_folder_is_private_from_the_moment_it_exists(
+        self, tmp_path, monkeypatch,
+    ):
+        folder = _make_permissive(tmp_path / "shared")
+        changed_after = []
+        monkeypatch.setattr(
+            secureio, "_set_dacl",
+            lambda path, sddl, protect: changed_after.append(path) or 0,
+        )
+
+        made = ensure_private_dir(folder / "a" / "b")
+
+        _assert_private(folder / "a", inherit="OICI")
+        _assert_private(made, inherit="OICI")
+        assert changed_after == []
+
+    def test_the_atomic_write_is_private_in_a_permissive_folder(self, tmp_path):
+        folder = _make_permissive(tmp_path / "shared")
+
+        dest = write_private_file(folder / "config.json", "x")
+
+        _assert_private(dest)
 
     def test_the_owner_can_still_read_rewrite_and_delete_it(self, tmp_path):
         dest = write_private_file(tmp_path / "config.json", "first")
@@ -502,12 +656,16 @@ class TestWindowsAccessLists:
 
         assert private_to_this_account(tmp_path / "a") is True
         assert private_to_this_account(leaf) is True
-        assert all(
-            "OI" in flags and "CI" in flags for _, flags, _ in _aces(leaf)
-        )
+        _assert_private(leaf, inherit="OICI")
         # Created by plain open(), not by Worsaga: private by inheritance.
-        inherited = _aces(made_by_something_else)
-        assert inherited and {sid for _, _, sid in inherited} <= _allowed()
+        _, inherited = _entries(made_by_something_else)
+        assert sorted(entry[3] for entry in inherited) == sorted(
+            (_SYSTEM, _ADMINISTRATORS, _this_user())
+        )
+        assert all(
+            kind == "A" and "ID" in flags and rights == "FA"
+            for kind, flags, rights, _ in inherited
+        )
 
     def test_an_existing_directory_is_left_alone(self, tmp_path):
         before = secureio._dacl_text(tmp_path)
@@ -542,41 +700,107 @@ class TestWindowsAccessLists:
         assert err.count("Warning:") == 1
         assert "FAT32 volume, which has no Windows file permissions" in err
 
-    def test_a_refused_change_is_a_warning_not_an_error(
+    def test_a_refused_change_to_an_existing_file_is_a_warning(
         self, tmp_path, monkeypatch, capsys,
     ):
-        real = secureio._set_dacl
-        monkeypatch.setattr(
-            secureio, "_set_dacl",
-            lambda path, sddl, protect: 5 if protect else real(path, sddl, protect=protect),
-        )
+        path = tmp_path / "cache.db"
+        path.write_bytes(b"sqlite")
+        before = secureio._dacl_text(path)
+        monkeypatch.setattr(secureio, "_set_dacl", lambda path, sddl, protect: 5)
 
-        dest = write_private_file(tmp_path / "config.json", "x")
+        ensure_private_file(path)
 
-        assert dest.read_text(encoding="utf-8") == "x"
+        assert path.read_bytes() == b"sqlite"
+        assert secureio._dacl_text(path) == before
         assert "Windows refused to change its permissions" in capsys.readouterr().err
 
     def test_a_list_that_would_shut_this_process_out_is_undone(
         self, tmp_path, monkeypatch, capsys,
     ):
         """A sandbox granting access through an extra group would lose it."""
-        monkeypatch.setattr(secureio, "_still_usable", lambda path, directory: False)
+        _shut_out_once(monkeypatch)
 
         dest = write_private_file(tmp_path / "config.json", "x")
 
         assert dest.read_text(encoding="utf-8") == "x"
         assert private_to_this_account(dest) is False
-        # Back to exactly what inheritance gives a file in that folder.
-        assert _aces(dest) == _aces(_inheriting_sibling(tmp_path))
+        # Back to exactly what inheritance gives a file in that folder
+        # (Windows marks a list it re-inherited "AI"; the entries are what
+        # count).
+        flags, entries = _entries(dest)
+        assert "P" not in flags
+        assert entries == _entries(_inheriting_sibling(tmp_path))[1]
         assert "would have shut this process out" in capsys.readouterr().err
+
+    def test_a_folder_that_would_shut_this_process_out_is_undone(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        _shut_out_once(monkeypatch)
+
+        made = ensure_private_dir(tmp_path / "made")
+
+        assert private_to_this_account(made) is False
+        (made / "x").write_bytes(b"x")
+        assert "would have shut this process out" in capsys.readouterr().err
+
+    def test_an_existing_files_own_list_is_what_is_put_back(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        """Not plain inheritance: an explicit entry it had stays."""
+        path = tmp_path / "cache.db"
+        path.write_bytes(b"sqlite")
+        sddl = f"D:(A;;FA;;;{_this_user()})(A;;FR;;;BU)"
+        assert secureio._set_dacl(path, sddl, protect=False) == 0
+        before = _entries(path)
+        assert ("A", "", "FR", _USERS) in before[1]
+        _shut_out_once(monkeypatch)
+
+        ensure_private_file(path)
+
+        assert _entries(path)[1] == before[1]
+        assert "previous permissions were put back" in capsys.readouterr().err
+
+    def test_a_failed_restore_is_an_error_not_a_success(
+        self, tmp_path, monkeypatch,
+    ):
+        path = tmp_path / "cache.db"
+        path.write_bytes(b"sqlite")
+        real = secureio._set_dacl
+        monkeypatch.setattr(
+            secureio, "_set_dacl",
+            lambda path, sddl, protect: (
+                real(path, sddl, protect=protect) if protect else 5
+            ),
+        )
+        monkeypatch.setattr(secureio, "_still_usable", lambda path, directory: False)
+
+        with pytest.raises(SecureWriteError, match="could not be put back"):
+            ensure_private_file(path)
+        # The suite's own clean-up must still be able to remove it.
+        monkeypatch.undo()
+        assert real(path, "D:", protect=False) == 0
+
+    def test_a_new_file_that_cannot_be_given_back_is_removed(
+        self, tmp_path, monkeypatch,
+    ):
+        """Never a file this process cannot open, and never one published."""
+        monkeypatch.setattr(secureio, "_still_usable", lambda path, directory: False)
+        monkeypatch.setattr(
+            secureio, "_set_dacl_on_handle",
+            lambda api, handle, sddl, protect: 5,
+        )
+
+        with pytest.raises(SecureWriteError, match="could not be put back"):
+            write_private_file(tmp_path / "config.json", "x")
+        assert list(tmp_path.iterdir()) == []
 
     def test_a_missing_api_is_a_warning_not_an_error(
         self, tmp_path, monkeypatch, capsys,
     ):
-        def unavailable(path, directory):
+        def unavailable():
             raise OSError("no such function")
 
-        monkeypatch.setattr(secureio, "_restrict_on_windows", unavailable)
+        monkeypatch.setattr(secureio, "_account_sid", unavailable)
 
         dest = write_private_file(tmp_path / "config.json", "x")
 
@@ -584,11 +808,65 @@ class TestWindowsAccessLists:
         assert "could not be used (OSError)" in capsys.readouterr().err
 
 
+def _shut_out_once(monkeypatch):
+    """The first by-name check after a change says the process is shut out."""
+    real = secureio._still_usable
+    calls = []
+
+    def first_refused(path, directory):
+        calls.append(path)
+        return len(calls) > 1 and real(path, directory=directory)
+
+    monkeypatch.setattr(secureio, "_still_usable", first_refused)
+
+
 def _inheriting_sibling(folder):
     """A file created in *folder* by plain open(): what inheritance gives."""
     sibling = folder / "inheriting.txt"
     sibling.write_text("x", encoding="utf-8")
     return sibling
+
+
+class TestReadingAnAccessList:
+    """Platform-independent: what counts as private, with the list stood in."""
+
+    USER = "S-1-5-21-1-2-3-1001"
+
+    @pytest.fixture(autouse=True)
+    def stand_in(self, monkeypatch):
+        monkeypatch.setattr(secureio, "_account_sid", lambda: self.USER)
+        self.lists = {}
+        monkeypatch.setattr(secureio, "_dacl_text", lambda path: self.lists[path])
+
+    def _private(self, sddl):
+        self.lists["x"] = sddl
+        return private_to_this_account("x")
+
+    def test_the_three_accounts_and_nobody_else(self):
+        assert self._private(
+            f"D:P(A;;FA;;;S-1-5-18)(A;;FA;;;S-1-5-32-544)(A;;FA;;;{self.USER})"
+        ) is True
+
+    def test_another_account_is_not_private(self):
+        assert self._private(
+            f"D:P(A;;FA;;;{self.USER})(A;;FR;;;S-1-5-32-545)"
+        ) is False
+
+    def test_an_entry_it_cannot_read_is_never_private(self):
+        """A conditional grant to another group, beside a normal entry."""
+        assert self._private(
+            f"D:P(A;;FA;;;{self.USER})"
+            '(XA;;FR;;;S-1-5-32-545;(@User.Title == "x"))'
+        ) is False
+
+    def test_an_object_entry_is_never_private(self):
+        assert self._private(
+            f"D:P(A;;FA;;;{self.USER})"
+            "(OA;;FR;bf967aba-0de6-11d0-a285-00aa003049e2;;S-1-5-32-545)"
+        ) is False
+
+    def test_an_inheriting_list_is_not_private(self):
+        assert self._private(f"D:(A;;FA;;;{self.USER})") is False
 
 
 class TestTheWarningIsOncePerFolder:
@@ -599,8 +877,7 @@ class TestTheWarningIsOncePerFolder:
     ):
         monkeypatch.setattr(secureio, "_ON_WINDOWS", True)
         monkeypatch.setattr(
-            secureio, "_restrict_on_windows",
-            lambda path, directory: "it is on a FAT32 volume",
+            secureio, "_volume_keeps_permissions", lambda path: (False, "FAT32"),
         )
 
         for name in ("a", "b", "c"):
@@ -613,17 +890,24 @@ class TestTheWarningIsOncePerFolder:
         assert err.count(f"the files it writes in '{tmp_path}'") == 1
         assert f"the folder '{tmp_path / 'elsewhere'}'" in err
         assert err.count("Warning:") == 3
+        assert "FAT32 volume" in err
         # Named by folder: a temporary file's name means nothing to anyone.
         assert ".tmp" not in err
 
     def test_nothing_is_attempted_off_windows(self, tmp_path, monkeypatch):
         monkeypatch.setattr(secureio, "_ON_WINDOWS", False)
-        monkeypatch.setattr(
-            secureio, "_restrict_on_windows",
-            lambda path, directory: pytest.fail("reached the Windows code"),
-        )
+        for name in (
+            "_create_file_on_windows", "_create_dir_on_windows",
+            "_tighten_existing",
+        ):
+            monkeypatch.setattr(
+                secureio, name,
+                lambda *a, **k: pytest.fail("reached the Windows code"),
+            )
 
         write_private_file(tmp_path / "a" / "x.json", "x")
+        ensure_private_file(tmp_path / "a" / "cache.db")
+        ensure_private_file(tmp_path / "a" / "cache.db")
 
     def test_the_question_has_no_answer_off_windows(self, tmp_path, monkeypatch):
         monkeypatch.setattr(secureio, "_ON_WINDOWS", False)

@@ -37,28 +37,43 @@ The rules:
   directory the user has already set up (and possibly shared on
   purpose) is never chmod-ed underneath them.
 
-On Windows POSIX modes do not exist: ``os.open`` and ``os.mkdir`` accept
-the mode argument and honour nothing but the read-only bit. Left alone,
+On Windows POSIX modes do not exist. ``os.open`` honours nothing of its
+mode but the read-only bit, and ``os.mkdir`` only the one value 0o700,
+and only on current Python releases, which give such a folder a list
+naming its owner rather than the account that runs Worsaga. Left alone,
 a new file would take whatever access its folder passes down, and a
 folder can pass down a great deal: read access for every user of the
 machine on a folder made at a drive's root, or for a group some other
-program added to the profile. So every file and directory these helpers
-create is given its own access list straight after it is created, before
-a byte is written to it: full control for the account running Worsaga,
-for SYSTEM and for the Administrators group (which Windows itself relies
-on), and for nobody else, with nothing inherited from the folder above.
-A directory passes the same list down, so what is later created inside
-one Worsaga made (an SQLite journal, a temporary file) is private from
-the start. Three limits, all reported once per process on stderr and
+program added to the profile. Tightening a file after creating it is not
+enough either, because Windows checks access when a handle is opened and
+a handle opened in between keeps what it was given.
+
+So every file and directory these helpers create is created *with* an
+access list of its own, by ``CreateFileW`` and ``CreateDirectoryW``: full
+control for the account running Worsaga, for SYSTEM and for the
+Administrators group (which Windows itself relies on), and for nobody
+else, with nothing inherited from the folder above. A directory passes
+the same list down, so what is later created inside one Worsaga made (an
+SQLite journal, a temporary file) is private from the start. An existing
+database an older Worsaga wrote is given the same list when it is opened,
+with its previous one put back if that fails. The limits, each reported
+on stderr once per process for each folder and problem (a folder Worsaga
+creates and the files it then writes there are reported separately), and
 none of them an error:
 
 - a drive with no Windows permissions at all (FAT, exFAT, some network
   shares) cannot be given any, and files there are readable by anyone
   who can use the drive;
-- a change Windows refuses leaves the file with its folder's permissions;
+- a change Windows refuses leaves an existing file as it was;
 - a list that would shut the running process out of its own file — a
   sandbox that grants access through an extra group is the usual cause
-  — is undone at once, for the same result.
+  — is replaced at once by what the file had before: its folder's
+  permissions for a new file, its previous list for an existing one.
+
+What is never done is leave something the running process cannot open:
+when the previous permissions cannot be put back, or do not let the
+process in either, the new file or folder is removed again and the write
+fails with :class:`SecureWriteError`.
 
 Atomicity and the symlink refusal apply on every platform.
 
@@ -135,11 +150,10 @@ def ensure_private_dir(
         probe = probe.parent
     for candidate in reversed(missing):
         try:
-            candidate.mkdir(mode=mode)
+            _make_private_dir(candidate, mode)
         except FileExistsError:
             # Created concurrently between the probe and now.
             continue
-        _restrict_access(candidate, directory=True)
     if not directory.is_dir():
         # Either the walk ran off the filesystem root or the path exists
         # as something else; let mkdir raise the accurate errno.
@@ -156,13 +170,21 @@ def open_new_private_file(
     propagates unchanged so callers racing for a name (reserving a
     download destination, picking a temp name) can retry.
 
-    On Windows the file's access list is replaced before the descriptor
-    is handed back, so nothing the caller writes is ever under the
-    folder's permissions (see the module docstring).
+    On Windows the file is created with its own access list, so it is
+    never under the folder's permissions, not even for the moment
+    between creating it and writing to it (see the module docstring).
     """
-    fd = os.open(path, _CREATE_FLAGS, mode)
-    _restrict_access(Path(path), directory=False)
-    return fd
+    if _ON_WINDOWS:
+        return _create_file_on_windows(Path(path), mode)
+    return os.open(path, _CREATE_FLAGS, mode)
+
+
+def _make_private_dir(path: Path, mode: int) -> None:
+    """Create one directory owner-only; ``FileExistsError`` if it is there."""
+    if _ON_WINDOWS:
+        _create_dir_on_windows(path, mode)
+        return
+    os.mkdir(path, mode)
 
 
 def ensure_private_file(
@@ -204,10 +226,11 @@ def ensure_private_file(
         os.chmod(target, mode)
     except OSError:
         pass
-    # The Windows counterpart of the chmod, and as quiet: a database an
-    # older Worsaga wrote is still worth tightening, and one that cannot
-    # be is still worth opening.
-    _restrict_access(target, directory=False, report=False)
+    # The Windows counterpart of the chmod: a database an older Worsaga
+    # wrote is still worth tightening, and one that cannot be is still
+    # worth opening, so a failure is a warning, never an error.
+    if _ON_WINDOWS:
+        _tighten_existing(target)
     return target
 
 
@@ -322,7 +345,24 @@ def _fsync_directory(directory: Path) -> None:
         os.close(fd)
 
 
-def _create_private_temp(dest: Path, mode: int) -> tuple[int, Path]:
+def open_private_temp(
+    dest: str | Path, *, suffix: str = ".tmp", mode: int = PRIVATE_FILE_MODE,
+) -> tuple[int, Path]:
+    """Create a private temp file beside *dest*; return ``(fd, path)``.
+
+    For a caller that writes the bytes itself and then renames the file
+    over *dest*, as :func:`write_private_file` does: the name is
+    ``<dest name>.<random>`` plus *suffix*, created exclusively by
+    :func:`open_new_private_file`, so it is owner-only from the first
+    moment on every platform. The caller owns the descriptor and the
+    file, and removes the file if it does not rename it.
+    """
+    return _create_private_temp(Path(dest), mode, suffix=suffix)
+
+
+def _create_private_temp(
+    dest: Path, mode: int, *, suffix: str = ".tmp",
+) -> tuple[int, Path]:
     """Create a private temp file beside *dest*; return ``(fd, path)``.
 
     A sibling (not the system temp directory) so the later
@@ -330,7 +370,7 @@ def _create_private_temp(dest: Path, mode: int) -> tuple[int, Path]:
     """
     last_error: OSError | None = None
     for _ in range(_TEMP_ATTEMPTS):
-        candidate = dest.with_name(f"{dest.name}.{secrets.token_hex(6)}.tmp")
+        candidate = dest.with_name(f"{dest.name}.{secrets.token_hex(6)}{suffix}")
         try:
             return open_new_private_file(candidate, mode=mode), candidate
         except FileExistsError as exc:
@@ -359,15 +399,22 @@ _FILE_PERSISTENT_ACLS = 0x00000008
 _ERROR_ACCESS_DENIED = 5
 _TOKEN_QUERY = 0x0008
 _TOKEN_USER = 1
-_TOKEN_RESTRICTED_SIDS = 11
 _GENERIC_READ = 0x80000000
 _GENERIC_WRITE = 0x40000000
+_WRITE_DAC = 0x00040000
 #: List, add a file, add a directory, delete a child: what a store
 #: directory is used for.
 _DIRECTORY_USE = 0x0001 | 0x0002 | 0x0004 | 0x0040
 _SHARE_ALL = 0x1 | 0x2 | 0x4
+#: What ``os.open`` shares a file it opens with: readers and writers.
+_SHARE_READ_WRITE = 0x1 | 0x2
+_CREATE_NEW = 1
 _OPEN_EXISTING = 3
+_FILE_ATTRIBUTE_NORMAL = 0x80
 _FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+#: Act on a final symbolic link itself rather than what it points at,
+#: the counterpart of ``O_NOFOLLOW``.
+_FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
 
 #: SYSTEM and the local Administrators group, by their SDDL names. Windows
 #: services (backup, indexing, malware scanning) run as one or the other,
@@ -375,28 +422,278 @@ _FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
 #: would break things without keeping anything from them.
 _ALWAYS_ALLOWED = ("SY", "BA")
 
+#: The same two by number, for comparing with what a list says.
+_ALWAYS_ALLOWED_SIDS = ("S-1-5-18", "S-1-5-32-544")
 
-def _restrict_access(
-    path: Path, *, directory: bool, report: bool = True,
-) -> None:
-    """Give *path* an access list of its own (Windows only; never raises).
 
-    Full control for this account, SYSTEM and Administrators, nothing
-    inherited; a directory passes the same list to what is created in it.
-    Whatever goes wrong is reported once on stderr when *report* is set,
-    and the file keeps the permissions it was created with.
+def _warn_unprotected(path: Path, problem: str, *, directory: bool) -> None:
+    """Report *problem* for *path* (see :func:`_report_access_problem`)."""
+    _report_access_problem(Path(path), problem, directory=directory)
+
+
+def _no_permissions_here(path: Path) -> str | None:
+    """Why a new *path* cannot be given a list at all, or None if it can.
+
+    Asked before anything is created, so a drive without permissions, or
+    a Windows API that will not load, costs nothing but the warning.
     """
-    if not _ON_WINDOWS:
+    try:
+        keeps, filesystem = _volume_keeps_permissions(path)
+        if keeps:
+            _account_sid()
+    except Exception as exc:  # noqa: BLE001 - a missing API is not fatal
+        return (
+            "the Windows permission functions could not be used "
+            f"({type(exc).__name__})"
+        )
+    if not keeps:
+        return (
+            f"it is on a {filesystem or 'drive'} volume, which has no "
+            "Windows file permissions"
+        )
+    return None
+
+
+def _private_sddl(*, directory: bool) -> str:
+    """The private list: this account, SYSTEM, Administrators; nothing else.
+
+    Only the account the process runs as, never the restricting SIDs of a
+    restricted token: those can name broad groups (Everyone, for one),
+    and an allow entry for them is an allow entry for every process in
+    them. A restricted process that the list shuts out is caught by the
+    usability check that follows every change.
+    """
+    inherit = "OICI" if directory else ""
+    return "D:P" + "".join(
+        f"(A;{inherit};FA;;;{sid})" for sid in (*_ALWAYS_ALLOWED, _account_sid())
+    )
+
+
+class _SecurityAttributes:
+    """Build a ``SECURITY_ATTRIBUTES`` holding a converted descriptor."""
+
+    def __init__(self, api, sddl: str):
+        ctypes = api.ctypes
+        self._api = api
+        self.descriptor = ctypes.c_void_p()
+        if not api.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl, 1, ctypes.byref(self.descriptor), None,
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        self.value = api.SECURITY_ATTRIBUTES(
+            ctypes.sizeof(api.SECURITY_ATTRIBUTES), self.descriptor, False,
+        )
+
+    def close(self) -> None:
+        if self.descriptor:
+            self._api.LocalFree(self.descriptor)
+            self.descriptor = self._api.ctypes.c_void_p()
+
+
+def _os_error(api, code: int, path: Path) -> OSError:
+    """The ``OSError`` (subclass chosen by Windows error code) for *code*."""
+    return OSError(0, api.FormatError(code).strip(), str(path), code)
+
+
+def _prepare_private(path: Path, *, directory: bool):
+    """``((api, attributes), None)`` to create *path* with, or ``(None, why not)``."""
+    problem = _no_permissions_here(path)
+    if problem:
+        return None, problem
+    try:
+        api = _win32()
+        return (api, _SecurityAttributes(api, _private_sddl(directory=directory))), None
+    except Exception as exc:  # noqa: BLE001 - a missing API is not fatal
+        return None, (
+            "the Windows permission functions could not be used "
+            f"({type(exc).__name__})"
+        )
+
+
+def _create_file_on_windows(path: Path, mode: int) -> int:
+    """:func:`open_new_private_file` on Windows: private from creation."""
+    prepared, problem = _prepare_private(path, directory=False)
+    if prepared is None:
+        fd = os.open(path, _CREATE_FLAGS, mode)
+        _warn_unprotected(path, problem, directory=False)
+        return fd
+    api, attributes = prepared
+    try:
+        # Write access for the caller, and WRITE_DAC so that this handle
+        # can put the folder's permissions back if the list turns out to
+        # shut the process out: the creator gets what it asks for
+        # whatever the new list says, and a fresh open by name does not.
+        handle = api.CreateFileW(
+            str(path), _GENERIC_WRITE | _WRITE_DAC, _SHARE_READ_WRITE,
+            api.ctypes.byref(attributes.value), _CREATE_NEW,
+            _FILE_ATTRIBUTE_NORMAL | _FILE_FLAG_OPEN_REPARSE_POINT, None,
+        )
+        failure = api.ctypes.get_last_error()
+    finally:
+        attributes.close()
+    if handle is None or handle == api.INVALID_HANDLE:
+        raise _os_error(api, failure, path)
+    owned = True
+    try:
+        if not _still_usable(path, directory=False):
+            _fall_back_to_folder(api, handle, path)
+        fd = api.msvcrt.open_osfhandle(
+            handle, os.O_WRONLY | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NOINHERIT", 0),
+        )
+        owned = False
+    finally:
+        if owned:
+            api.CloseHandle(handle)
+            _remove_quietly(path)
+    return fd
+
+
+def _fall_back_to_folder(api, handle, path: Path) -> None:
+    """Give a new file its folder's permissions, through its own handle.
+
+    For a process the private list shuts out of its own file. That is
+    what the file would have had without Worsaga, so it is said once and
+    the write goes on, unless even that leaves the process unable to
+    open the file by name, in which case it is no use to anybody and
+    :class:`SecureWriteError` is raised (the caller removes it).
+    """
+    error = _set_dacl_on_handle(api, handle, "D:", protect=False)
+    if error:
+        raise SecureWriteError(
+            f"could not create '{path}' so that this process can use it: "
+            "the private permissions would have shut it out, and the "
+            "folder's permissions could not be put back "
+            f"({api.FormatError(error).strip()})"
+        )
+    if not _still_usable(path, directory=False):
+        raise SecureWriteError(
+            f"could not create '{path}' so that this process can use it: "
+            "neither the private permissions nor the folder's own let it "
+            "open the file again"
+        )
+    _warn_unprotected(
+        path,
+        "the private permissions would have shut this process out of it, "
+        "so they were not kept",
+        directory=False,
+    )
+
+
+def _create_dir_on_windows(path: Path, mode: int) -> None:
+    """One directory of :func:`ensure_private_dir` on Windows."""
+    prepared, problem = _prepare_private(path, directory=True)
+    if prepared is None:
+        os.mkdir(path, mode)
+        _warn_unprotected(path, problem, directory=True)
+        return
+    api, attributes = prepared
+    try:
+        made = api.CreateDirectoryW(str(path), api.ctypes.byref(attributes.value))
+        failure = api.ctypes.get_last_error()
+    finally:
+        attributes.close()
+    if not made:
+        raise _os_error(api, failure, path)
+    if _still_usable(path, directory=True):
+        return
+    # No handle to fix it through, but the owner may always change the
+    # list, and this process's account owns what it has just created.
+    error = _set_dacl(path, "D:", protect=False)
+    if not error and _still_usable(path, directory=True):
+        _warn_unprotected(
+            path,
+            "the private permissions would have shut this process out of "
+            "it, so they were not kept",
+            directory=True,
+        )
         return
     try:
-        problem = _restrict_on_windows(path, directory=directory)
+        os.rmdir(path)
+    except OSError:
+        raise SecureWriteError(
+            f"created the folder '{path}', but neither the private "
+            "permissions nor the folder above's let this process use it, "
+            "and it could not be removed again"
+        ) from None
+    raise SecureWriteError(
+        f"could not create the folder '{path}' so that this process can "
+        "use it: neither the private permissions nor the folder above's "
+        "let it in"
+    )
+
+
+def _remove_quietly(path: Path) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _tighten_existing(path: Path) -> None:
+    """Give an existing file the private list, keeping what it had on failure.
+
+    Reported on stderr, never raised, unless the previous list could not
+    be put back after the private one shut this process out: a file left
+    that way is one the caller is about to fail to open, and an error
+    that says why is better than that failure.
+    """
+    try:
+        problem = _tighten_on_windows(path)
+    except SecureWriteError:
+        raise
     except Exception as exc:  # noqa: BLE001 - a missing API is not fatal
         problem = (
             "the Windows permission functions could not be used "
             f"({type(exc).__name__})"
         )
-    if problem and report:
-        _report_access_problem(Path(path), problem, directory=directory)
+    if problem:
+        _warn_unprotected(path, problem, directory=False)
+
+
+def _tighten_on_windows(path: Path) -> str | None:
+    """Apply the private list to an existing *path*; return a problem or None."""
+    problem = _no_permissions_here(path)
+    if problem:
+        return problem
+    if private_to_this_account(path):
+        return None
+    original = _dacl_text(path)
+    if not original:
+        return "its current permissions could not be read, so they were left as they are"
+    error = _set_dacl(path, _private_sddl(directory=False), protect=True)
+    if error:
+        return (
+            "Windows refused to change its permissions "
+            f"({_win32().FormatError(error).strip()})"
+        )
+    if _still_usable(path, directory=False):
+        return None
+    # Something about this process (a restricted token, an app container)
+    # needs an entry the list just removed: put back exactly what was
+    # there, and check that it worked.
+    error = _set_dacl(path, original, protect=_is_protected(original))
+    if error:
+        raise SecureWriteError(
+            f"the private permissions would have shut this process out of "
+            f"'{path}', and its previous permissions could not be put back "
+            f"({_win32().FormatError(error).strip()})"
+        )
+    if not _still_usable(path, directory=False):
+        return (
+            "the private permissions would have shut this process out of it; "
+            "its previous permissions were put back, and they do not let "
+            "this process open it either"
+        )
+    return (
+        "the private permissions would have shut this process out of it, "
+        "so its previous permissions were put back"
+    )
+
+
+def _is_protected(sddl: str) -> bool:
+    """Whether an SDDL access list blocks what its folder passes down."""
+    return "P" in sddl[2:].split("(", 1)[0]
 
 
 def _report_access_problem(path: Path, problem: str, *, directory: bool) -> None:
@@ -416,7 +713,7 @@ def _report_access_problem(path: Path, problem: str, *, directory: bool) -> None
     _reported_access_problems.add(key)
     consequence = (
         "It keeps the permissions of the folder above it" if directory
-        else "They keep that folder's permissions"
+        else "They keep the permissions they would have had without Worsaga"
     )
     print(
         f"Warning: Worsaga could not limit {subject} to your Windows "
@@ -426,42 +723,11 @@ def _report_access_problem(path: Path, problem: str, *, directory: bool) -> None
     )
 
 
-def _restrict_on_windows(path: Path, *, directory: bool) -> str | None:
-    """Apply the private access list to *path*; return a problem or None."""
-    keeps, filesystem = _volume_keeps_permissions(path)
-    if not keeps:
-        return (
-            f"it is on a {filesystem or 'drive'} volume, which has no "
-            "Windows file permissions"
-        )
-    inherit = "OICI" if directory else ""
-    aces = "".join(
-        f"(A;{inherit};FA;;;{sid})"
-        for sid in (*_ALWAYS_ALLOWED, *_account_sids())
-    )
-    error = _set_dacl(path, f"D:P{aces}", protect=True)
-    if error:
-        return (
-            "Windows refused to change its permissions "
-            f"({_win32().FormatError(error).strip()})"
-        )
-    if not _still_usable(path, directory=directory):
-        # Something about this process (a restricted token, an app
-        # container) needs an entry the list just removed. Putting the
-        # inherited permissions back is the only way not to shut it out
-        # of what it has just made.
-        _set_dacl(path, "D:", protect=False)
-        return (
-            "the private permissions would have shut this process out of "
-            "it, so they were not kept"
-        )
-    return None
-
-
 @functools.lru_cache(maxsize=1)
 def _win32():
     """Load the Windows API functions used here, with their signatures."""
     import ctypes
+    import msvcrt
     from ctypes import wintypes
 
     advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
@@ -476,9 +742,19 @@ def _win32():
     class _Api:
         pass
 
+    class SECURITY_ATTRIBUTES(ctypes.Structure):  # noqa: N801 - the API's name
+        _fields_ = [
+            ("nLength", wintypes.DWORD),
+            ("lpSecurityDescriptor", pvoid),
+            ("bInheritHandle", wintypes.BOOL),
+        ]
+
     api = _Api()
     api.ctypes = ctypes
     api.wintypes = wintypes
+    api.msvcrt = msvcrt
+    api.SECURITY_ATTRIBUTES = SECURITY_ATTRIBUTES
+    api.INVALID_HANDLE = ctypes.c_void_p(-1).value
     api.FormatError = ctypes.FormatError
     api.GetCurrentProcess = sign(kernel32.GetCurrentProcess, wintypes.HANDLE)
     api.CloseHandle = sign(kernel32.CloseHandle, wintypes.BOOL, wintypes.HANDLE)
@@ -487,6 +763,17 @@ def _win32():
         kernel32.CreateFileW, wintypes.HANDLE, wintypes.LPCWSTR,
         wintypes.DWORD, wintypes.DWORD, pvoid, wintypes.DWORD,
         wintypes.DWORD, wintypes.HANDLE,
+    )
+    api.CreateDirectoryW = sign(
+        kernel32.CreateDirectoryW, wintypes.BOOL, wintypes.LPCWSTR, pvoid,
+    )
+    api.ConvertStringSidToSidW = sign(
+        advapi32.ConvertStringSidToSidW, wintypes.BOOL, wintypes.LPCWSTR,
+        ctypes.POINTER(pvoid),
+    )
+    api.SetSecurityInfo = sign(
+        advapi32.SetSecurityInfo, wintypes.DWORD, wintypes.HANDLE,
+        ctypes.c_int, wintypes.DWORD, pvoid, pvoid, pvoid, pvoid,
     )
     api.GetVolumePathNameW = sign(
         kernel32.GetVolumePathNameW, wintypes.BOOL, wintypes.LPCWSTR,
@@ -552,6 +839,8 @@ def _sid_text(api, sid_pointer) -> str:
 def _token_information(api, token, kind: int):
     """Return a buffer holding one ``GetTokenInformation`` answer."""
     needed = api.wintypes.DWORD()
+    # Asked first for the size only, which "fails" by design; the second
+    # call's answer is the one checked.
     api.GetTokenInformation(token, kind, None, 0, api.ctypes.byref(needed))
     buffer = api.ctypes.create_string_buffer(max(needed.value, 8))
     if not api.GetTokenInformation(
@@ -562,15 +851,13 @@ def _token_information(api, token, kind: int):
 
 
 @functools.lru_cache(maxsize=1)
-def _account_sids() -> tuple[str, ...]:
-    """The SIDs this process's own access checks need, user first.
+def _account_sid() -> str:
+    """The SID of the account this process runs as.
 
-    The account the process runs as — from the process token, not the
-    owner a new file happens to get, which is the Administrators group
-    for an elevated process on some systems and would lock the same user
-    out of the file once they run unelevated. Then any *restricting* SIDs:
-    a restricted token (some sandboxes run programs with one) is only
-    granted what both its user and those SIDs are granted.
+    From the process token, not the owner a new file happens to get,
+    which is the Administrators group for an elevated process on some
+    systems and would lock the same user out of the file once they run
+    unelevated.
     """
     api = _win32()
     ctypes = api.ctypes
@@ -582,19 +869,31 @@ def _account_sids() -> tuple[str, ...]:
     try:
         user = _token_information(api, token, _TOKEN_USER)
         # TOKEN_USER starts with the SID pointer.
-        sids = [_sid_text(api, ctypes.c_void_p.from_buffer(user).value)]
-        groups = _token_information(api, token, _TOKEN_RESTRICTED_SIDS)
-        count = ctypes.c_uint32.from_buffer(groups).value
-        # TOKEN_GROUPS: a count, then (SID pointer, attributes) pairs,
-        # aligned to a pointer.
-        width = ctypes.sizeof(ctypes.c_void_p)
-        for index in range(count):
-            offset = width + index * 2 * width
-            pointer = ctypes.c_void_p.from_buffer(groups, offset).value
-            sids.append(_sid_text(api, pointer))
+        return _sid_text(api, ctypes.c_void_p.from_buffer(user).value)
     finally:
         api.CloseHandle(token)
-    return tuple(dict.fromkeys(sids))
+
+
+@functools.lru_cache(maxsize=64)
+def _numeric_sid(name: str) -> str | None:
+    """*name* (``S-1-...`` or an SDDL alias such as ``SY``) as ``S-1-...``.
+
+    Through Windows itself, because an access list names some accounts
+    by alias — the local Administrator account is ``LA``, not a number —
+    and a comparison made on the text would call that a stranger. None
+    for a name Windows does not know.
+    """
+    if name.startswith("S-"):
+        return name
+    api = _win32()
+    ctypes = api.ctypes
+    sid = ctypes.c_void_p()
+    if not api.ConvertStringSidToSidW(name, ctypes.byref(sid)):
+        return None
+    try:
+        return _sid_text(api, sid)
+    finally:
+        api.LocalFree(sid)
 
 
 @functools.lru_cache(maxsize=32)
@@ -639,6 +938,28 @@ def _set_dacl(path: Path, sddl: str, *, protect: bool) -> int:
     empty list (``"D:"``) restores plain inheritance.
     """
     api = _win32()
+    return _apply_dacl(
+        api, sddl, protect,
+        lambda dacl, mode: api.SetNamedSecurityInfoW(
+            str(path), _SE_FILE_OBJECT, _DACL_SECURITY_INFORMATION | mode,
+            None, None, dacl, None,
+        ),
+    )
+
+
+def _set_dacl_on_handle(api, handle, sddl: str, *, protect: bool) -> int:
+    """:func:`_set_dacl` through an open handle that holds ``WRITE_DAC``."""
+    return _apply_dacl(
+        api, sddl, protect,
+        lambda dacl, mode: api.SetSecurityInfo(
+            handle, _SE_FILE_OBJECT, _DACL_SECURITY_INFORMATION | mode,
+            None, None, dacl, None,
+        ),
+    )
+
+
+def _apply_dacl(api, sddl: str, protect: bool, setter) -> int:
+    """Convert *sddl*, hand its access list to *setter*; return the error code."""
     ctypes = api.ctypes
     descriptor = ctypes.c_void_p()
     if not api.ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -658,10 +979,7 @@ def _set_dacl(path: Path, sddl: str, *, protect: bool) -> int:
             _PROTECTED_DACL_SECURITY_INFORMATION if protect
             else _UNPROTECTED_DACL_SECURITY_INFORMATION
         )
-        return api.SetNamedSecurityInfoW(
-            str(path), _SE_FILE_OBJECT, _DACL_SECURITY_INFORMATION | mode,
-            None, None, dacl, None,
-        )
+        return setter(dacl, mode)
     finally:
         api.LocalFree(descriptor)
 
@@ -680,7 +998,7 @@ def _still_usable(path: Path, *, directory: bool) -> bool:
     handle = api.CreateFileW(
         str(path), access, _SHARE_ALL, None, _OPEN_EXISTING, flags, None,
     )
-    if handle is None or handle == api.ctypes.c_void_p(-1).value:
+    if handle is None or handle == api.INVALID_HANDLE:
         return api.ctypes.get_last_error() != _ERROR_ACCESS_DENIED
     api.CloseHandle(handle)
     return True
@@ -717,29 +1035,61 @@ def _dacl_text(path: str | Path) -> str | None:
         return None
 
 
-_ACE_RE = re.compile(r"\(([^;()]*);[^;()]*;[^;()]*;[^;()]*;[^;()]*;([^;()]*)\)")
+#: A whole access list in SDDL: ``D:``, its flags, then entries with no
+#: parentheses inside them. A conditional entry, which carries an
+#: expression in parentheses, does not match, and so is not understood.
+_DACL_RE = re.compile(r"D:(?P<flags>[A-Z]*)(?P<aces>(?:\([^()]*\))*)")
+
+
+def _dacl_entries(text: str) -> tuple[str, list[tuple[str, str, str, str]]] | None:
+    """``(flags, [(type, flags, rights, account), ...])``, or None.
+
+    None for anything not read completely: a list this cannot take apart
+    entry by entry is one nobody can say is private.
+    """
+    whole = _DACL_RE.fullmatch(text)
+    if whole is None:
+        return None
+    entries = []
+    for body in re.findall(r"\(([^()]*)\)", whole["aces"]):
+        fields = body.split(";")
+        if len(fields) != 6:
+            return None
+        kind, flags, rights, object_type, inherited_type, account = fields
+        if object_type or inherited_type or not rights or not account:
+            return None
+        entries.append((kind, flags, rights, account))
+    return whole["flags"], entries
 
 
 def private_to_this_account(path: str | Path) -> bool | None:
     """Whether *path* is readable only as the helpers here leave it.
 
-    On Windows: True when its access list is its own (nothing inherited)
-    and every entry allows this account, SYSTEM or Administrators. False
-    when anyone else is let in, or when it still inherits. None where the
-    question does not apply — another platform, a missing file, a drive
-    with no permissions — so a caller never claims what it cannot check.
+    On Windows: True when its access list is its own (nothing inherited),
+    is read completely, and every entry is a plain allow entry for this
+    account, SYSTEM or Administrators, compared by number. False when
+    anyone else is let in, when it still inherits, or when any entry is
+    of a kind this does not read. None where the question does not apply
+    — another platform, a missing file, a drive with no permissions — so
+    a caller never claims what it cannot check.
     """
     text = _dacl_text(path)
     if not text or not text.startswith("D:"):
         return None
-    flags = text[2:].split("(", 1)[0]
-    if "P" not in flags:
+    parsed = _dacl_entries(text)
+    if parsed is None:
         return False
-    allowed = {*_ALWAYS_ALLOWED, *_account_sids()}
-    entries = _ACE_RE.findall(text)
-    return bool(entries) and all(
-        kind == "A" and sid in allowed for kind, sid in entries
-    )
+    flags, entries = parsed
+    if "P" not in flags or not entries:
+        return False
+    try:
+        allowed = {*_ALWAYS_ALLOWED_SIDS, _account_sid()}
+        return all(
+            kind == "A" and _numeric_sid(account) in allowed
+            for kind, _, _, account in entries
+        )
+    except Exception:  # noqa: BLE001 - a question, never a failure
+        return False
 
 
 __all__ = [
@@ -751,6 +1101,7 @@ __all__ = [
     "ensure_private_dir",
     "ensure_private_file",
     "open_new_private_file",
+    "open_private_temp",
     "private_to_this_account",
     "write_private_file",
 ]

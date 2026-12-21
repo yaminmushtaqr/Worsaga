@@ -207,6 +207,9 @@ class TestWriteConfig:
             return real_open(path, flags, mode, **kwargs)
 
         monkeypatch.setattr(secureio.os, "open", spy)
+        # The POSIX branch, on every platform: Windows creates the file
+        # through its own API, with an access list instead of a mode.
+        monkeypatch.setattr(secureio, "_ON_WINDOWS", False)
         MoodleConfig.write_config(
             url="https://x.com", token="t", path=tmp_path / "config.json",
         )

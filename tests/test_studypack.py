@@ -212,6 +212,7 @@ class TestWriteStudyPack:
             return real_open(path, flags, mode, **kwargs)
 
         monkeypatch.setattr(secureio.os, "open", spy)
+        monkeypatch.setattr(secureio, "_ON_WINDOWS", False)  # the POSIX branch
         write_study_pack("# T\n", tmp_path / "packs", "pack.md")
         assert modes == [0o600, 0o600]
 
