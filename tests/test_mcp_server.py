@@ -1689,6 +1689,42 @@ class TestUnreadableStores:
                 answer, tmp_path, code=code, says="could not be opened or created",
             )
 
+    def test_an_index_that_fails_partway_through_a_build_is_not_called_untouched(
+        self, tmp_path,
+    ):
+        """The index commits each document as it goes, so a build that
+        fails at the second keeps the first. The answer said that nothing
+        had been read from the index or written to it."""
+        import sqlite3
+
+        from worsaga.textindex import TextIndexStore
+
+        written = []
+        upsert = TextIndexStore.upsert_document
+
+        def _the_second_finds_the_disk_full(store, *args, **kwargs):
+            if written:
+                raise sqlite3.OperationalError("database or disk is full")
+            upsert(store, *args, **kwargs)
+            written.append(args[1])
+
+        with patch.object(
+            TextIndexStore, "upsert_document", _the_second_finds_the_disk_full,
+        ):
+            answer = self._write(
+                "build_search_index", {"course_id": "ECON101", "max_files": 5},
+            )
+        with patch.object(mcp_server, "_get_client", return_value=_demo()):
+            kept = mcp_server.search_text("elasticity")
+
+        assert len(written) == 1
+        assert kept["index"]["documents"] == 1
+        self._assert_plain_refusal(
+            answer, tmp_path, code="index_unavailable",
+            says="failed partway through",
+        )
+        assert "Nothing was read from it or written to it" not in answer["error"]
+
     @pytest.mark.parametrize("raised,problem", [
         ("unreadable", "unopenable"), ("newer", "newer"),
     ])

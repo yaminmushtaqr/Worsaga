@@ -360,10 +360,11 @@ ERROR_CODES = (
     "invalid_output_dir",   # output_dir escaped the downloads directory
     # A local store this call needed could not be used: the search index
     # (index_unavailable) or the sync cache (cache_unavailable) was
-    # written by a newer Worsaga and does not hold what this one reads, or
+    # written by a newer Worsaga and does not hold what this one reads,
     # could not be opened or created at all - a damaged file, something
-    # else at its path, a place this user may not read or write. The
-    # message says which, and never where the file is; see _store_problem.
+    # else at its path, a place this user may not read or write - or
+    # failed partway through the call. The message says which, and never
+    # where the file is; see _store_problem.
     "index_unavailable",
     "cache_unavailable",
     # a local store (sync cache / search index) belongs to a different
@@ -860,12 +861,16 @@ _STORE_PROBLEMS: dict[str, str] = {
         "Run the newer Worsaga, or give this server a file of its own "
         "with {env}."
     ),
+    # Also the words for a store that failed partway through a call, so
+    # they claim nothing about what the call had done to it by then: the
+    # index commits each document as it goes.
     "unopenable": (
-        "The local {label} could not be opened or created: the file may "
-        "be damaged, in use by another program, or in a place this user "
-        "may not read or write. Nothing was read from it or written to "
-        "it. If another Worsaga command is running, let it finish and try "
-        "again."
+        "The local {label} could not be opened or created, or it failed "
+        "partway through: the file may be damaged, in use by another "
+        "program, on a disk that is full, or in a place this user may not "
+        "read or write. Whatever was saved to it before the failure is "
+        "kept. If another Worsaga command is running, let it finish and "
+        "try again."
     ),
     "other_account": (
         "The local {label} holds data filed under a different Moodle "
@@ -2472,8 +2477,10 @@ def build_search_index(
 
     A ``write_refused`` result carries one warning saying what is wrong
     with the index, and an index that the build could not open or create
-    once it had looked at it gives ``{"error", "error_code":
-    "index_unavailable"}`` instead of a result. Neither says where the
+    once it had looked at it, or that failed partway through the build,
+    gives ``{"error", "error_code": "index_unavailable"}`` instead of a
+    result. The index keeps each file as it is indexed, so what a build
+    that failed partway had indexed by then stays. Neither says where the
     file is: ``worsaga config`` tells the user that.
 
     Parameters
