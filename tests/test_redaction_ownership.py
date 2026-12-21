@@ -29,7 +29,6 @@ from worsaga.redact import (
     REDACTED,
     LogRedaction,
     RedactingLogFilter,
-    RedactingStream,
     install_log_redaction,
     known_secrets,
     own_secrets,
@@ -483,24 +482,81 @@ class TestASessionOwnsWhatItArmed:
             logging.getLogger().removeHandler(handler)
             sys.stderr = stderr
 
-    def test_a_session_that_fails_keeps_its_boundary_up(
+    def test_a_session_that_fails_is_taken_down_and_says_why_safely(
         self, server, monkeypatch,
     ):
-        """The exception is printed after main(), and must meet the boundary.
+        """A failure ends the session like any other ending.
 
-        Run in a copied context so the owner the failed session leaves open
-        stays with it, not with the tests that follow.
+        The session's stream, logging hooks, client and secrets used to be
+        left in place for the exception to meet, and the host that caught
+        it held the original, token and all. What it catches now was
+        worded while the token was registered, carries nothing chained to
+        it, and meets the state the host had before.
         """
         stderr = sys.stderr
+        factory = logging.getLogRecordFactory()
+        monkeypatch.setattr(server, "_client", None)
+        signed_in = []
 
         def _session():
+            signed_in.append(server._get_client())
             raise RuntimeError(f"transport failed near {TOKEN}")
 
         monkeypatch.setattr(server.mcp, "run", _session)
         try:
-            with pytest.raises(RuntimeError):
+            with pytest.raises(RuntimeError) as caught:
                 contextvars.copy_context().run(server.main)
-            assert isinstance(sys.stderr, RedactingStream)
-            assert TOKEN in known_secrets()
+            failure = caught.value
+            assert "transport failed near" in str(failure)
+            assert TOKEN not in str(failure)
+            assert failure.__context__ is None and failure.__cause__ is None
+            assert signed_in and server._client is None
+            assert sys.stderr is stderr
+            assert known_secrets() == ()
+            assert logging.getLogRecordFactory() is factory
         finally:
             sys.stderr = stderr
+
+    def test_an_interrupt_is_still_an_interrupt(self, server, monkeypatch):
+        stderr = sys.stderr
+
+        def _session():
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(server.mcp, "run", _session)
+        try:
+            with pytest.raises(KeyboardInterrupt) as caught:
+                server.main()
+            assert caught.value.__context__ is None
+            assert sys.stderr is stderr
+            assert known_secrets() == ()
+        finally:
+            sys.stderr = stderr
+
+    def test_each_session_signs_in_for_itself(self, server, monkeypatch):
+        """A live session, then a demo one in the same process.
+
+        The second used to be served the first one's client: a real
+        site, with a token nobody had registered any more.
+        """
+        from worsaga.demo import DemoMoodleClient
+
+        stderr = sys.stderr
+        clients = []
+        monkeypatch.setattr(
+            server.mcp, "run", lambda: clients.append(server._get_client()),
+        )
+        before = object()
+        monkeypatch.setattr(server, "_client", before)
+        monkeypatch.delenv("WORSAGA_DEMO")
+        try:
+            server.main()
+            monkeypatch.setenv("WORSAGA_DEMO", "1")
+            server.main()
+        finally:
+            sys.stderr = stderr
+        live, demo = clients
+        assert live is not before and not isinstance(live, DemoMoodleClient)
+        assert isinstance(demo, DemoMoodleClient)
+        # And the module holds what it held before either session.
+        assert server._client is before

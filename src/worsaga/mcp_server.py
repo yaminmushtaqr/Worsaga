@@ -3177,42 +3177,106 @@ def main() -> None:
     stream writes to stdout, which is the protocol. A stream that is
     there and already closed costs the profile line and nothing else.
 
-    All of it belongs to the session. When ``mcp.run()`` returns - the
-    client has gone - the stream is put back, the logging hooks come off,
-    and the secrets this session registered are given back, so a host
-    running the server inside its own process is left with what it had
-    and does not keep every token a session saw. An exception leaving
-    ``run()`` skips that on purpose: it is printed after this function by
-    whoever catches it, and it has to find the boundary still up.
+    All of it belongs to the session, and so does the Moodle client: a
+    session starts without one and signs in for itself. Kept from the
+    session before it in the same process, the client was the one that
+    session's credentials made - its token no longer registered once that
+    session gave it back, and demo mode or new credentials set since
+    ignored. When the session ends, however it ends, the stream is put
+    back, the client the module held before is put back, the logging
+    hooks come off, and the secrets this session registered are given
+    back, so a host running the server inside its own process is left
+    with what it had and does not keep every token a session saw.
+
+    A failure that ends the session is worded first, while those secrets
+    are still registered, the way everything else that leaves is
+    (:func:`_safe_ending`). What then leaves this function is a new
+    exception carrying that wording, raised after the session is taken
+    down and outside any handler, so it carries neither the original nor
+    anything chained to it: a host that catches it gets nothing the
+    redactor has not seen. A Ctrl-C is still an interrupt and an exit
+    still an exit with its status.
     """
+    global _client
     secrets = own_secrets()
     # Logging is filtered before the credential store is read, so a
     # backend that logs while it is asked cannot print what it returns.
     log_redaction = install_log_redaction()
-    _arm_redaction()
     original_stderr = sys.stderr
     wrapper = None
-    if original_stderr is not None:
-        wrapper = RedactingStream(original_stderr)
-        sys.stderr = wrapper
+    held_before, _client = _client, None
+    ending: BaseException | None = None
+    try:
         try:
-            print(profile_summary(), file=wrapper, flush=True)
-        except (OSError, ValueError):
-            # Closed by the host before the server started. The line is
-            # for a person reading a log, and the server serves without it.
-            pass
-    mcp.run()
-    if wrapper is not None:
-        try:
-            wrapper.flush()
-        except (OSError, ValueError):
-            # A closed pipe: the client went away first, which is how a
-            # session usually ends.
-            pass
-        if sys.stderr is wrapper:
-            sys.stderr = original_stderr
-    log_redaction.remove()
-    secrets.release()
+            _arm_redaction()
+            if original_stderr is not None:
+                wrapper = RedactingStream(original_stderr)
+                sys.stderr = wrapper
+                try:
+                    print(profile_summary(), file=wrapper, flush=True)
+                except (OSError, ValueError):
+                    # Closed by the host before the server started. The
+                    # line is for a person reading a log, and the server
+                    # serves without it.
+                    pass
+            mcp.run()
+        except BaseException as exc:
+            ending = _safe_ending(exc)
+    finally:
+        if wrapper is not None:
+            try:
+                wrapper.flush()
+            except (OSError, ValueError):
+                # A closed pipe: the client went away first, which is how
+                # a session usually ends.
+                pass
+            if sys.stderr is wrapper:
+                sys.stderr = original_stderr
+        _client = held_before
+        log_redaction.remove()
+        secrets.release()
+    if ending is not None:
+        raise ending
+
+
+def _safe_ending(exc: BaseException) -> BaseException:
+    """Return what :func:`main` raises in place of *exc*. Cannot raise.
+
+    Called while the session's secrets are still registered, so the text
+    is redacted, and stripped of anything a terminal would obey, before
+    the registry forgets what to strip. The class name is kept because it
+    is the diagnosis and cannot be a credential. A group of failures - a
+    transport's task group ending - names each of its own, which its own
+    message does not.
+
+    An interrupt stays an interrupt, and an exit keeps its status, so a
+    host's handling of either is what it was; whatever text they carry is
+    redacted like the rest. Anything else becomes a ``RuntimeError``.
+    Cannot raise, because whatever escaped here would carry *exc* as its
+    context.
+    """
+    try:
+        if isinstance(exc, SystemExit):
+            code = exc.code
+            if code is None or isinstance(code, int):
+                return SystemExit(code)
+            return SystemExit(fit_to_leave(str(code)))
+        message = str(exc)
+        inner = getattr(exc, "exceptions", None)
+        if isinstance(inner, (list, tuple)) and inner:
+            message += " (" + "; ".join(
+                f"{type(one).__name__}: {one}" for one in inner
+            ) + ")"
+        message = fit_to_leave(message)
+    except BaseException:
+        message = "(the message could not be made safe to show)"
+        if isinstance(exc, SystemExit):
+            return SystemExit(1)
+    if isinstance(exc, KeyboardInterrupt):
+        return KeyboardInterrupt(message) if exc.args else KeyboardInterrupt()
+    return RuntimeError(
+        f"the MCP server stopped: {type(exc).__name__}: {message}"
+    )
 
 
 if __name__ == "__main__":
