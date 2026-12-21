@@ -557,6 +557,92 @@ def _run(args: list[str]) -> subprocess.CompletedProcess:
     )
 
 
+def _failure_text(proc: subprocess.CompletedProcess, operation: str) -> str:
+    """Return why the scheduler command *operation* failed.
+
+    What it printed, or, when it printed nothing, which command it was
+    and how it ended. Schedulers do fail without a word, and an empty
+    reason used to read as no error at all: the result carried no
+    message and the command line reported success.
+    """
+    said = (proc.stderr or "").strip() or (proc.stdout or "").strip()
+    return said or (
+        f"'{operation}' failed with exit status {proc.returncode} and gave "
+        "no reason"
+    )
+
+
+def _replacement_path(path: Path) -> Path:
+    """Where the new contents of *path* are written before taking its place.
+
+    A dot name without the ``.plist`` ending, so launchd, which loads
+    every agent in the folder at login, never takes it for one.
+    """
+    return path.with_name(f".{path.name}.new")
+
+
+def _replace_file(path: Path, data: bytes) -> None:
+    """Put *data* at *path* in one step: the old file or the new, never half.
+
+    The replacement is written beside *path* and renamed over it, so a
+    failed write leaves the file that was there.
+    """
+    temporary = _replacement_path(path)
+    try:
+        temporary.write_bytes(data)
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _restore_agent(plist_path: Path, previous: bytes | None, why: str) -> str:
+    """Undo a launchd install that did not take; return *why* with what is left.
+
+    launchd loads every agent in that folder at login, so whatever the
+    file holds after a failed install is what runs next. A first install
+    leaves no file. A reinstall puts the previous agent back exactly as
+    it was and loads it again, because its own unload went first.
+    """
+    try:
+        # The listing may have failed rather than said no, in which case
+        # the new job could be loaded after all.
+        _run(["launchctl", "unload", str(plist_path)])
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    if previous is None:
+        try:
+            plist_path.unlink(missing_ok=True)
+        except OSError as exc:
+            return (
+                f"{why}; the agent file written for it could not be removed "
+                f"({exc}): launchd loads it at the next login unless "
+                f"{plist_path} is deleted"
+            )
+        return why
+    try:
+        _replace_file(plist_path, previous)
+    except OSError as exc:
+        return (
+            f"{why}; the previous agent file could not be put back ({exc}), "
+            f"so {plist_path} holds the new one, which launchd loads at the "
+            "next login"
+        )
+    try:
+        _run(["launchctl", "load", "-w", str(plist_path)])
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    if _macos_state()[0] == "installed":
+        return f"{why}; the previous agent was put back and is loaded again"
+    return (
+        f"{why}; the previous agent file was put back unchanged, but launchd "
+        "does not list it as loaded, so it runs again from the next login"
+    )
+
+
 def _clamp_interval(interval_minutes: int) -> int:
     return max(
         MIN_INTERVAL_MINUTES, min(MAX_INTERVAL_MINUTES, int(interval_minutes))
@@ -839,10 +925,10 @@ def install_autosync(
             try:
                 proc = _run(create)
             except (OSError, subprocess.TimeoutExpired) as exc:
-                _mark_scheduler_failure(str(exc))
+                _mark_scheduler_failure(str(exc) or type(exc).__name__)
                 return result
             if proc.returncode != 0:
-                _mark_scheduler_failure((proc.stderr or proc.stdout).strip())
+                _mark_scheduler_failure(_failure_text(proc, "schtasks /Create"))
                 return result
 
     elif platform == "macos":
@@ -867,38 +953,62 @@ def install_autosync(
             {"run": ["launchctl", "load", "-w", str(plist_path)]}
         )
         if not dry_run:
+            # Read before anything changes: a reinstall launchd does not
+            # take puts this back exactly as it was.
+            try:
+                previous: bytes | None = plist_path.read_bytes()
+            except FileNotFoundError:
+                previous = None
+            except OSError as exc:
+                result["error"] = (
+                    f"cannot read the existing agent file {plist_path}, which "
+                    f"a failed reinstall would have to put back: {exc}. The "
+                    "scheduler was not changed."
+                )
+                return result
             if not _prepare_record():
                 return result
-            first_install = not plist_path.exists()
 
             def _launchd_failure(message: str) -> None:
-                # launchd loads every agent in that folder at login, so a
-                # plist a failed first install left there would start a
-                # job the install said it did not register.
-                if first_install:
-                    try:
-                        plist_path.unlink(missing_ok=True)
-                    except OSError as exc:
-                        left = (
-                            f"the agent file written for it could not be "
-                            f"removed ({exc}): launchd loads it at the next "
-                            f"login unless {plist_path} is deleted"
-                        )
-                        message = f"{message}; {left}" if message else left
-                _mark_scheduler_failure(message)
+                _mark_scheduler_failure(
+                    _restore_agent(plist_path, previous, message)
+                )
 
             try:
                 plist_path.parent.mkdir(parents=True, exist_ok=True)
-                plist_path.write_text(plist, encoding="utf-8")
+                _replace_file(plist_path, plist.encode("utf-8"))
                 # A stale agent with the same label must be unloaded first;
                 # failure here just means nothing was loaded.
                 _run(["launchctl", "unload", str(plist_path)])
                 proc = _run(["launchctl", "load", "-w", str(plist_path)])
             except (OSError, subprocess.TimeoutExpired) as exc:
-                _launchd_failure(str(exc))
+                _launchd_failure(str(exc) or type(exc).__name__)
                 return result
             if proc.returncode != 0:
-                _launchd_failure((proc.stderr or proc.stdout).strip())
+                _launchd_failure(_failure_text(proc, "launchctl load"))
+                return result
+            # The legacy load exits 0 whatever happened (its manual says
+            # only improper usage makes it fail) and prints why it failed
+            # instead, so only launchd's own listing says it worked.
+            state, listing_error, _ = _macos_state()
+            if state != "installed":
+                said = (proc.stderr or "").strip() or (proc.stdout or "").strip()
+                said = (
+                    f"'launchctl load' said: {said}" if said
+                    else "'launchctl load' said nothing"
+                )
+                if state == "absent":
+                    why = (
+                        f"launchd does not list {MACOS_LABEL} after loading "
+                        f"it ({said})"
+                    )
+                else:
+                    why = (
+                        f"cannot tell whether launchd loaded {MACOS_LABEL}, "
+                        "because its job listing could not be read "
+                        f"({listing_error}); {said}"
+                    )
+                _launchd_failure(why)
                 return result
 
     else:
@@ -944,13 +1054,24 @@ def install_autosync(
                 unit_dir.mkdir(parents=True, exist_ok=True)
                 service_path.write_text(service, encoding="utf-8")
                 timer_path.write_text(timer, encoding="utf-8")
-                _run(["systemctl", "--user", "daemon-reload"])
-                proc = _run(enable)
+                reload = _run(["systemctl", "--user", "daemon-reload"])
+                # Without the reload systemd still holds the units it read
+                # before: enabling would start the old timer, or none.
+                proc = _run(enable) if reload.returncode == 0 else None
             except (OSError, subprocess.TimeoutExpired) as exc:
-                _mark_scheduler_failure(str(exc))
+                _mark_scheduler_failure(str(exc) or type(exc).__name__)
+                return result
+            if proc is None:
+                _mark_scheduler_failure(
+                    "systemd did not reload its unit files, so the timer was "
+                    "not enabled: "
+                    + _failure_text(reload, "systemctl --user daemon-reload")
+                )
                 return result
             if proc.returncode != 0:
-                _mark_scheduler_failure((proc.stderr or proc.stdout).strip())
+                _mark_scheduler_failure(
+                    _failure_text(proc, "systemctl --user enable")
+                )
                 return result
 
     if not dry_run:
@@ -1324,7 +1445,7 @@ def remove_autosync(
         if not dry_run and was_installed:
             proc = _run(delete)
             if proc.returncode != 0:
-                result["error"] = (proc.stderr or proc.stdout).strip()
+                result["error"] = _failure_text(proc, "schtasks /Delete")
                 return result
 
     elif platform == "macos":
@@ -1345,9 +1466,30 @@ def remove_autosync(
                 # the job is still active — report it and change
                 # nothing, rather than deleting the plist and claiming
                 # success while an orphaned job keeps running.
+                stop = " ".join(stop_cmd[:2])
                 proc = _run(stop_cmd)
                 if proc.returncode != 0:
-                    result["error"] = (proc.stderr or proc.stdout).strip()
+                    result["error"] = _failure_text(proc, stop)
+                    return result
+                # The legacy unload exits 0 whether or not it stopped
+                # anything, so only the listing says the job is gone.
+                # Until it does, the agent file stays (it is what loads
+                # the job at login) and so does the record.
+                state, listing_error, _ = _macos_state()
+                if state != "absent":
+                    said = (
+                        (proc.stderr or "").strip()
+                        or (proc.stdout or "").strip()
+                    )
+                    said = f"; '{stop}' said: {said}" if said else ""
+                    result["error"] = (
+                        f"launchd still lists {MACOS_LABEL} after '{stop}'"
+                        f"{said}, so nothing was removed"
+                        if state == "installed" else
+                        f"cannot tell whether '{stop}' stopped {MACOS_LABEL}, "
+                        "because launchd's job listing could not be read "
+                        f"({listing_error}){said}, so nothing was removed"
+                    )
                     return result
             plist_path.unlink(missing_ok=True)
 
@@ -1430,7 +1572,9 @@ def remove_autosync(
                 # the timer is still active.
                 proc = _run(disable)
                 if proc.returncode != 0:
-                    result["error"] = (proc.stderr or proc.stdout).strip()
+                    result["error"] = _failure_text(
+                        proc, "systemctl --user disable",
+                    )
                     return result
             (unit_dir / f"{LINUX_UNIT}.service").unlink(missing_ok=True)
             (unit_dir / f"{LINUX_UNIT}.timer").unlink(missing_ok=True)
@@ -1439,7 +1583,9 @@ def remove_autosync(
                 result["warning"] = (
                     "unit files removed but 'systemctl --user "
                     "daemon-reload' failed: "
-                    + (reload_proc.stderr or reload_proc.stdout).strip()
+                    + _failure_text(
+                        reload_proc, "systemctl --user daemon-reload",
+                    )
                 )
 
     if not dry_run:

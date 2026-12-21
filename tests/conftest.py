@@ -16,6 +16,8 @@ So every test gets, automatically:
   them the cache's feedback key and the lock held while it is written,
   both kept beside the config file;
 - cache, index, and operational-state paths redirected into ``tmp_path``;
+- the auto-sync launchd agent and systemd unit directory redirected into
+  ``tmp_path``, so a faked scheduler never pairs with a real agent file;
 - a `urlopen` *and* a client wire seam that raise instead of reaching the
   network;
 - a fresh set of per-origin rate coordinators whose pacing sleeps do
@@ -57,6 +59,7 @@ from pathlib import Path
 import pytest
 
 import worsaga as worsaga_package
+from worsaga import autosync as autosync_module
 from worsaga import cli as cli_module
 from worsaga import client as client_module
 from worsaga import config as config_module
@@ -400,6 +403,19 @@ def _isolated(tmp_path, pinned):
     # stores by default would otherwise inherit.
     pinned.delenv("WORSAGA_SYNC_CATEGORIES", raising=False)
     pinned.delenv("WORSAGA_SYNC_STORE_FEEDBACK", raising=False)
+
+    # The scheduler's own files, and the replacement written beside the
+    # launchd agent while it is swapped in. With the scheduler faked and
+    # these left alone, an install or removal under test would write or
+    # delete a real agent or unit in the developer's home directory, which
+    # the real scheduler loads at the next login.
+    pinned.setattr(
+        autosync_module, "_macos_plist_path",
+        lambda: tmp_path / "LaunchAgents" / f"{autosync_module.MACOS_LABEL}.plist",
+    )
+    pinned.setattr(
+        autosync_module, "_linux_unit_dir", lambda: tmp_path / "systemd-user",
+    )
 
     # Coordinators live in a module-level registry, so without this a
     # cooldown or a spent retry budget from one test would be inherited by

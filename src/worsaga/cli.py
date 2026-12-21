@@ -3694,15 +3694,18 @@ def cmd_autosync(args: argparse.Namespace) -> None:
             dry_run=args.dry_run, force_local=args.force_local,
         )
 
+    # An error with no text in it is still an error: the scheduler can
+    # fail without a word, and that used to be reported as success.
+    failed = "error" in result
     if _emit_data(args, result):
-        if result.get("error"):
+        if failed:
             sys.exit(1)
         return
 
     label = "install" if args.action == "install" else "remove"
-    if result.get("error"):
-        print(f"Error: auto-sync {label} failed: {result['error']}",
-              file=sys.stderr)
+    if failed:
+        reason = result["error"] or "the scheduler gave no reason"
+        print(f"Error: auto-sync {label} failed: {reason}", file=sys.stderr)
         if result.get("record_error"):
             print(f"Warning: {result['record_error']}", file=sys.stderr)
         if result.get("record_cleanup_error"):

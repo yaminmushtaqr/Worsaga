@@ -100,6 +100,16 @@ def python_version(request, monkeypatch):
     return request.param
 
 
+def test_the_schedulers_files_resolve_inside_the_test_directory(tmp_path):
+    # conftest redirects them; a real agent written by a test would be
+    # loaded by the developer's own launchd at their next login.
+    plist = autosync._macos_plist_path()
+    for path in (
+        plist, autosync._replacement_path(plist), autosync._linux_unit_dir(),
+    ):
+        assert Path(path).resolve().is_relative_to(tmp_path.resolve())
+
+
 class TestSyncCommand:
     def test_runs_this_interpreter_not_whatever_is_first_on_path(
         self, python_version,
@@ -804,10 +814,10 @@ class TestAMacosInstallLaunchdRefused:
 
     def test_a_reinstall_leaves_the_agent_file_where_it_was(self, plist):
         plist.parent.mkdir(parents=True)
-        plist.write_text("<plist/>", encoding="utf-8")
+        plist.write_bytes(b"<plist/>\r\n")
         result = self._install(lambda: _fail("Load failed: 5: Input/output error"))
         assert result["installed"] is False
-        assert plist.exists()
+        assert plist.read_bytes() == b"<plist/>\r\n"
 
     def test_an_agent_file_that_will_not_go_is_reported(
         self, plist, monkeypatch,
@@ -825,6 +835,290 @@ class TestAMacosInstallLaunchdRefused:
         assert "Input/output error" in result["error"]
         assert "launchd loads it at the next login" in result["error"]
         assert str(plist) in result["error"]
+
+
+class _QuietLaunchctl:
+    """launchctl as its manual describes it.
+
+    The legacy ``load`` and ``unload`` exit 0 unless they were used
+    wrongly, and print why they failed instead; ``list`` is what says
+    whether a job is loaded. *loads* and *unloads* say, call by call,
+    whether each one works (the last answer repeats).
+    """
+
+    def __init__(self, *, loaded=False, loads=(True,), unloads=(True,),
+                 listing=True):
+        self.loaded = loaded
+        self.loads = list(loads)
+        self.unloads = list(unloads)
+        self.listing = listing
+        self.calls = []
+
+    @staticmethod
+    def _next(answers):
+        return answers.pop(0) if len(answers) > 1 else answers[0]
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append(list(argv))
+        verb = argv[1]
+        if verb == "list":
+            if not self.listing:
+                return _fail("Could not list services")
+            rows = ["PID\tStatus\tLabel", "-\t0\tcom.example.other"]
+            if self.loaded:
+                rows.append(f"-\t0\t{autosync.MACOS_LABEL}")
+            return _ok("\n".join(rows) + "\n")
+        if verb == "load":
+            if self._next(self.loads):
+                self.loaded = True
+                return _ok()
+            return subprocess.CompletedProcess(
+                argv, 0, "", "Load failed: 5: Input/output error\n",
+            )
+        if verb in ("unload", "remove"):
+            if self._next(self.unloads):
+                self.loaded = False
+                return _ok()
+            return subprocess.CompletedProcess(
+                argv, 0, "", "Unload failed: 5: Input/output error\n",
+            )
+        raise AssertionError(f"unexpected launchctl call: {argv}")
+
+
+class TestMacosSuccessIsWhatLaunchdLists:
+    """A zero exit from the legacy launchctl commands proves nothing."""
+
+    #: What a working thirty-minute agent from an earlier install holds.
+    PREVIOUS = (
+        b'<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0">'
+        b"<dict><key>StartInterval</key><integer>1800</integer></dict>"
+        b"</plist>\n"
+    )
+
+    @pytest.fixture
+    def plist(self, macos, tmp_path, monkeypatch):
+        path = tmp_path / "LaunchAgents" / "com.worsaga.autosync.plist"
+        monkeypatch.setattr(autosync, "_macos_plist_path", lambda: path)
+        return path
+
+    @pytest.fixture
+    def previous(self, plist):
+        plist.parent.mkdir(parents=True)
+        plist.write_bytes(self.PREVIOUS)
+        autosync._write_record({
+            "interval_minutes": 30, "method": "launchd",
+            "command": sync_command(),
+        })
+        return plist
+
+    def test_a_first_install_launchd_does_not_list_leaves_nothing(self, plist):
+        launchctl = _QuietLaunchctl(loads=[False])
+        with patch.object(autosync, "_run", side_effect=launchctl):
+            result = install_autosync(30)
+        assert result["installed"] is False
+        assert "Input/output error" in result["error"]
+        assert "does not list" in result["error"]
+        assert not plist.exists()
+        assert not autosync.autosync_record_path().exists()
+        assert launchctl.loaded is False
+
+    def test_a_first_install_whose_listing_cannot_be_read_is_undone(
+        self, plist,
+    ):
+        launchctl = _QuietLaunchctl(listing=False)
+        with patch.object(autosync, "_run", side_effect=launchctl):
+            result = install_autosync(30)
+        assert result["installed"] is False
+        assert "could not be read" in result["error"]
+        assert not plist.exists()
+        assert not autosync.autosync_record_path().exists()
+        # Whatever load did, the job it may have loaded is unloaded again.
+        assert launchctl.calls[-1][:2] == ["launchctl", "unload"]
+
+    def test_a_listed_install_is_an_install(self, plist):
+        launchctl = _QuietLaunchctl()
+        with patch.object(autosync, "_run", side_effect=launchctl):
+            result = install_autosync(30)
+        assert result["installed"] is True
+        assert result["verified"] is True
+        assert "error" not in result
+        assert plist.exists()
+        assert autosync.autosync_record_path().exists()
+
+    def test_a_refused_reinstall_puts_the_previous_agent_back(self, previous):
+        # The thirty-minute agent is loaded; the sixty-minute one is not
+        # taken; the thirty-minute one is loaded again from its own bytes.
+        launchctl = _QuietLaunchctl(loaded=True, loads=[False, True])
+        with patch.object(autosync, "_run", side_effect=launchctl):
+            result = install_autosync(60)
+            status = autosync_status()
+        assert result["installed"] is False
+        assert "Input/output error" in result["error"]
+        assert "put back" in result["error"]
+        assert "loaded again" in result["error"]
+        assert previous.read_bytes() == self.PREVIOUS
+        assert launchctl.loaded is True
+        assert status["installed"] is True
+
+    def test_a_previous_agent_launchd_will_not_reload_is_still_put_back(
+        self, previous,
+    ):
+        launchctl = _QuietLaunchctl(loaded=True, loads=[False])
+        with patch.object(autosync, "_run", side_effect=launchctl):
+            result = install_autosync(60)
+        assert result["installed"] is False
+        assert previous.read_bytes() == self.PREVIOUS
+        assert "next login" in result["error"]
+        assert launchctl.loaded is False
+
+    def test_a_reinstall_that_times_out_puts_the_previous_agent_back(
+        self, previous,
+    ):
+        launchctl = _QuietLaunchctl(loaded=True)
+
+        def run(argv, **kwargs):
+            if argv[1] == "load" and len(launchctl.calls) < 3:
+                launchctl.calls.append(list(argv))
+                raise subprocess.TimeoutExpired(argv, 30)
+            return launchctl(argv)
+
+        with patch.object(autosync, "_run", side_effect=run):
+            result = install_autosync(60)
+        assert result["installed"] is False
+        assert previous.read_bytes() == self.PREVIOUS
+
+    def test_a_removal_launchd_ignored_removes_nothing(self, previous):
+        launchctl = _QuietLaunchctl(loaded=True, unloads=[False])
+        with patch.object(autosync, "_run", side_effect=launchctl):
+            result = remove_autosync()
+        assert result["removed"] is False
+        assert "still lists" in result["error"]
+        assert "Input/output error" in result["error"]
+        assert previous.read_bytes() == self.PREVIOUS
+        assert autosync.autosync_record_path().exists()
+
+    def test_a_removal_that_cannot_be_confirmed_removes_nothing(
+        self, previous,
+    ):
+        launchctl = _QuietLaunchctl(loaded=True)
+        listed = []
+
+        def run(argv, **kwargs):
+            # The listing works before the unload and not after it.
+            if argv[1] == "list" and listed:
+                launchctl.calls.append(list(argv))
+                return _fail("Could not list services")
+            if argv[1] == "list":
+                listed.append(True)
+            return launchctl(argv)
+
+        with patch.object(autosync, "_run", side_effect=run):
+            result = remove_autosync()
+        assert result["removed"] is False
+        assert "could not be read" in result["error"]
+        assert previous.exists()
+        assert autosync.autosync_record_path().exists()
+
+    def test_a_removal_launchd_confirms_removes_everything(self, previous):
+        launchctl = _QuietLaunchctl(loaded=True)
+        with patch.object(autosync, "_run", side_effect=launchctl):
+            result = remove_autosync()
+        assert result["removed"] is True
+        assert "error" not in result
+        assert not previous.exists()
+        assert not autosync.autosync_record_path().exists()
+
+
+class TestASchedulerThatFailsWithoutSayingWhy:
+    """An empty reason is still a failure, and says which command failed."""
+
+    @staticmethod
+    def _silent(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 1, "", "")
+
+    def test_a_windows_install(self, windows):
+        with patch.object(autosync, "_run", side_effect=self._silent):
+            result = install_autosync(30)
+        assert result["installed"] is False
+        assert "schtasks /Create" in result["error"]
+        assert "exit status 1" in result["error"]
+
+    def test_a_windows_removal(self, windows):
+        autosync._write_record({"interval_minutes": 30, "method": "schtasks"})
+
+        def run(argv, **kwargs):
+            if argv[:2] == ["schtasks", "/Query"]:
+                return _ok(_TASK_ROW)
+            return self._silent(argv)
+
+        with patch.object(autosync, "_run", side_effect=run):
+            result = remove_autosync()
+        assert result["removed"] is False
+        assert "schtasks /Delete" in result["error"]
+        assert autosync.autosync_record_path().exists()
+
+    def test_a_systemd_install_stops_at_a_failed_reload(
+        self, linux, tmp_path, monkeypatch,
+    ):
+        monkeypatch.setattr(
+            autosync, "_linux_unit_dir", lambda: tmp_path / "systemd" / "user",
+        )
+        monkeypatch.setattr(
+            autosync.shutil, "which", lambda name: "/usr/bin/systemctl",
+        )
+        ran = []
+
+        def run(argv, **kwargs):
+            ran.append(list(argv))
+            if argv[2] == "daemon-reload":
+                return self._silent(argv)
+            return _ok("LoadState=loaded\nActiveState=active")
+
+        with patch.object(autosync, "_run", side_effect=run):
+            result = install_autosync(30)
+        assert result["installed"] is False
+        assert "daemon-reload" in result["error"]
+        assert not any("enable" in argv for argv in ran)
+        assert not autosync.autosync_record_path().exists()
+
+    def test_a_systemd_removal_reload_warning_says_what_failed(
+        self, linux, tmp_path, monkeypatch,
+    ):
+        monkeypatch.setattr(
+            autosync, "_linux_unit_dir", lambda: tmp_path / "systemd" / "user",
+        )
+        monkeypatch.setattr(
+            autosync.shutil, "which", lambda name: "/usr/bin/systemctl",
+        )
+
+        def run(argv, **kwargs):
+            if argv[2] == "daemon-reload":
+                return self._silent(argv)
+            return _ok("LoadState=not-found")
+
+        with patch.object(autosync, "_run", side_effect=run):
+            result = remove_autosync()
+        assert "daemon-reload" in result["warning"]
+        assert "exit status 1" in result["warning"]
+
+    @pytest.mark.parametrize("structured", [[], ["--json"]])
+    def test_the_command_line_exits_non_zero(self, windows, capsys, structured):
+        with patch.object(autosync, "_run", side_effect=self._silent):
+            with pytest.raises(SystemExit) as exc:
+                main([*structured, "auto-sync", "install"])
+        assert exc.value.code == 1
+        captured = capsys.readouterr()
+        assert "schtasks /Create" in captured.out + captured.err
+
+    def test_the_command_line_fails_on_an_empty_reason_too(self, capsys):
+        fake = {"installed": False, "dry_run": False, "platform": "windows",
+                "method": "schtasks", "interval_minutes": 30,
+                "command": [], "actions": [], "error": ""}
+        with patch("worsaga.cli.install_autosync", return_value=fake):
+            with pytest.raises(SystemExit) as exc:
+                main(["auto-sync", "install"])
+        assert exc.value.code == 1
+        assert "auto-sync install failed" in capsys.readouterr().err
 
 
 class TestInstallLinux:
@@ -1459,7 +1753,8 @@ class TestRemoveStrictness:
              patch.object(autosync, "_run", return_value=_ok()) as run:
             result = remove_autosync()
         assert result["removed"] is True
-        assert run.call_args[0][0] == [
+        # Then the listing that confirms it is gone.
+        assert run.call_args_list[0].args[0] == [
             "launchctl", "remove", "com.worsaga.autosync",
         ]
 
