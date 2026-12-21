@@ -21,6 +21,7 @@ from unittest.mock import patch
 pytest.importorskip("mcp")
 
 from worsaga import mcp_server  # noqa: E402
+from worsaga.cache import cache_path_for  # noqa: E402
 from worsaga.client import OTHERS_PERSONAL_FUNCTIONS  # noqa: E402
 from worsaga.extraction import MAX_TEXT_PER_FILE  # noqa: E402
 from worsaga.sync import SYNC_CATEGORIES  # noqa: E402
@@ -608,7 +609,9 @@ def _seed_change_feed(client, *, forum_events=6, extra=()):
         ("files", "new_file", "Week 4 slides"),
         ("grades", "grade_updated", "Quiz 2"),
     ]
-    with CacheStore() as store:
+    # Where a read for this client's site looks: the demo client's rows
+    # live in demo's own file.
+    with CacheStore(cache_path_for(client.base_url)) as store:
         store.bind_principal(scope, client.verified_userid)
         for offset, (category, kind, title) in enumerate(own):
             store.record_change(
@@ -906,7 +909,7 @@ class TestChangeReplayFollowsTheProfile:
 
         server = server_with(None)
         scope = scope_key(demo.base_url, demo.verified_userid)
-        with CacheStore() as store:
+        with CacheStore(cache_path_for(demo.base_url)) as store:
             store.bind_principal(scope, demo.verified_userid)
             store.record_change(
                 scope, "grades", "101:9",

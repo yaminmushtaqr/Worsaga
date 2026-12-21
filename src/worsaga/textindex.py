@@ -79,6 +79,8 @@ from worsaga.cache import (
     _read_snapshot,
     _reads,
     _statements,
+    demo_routed_path,
+    demo_sibling,
     sanitize_key,
     sanitize_payload,
     storable_text,
@@ -299,8 +301,7 @@ def demo_index_path(path: Path | None = None) -> Path:
     than hardcoding a location keeps ``WORSAGA_INDEX_PATH`` meaningful —
     point the index somewhere and demo mode goes beside *that*.
     """
-    index = default_index_path() if path is None else Path(path)
-    return index.with_name(f"{index.stem}-demo{index.suffix}")
+    return demo_sibling(default_index_path() if path is None else path)
 
 
 def _resolved_index_path(
@@ -310,10 +311,10 @@ def _resolved_index_path(
 
     An explicit *path* always wins: a caller naming a file has said that
     file is fine, and tests rely on that. Only the default is redirected.
+    The rule is the cache's too; see
+    :func:`worsaga.cache.demo_routed_path`.
     """
-    if path is not None or not demo:
-        return path
-    return demo_index_path()
+    return demo_routed_path(path, demo=demo, sibling=demo_index_path)
 
 
 def fts_match_expression(query: str) -> str:

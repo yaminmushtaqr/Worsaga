@@ -15,6 +15,7 @@ from unittest.mock import patch
 pytest.importorskip("mcp")
 
 from worsaga import mcp_server  # noqa: E402
+from worsaga.cache import cache_path_for  # noqa: E402
 from worsaga.materials import MaterialSelectionError  # noqa: E402
 
 
@@ -1017,7 +1018,9 @@ class TestSecondAccountMcp:
         index_path = tmp_path / "shared-search.db"
         monkeypatch.setenv("WORSAGA_CACHE_PATH", str(cache_path))
         monkeypatch.setenv("WORSAGA_INDEX_PATH", str(index_path))
-        with CacheStore(cache_path) as store:
+        # The file this client's own sync and replay use, so the other
+        # account's rows really are beside its own.
+        with CacheStore(cache_path_for(client.base_url)) as store:
             store.bind_principal(other, 999)
             store.record_change(
                 other, "grades", "1:1",
@@ -1074,7 +1077,7 @@ class TestSecondAccountMcp:
         client, other = self._with_another_accounts_data(tmp_path, monkeypatch)
         # Prove the event is real and inside the window being asked for,
         # so an empty answer below is the scoping and not the clock.
-        with CacheStore(tmp_path / "shared-cache.db") as store:
+        with CacheStore(cache_path_for(client.base_url)) as store:
             theirs = store.get_changes(other, since_ts=0)
         assert [event["title"] for event in theirs] == ["Not yours"]
 
@@ -1090,7 +1093,7 @@ class TestSecondAccountMcp:
         client, other = self._with_another_accounts_data(tmp_path, monkeypatch)
         with patch.object(mcp_server, "_get_client", return_value=client):
             mcp_server.sync_now()
-        with CacheStore(tmp_path / "shared-cache.db") as store:
+        with CacheStore(cache_path_for(client.base_url)) as store:
             kept = store.get_changes(other, since_ts=0)
         assert [event["title"] for event in kept] == ["Not yours"]
 
@@ -1110,7 +1113,7 @@ class TestSecondAccountMcp:
         from worsaga.principal import scope_key
 
         client, other = self._with_another_accounts_data(tmp_path, monkeypatch)
-        cache_path = tmp_path / "shared-cache.db"
+        cache_path = cache_path_for(client.base_url)
 
         # This session's own account: verified, stamped, no rows at all.
         with CacheStore(cache_path) as store:
@@ -1150,7 +1153,7 @@ class TestSecondAccountMcp:
 
         client, _ = self._with_another_accounts_data(tmp_path, monkeypatch)
         mine = scope_key(client.base_url, client.verified_userid)
-        with CacheStore(tmp_path / "shared-cache.db") as store:
+        with CacheStore(cache_path_for(client.base_url)) as store:
             store.begin_immediate()
             store._conn.execute(
                 "INSERT INTO meta (key, value) VALUES (?, ?)"
@@ -1399,8 +1402,11 @@ class TestUnreadableStores:
         from worsaga.principal import scope_key
 
         client = _demo()
-        path = tmp_path / "compatible-cache.db"
-        monkeypatch.setenv("WORSAGA_CACHE_PATH", str(path))
+        monkeypatch.setenv(
+            "WORSAGA_CACHE_PATH", str(tmp_path / "compatible-cache.db"),
+        )
+        # The file a replay for this client's site reads.
+        path = cache_path_for(client.base_url)
         scope = scope_key(client.base_url, client.verified_userid)
         with CacheStore(path) as store:
             store.bind_principal(scope, client.verified_userid)
@@ -1472,9 +1478,12 @@ class TestUnreadableStores:
     def test_a_sync_a_newer_cache_refuses_does_not_say_where_the_cache_is(
         self, tmp_path, monkeypatch,
     ):
-        path = tmp_path / "newer-cache.db"
+        from worsaga.cache import demo_cache_path
+
+        monkeypatch.setenv("WORSAGA_CACHE_PATH", str(tmp_path / "newer-cache.db"))
+        # The file a demo sync writes: demo's own, beside the configured one.
+        path = demo_cache_path()
         _store_from_a_newer_worsaga(path)
-        monkeypatch.setenv("WORSAGA_CACHE_PATH", str(path))
 
         with patch.object(mcp_server, "_get_client", return_value=_demo()):
             result = mcp_server.sync_now()
@@ -1509,11 +1518,13 @@ class TestUnreadableStores:
     ):
         """The two tools that write a store report one they cannot read as
         the outcome of the run; what they report must not name the file."""
+        from worsaga.cache import demo_cache_path
         from worsaga.textindex import demo_index_path
 
-        cache_path = tmp_path / "unusable-cache.db"
-        monkeypatch.setenv("WORSAGA_CACHE_PATH", str(cache_path))
-        for path in (cache_path, demo_index_path()):
+        monkeypatch.setenv(
+            "WORSAGA_CACHE_PATH", str(tmp_path / "unusable-cache.db"),
+        )
+        for path in (demo_cache_path(), demo_index_path()):
             if kind == "damaged":
                 path.write_bytes(b"this was a database once " * 400)
             else:

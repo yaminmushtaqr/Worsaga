@@ -647,6 +647,78 @@ def default_cache_path() -> Path:
     return (Path(platformdirs.user_data_dir(_APP_NAME)) / "cache.db").resolve()
 
 
+def demo_sibling(path: str | Path) -> Path:
+    """Return the demo-mode sibling of a store file.
+
+    ``cache.db`` becomes ``cache-demo.db`` and ``search.db`` becomes
+    ``search-demo.db``, in the same directory. One rule for both stores,
+    so the place demo data goes can always be worked out from the place
+    real data goes, and a relocated store takes its demo sibling with it.
+    """
+    store = Path(path)
+    return store.with_name(f"{store.stem}-demo{store.suffix}")
+
+
+def demo_cache_path(path: str | Path | None = None) -> Path:
+    """Return the demo-mode sibling of *path* (the default cache by default).
+
+    Demo mode fabricates courses, deadlines and grades, and a demo sync
+    writes them into a real SQLite database. That database used to be the
+    user's own ``cache.db``: the rows were filed under the demo site, so
+    no real account could read them, but they were invented rows in a
+    file their real syncs use, and opening that file to write them ran
+    its one-time migrations as a side effect of trying the demo. Demo
+    mode has its own file beside the real one instead, exactly as the
+    search index does (:func:`worsaga.textindex.demo_index_path`).
+    """
+    return demo_sibling(default_cache_path() if path is None else path)
+
+
+def demo_routed_path(
+    path: str | Path | None, *, demo: bool, sibling: Callable[[], Path],
+) -> str | Path | None:
+    """Pick the file a run should use: the one named, or demo's own.
+
+    Shared by the cache and the search index. An explicit *path* always
+    wins: a caller naming a file has said that file is fine, and tests
+    rely on that. Only the default is redirected, and only for demo
+    mode, to whatever *sibling* answers.
+    """
+    if path is not None or not demo:
+        return path
+    return sibling()
+
+
+def is_demo_site(site: str) -> bool:
+    """Whether *site* is the fabricated demo site.
+
+    For reads that are handed a site and no client. The demo origin is
+    under ``.invalid``, which no real Moodle can be reached at, so a
+    match can only be demo mode.
+    """
+    # Imported here: the demo module pulls in the whole client, which
+    # this storage module otherwise has no need of.
+    from worsaga.demo import DEMO_BASE_URL
+
+    return canonical_origin(site) == canonical_origin(DEMO_BASE_URL)
+
+
+def cache_path_for(
+    site: str, path: str | Path | None = None,
+) -> str | Path | None:
+    """Return the cache file a read or a write for *site* should use.
+
+    *path* when one is given, demo's own file for the demo site, and
+    otherwise ``None`` — which every consumer already reads as "the
+    default cache". Every reader and writer goes through this (or
+    through :func:`demo_routed_path` with a client's own word for it), so
+    a demo sync and a demo read can never be looking at different files.
+    """
+    return demo_routed_path(
+        path, demo=is_demo_site(site), sibling=demo_cache_path,
+    )
+
+
 def _is_banned_key(key: Any) -> bool:
     lowered = str(key).lower()
     return lowered in _BANNED_KEYS or "token" in lowered
@@ -869,6 +941,9 @@ def read_last_sync_at(
     Being read-only is what makes the legacy-key handling necessary; see
     :func:`_last_sync_keys`.
     """
+    # The demo site's history is in demo's own file; see
+    # :func:`demo_cache_path`.
+    path = cache_path_for(site, path)
     try:
         conn = _open_read_only(Path(path) if path else default_cache_path())
     except (OSError, RuntimeError, ValueError, sqlite3.Error):

@@ -1151,7 +1151,9 @@ class TestLastSyncReporting:
         cache = tmp_path / "cache.db"
         monkeypatch.setenv("WORSAGA_CACHE_PATH", str(cache))
         monkeypatch.setenv("WORSAGA_DEMO", "1")
-        run_sync(DemoMoodleClient(), cache_path=cache)
+        # No path given: the sync and the status line each work out where
+        # demo's cache is, and have to agree.
+        run_sync(DemoMoodleClient())
 
         with patch.object(autosync, "_run", return_value=_ok()):
             result = autosync_status()

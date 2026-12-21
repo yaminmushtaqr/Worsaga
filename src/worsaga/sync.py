@@ -89,7 +89,10 @@ from typing import Any, Callable, Sequence
 from worsaga.cache import (
     CacheStore,
     StoreUnreadableError,
+    cache_path_for,
     default_cache_path,
+    demo_cache_path,
+    demo_routed_path,
     sanitize_key,
     sanitize_payload,
     write_refusal,
@@ -873,6 +876,11 @@ def run_sync(
     # Demo mode is offline and single-purpose: no lock file, no
     # cross-process state, nothing left behind on the user's machine.
     is_demo = bool(getattr(client, "is_demo", False))
+    # Fabricated rows never land in the user's real cache; see
+    # :func:`worsaga.cache.demo_cache_path`.
+    cache_path = demo_routed_path(
+        cache_path, demo=is_demo, sibling=demo_cache_path,
+    )
 
     if unattended and not is_demo:
         blocked = circuit_state(origin)
@@ -1340,7 +1348,9 @@ def get_recent_changes(
         )
     if since_ts is None:
         since_ts = int(time.time()) - max(0, since_days) * 86400
-    with CacheStore(cache_path) as cache:
+    # The demo site's history is in demo's own file, where a demo sync
+    # put it.
+    with CacheStore(cache_path_for(site, cache_path)) as cache:
         scope = cache.read_scope(site, principal)
         if scope is None:
             _warn_if_ambiguous(cache, site)
@@ -1378,7 +1388,7 @@ def last_sync_at(
 
     Resolves the account the same way :func:`get_recent_changes` does.
     """
-    with CacheStore(cache_path) as cache:
+    with CacheStore(cache_path_for(site, cache_path)) as cache:
         scope = cache.read_scope(site, principal)
         return None if scope is None else cache.last_sync_at(scope)
 
