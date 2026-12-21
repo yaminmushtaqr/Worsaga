@@ -338,6 +338,62 @@ class TestTheKeyFile:
         assert result["categories"]["grades"]["synced"] is False
         assert any("same file" in warning for warning in result["warnings"])
 
+    @pytest.mark.parametrize("named_by", ["environment", "argument"])
+    @pytest.mark.parametrize(
+        "command",
+        [["sync"], ["watch", "--cycles", "1", "--no-notify"]],
+        ids=["sync", "watch"],
+    )
+    def test_either_way_of_naming_that_file_leaves_it_alone(
+        self, monkeypatch, capsys, named_by, command,
+    ):
+        """``--creds-path`` names the file in use as much as the variable does.
+
+        The check that refuses to write a key over another location's file
+        saw only the variable, so a credentials file named on the command
+        line where the key goes was taken for a damaged key and replaced.
+        """
+        from worsaga import cli as cli_module
+
+        class _Configured(_Gradebook):
+            """The client the command builds, configuration and all."""
+
+            def __init__(self, configuration):
+                super().__init__()
+                self._config = configuration
+
+        creds = config.feedback_key_path()
+        creds.parent.mkdir(parents=True, exist_ok=True)
+        creds.write_text(json.dumps({"url": SITE, "token": "t" * 32}))
+        before = creds.read_bytes()
+        named = ["--creds-path", str(creds)]
+        if named_by == "environment":
+            monkeypatch.setenv("WORSAGA_CREDS_PATH", str(creds))
+            named = []
+        monkeypatch.setattr(cli_module, "MoodleClient", _Configured)
+        monkeypatch.setattr("time.sleep", lambda _seconds: None)
+
+        with pytest.raises(SystemExit):
+            main(["--json", *named, *command, "--categories", "grades"])
+
+        assert creds.read_bytes() == before
+        assert "same file" in capsys.readouterr().out
+
+    def test_a_configuration_keeps_the_file_it_was_told_to_read(self, tmp_path):
+        """Which is how a run, or each watch cycle's fresh client, has it."""
+        creds = tmp_path / "theirs.json"
+        creds.write_text(json.dumps({"url": SITE, "token": "t" * 32}))
+
+        named = config.MoodleConfig.load(creds_path=creds)
+        unnamed = config.MoodleConfig.load()
+
+        assert named.creds_path == str(creds)
+        assert unnamed.creds_path is None
+        assert named == config.MoodleConfig(
+            url=named.url, token=named.token, userid=named.userid,
+        )
+        assert str(creds) not in repr(named)
+
     def test_a_key_that_cannot_be_read_is_said_not_replaced(self):
         path = config.feedback_key_path()
         path.mkdir(parents=True)  # a directory where the file should be

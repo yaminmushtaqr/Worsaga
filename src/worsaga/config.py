@@ -770,6 +770,14 @@ class MoodleConfig:
     # debugger dumps. None of those may print the token.
     token: str = field(repr=False)
     userid: int = 0
+    #: The credentials file this configuration was told to read
+    #: (``--creds-path``), whether or not it held what was used; None when
+    #: none was named, and ``WORSAGA_CREDS_PATH`` then says. Kept so that
+    #: what a run with this configuration writes beside Worsaga's own
+    #: config file can be checked against the file in use, which the
+    #: variable alone does not name (:func:`load_feedback_key`). Not part
+    #: of what makes two configurations the same account.
+    creds_path: str | None = field(default=None, repr=False, compare=False)
 
     def __repr__(self) -> str:
         """Render the config with the token redacted.
@@ -929,6 +937,7 @@ class MoodleConfig:
             url=resolved_url.rstrip("/"),
             token=resolved_token,
             userid=resolved_userid or 0,
+            creds_path=str(creds_path) if creds_path else None,
         )
 
     @staticmethod
@@ -1391,7 +1400,9 @@ def _is_key_file(path: Path) -> bool:
     return True
 
 
-def load_feedback_key(*, create: bool = True) -> bytes | None:
+def load_feedback_key(
+    *, create: bool = True, creds_path: str | Path | None = None,
+) -> bytes | None:
     """Return this installation's feedback key, making it the first time.
 
     The key turns the digest of each grade's feedback text stored in the
@@ -1422,6 +1433,9 @@ def load_feedback_key(*, create: bool = True) -> bytes | None:
     that is there and cannot be read, since that file says which of the
     two places the key is in, and for a key file whose name overrides
     have made another location's file, which is not replaced or written.
+    *creds_path* is the credentials file the run was told to read
+    (:attr:`MoodleConfig.creds_path`): one of those overrides, which
+    nothing else here can see.
     """
     owned = _key_config_path()
     try:
@@ -1445,23 +1459,25 @@ def load_feedback_key(*, create: bool = True) -> bytes | None:
     path = feedback_key_path()
     if entry is None:
         if create:
-            _refuse_a_shared_key_file()
+            _refuse_a_shared_key_file(creds_path)
         return _file_feedback_key(path, create=create)
     return _store_feedback_key(entry, path, create=create)
 
 
-def _refuse_a_shared_key_file() -> None:
+def _refuse_a_shared_key_file(creds_path: str | Path | None = None) -> None:
     """Raise if the key file's name is, by overrides, another location's file.
 
-    ``WORSAGA_CREDS_PATH`` naming ``feedback.key`` beside the config file,
-    or a store moved there: a key written to that name would replace the
-    credentials file, or the store, as a damaged key.
+    ``--creds-path`` or ``WORSAGA_CREDS_PATH`` naming ``feedback.key``
+    beside the config file, or a store moved there: a key written to that
+    name would replace the credentials file, or the store, as a damaged
+    key. *creds_path* is the one named on the command line, which takes
+    the variable's place exactly as it does when the file is read.
     """
     # Imported here: the inventory of every location imports this module.
     from worsaga.purge import _colliding_targets
 
     try:
-        clash = _colliding_targets().get("feedback_key")
+        clash = _colliding_targets(creds_path).get("feedback_key")
     except (OSError, ValueError):
         clash = None
     if clash is not None:

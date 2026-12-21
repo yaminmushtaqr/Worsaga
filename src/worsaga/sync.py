@@ -361,10 +361,21 @@ def _feedback_key(client: MoodleClient, *, make: bool = True) -> bytes:
     (:meth:`worsaga.cache.CacheStore._key_stored_digests`): the two must
     pick the same key for the same rows, or every grade with feedback
     would look changed.
+
+    The credentials file the client's configuration was told to read goes
+    with it (:attr:`worsaga.config.MoodleConfig.creds_path`): a key is
+    not written over that file when overrides have put it where the key
+    goes, however it was named.
     """
     if is_demo_site(client.base_url):
         return DEMO_FEEDBACK_KEY
-    key = load_feedback_key(create=make)
+    # The client keeps its configuration to itself; one built some other
+    # way (a test double, a host's own) names no file, and the variable
+    # is then all there is to go by, as before.
+    configuration = getattr(client, "_config", None)
+    key = load_feedback_key(
+        create=make, creds_path=getattr(configuration, "creds_path", None),
+    )
     if key is None:
         raise FeedbackKeyError(
             "no feedback key has been made yet, and only a sync makes one"
