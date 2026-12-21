@@ -522,6 +522,79 @@ class TestRecordOutcome:
         assert state["consecutive_failures"] == 1
 
 
+OTHER_SITE = "https://other.example.edu"
+
+
+class TestARecordThatCannotBeReadIsNotReplaced:
+    """An update is made onto the record as it stands, or not at all.
+
+    A missing file, an unreadable one and one that did not parse all read
+    as "nothing recorded", and an update then wrote that nothing back
+    with its own site in it: another site's open circuit was gone, and
+    its next unattended run went back to Moodle with the token it had
+    just been told was no good.
+    """
+
+    def _another_sites_open_circuit(self):
+        record_outcome(OTHER_SITE, "failed", failure_class="auth", now=10)
+        path = syncstate.sync_state_path()
+        assert circuit_state(OTHER_SITE) is not None
+        return path
+
+    def test_a_read_that_fails_leaves_it_as_it_was(self, monkeypatch, caplog):
+        path = self._another_sites_open_circuit()
+        before = path.read_bytes()
+
+        def refusing(file, *args, **kwargs):
+            if str(file) == str(path):
+                raise PermissionError(13, "Permission denied")
+            return open(file, *args, **kwargs)
+
+        monkeypatch.setattr(syncstate, "open", refusing, raising=False)
+        with caplog.at_level("WARNING", logger="worsaga.syncstate"):
+            state = record_outcome(SITE, "failed", failure_class="network", now=20)
+        monkeypatch.delattr(syncstate, "open")
+
+        assert path.read_bytes() == before
+        assert circuit_state(OTHER_SITE) is not None
+        assert state["last_outcome"] == "failed"
+        assert "could not be read" in caplog.text
+        assert "was not recorded" in caplog.text
+
+    @pytest.mark.parametrize("tail", ["{bad", ",", "]"])
+    def test_one_that_does_not_parse_is_left_as_it_was(self, caplog, tail):
+        path = self._another_sites_open_circuit()
+        path.write_bytes(path.read_bytes().rstrip() + tail.encode())
+        before = path.read_bytes()
+
+        with caplog.at_level("WARNING", logger="worsaga.syncstate"):
+            record_outcome(SITE, "success", now=20)
+
+        assert path.read_bytes() == before
+        assert "was not recorded" in caplog.text
+
+    @pytest.mark.parametrize("body", ['{"sites": 4}', "[]"])
+    def test_one_that_is_not_the_record_is_left_as_it_was(self, body):
+        path = syncstate.sync_state_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body, encoding="utf-8")
+
+        record_outcome(SITE, "failed", failure_class="auth", now=20)
+
+        assert path.read_text(encoding="utf-8") == body
+
+    @pytest.mark.parametrize("body", ["", "  \n"])
+    def test_an_empty_file_has_nothing_to_lose(self, body):
+        """Guards the guard: an update writes over a file holding nothing."""
+        path = syncstate.sync_state_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body, encoding="utf-8")
+
+        record_outcome(SITE, "failed", failure_class="auth", now=20)
+
+        assert circuit_state(SITE) is not None
+
+
 class TestStateIsSerialised:
     def test_a_skipped_run_cannot_resurrect_a_cleared_circuit(self):
         record_outcome(SITE, "failed", failure_class="auth", now=10)
@@ -535,13 +608,13 @@ class TestStateIsSerialised:
 
     def test_the_read_happens_inside_the_critical_section(self, monkeypatch):
         seen = []
-        real_read = syncstate._read_all
+        real_read = syncstate._load_sites
 
         def _tracking(path=None):
             seen.append(syncstate.state_lock_path().exists())
             return real_read(path)
 
-        monkeypatch.setattr(syncstate, "_read_all", _tracking)
+        monkeypatch.setattr(syncstate, "_load_sites", _tracking)
         record_outcome(SITE, "failed", failure_class="auth", now=10)
         # A read taken before the lock is the lost-update bug itself.
         assert seen and all(seen)
@@ -1021,7 +1094,7 @@ class TestASkipIsNotWrittenOverAnotherWriter:
         closed_circuit = path.read_bytes()
         assert busy_state_lock.acquire() is True
         path.write_bytes(open_circuit)
-        real_read = syncstate._read_all
+        real_read = syncstate._load_sites
 
         def read_then_be_overtaken(target=None):
             stale = real_read(target)
@@ -1029,9 +1102,9 @@ class TestASkipIsNotWrittenOverAnotherWriter:
             path.write_bytes(closed_circuit)
             return stale
 
-        monkeypatch.setattr(syncstate, "_read_all", read_then_be_overtaken)
+        monkeypatch.setattr(syncstate, "_load_sites", read_then_be_overtaken)
         record_outcome(SITE, "skipped", skipped_reason="sync_in_progress", now=30)
-        monkeypatch.setattr(syncstate, "_read_all", real_read)
+        monkeypatch.setattr(syncstate, "_load_sites", real_read)
         assert circuit_state(SITE) is None
         assert read_site_state(SITE)["last_outcome"] == "success"
 

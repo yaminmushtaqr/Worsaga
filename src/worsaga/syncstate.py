@@ -258,17 +258,49 @@ def state_lock_path(path: Path | None = None) -> Path:
     return (path or sync_state_path()).with_name("syncstate.lock")
 
 
-def _read_all(path: Path | None = None) -> dict[str, Any]:
-    """Return every site's recorded state; ``{}`` when there is none."""
+class _Unreadable(Exception):
+    """The state file is there, and what it records could not be had."""
+
+
+def _load_sites(path: Path) -> dict[str, Any]:
+    """Return every site's recorded state, ``{}`` when nothing is recorded.
+
+    Nothing is recorded when there is no file, or a file holding nothing
+    at all. One that could not be read, or that is not the record this
+    writes, raises :class:`_Unreadable` saying which: what it holds is
+    not known, which is not the same as there being nothing.
+    """
     try:
-        with open(path or sync_state_path(), encoding="utf-8") as handle:
-            state = json.load(handle)
-    except (OSError, ValueError):
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+    except FileNotFoundError:
         return {}
-    if not isinstance(state, dict):
+    except (OSError, ValueError) as exc:
+        reason = getattr(exc, "strerror", None) or type(exc).__name__
+        raise _Unreadable(f"could not be read ({reason})") from None
+    if not text.strip():
         return {}
-    sites = state.get("sites")
-    return sites if isinstance(sites, dict) else {}
+    try:
+        state = json.loads(text)
+    except ValueError:
+        raise _Unreadable("could not be read as JSON") from None
+    sites = state.get("sites", {}) if isinstance(state, dict) else None
+    if not isinstance(sites, dict):
+        raise _Unreadable("does not hold a record of sites")
+    return sites
+
+
+def _read_all(path: Path | None = None) -> dict[str, Any]:
+    """Return every site's recorded state; ``{}`` when none can be read.
+
+    For a reader, which takes what cannot be read for nothing recorded:
+    a circuit that cannot be read is closed, the direction that costs one
+    sync attempt at worst. An update does not (:func:`_update_site`).
+    """
+    try:
+        return _load_sites(path or sync_state_path())
+    except _Unreadable:
+        return {}
 
 
 def _file_bytes(path: Path) -> bytes | None:
@@ -524,6 +556,12 @@ def _update_site(
     for the lock once, and is dropped quietly when another process has
     it, or wrote the file after this read it (possible only where no lock
     file can be made, so nobody holds one).
+
+    A file that is there and could not be read, or is not the record, is
+    left as it is: written over, every other site's state in it would be
+    gone, an open circuit among them. The update is computed from nothing
+    recorded and returned, and a warning names the file and says what was
+    not recorded.
     """
     destination = path or sync_state_path()
     key = str(site)
@@ -533,7 +571,18 @@ def _update_site(
         before = _file_bytes(destination) if needs_lock else None
         # Read inside the lock: merging onto a snapshot taken before it
         # was held is exactly the lost update this exists to prevent.
-        sites = dict(_read_all(destination))
+        try:
+            sites = dict(_load_sites(destination))
+        except _Unreadable as unread:
+            entry = mutate({})
+            (logger.debug if needs_lock else logger.warning)(
+                "%s was not recorded for %s: the sync state file %s %s, so "
+                "it was left as it is rather than replaced by one that "
+                "knows only this site. Fix or delete that file to start the "
+                "record again.",
+                what[:1].upper() + what[1:], site, destination, unread,
+            )
+            return entry or {}
         entry = mutate(_normalise(sites.get(key)))
         if not alone:
             # The holder read the file before this did and will write it
