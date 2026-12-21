@@ -142,7 +142,6 @@ from worsaga.studypack import build_study_pack, write_study_pack
 from worsaga.summaries import build_weekly_summary, format_bullets
 from worsaga.textindex import (
     INDEX_MAX_FILES_PER_RUN,
-    build_refusal,
     build_text_index,
     default_index_path,
     search_text_index,
@@ -2267,27 +2266,22 @@ def _fail_index(result: dict) -> None:
 
 def cmd_index(args: argparse.Namespace) -> None:
     client = _client(args)
-    course_id = None
-    # Resolving a course name is a request to Moodle, and an index that
-    # will take nothing from this build is known without making one. The
-    # answer is handed to the build, which reports it and stops: left to
-    # ask for itself it could be told something different, and would
-    # then index every course for a command that named one.
-    refusal = build_refusal(client)
-    if args.course is not None and refusal is None:
-        course_id = _resolve_course_id(client, args.course)
 
     def _on_file(filename: str) -> None:
         if not wants_structured(args) and not args.quiet:
             print(f"  Indexing {filename}...", file=sys.stderr)
 
+    # The course is handed over as it was typed. The build resolves it
+    # against the course list it fetches anyway, after it has asked the
+    # index whether it will take anything, so a named course costs no
+    # request of its own and a list that cannot be fetched is the build's
+    # outcome rather than an error raised on the way to it.
     result = build_text_index(
         client,
-        course_id=course_id,
+        course=args.course,
         week=args.week,
         max_files=args.max_files,
         on_file=_on_file,
-        refusal=refusal,
     )
 
     outcome = result.get("outcome", "success")

@@ -203,8 +203,9 @@ from worsaga.textindex import (
     INDEX_MAX_FILES_PER_RUN,
     IndexUnreadableError,
     TextIndexError,
-    build_refusal as _index_build_refusal,
     build_text_index as _build_text_index,
+    demo_index_path as _demo_index_path,
+    write_refusal as _index_write_refusal,
     search_text_index as _search_text_index,
 )
 from worsaga.sync import (
@@ -844,6 +845,16 @@ def _store_problem(store: str, problem: str) -> dict[str, Any]:
         ),
         "error_code": _STORE_PROBLEM_CODES[store, problem],
     }
+
+
+def _index_build_refusal(client: Any) -> str | None:
+    """Return why the index this client uses would refuse a write, or None.
+
+    A read-only look at the file a build or a search with *client* would
+    use: demo data goes in a file of its own beside the real index.
+    """
+    demo = bool(getattr(client, "is_demo", False))
+    return _index_write_refusal(_demo_index_path() if demo else None)
 
 
 def _index_problem(client: MoodleClient, exc: TextIndexError) -> dict[str, Any]:
@@ -2243,35 +2254,31 @@ def build_search_index(
         raisable from here.
     """
     client = _get_client()
-    resolved = None
-    # Confirming a course is a request to Moodle, and an index that will
-    # take nothing from this build is known without making one. The
-    # answer is handed to the build, which reports it as its outcome and
-    # stops: left to ask for itself it could be told something different,
-    # and would then index every course for a call that named one.
-    refusal = _index_build_refusal(client)
-    if refusal is None:
-        # ``0`` is this tool's documented "all enrolled courses" sentinel,
-        # not a course id to resolve, however it is spelled.
-        resolved, error = _resolve_course_arg(
-            client, None if _means_all_courses(course_id) else course_id,
-        )
-        if error is not None:
-            return error
     try:
+        # The course goes to the build as it was given. The build
+        # confirms it against the course list it fetches anyway, after
+        # asking the index whether it will take anything: no request of
+        # its own for a named course, and a list that cannot be fetched
+        # is the build's ``fetch_failed`` outcome whether or not a course
+        # was named. ``0`` is this tool's documented "all enrolled
+        # courses" sentinel, not a course id to resolve, however it is
+        # spelled.
         return _without_store_path(
             _build_text_index(
                 client,
-                course_id=resolved or None,
+                course=None if _means_all_courses(course_id) else course_id,
                 week=week or None,
                 max_files=_bounded(
                     max_files, default=INDEX_MAX_FILES_PER_RUN,
                     minimum=1, maximum=INDEX_MAX_FILES_PER_RUN,
                 ),
-                refusal=refusal,
             ),
             "index_path",
         )
+    except CourseAmbiguousError as exc:
+        return _course_ambiguous(exc)
+    except CourseResolutionError as exc:
+        return {"error": str(exc), "error_code": "course_not_found"}
     except PrincipalMismatchError:
         return _store_problem("index", "other_account")
     except TextIndexError as exc:

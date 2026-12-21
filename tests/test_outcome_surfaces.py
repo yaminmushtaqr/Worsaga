@@ -20,6 +20,8 @@ from worsaga.client import (
     DownloadError,
     MoodleClient,
     MoodleRateLimitedError,
+    MoodleRequestError,
+    MoodleResponseError,
 )
 from worsaga.config import MoodleConfig
 
@@ -749,6 +751,42 @@ def _newer_index(path):
         conn.close()
 
 
+#: What listing the courses raises when it fails, in the types the real
+#: client raises them: the transport's own errors, and Moodle's.
+FETCH_FAILURES = [
+    OSError("network down"),
+    TimeoutError("timed out"),
+    urllib.error.URLError("no route to host"),
+    MoodleRateLimitedError("slow down", status=429),
+    MoodleRequestError("Invalid token", errorcode="invalidtoken"),
+    MoodleResponseError("the reply was not JSON"),
+]
+
+
+def _fail_course_lists(monkeypatch, failure):
+    from worsaga.demo import DemoMoodleClient
+
+    def _fails(self):
+        raise failure
+
+    monkeypatch.setattr(DemoMoodleClient, "get_courses", _fails)
+
+
+def _count_course_lists(monkeypatch):
+    """Record every time the demo client is asked for the course list."""
+    from worsaga.demo import DemoMoodleClient
+
+    real = DemoMoodleClient.get_courses
+    asked = []
+
+    def _counted(self):
+        asked.append(True)
+        return real(self)
+
+    monkeypatch.setattr(DemoMoodleClient, "get_courses", _counted)
+    return asked
+
+
 class TestCliIndexExitCode:
     """``worsaga index`` used to print "Indexed" and exit 0 for all of these."""
 
@@ -871,39 +909,83 @@ class TestCliIndexExitCode:
         index = tmp_path / "search.db"
         monkeypatch.setenv("WORSAGA_INDEX_PATH", str(index))
         _newer_index(demo_index_path(index))
+        asked = _count_course_lists(monkeypatch)
 
-        def _explode(client, course):
-            raise AssertionError("the course must not be resolved")
-
-        monkeypatch.setattr(cli_module, "_resolve_course_id", _explode)
         with pytest.raises(SystemExit) as exc:
             main(["--demo", "index", "ECON101", "-q"])
         assert exc.value.code == 1
         assert "could not be updated" in capsys.readouterr().err
+        assert asked == []
 
-    def test_a_refusal_that_goes_away_does_not_index_every_course(
+    def test_a_named_course_costs_one_course_list_not_two(
         self, capsys, tmp_path, monkeypatch,
     ):
-        """The name was not resolved, so nothing may be built at all.
+        """The build resolves the name against the list it fetches anyway."""
+        monkeypatch.setenv("WORSAGA_INDEX_PATH", str(tmp_path / "search.db"))
+        asked = _count_course_lists(monkeypatch)
+        main(["--demo", "--json", "index", "ECON101"])
+        payload = json.loads(capsys.readouterr().out)
+        assert [c["course_shortname"] for c in payload["courses"]] == ["ECON101"]
+        assert len(asked) == 1
 
-        The build used to ask the question again for itself. Told
-        something different the second time, it went ahead with the
-        course filter the command never got to fill in: every course.
+    @pytest.mark.parametrize("course", [None, "ECON101", "101", "NOPE"])
+    @pytest.mark.parametrize(
+        "failure", FETCH_FAILURES, ids=lambda exc: type(exc).__name__,
+    )
+    def test_a_course_list_that_fails_is_the_same_outcome_named_or_not(
+        self, capsys, tmp_path, monkeypatch, failure, course,
+    ):
+        """Naming a course used to move the failure outside the outcome.
+
+        The name was resolved before the build, by a second request for
+        the same list, so the structured output was empty and the exit
+        was whatever the exception happened to produce.
         """
-        index = tmp_path / "search.db"
-        monkeypatch.setenv("WORSAGA_INDEX_PATH", str(index))
-        monkeypatch.setattr(
-            cli_module, "build_refusal", lambda client: "it said no, once",
-        )
+        monkeypatch.setenv("WORSAGA_INDEX_PATH", str(tmp_path / "search.db"))
+        _fail_course_lists(monkeypatch, failure)
         with pytest.raises(SystemExit) as exc:
-            main(["--demo", "--json", "index", "ECON101"])
+            main(["--demo", "--json", "index"] + ([course] if course else []))
         assert exc.value.code == 1
         payload = json.loads(capsys.readouterr().out)
         assert payload["outcome"] == "failed"
-        assert payload["write_refused"] is True
-        assert payload["courses"] == []
+        assert payload["failure_reason"] == "fetch_failed"
+        assert payload["failure_class"] == syncstate.classify_failure(failure)
         assert payload["files_indexed"] == 0
-        assert payload["warnings"] == ["nothing was indexed: it said no, once"]
+
+    def test_a_course_nobody_is_enrolled_on_is_still_an_error(
+        self, capsys, tmp_path, monkeypatch,
+    ):
+        index = tmp_path / "search.db"
+        monkeypatch.setenv("WORSAGA_INDEX_PATH", str(index))
+        with pytest.raises(SystemExit) as exc:
+            main(["--demo", "--json", "index", "NOPE"])
+        assert exc.value.code not in (0, None)
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["error_code"] == "course_not_found"
+        assert "no enrolled course matching 'NOPE'" in payload["error"]
+        assert "outcome" not in payload
+        # Before anything was opened or created for it.
+        assert list(tmp_path.iterdir()) == []
+
+    def test_a_course_that_could_be_two_is_still_asked_about(
+        self, capsys, tmp_path, monkeypatch,
+    ):
+        from worsaga.demo import DemoMoodleClient
+
+        monkeypatch.setenv("WORSAGA_INDEX_PATH", str(tmp_path / "search.db"))
+        monkeypatch.setattr(DemoMoodleClient, "get_courses", lambda self: [
+            {"id": 1, "shortname": "AA101_A", "fullname": "First"},
+            {"id": 2, "shortname": "AA101_B", "fullname": "Second"},
+        ])
+        with pytest.raises(SystemExit) as exc:
+            main(["--demo", "--json", "index", "AA101"])
+        assert exc.value.code not in (0, None)
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["error_code"] == "course_ambiguous"
+        assert [c["shortname"] for c in payload["candidates"]] == [
+            "AA101_A", "AA101_B",
+        ]
+        assert list(tmp_path.iterdir()) == []
 
     @pytest.mark.parametrize("flag", ["--json", None])
     def test_a_course_list_that_cannot_be_fetched_is_an_outcome(
@@ -967,11 +1049,7 @@ class TestMcpBuildSearchIndex:
 
         mcp_server, index = self._server(monkeypatch, tmp_path)
         _newer_index(demo_index_path(index))
-
-        def _explode(client, course_id):
-            raise AssertionError("the course must not be resolved")
-
-        monkeypatch.setattr(mcp_server, "_resolve_course_arg", _explode)
+        asked = _count_course_lists(monkeypatch)
         result = mcp_server.build_search_index(course_id="ECON101")
 
         assert result["outcome"] == "failed"
@@ -979,20 +1057,54 @@ class TestMcpBuildSearchIndex:
         assert result["write_refused"] is True
         assert result["files_indexed"] == 0
         assert [w for w in result["warnings"] if "newer Worsaga" in w]
+        # Confirming the course is a request, and the answer is already no.
+        assert asked == []
 
-    def test_a_refusal_that_goes_away_does_not_index_every_course(
+    def test_a_named_course_costs_one_course_list_not_two(
         self, monkeypatch, tmp_path,
     ):
         mcp_server, _ = self._server(monkeypatch, tmp_path)
-        monkeypatch.setattr(
-            mcp_server, "_index_build_refusal",
-            lambda client: "it said no, once",
-        )
+        asked = _count_course_lists(monkeypatch)
         result = mcp_server.build_search_index(course_id="ECON101")
+        assert [c["course_shortname"] for c in result["courses"]] == ["ECON101"]
+        assert len(asked) == 1
+
+    @pytest.mark.parametrize("course", [0, "", "ECON101", "101", 101, "NOPE"])
+    @pytest.mark.parametrize(
+        "failure", FETCH_FAILURES, ids=lambda exc: type(exc).__name__,
+    )
+    def test_a_course_list_that_fails_is_the_same_outcome_named_or_not(
+        self, monkeypatch, tmp_path, failure, course,
+    ):
+        """It used to raise, or come back in some other error's shape."""
+        mcp_server, _ = self._server(monkeypatch, tmp_path)
+        _fail_course_lists(monkeypatch, failure)
+        result = mcp_server.build_search_index(course_id=course)
         assert result["outcome"] == "failed"
-        assert result["write_refused"] is True
-        assert result["courses"] == []
-        assert result["files_indexed"] == 0
+        assert result["failure_reason"] == "fetch_failed"
+        assert result["failure_class"] == syncstate.classify_failure(failure)
+        assert "error_code" not in result
+
+    def test_a_course_that_does_not_resolve_is_still_its_own_error(
+        self, monkeypatch, tmp_path,
+    ):
+        from worsaga.demo import DemoMoodleClient
+
+        mcp_server, _ = self._server(monkeypatch, tmp_path)
+        missing = mcp_server.build_search_index(course_id="NOPE")
+        assert missing["error_code"] == "course_not_found"
+        assert "outcome" not in missing
+        assert mcp_server.build_search_index(course_id=987654)[
+            "error_code"
+        ] == "course_not_found"
+
+        monkeypatch.setattr(DemoMoodleClient, "get_courses", lambda self: [
+            {"id": 1, "shortname": "AA101_A", "fullname": "First"},
+            {"id": 2, "shortname": "AA101_B", "fullname": "Second"},
+        ])
+        unclear = mcp_server.build_search_index(course_id="AA101")
+        assert unclear["error_code"] == "course_ambiguous"
+        assert len(unclear["candidates"]) == 2
 
     def test_a_course_list_that_cannot_be_fetched_is_an_outcome(
         self, monkeypatch, tmp_path,

@@ -96,6 +96,7 @@ from worsaga.extraction import (
     SUPPORTED_EXTENSIONS,
     extract_file_structured,
 )
+from worsaga.courses import resolve_course_id
 from worsaga.materials import extract_materials, get_section_materials
 from worsaga.principal import (
     assert_principal,
@@ -261,22 +262,6 @@ def write_refusal(path: str | Path | None = None) -> str | None:
     if version is not None and version > SCHEMA_VERSION:
         return _NEWER_SCHEMA_REFUSAL.format(path=index_path)
     return None
-
-
-def build_refusal(
-    client: Any, *, index_path: str | Path | None = None,
-) -> str | None:
-    """Why a build with *client* would be refused before it starts, or None.
-
-    :func:`write_refusal` for the file :func:`build_text_index` would
-    pick, demo routing included. Makes no request and creates nothing, so
-    a caller that has network work of its own to do ahead of the build —
-    resolving a course name, say — can skip it for an index that will
-    take nothing.
-    """
-    return write_refusal(_resolved_index_path(
-        index_path, demo=bool(getattr(client, "is_demo", False)),
-    ))
 
 
 def default_index_path() -> Path:
@@ -1509,7 +1494,7 @@ def build_text_index(
     max_files: int = INDEX_MAX_FILES_PER_RUN,
     now: int | None = None,
     on_file: Callable[[str], None] | None = None,
-    refusal: str | None = None,
+    course: int | str | None = None,
 ) -> dict[str, Any]:
     """Fetch, extract, and index material text for one or all courses.
 
@@ -1563,12 +1548,15 @@ def build_text_index(
     those changes the file is not downloaded again; it is still counted
     as failed and named, in a warning that says it has not changed.
 
-    *refusal* is for a caller that has already asked :func:`build_refusal`
-    and been told no, usually to skip a request of its own. Passing the
-    answer in makes it final: the build reports it and does nothing else.
-    Asking again here instead would let the two answers differ, and a
-    caller that skipped resolving a course on the strength of the first
-    would then have every course indexed on the strength of the second.
+    *course* names one course the way a person would — an id, a short
+    code, an unambiguous prefix — and is resolved here, against the
+    course list this build fetches anyway, by the rules every other
+    surface uses (:func:`worsaga.courses.resolve_course_id`, whose
+    errors are raised unchanged). Resolved by the caller instead, the
+    lookup was a second request for the same list and happened outside
+    everything above: with the list unreachable, a build that named a
+    course raised where one that named none returned ``fetch_failed``.
+    *course_id* is for a caller that already holds a confirmed id.
     """
     started_at = int(time.time()) if now is None else int(now)
     site = client.base_url
@@ -1658,7 +1646,7 @@ def build_text_index(
     # marker. An index this build will not write into makes the course
     # list, every course's contents, and every download pointless, and
     # each of those is a request to somebody else's server.
-    refusal = refusal or write_refusal(index_path)
+    refusal = write_refusal(index_path)
     if refusal is not None:
         return _refused(refusal)
 
@@ -1680,6 +1668,8 @@ def build_text_index(
         return _summary(
             _coverage_without_opening(store_path, scope), str(store_path),
         )
+    if course is not None:
+        course_id = resolve_course_id(client, course, courses=enrolled)
     courses = [
         course for course in enrolled
         if course.get("id")
@@ -2004,7 +1994,6 @@ __all__ = [
     "IndexUnreadableError",
     "TextIndexError",
     "TextIndexStore",
-    "build_refusal",
     "build_text_index",
     "default_index_path",
     "demo_index_path",
