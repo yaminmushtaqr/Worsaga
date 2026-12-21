@@ -1331,6 +1331,47 @@ def _same_file(left: Path, right: Path) -> bool:
         return left == right
 
 
+def _unknown_token(
+    *, token: str | None, creds_path: str | Path | None, failure: OSError,
+) -> dict:
+    """:func:`describe_token`'s answer for a credentials file nobody could read.
+
+    A token given for the run, or in the environment, is still the one
+    in use, and is said to be; only what the file holds is unknown.
+    """
+    named = (
+        creds_path or os.environ.get("WORSAGA_CREDS_PATH", "")
+        or DEFAULT_CONFIG_PATH
+    )
+    reason = failure.strerror or str(failure) or type(failure).__name__
+    unread = f"the credentials file {named} could not be read ({reason})"
+    notes: list[str] = []
+    if token:
+        in_use, where = "command_line", "given on the command line"
+    elif os.environ.get("WORSAGA_TOKEN", ""):
+        in_use = "environment"
+        where = "taken from the WORSAGA_TOKEN environment variable"
+    else:
+        in_use, where = "unknown", f"not known: {unread}"
+    if in_use != "unknown":
+        notes.append(
+            f"Whether a token is also stored is not known: {unread}."
+        )
+    return {
+        "in_use": in_use,
+        "where": where,
+        "config_file": str(named),
+        "file_holds_token": None,
+        "file_points_to_store": None,
+        "credential_store": {
+            "state": "", "backend": "", "reason": "", "persistence": "",
+            "entry": None, "holds_token": None,
+        },
+        "copies": [],
+        "notes": notes,
+    }
+
+
 def describe_token(
     *,
     token: str | None = None,
@@ -1347,15 +1388,27 @@ def describe_token(
     the store it points to.
 
     Returns ``in_use`` (``command_line``, ``environment``,
-    ``credential_store``, ``config_file``, ``credentials_file`` or
-    ``none``), ``where`` (a sentence), ``config_file``,
+    ``credential_store``, ``config_file``, ``credentials_file``, ``none``
+    or ``unknown``), ``where`` (a sentence), ``config_file``,
     ``file_holds_token``, ``file_points_to_store``, ``credential_store``
     (the store's state, its entry for this configuration and, when
     looked at, whether it holds a token), ``copies`` (every place a
     stored token is) and ``notes`` (what is worth doing about it).
+
+    A credentials file that cannot be looked at or opened leaves where
+    the token is kept unknown, and that is the answer (``in_use``
+    ``unknown``, ``file_holds_token`` ``None``): a file nobody could read
+    has not been found to hold no token.
     """
-    path = _find_config_file(creds_path)
-    stored = read_config_quietly(path) if path is not None else None
+    try:
+        path = _find_config_file(creds_path)
+        stored = _load_config_file(path) if path is not None else None
+    except OSError as exc:
+        return _unknown_token(token=token, creds_path=creds_path, failure=exc)
+    except ValueError:
+        stored = None
+    if not isinstance(stored, dict):
+        stored = None
     owned = path is not None and _same_file(Path(path), Path(DEFAULT_CONFIG_PATH))
     file_token = (stored or {}).get("token")
     holds = isinstance(file_token, str) and bool(file_token.strip())

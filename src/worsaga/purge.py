@@ -403,8 +403,16 @@ def _remember_stored_tokens(
     system's credential store. For the commands that act on the token
     there anyway (a purge, a logout); a listing of where things are does
     not ask the store anything.
+
+    A credentials file that cannot even be looked at is passed over
+    here: the listing says so on that file's own entry, and a purge or a
+    logout refuses on it.
     """
-    for path in (_owned_config_path(), _external_credentials_file(creds_path)):
+    try:
+        external = _external_credentials_file(creds_path)
+    except OSError:
+        external = None
+    for path in (_owned_config_path(), external):
         if path is None:
             continue
         stored = _read_stored(path)
@@ -419,6 +427,44 @@ def _remember_stored_tokens(
             continue
         for found in _TOKEN_FIELD_RE.findall(text[:1_000_000]):
             remember_secret(found)
+
+
+def remember_stored_tokens(creds_path: str | Path | None = None) -> None:
+    """Register every token a credentials file within reach holds.
+
+    For a command to call first, before it resolves a location: an
+    override that is refused is quoted back in a warning, and a value
+    with the token pasted into it would otherwise be printed as written.
+    Reads no credential store.
+    """
+    _remember_stored_tokens(creds_path)
+
+
+def _named_credentials(creds_path: str | Path | None) -> Path | None:
+    """The credentials file a command was told to read, as it was named."""
+    named = creds_path or os.environ.get("WORSAGA_CREDS_PATH", "")
+    return Path(named) if named else None
+
+
+def _read_problem(path: Path) -> str | None:
+    """Why the credentials file at *path* could not be read, or None.
+
+    Only a failure to read it: one that reads and does not parse is a
+    problem with what is in it, which the token line describes, and one
+    that could not be looked at at all says so in its own file's entry.
+    """
+    try:
+        if _size(path) is None:
+            return None
+    except OSError:
+        return None
+    try:
+        config._load_config_file(path)
+    except OSError as exc:
+        return f"could not be read: {_reason(exc)}"
+    except ValueError:
+        return None
+    return None
 
 
 def _remember_store_token(stored: dict[str, Any]) -> None:
@@ -545,7 +591,12 @@ def _inventory(
         ("config", "Worsaga's config file", _owned_config_path()),
         ("feedback_key", "the feedback key", config.feedback_key_path()),
     ]
-    external = _external_credentials_file(creds_path)
+    try:
+        external = _external_credentials_file(creds_path)
+    except OSError:
+        # Said on that file's own entry; it costs the comparison nothing
+        # else.
+        external = None
     if external is not None:
         entries.append(
             ("credentials_file", "the credentials file in use", external),
@@ -780,7 +831,8 @@ def storage_locations(
 
     def _add(
         name: str, label: str, path_of: Any, *, env: str | None, holds: str,
-        remove_with: str, files_of: Any, note: str = "", **extra: Any,
+        remove_with: str, files_of: Any, note: str = "", problem: str = "",
+        **extra: Any,
     ) -> None:
         entry: dict[str, Any] = {
             "name": name,
@@ -805,6 +857,8 @@ def storage_locations(
             problems = [item["error"] for item in files if item.get("error")]
         except (OSError, ValueError) as exc:
             problems = [f"could not be worked out or looked at: {exc}"]
+        if problem:
+            problems.append(problem)
         if name in clashes:
             problems.append(clashes[name])
         if note:
@@ -838,6 +892,7 @@ def storage_locations(
             "makes Worsaga read another file instead, which it never writes"
             + _store_note(owned)
         ),
+        problem=_read_problem(owned) or "",
     )
     key_place = config.describe_feedback_key()
     key_what = "the key the sync cache's feedback digests are made with"
@@ -872,7 +927,15 @@ def storage_locations(
         files_of=_key_files,
         note=key_note,
     )
-    external = _external_credentials_file(creds_path)
+    try:
+        external = _external_credentials_file(creds_path)
+        external_problem = _read_problem(external) if external else None
+    except OSError as exc:
+        # The file named could not even be looked at, so whether it is
+        # there, or whose it is, is not known. It is still the one a run
+        # would read, and that is the entry it gets.
+        external = _named_credentials(creds_path)
+        external_problem = f"could not be looked at: {_reason(exc)}"
     if external is not None:
         _add(
             "credentials_file", "Credentials file (yours)", lambda: external,
@@ -883,6 +946,7 @@ def storage_locations(
                 _file_entry(path, "credentials file Worsaga reads"),
             ],
             note="read, never written or removed, by Worsaga",
+            problem=external_problem or "",
         )
 
     stores = (
@@ -1123,7 +1187,15 @@ def configured_account(
     else:
         need_user = True
     if not site or need_user:
-        path = config._find_config_file(creds_path)
+        try:
+            path = config._find_config_file(creds_path)
+        except OSError as exc:
+            named = _named_credentials(creds_path) or _owned_config_path()
+            raise ValueError(
+                f"the credentials file {named} could not be looked at "
+                f"({_reason(exc)}), so the account this machine is set up "
+                "for is not known"
+            ) from None
         if path is not None:
             stored = _credentials_for_account(path)
             if not site:
@@ -3434,6 +3506,7 @@ __all__ = [
     "downloads_refusal",
     "logout",
     "preview_purge",
+    "remember_stored_tokens",
     "run_purge",
     "storage_locations",
     "token_page_url",

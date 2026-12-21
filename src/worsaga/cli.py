@@ -129,6 +129,7 @@ from worsaga.purge import (
     CONFIG_SELECTION,
     configured_account,
     preview_purge,
+    remember_stored_tokens,
     run_purge,
     storage_locations,
 )
@@ -3849,7 +3850,17 @@ def cmd_config(args: argparse.Namespace) -> None:
     import platform as _platform
 
     creds_path = getattr(args, "creds_path", None)
-    found = _find_config_file(creds_path)
+    # Before any location is resolved: an override that is refused is
+    # quoted back in a warning, and one holding a stored token would be
+    # printed as written if the token were not yet known.
+    remember_stored_tokens(creds_path)
+    unknown = None
+    try:
+        found = _find_config_file(creds_path)
+    except OSError as exc:
+        # Neither found nor not found. The file's own entry in the
+        # locations and the token line say so too.
+        found, unknown = None, str(exc)
     if found is not None:
         # Display only - the file was located exactly as it always is.
         # A relative --creds-path or WORSAGA_CREDS_PATH still works,
@@ -3890,7 +3901,7 @@ def cmd_config(args: argparse.Namespace) -> None:
             "cache_path": str(cache_path),
             "index_path": str(index_path),
             "state_dir": str(state_dir),
-            "found": found is not None,
+            "found": None if unknown else found is not None,
             "os": os_name,
             "token": token_report,
             "locations": locations,
@@ -3900,6 +3911,8 @@ def cmd_config(args: argparse.Namespace) -> None:
 
     if found:
         print(f"Config file: {found}")
+    elif unknown:
+        print(f"Config file: could not be looked at ({unknown}).")
     else:
         print("No config file found.")
         print(f"Default path: {DEFAULT_CONFIG_PATH}")

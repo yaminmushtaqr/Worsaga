@@ -352,6 +352,89 @@ class TestABrokenConfigurationStillGetsAnAnswer:
         assert "are the same file" in found["cache_demo"]["error"]
 
 
+class TestACredentialsFileThatCannotBeLookedAt:
+    """Finding the file and reading it can each fail; neither costs the answer."""
+
+    @pytest.fixture
+    def named(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("WORSAGA_TOKEN")
+        path = tmp_path / "creds.json"
+        path.write_text(json.dumps({"url": SITE, "userid": 42}))
+        return path
+
+    def _payload(self, capsys, argv):
+        code, out, _ = _run(argv, capsys)
+        return code, json.loads(out)
+
+    @pytest.mark.parametrize("command", ["config", "doctor"])
+    def test_a_file_that_cannot_be_found_out_about(
+        self, command, named, monkeypatch, capsys,
+    ):
+        real = Path.is_file
+
+        def is_file(self, *args, **kwargs):
+            if self == named:
+                raise PermissionError(13, "Permission denied")
+            return real(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "is_file", is_file)
+
+        _, payload = self._payload(
+            capsys, ["--json", "--creds-path", str(named), command],
+        )
+
+        names = [entry["name"] for entry in payload["locations"]]
+        assert names == [*EVERY_LOCATION[:1], "credentials_file", *EVERY_LOCATION[1:]]
+        entry = payload["locations"][1]
+        assert "Permission denied" in entry["error"]
+        assert payload["token"]["in_use"] == "unknown"
+
+    def test_a_file_that_cannot_be_opened(self, named, monkeypatch, capsys):
+        real = config._load_config_file
+
+        def load(path):
+            if Path(path) == named:
+                raise PermissionError(13, "Permission denied")
+            return real(path)
+
+        monkeypatch.setattr(config, "_load_config_file", load)
+
+        code, payload = self._payload(
+            capsys, ["--json", "--creds-path", str(named), "config"],
+        )
+
+        assert code == 0
+        entry = {e["name"]: e for e in payload["locations"]}["credentials_file"]
+        assert "Permission denied" in entry["error"]
+        assert payload["token"]["in_use"] == "unknown"
+        assert payload["token"]["file_holds_token"] is None
+
+
+class TestSecretsAreKnownBeforeAnythingWarns:
+    @pytest.mark.parametrize("argv", [
+        ["config"], ["--json", "config"], ["doctor"], ["purge"], ["logout"],
+    ])
+    def test_a_relative_override_holding_the_token(
+        self, argv, monkeypatch, capsys,
+    ):
+        """The override is refused with a warning that quotes it."""
+        from worsaga.redact import forget_secrets
+
+        token = "0123456789abcdef" * 2
+        monkeypatch.delenv("WORSAGA_TOKEN")
+        stored = Path(config.DEFAULT_CONFIG_PATH)
+        stored.parent.mkdir(parents=True)
+        stored.write_text(json.dumps({"url": SITE, "token": token, "userid": 42}))
+        monkeypatch.setenv("WORSAGA_INDEX_PATH", f"stores/{token}.db")
+        config._forget_override_warnings()
+        forget_secrets()
+
+        _, out, err = _run(argv, capsys)
+
+        assert "must be an absolute path" in err
+        assert token not in out + err
+
+
 class TestDoctorListsThemToo:
     def test_demo(self, capsys):
         found = _locations(capsys, argv=("--demo", "doctor"))
