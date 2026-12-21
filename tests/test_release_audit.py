@@ -1887,6 +1887,16 @@ def _another_way_in(link: Path, directory: Path) -> bool:
     return made.returncode == 0
 
 
+def _ignores_case(directory: Path) -> bool:
+    """Does the file system under *directory* take DIST and dist for one name?"""
+    probe = directory / "CaseProbe"
+    probe.mkdir()
+    try:
+        return (directory / "caseprobe").exists()
+    finally:
+        probe.rmdir()
+
+
 class TestDigestManifest:
     """Digests in a log prove nothing; a manifest is what gets compared.
 
@@ -1971,6 +1981,147 @@ class TestDigestManifest:
         assert result.returncode == 2
         assert "must not write inside dist/" in result.stderr
         assert not (dist / "digests.txt").exists()
+
+    @pytest.mark.skipif(not SYMLINKS, reason="cannot create symbolic links here")
+    def test_a_manifest_path_is_read_the_way_the_system_reads_it(self, tmp_path):
+        """A link is followed first, and ".." is taken from where it led.
+
+        Taking ".." out of the spelling first judges a directory the path
+        never goes near: here that reading is other/dist/, which does not
+        exist, while the path the system follows ends at the sdist. The
+        file at the manifest's path is deleted before the run starts.
+
+        The second path is a link whose target is not there yet, inside
+        dist/. Where a copy writes through such a link, that is where the
+        manifest would land.
+        """
+        worktree = _worktree(tmp_path)
+        dist = _dist(worktree)
+        sdist = _sdist(dist)
+        _wheel(dist)
+        before = sdist.read_bytes()
+        (worktree / "src").mkdir()
+        (worktree / "other").mkdir()
+        os.symlink(
+            os.path.join("..", "src"), worktree / "other" / "jump",
+            target_is_directory=True,
+        )
+        os.symlink(os.path.join("dist", "digests.txt"), worktree / "later.txt")
+
+        for manifest in ("other/jump/../dist/demo-1.0.tar.gz", "later.txt"):
+            result = _run(worktree, "--dist-only", "--manifest", manifest)
+
+            assert sdist.exists() and sdist.read_bytes() == before, manifest
+            assert result.returncode == 2, manifest
+            assert "must not write inside dist/" in result.stderr
+            assert "Scanning tracked files" not in result.stdout
+            assert sorted(path.name for path in dist.iterdir()) == [
+                "demo-1.0-py3-none-any.whl", "demo-1.0.tar.gz",
+            ]
+
+    @pytest.mark.skipif(not SYMLINKS, reason="cannot create symbolic links here")
+    def test_a_link_to_nowhere_is_cleared_like_any_earlier_manifest(
+        self, tmp_path,
+    ):
+        """Whatever is at the path goes, whether or not it leads anywhere.
+
+        A link whose target does not exist is not "there" to a test for
+        existence, so it was left in place -- and the manifest was then
+        written through it to wherever it pointed, or could not be
+        written at all.
+        """
+        worktree = _worktree(tmp_path)
+        dist = _dist(worktree)
+        _sdist(dist)
+        _wheel(dist)
+        manifest = worktree / "digests.txt"
+        os.symlink("nowhere.txt", manifest)
+
+        result = _run(worktree, "--dist-only", "--manifest", "digests.txt")
+
+        assert result.returncode == 0, result.stderr
+        assert manifest.is_file() and not manifest.is_symlink()
+        assert not (worktree / "nowhere.txt").exists()
+
+    @pytest.mark.skipif(not SYMLINKS, reason="cannot create symbolic links here")
+    def test_a_path_that_cannot_be_followed_is_not_taken_for_outside(
+        self, tmp_path,
+    ):
+        """An error is not an answer to "is this inside dist/".
+
+        Only "nothing is there" means the path leads nowhere yet. Any
+        other failure to look used to be read the same way, as outside.
+        """
+        worktree = _worktree(tmp_path)
+        dist = _dist(worktree)
+        _sdist(dist)
+        _wheel(dist)
+        os.symlink("loop", worktree / "loop")
+
+        result = _run(worktree, "--dist-only", "--manifest", "loop/digests.txt")
+
+        assert result.returncode == 1
+        assert "could not tell whether the manifest path is inside dist/" \
+            in result.stderr
+        assert "Scanning tracked files" not in result.stdout
+
+    @pytest.mark.parametrize(
+        ("manifest", "second_way_in"),
+        [
+            # The same directory under another spelling, where the file
+            # system takes the two for one name.
+            pytest.param("DIST/digests.txt", False, id="another-spelling"),
+            pytest.param("elsewhere/digests.txt", True, id="a-link-made-meanwhile"),
+        ],
+    )
+    def test_the_manifest_path_is_judged_again_once_dist_exists(
+        self, tmp_path, manifest, second_way_in,
+    ):
+        """Before the build there may be no dist/ to compare a path with.
+
+        The default mode removes dist/ and builds it afresh, so the
+        question asked before any work cannot always be answered then: a
+        directory that is not there has no identity. It is asked again
+        when the manifest is about to be written.
+
+        The build here is a stand-in that leaves a plain pair in dist/
+        and, for the second case, a link to it that was not there when
+        the run began.
+        """
+        if second_way_in and not SYMLINKS:
+            pytest.skip("cannot create symbolic links here")
+        if not second_way_in and not _ignores_case(tmp_path):
+            pytest.skip("DIST and dist are two names on this file system")
+        worktree = _worktree(tmp_path)
+        built = tmp_path / "built"
+        built.mkdir()
+        _sdist(built)
+        _wheel(built)
+        build = tmp_path / "build.py"
+        build.write_text(
+            "import os, shutil, sys\n"
+            'shutil.copytree(sys.argv[1], "dist")\n'
+            + (
+                'os.symlink("dist", "elsewhere", target_is_directory=True)\n'
+                if second_way_in else ""
+            ),
+            encoding="utf-8",
+        )
+        python = Path(sys.executable).as_posix()
+        shims = _shims(
+            tmp_path,
+            python='case "$*" in "-m build")\n'
+            f'    exec "{python}" "{build.as_posix()}" "{built.as_posix()}" ;;\n'
+            "esac\n"
+            f'exec "{python}" "$@"\n',
+        )
+
+        result = _run(worktree, "--manifest", manifest, shims=shims)
+
+        assert not (worktree / "dist" / "digests.txt").exists()
+        assert result.returncode == 2
+        assert "must not write inside dist/" in result.stderr
+        assert PASSED not in result.stdout
 
     def test_nothing_is_removed_when_the_manifest_path_cannot_be_judged(
         self, tmp_path,

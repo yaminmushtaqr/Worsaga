@@ -163,44 +163,97 @@ if [ -z "$PYTHON" ]; then
     exit 1
 fi
 
-if [ -n "$MANIFEST" ]; then
-    # dist/ has to hold exactly the two distributions, and that is checked
-    # long before the manifest is written -- so a manifest written into it
-    # would be a third entry that no check ever saw and that every upload
-    # of the whole directory would take.
-    #
-    # "Inside" has an exit status of its own, and any status that is
-    # neither answer stops the run before anything is removed: the next
-    # thing done with this path is deleting whatever is at it. Places are
-    # compared by identity where they exist, so a different spelling of
-    # dist/ on a volume that ignores case, or a link to it, is still dist/.
+# Stop the run unless the manifest path is known to lie outside dist/.
+# Args: <what has not been done yet, to finish the message with>
+#
+# dist/ has to hold exactly the two distributions, and that is checked
+# long before the manifest is written -- so a manifest written into it
+# would be a third entry that no check ever saw and that every upload of
+# the whole directory would take. And whatever is at the path is deleted
+# before the run starts, which inside dist/ is a distribution.
+#
+# The path is read three ways, because that is how many ways it is used.
+# The system follows a link where it stands and takes ".." from where the
+# link led, so the path is walked in that order: taking ".." out of the
+# spelling first judges a directory the path never goes near. Followed to
+# its end, it is where a copy lands, since a copy writes through a link in
+# the last place. Followed as far as its directory, it is the entry a
+# removal takes away, link or not. And the spelling alone, with ".." taken
+# out of it, is what a tool that reads paths the other way round would use.
+#
+# Each directory above each of the three is then compared with dist/, by
+# name and by identity. The name is all there is to go on while dist/ does
+# not exist yet; identity is what sees through another spelling on a volume
+# that ignores case, or a second path to the same directory.
+#
+# "Inside" has an exit status of its own. Anything that is neither answer
+# stops the run: only "nothing is there" means a path leads nowhere yet,
+# and any other failure to look is a question left open, not a "no".
+keep_manifest_out_of_dist() {
+    local status
     "$PYTHON" - "$MANIFEST" <<'PY'
 import os
 import sys
 
-manifest = os.path.abspath(sys.argv[1])
-dist = os.path.abspath("dist")
+
+def followed(path):
+    """Return *path* as the system reads it, links before "..".
+
+    Step by step, and not by the library call that resolves a whole path
+    at once: on Windows that call takes ".." out of the spelling first,
+    while the shell this runs under follows the link first.
+    """
+    drive, rest = os.path.splitdrive(os.path.join(os.getcwd(), path))
+    here = drive + os.sep
+    for part in rest.replace(os.altsep or os.sep, os.sep).split(os.sep):
+        if part == "..":
+            here = os.path.dirname(here)
+        elif part not in ("", "."):
+            here = os.path.realpath(os.path.join(here, part))
+    return here
 
 
-def same_place(path):
-    if os.path.normcase(path) == os.path.normcase(dist):
+def above(path):
+    """Yield *path* and every directory it is in, innermost first."""
+    while True:
+        yield path
+        parent = os.path.dirname(path)
+        if parent == path:
+            return
+        path = parent
+
+
+def is_dist(path, names):
+    if os.path.normcase(path) in names:
         return True
     try:
-        return os.path.samefile(path, dist)
-    except OSError:  # one of the two does not exist
+        return os.path.samefile(path, "dist")
+    except (FileNotFoundError, NotADirectoryError):
+        # One of the two is not there, so they are not the same place.
+        # No other error is caught: it would not be an answer.
         return False
 
 
-inside = False
-probe = manifest
-while True:
-    if same_place(probe):
-        inside = True
-        break
-    parent = os.path.dirname(probe)
-    if parent == probe:
-        break
-    probe = parent
+try:
+    given = sys.argv[1]
+    readings = {
+        followed(given),
+        os.path.join(
+            followed(os.path.dirname(given) or "."), os.path.basename(given)
+        ),
+        os.path.abspath(given),
+    }
+    names = {
+        os.path.normcase(path)
+        for path in (followed("dist"), os.path.abspath("dist"))
+    }
+    inside = any(
+        is_dist(place, names) for reading in readings for place in above(reading)
+    )
+except Exception as error:
+    # The kind of failure and nothing else: its text carries the path.
+    print(f"     {type(error).__name__}", file=sys.stderr)
+    sys.exit(1)
 sys.exit(3 if inside else 0)
 PY
     status=$?
@@ -210,14 +263,24 @@ PY
         exit 2
     elif [ "$status" -ne 0 ]; then
         echo "AUDIT FAIL: could not tell whether the manifest path is inside" \
-            "dist/; nothing was removed." >&2
+            "dist/; $1." >&2
         exit 1
     fi
+}
+
+if [ -n "$MANIFEST" ]; then
+    # Asked before anything is removed: the next thing done with this path
+    # is deleting whatever is at it.
+    keep_manifest_out_of_dist "nothing was removed"
     # Cleared before any work, not left for the end. A run that fails
     # exits without writing one, and an earlier run's file sitting there
     # would be picked up by whatever verifies "the" manifest next -- which
     # is the whole point of the file, so a stale one is worse than none.
-    if [ -e "$MANIFEST" ] && ! rm -f "$MANIFEST"; then
+    #
+    # A link whose target is missing does not "exist" and is cleared all
+    # the same: the manifest would otherwise be written through it, to
+    # wherever it points, or not be written at all.
+    if { [ -e "$MANIFEST" ] || [ -L "$MANIFEST" ]; } && ! rm -f "$MANIFEST"; then
         echo "AUDIT FAIL: could not clear the earlier manifest." >&2
         exit 1
     fi
@@ -1527,6 +1590,12 @@ fi
 # bytes passed, so a run that did not pass must not leave one behind for a
 # later step to verify against and believe.
 if [ -n "$MANIFEST" ]; then
+    # Asked a second time, now that there is certain to be a dist/ to
+    # compare the path with. The default mode removes dist/ and builds it
+    # afresh, and before that a directory that is not there has no
+    # identity: another spelling of its name, on a volume that ignores
+    # case, could not be told from some other directory.
+    keep_manifest_out_of_dist "no manifest was written"
     if ! cp "$WORK/digests.txt" "$MANIFEST"; then
         echo "AUDIT FAIL: could not write the digest manifest to $MANIFEST" >&2
         exit 1
