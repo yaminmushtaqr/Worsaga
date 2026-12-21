@@ -7,6 +7,7 @@ import http.client
 import inspect
 import io
 import logging
+import ssl
 import threading
 import urllib.error
 import urllib.parse
@@ -2733,6 +2734,56 @@ class TestTheHostTheResolverWillUse:
         assert "not plain ASCII" in str(exc_info.value)
         assert len(transport.urls) == 1
 
+    @pytest.mark.parametrize("configured,location", [
+        # The same name on another port is another origin, and on it the
+        # address rules would be reading a spelling the resolver does not.
+        ("https://caf\u00e9.example.com", "https://caf\u00e9.example.com:9443/x"),
+        ("https://\u00b9\u00b27.0.0.\u00b9", "https://\u00b9\u00b27.0.0.\u00b9:8443/x"),
+        ("https://caf\u00e9.example.com:8443", "https://caf\u00e9.example.com/x"),
+        # A site configured in ASCII has no such name to be exempt under:
+        # the Kelvin sign lower-cases to ``k``.
+        ("https://moodle.example.uk", "https://moodle.example.u\u212a/pluginfile.php/1/a.pdf"),
+        # And one that has is exempt under that spelling alone.
+        ("https://caf\u00e9.kiosk.example.com",
+         "https://caf\u00e9.\u212aiosk.example.com/pluginfile.php/1/a.pdf"),
+        ("https://caf\u00e9.example.com", "https://caf\u00c9.example.com/x"),
+        ("https://caf\u00e9.example.com", "https://cafe\u0301.example.com/x"),
+    ], ids=[
+        "another port", "another port, digits that fold", "the default port",
+        "kelvin on an ASCII site", "kelvin beside the real name",
+        "capital of a non-ASCII letter", "composed differently",
+    ])
+    def test_the_exemption_is_the_configured_authority_and_nothing_wider(
+        self, configured, location,
+    ):
+        client = MoodleClient(config=MoodleConfig(
+            url=configured, token=HEX_TOKEN, userid=1,
+        ))
+        transport = _HopTransport([_redirect(302, location)])
+        with patch("worsaga.client._open_url", side_effect=transport):
+            with pytest.raises(DownloadError) as exc_info:
+                client.download_file(f"{configured}/pluginfile.php/1/a.pdf")
+        assert exc_info.value.code == "redirect"
+        assert "not plain ASCII" in str(exc_info.value)
+        assert len(transport.urls) == 1
+
+    @pytest.mark.parametrize("configured,location", [
+        ("https://caf\u00e9.example.com", "https://caf\u00e9.example.com:443/moved.pdf"),
+        ("https://caf\u00e9.example.com", "https://CAF\u00e9.Example.COM/moved.pdf"),
+        ("https://caf\u00e9.example.com:8443", "https://caf\u00e9.example.com:8443/moved.pdf"),
+    ], ids=["default port spelled out", "ASCII letters in capitals", "its own port"])
+    def test_the_configured_authority_is_followed_however_it_is_cased(
+        self, configured, location,
+    ):
+        """Guards the guard."""
+        client = MoodleClient(config=MoodleConfig(
+            url=configured, token=HEX_TOKEN, userid=1,
+        ))
+        transport = _HopTransport([_redirect(302, location), _FakeResponse(b"ok")])
+        with patch("worsaga.client._open_url", side_effect=transport):
+            data = client.download_file(f"{configured}/pluginfile.php/1/a.pdf")
+        assert data == b"ok" and transport.urls[1] == location
+
     @pytest.mark.parametrize("host", [
         "2130706433", "017700000001", "0x7f000001",
         "127.1", "192.0.513", "0x7f.1", "0177.0.0.1", "1.1.1.0x1",
@@ -2900,6 +2951,60 @@ class TestTheFirstRequestIsHeldToTheSameRules:
         sent = urllib.parse.urlsplit(transport.urls[0])
         assert sent.hostname == "moodle.example.com"
         assert ("token", HEX_TOKEN) in urllib.parse.parse_qsl(sent.query)
+
+
+    @pytest.mark.parametrize("fileurl,query", [
+        ("https://moodle.example.com/pluginfile.php?file=/folder/Week 1.pdf",
+         [("file", "/folder/Week 1.pdf")]),
+        ("https://moodle.example.com/pluginfile.php/1/a.pdf?name=lecture 1&v=2",
+         [("name", "lecture 1"), ("v", "2")]),
+        ("https://moodle.example.com/pluginfile.php/1/a.pdf#page 2", []),
+        ("https://moodle.example.com/pluginfile.php/1/a.pdf?v=2#the last part",
+         [("v", "2")]),
+        ("/pluginfile.php?file=/folder/Week 1.pdf",
+         [("file", "/folder/Week 1.pdf")]),
+    ], ids=[
+        "in a query value", "in one of two", "in the fragment",
+        "in the fragment after a query", "relative",
+    ])
+    def test_a_space_that_is_never_sent_as_one_does_not_stop_the_download(
+        self, hex_token_client, fileurl, query,
+    ):
+        """The query is encoded again before it is sent, as it always was,
+        and the fragment is not sent. Only what goes out as written is
+        read as written.
+        """
+        transport = _HopTransport([_FakeResponse(b"ok")])
+        with patch("worsaga.client._open_url", side_effect=transport):
+            assert hex_token_client.download_file(fileurl) == b"ok"
+        (requested,) = transport.urls
+        assert " " not in requested and "#" not in requested
+        sent = urllib.parse.urlsplit(requested)
+        assert sent.hostname == "moodle.example.com"
+        assert urllib.parse.parse_qsl(sent.query) == [*query, ("token", HEX_TOKEN)]
+
+    @pytest.mark.parametrize("fileurl", [
+        "https://moodle.example.com/pluginfile.php/1/Week 1.pdf",
+        "https://moodle.example.com/pluginfile.php/1/Week 1.pdf?v=2",
+        "https://moodle.example.com/pluginfile.php/1/a.pdf;v 2?x=1",
+        "https://moodle.exa mple.com/pluginfile.php/1/a.pdf",
+        "https://moodle.example.com\t/pluginfile.php/1/a.pdf",
+        "https://moodle.example.com/pluginfile.php/1/a\x7fb.pdf?file=ok",
+    ], ids=[
+        "space in the path", "and a query", "in a path parameter",
+        "in the host", "tab in the host", "control character in the path",
+    ])
+    def test_what_goes_out_as_written_is_still_read_as_written(
+        self, hex_token_client, fileurl,
+    ):
+        with patch(
+            "worsaga.client._open_url",
+            side_effect=AssertionError("the request was sent"),
+        ):
+            with pytest.raises(DownloadError) as exc_info:
+                hex_token_client.download_file(fileurl)
+        assert exc_info.value.code == "invalid_url"
+        _assert_nothing_chained(exc_info.value)
 
 
 class TestTheRedirectDecisionReadsEveryDepth:
@@ -3472,18 +3577,69 @@ class TestServerChosenTextIsReadAtEveryDepth:
         assert not _holds_token(_readable_text(cause) + str(cause.reason))
         _assert_nothing_chained(cause)
 
-    def test_a_rate_limit_still_reads_its_own_headers(self, hex_token_client):
-        """Guards the guard: ``Retry-After`` is read before the swap."""
+    def test_a_rate_limit_still_reads_its_own_headers(
+        self, hex_token_client, caplog,
+    ):
+        """Guards the guard: ``Retry-After`` is read before the swap.
+
+        Judged by the wait it asked for. The status alone is the same
+        whether or not the header was ever read.
+        """
+        headers = email.message.Message()
+        headers["Retry-After"] = "7"
+        script = [
+            urllib.error.HTTPError(MOODLE_FILE, 429, "Slow down", headers, None)
+            for _ in range(MAX_ATTEMPTS)
+        ]
+        with caplog.at_level(logging.WARNING, logger="worsaga.client"):
+            with patch(
+                "worsaga.client._open_url", side_effect=_HopTransport(script),
+            ):
+                with pytest.raises(MoodleRequestError) as exc_info:
+                    hex_token_client.site_info()
+        assert getattr(exc_info.value, "status", None) == 429
+        assert exc_info.value.retry_after == 7
+        waits = [
+            record.getMessage() for record in caplog.records
+            if "before attempt" in record.getMessage()
+        ]
+        assert waits and all("waiting 7.0s (retry-after)" in w for w in waits)
+
+    @pytest.mark.parametrize("depth", [1, 2, 5])
+    def test_the_wait_is_logged_against_the_origin_not_the_configured_url(
+        self, caplog, depth,
+    ):
+        """A base URL may have a path, and the path is the server's to echo.
+
+        Or the user's to get wrong: a token pasted where the site address
+        was asked for is accepted as a path, and escaped it is past the
+        filter every log line goes through.
+        """
+        client = MoodleClient(config=MoodleConfig(
+            url=f"https://moodle.example.com/{_escaped(HEX_TOKEN, depth)}",
+            token=HEX_TOKEN, userid=1,
+        ))
         headers = email.message.Message()
         headers["Retry-After"] = "1"
         script = [
             urllib.error.HTTPError(MOODLE_FILE, 429, "Slow down", headers, None)
             for _ in range(MAX_ATTEMPTS)
         ]
-        with patch("worsaga.client._open_url", side_effect=_HopTransport(script)):
-            with pytest.raises(MoodleRequestError) as exc_info:
-                hex_token_client.site_info()
-        assert getattr(exc_info.value, "status", None) == 429
+        with caplog.at_level(logging.DEBUG):
+            with patch(
+                "worsaga.client._open_url", side_effect=_HopTransport(script),
+            ):
+                with pytest.raises(MoodleRequestError) as exc_info:
+                    client.site_info()
+        waits = [
+            record.getMessage() for record in caplog.records
+            if "before attempt" in record.getMessage()
+        ]
+        assert waits and all(
+            w.startswith("https://moodle.example.com answered HTTP 429 for ")
+            for w in waits
+        )
+        assert not _holds_token(_readable_text(exc_info.value, caplog))
 
     def test_an_ordinary_reason_phrase_is_left_alone(self, hex_token_client):
         boom = urllib.error.HTTPError(
@@ -3759,6 +3915,21 @@ class TestADownloadErrorScrubsWhatItIsHanded:
         message = "'100%25 final (v2).pdf' was not found on Moodle (HTTP 404)."
         assert str(DownloadError("not_found", message)) == message
 
+    def test_what_stands_in_for_a_message_is_true_of_a_long_one_too(self):
+        """A message past the bound is not read, so nothing is known of it.
+
+        It used to be described as having carried an encoded credential,
+        which an ordinary long message never did.
+        """
+        from worsaga.redact import MAX_SERVER_TEXT_CHARS
+
+        MoodleConfig(url="https://moodle.example.com", token=HEX_TOKEN)
+        long_one = str(DownloadError("network", "n" * (MAX_SERVER_TEXT_CHARS + 1)))
+        hidden = str(DownloadError("network", f"'{_escaped(HEX_TOKEN, 2)}'"))
+        assert long_one == hidden
+        assert "too long to check, or it held an encoded credential" in long_one
+        assert "because it carried" not in long_one
+
 
 #: A hop that was *followed*, and then failed. Each of these is a way the
 #: standard library reports that, built around the signed URL it was
@@ -3776,11 +3947,32 @@ _WAYS_A_HOP_FAILS = {
     "http-304": lambda url: urllib.error.HTTPError(
         url, 304, "Not Modified", email.message.Message(), io.BytesIO(b""),
     ),
-    "unreachable": lambda url: urllib.error.URLError(
-        OSError(11001, "getaddrinfo failed"),
+    # A proxy that refuses the tunnel answers with a line of its own
+    # choosing, and the standard library makes that line the reason.
+    "tunnel-refused": lambda url: urllib.error.URLError(
+        OSError(f"Tunnel connection failed: 403 Forbidden {url}"),
     ),
-    "timeout": lambda url: TimeoutError("timed out"),
-    "reset": lambda url: ConnectionResetError(104, "Connection reset by peer"),
+    "certificate": lambda url: urllib.error.URLError(
+        ssl.SSLCertVerificationError(
+            1,
+            "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: "
+            "Hostname mismatch, certificate is not valid for "
+            f"'{urllib.parse.urlsplit(url).hostname}'. (_ssl.c:1000)",
+        ),
+    ),
+    "unreachable": lambda url: urllib.error.URLError(
+        OSError(
+            11001,
+            f"getaddrinfo failed for {urllib.parse.urlsplit(url).hostname}",
+        ),
+    ),
+    "reason-in-words": lambda url: urllib.error.URLError(
+        f"no handler could open {url}",
+    ),
+    "timeout": lambda url: TimeoutError(f"timed out reading {url}"),
+    "reset": lambda url: ConnectionResetError(
+        104, f"Connection reset by peer ({url})",
+    ),
     "invalid-url": lambda url: http.client.InvalidURL(
         f"URL can't contain control characters. {url!r}",
     ),
@@ -3816,6 +4008,52 @@ class TestAFailedHopLeavesNothingOfItsUrl:
         for piece in ("X-Amz", "9f8e7d6c5b4a39281706", "bucket", "cdn-example"):
             assert piece not in text, (piece, text)
         _assert_nothing_chained(error)
+
+    @pytest.mark.parametrize("way", sorted(_WAYS_A_HOP_FAILS))
+    def test_every_failure_in_the_table_is_built_around_the_address(self, way):
+        """Guards the guard: one that names nothing proves nothing.
+
+        The case for a host that cannot be reached used to ignore the
+        address it was given, so it passed whatever became of the
+        transport's own account of the failure.
+        """
+        failure = _WAYS_A_HOP_FAILS[way](self.SIGNED)
+        carried = " ".join(str(part) for part in (
+            failure, getattr(failure, "reason", ""),
+            getattr(failure, "url", ""), *failure.args,
+        ))
+        assert "cdn-example" in carried, way
+
+    @pytest.mark.parametrize(
+        "way", ["tunnel-refused", "certificate", "unreachable", "reason-in-words"],
+    )
+    def test_a_followed_hop_that_cannot_be_reached_says_only_that(
+        self, hex_token_client, way,
+    ):
+        transport = _HopTransport([
+            _redirect(302, self.SIGNED), _WAYS_A_HOP_FAILS[way](self.SIGNED),
+        ])
+        with patch("worsaga.client._open_url", side_effect=transport):
+            with pytest.raises(DownloadError) as exc_info:
+                hex_token_client.download_file(MOODLE_FILE)
+        assert exc_info.value.code == "network"
+        assert str(exc_info.value) == (
+            "network request failed for 'file.txt': the address the "
+            "download was redirected to could not be reached"
+        )
+
+    def test_the_first_request_still_says_why_it_could_not_be_made(
+        self, hex_token_client,
+    ):
+        """Guards the guard: this is how a mistyped site address is told
+        from a network that is down, and it is the configured site's own.
+        """
+        boom = urllib.error.URLError(OSError(11001, "getaddrinfo failed"))
+        with patch("worsaga.client._open_url", side_effect=boom):
+            with pytest.raises(DownloadError) as exc_info:
+                hex_token_client.download_file(MOODLE_FILE)
+        assert exc_info.value.code == "network"
+        assert "getaddrinfo failed" in str(exc_info.value)
 
     def test_a_hop_that_keeps_asking_for_patience(self, hex_token_client, caplog):
         headers = email.message.Message()

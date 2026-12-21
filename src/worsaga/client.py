@@ -739,11 +739,13 @@ DOWNLOAD_ERROR_CODES = (
 
 #: What a :class:`DownloadError` says when its message cannot be repeated
 #: at all: a credential shows up in it only once it is percent-decoded, so
-#: there is no span of the message to cut out. ``code`` still classifies
-#: the failure; this stands in for the prose alone.
+#: there is no span of the message to cut out, or it is too long to have
+#: been read for one. The wording has to be true of both, because the
+#: second is an ordinary long message with nothing in it. ``code`` still
+#: classifies the failure; this stands in for the prose alone.
 _WITHHELD_DOWNLOAD_DETAIL = (
-    "The download failed. The detail is not reproduced here because it "
-    "carried an encoded credential."
+    "The download failed. The detail is not reproduced here: it was too "
+    "long to check, or it held an encoded credential."
 )
 
 
@@ -988,6 +990,14 @@ REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 #: and stops a redirect loop from turning one download into unbounded
 #: traffic against somebody else's host.
 MAX_REDIRECTS = 3
+
+#: The whole of what is said when a hop that was followed cannot be
+#: reached. Fixed, because the transport's own account of the failure is
+#: built around the address it was given, and that address is usually a
+#: presigned one.
+_FOLLOWED_HOP_UNREACHABLE = (
+    "the address the download was redirected to could not be reached"
+)
 
 #: Query parameter names that carry a Moodle credential, whoever's it is.
 _CREDENTIAL_PARAMS = frozenset({"token", "wstoken"})
@@ -1260,7 +1270,51 @@ def _echoes_a_credential(
     return False
 
 
-def _unsafe_authority(url: str, *, known_host: str = "") -> str | None:
+def _ascii_lowered(text: str) -> str:
+    """Return *text* with its ASCII letters lower-cased and nothing else.
+
+    ``str.lower`` folds across the ASCII boundary: the Kelvin sign
+    becomes ``k``. For a comparison that exists to tell an ASCII host
+    from one that only reads like it, that is the wrong tool.
+    """
+    return "".join(
+        char.lower() if char.isascii() else char for char in text
+    )
+
+
+def _is_the_configured_authority(
+    target: urllib.parse.SplitResult, port: int | None, known_site: str,
+) -> bool:
+    """Whether a non-ASCII authority is the configured site's own, exactly.
+
+    Only a site that was itself configured under a non-ASCII name has
+    one, and then it is that name, that scheme and that port: the origin
+    every request this client makes already goes to. Anything else that
+    is not plain ASCII is a different authority, whatever it folds to.
+    """
+    try:
+        known = urllib.parse.urlsplit(known_site)
+        known_port = known.port
+    except ValueError:
+        return False
+    known_host = known.netloc
+    if known_port is not None:
+        known_host = known_host.rpartition(":")[0]
+    if not known_host or known_host.isascii() or "@" in known_host:
+        return False
+    host = target.netloc if port is None else target.netloc.rpartition(":")[0]
+    scheme = target.scheme.lower()
+    if scheme != known.scheme.lower():
+        return False
+    if _ascii_lowered(host) != _ascii_lowered(known_host):
+        return False
+    default = 443 if scheme == "https" else 80
+    return (default if port is None else port) == (
+        default if known_port is None else known_port
+    )
+
+
+def _unsafe_authority(url: str, *, known_site: str = "") -> str | None:
     """Return why *url* must not be requested at all, or None.
 
     These rules hold for **every** hop, whatever origin it lands on,
@@ -1292,9 +1346,11 @@ def _unsafe_authority(url: str, *, known_host: str = "") -> str | None:
     comparison matched, or ``127.0.0.1`` out of characters no address
     parser reads. A real internationalised host arrives in a redirect in
     its ASCII ``xn--`` form, so nothing honest needs the other spelling.
-    The one exception is *known_host*: the configured site's own host,
-    spelled exactly as it was configured, is where every request this
-    client makes already goes.
+    The one exception is *known_site*, the configured base URL: when the
+    site was itself configured under a non-ASCII name, that authority —
+    the same scheme, the same spelling, the same port — is where every
+    request this client makes already goes
+    (:func:`_is_the_configured_authority`).
     """
     if _DISALLOWED_URL_CHARS_RE.search(url):
         # http.client raises InvalidURL on these, and its message quotes
@@ -1315,10 +1371,10 @@ def _unsafe_authority(url: str, *, known_host: str = "") -> str | None:
         return "the target has no host"
     if port is not None and not 0 < port < 65536:
         return "the target has an invalid port"
-    if not target.netloc.isascii():
-        spelled = target.netloc.lower()
-        if not known_host or spelled not in (known_host, f"{known_host}:{port}"):
-            return "the target's host is not plain ASCII"
+    if not target.netloc.isascii() and not (
+        known_site and _is_the_configured_authority(target, port, known_site)
+    ):
+        return "the target's host is not plain ASCII"
     return None
 
 
@@ -1583,6 +1639,7 @@ class MoodleClient:
         followed = 0
         while True:
             phrase: str | None = None
+            unreachable = False
             try:
                 return self._issue_paced(
                     req,
@@ -1607,11 +1664,28 @@ class MoodleClient:
                     phrase = self._redact_token(str(exc.msg or ""))
                 current_url = req.full_url
                 _close_quietly(exc)
+            except urllib.error.URLError:
+                # The first request goes to the configured site, and what
+                # the transport says of it is how a user tells a mistyped
+                # address from a dead network: it leaves as it came.
+                #
+                # A hop that was *followed* goes wherever a redirect said,
+                # which is usually a presigned address, and the transport
+                # builds its complaint around what it was asked for. A
+                # proxy refusing the tunnel answers with a line of its own
+                # choosing and that line becomes the reason; a certificate
+                # failure names the host. None of it is this client's to
+                # repeat, so none of it is kept.
+                if not followed:
+                    raise
+                unreachable = True
             # Deliberately *outside* the handler. Everything below can
             # raise, and inside an ``except`` block Python would attach the
             # HTTPError as the new exception's context — an object whose
             # ``url`` is the authenticated request URL, token and all.
             # Once the handler has exited there is no context to attach.
+            if unreachable:
+                raise urllib.error.URLError(_FOLLOWED_HOP_UNREACHABLE)
             if phrase is not None:
                 # Any other status leaves as the type and the code every
                 # caller classifies on — but as a new object. The one
@@ -1718,10 +1792,16 @@ class MoodleClient:
                     status=status,
                     retry_after=delay,
                 ) from None
+            # The origin, not the configured URL: a base URL may have a
+            # path, and a path is where a token pasted into the wrong
+            # prompt ends up, behind escapes no log filter reads.
             logger.warning(
                 "%s answered HTTP %s for %s; waiting %.1fs (%s) before "
                 "attempt %d of %d.",
-                self.base_url, status, what, delay, source,
+                self._redact_token(
+                    _redirect_origin_label(self.base_url), withheld="",
+                ) or "The site",
+                status, what, delay, source,
                 attempt + 1, MAX_ATTEMPTS,
             )
 
@@ -1837,8 +1917,7 @@ class MoodleClient:
         # ahead of the two refusals below that do not depend on it,
         # because the verdict also decides what any refusal may print.
         authority_problem = _unsafe_authority(
-            target_url,
-            known_host=urllib.parse.urlsplit(self.base_url).hostname or "",
+            target_url, known_site=self.base_url,
         )
 
         # The destination's origin, once, and only for an authority that
@@ -2059,10 +2138,10 @@ class MoodleClient:
         req = urllib.request.Request(
             url, data=data, headers={"User-Agent": _user_agent()},
         )
-        # Two families the standard library raises with text of its own,
-        # built around what it was handed, and which nothing above this
-        # method expects — so each used to leave as a bare exception with
-        # that text intact:
+        # Three families the standard library raises with text of its
+        # own, built around what it was handed. Nothing above this method
+        # expects the first two, so each used to leave as a bare exception
+        # with that text intact:
         #
         # - ``http.client.HTTPException``: a reply that is not HTTP.
         #   ``BadStatusLine`` *is* the line the server sent, and
@@ -2070,6 +2149,9 @@ class MoodleClient:
         # - ``ValueError``: something in the exchange that would not parse
         #   or encode — a URL, most often, and one spelling of the
         #   complaint quotes its authority, user-info included.
+        #
+        # The third is one callers do expect and classify on, so it is
+        # replaced only when it has to be:
         #
         # - ``urllib.error.URLError``, when its ``reason`` holds text a
         #   server wrote. A proxy refusing the tunnel answers with a
@@ -2542,7 +2624,15 @@ class MoodleClient:
         # *parsed* host, while the request is built from the authority as
         # written — so user-info in front of a matching host passed, and
         # was then sent along as part of the name to look up.
-        problem = _unsafe_authority(candidate, known_host=base_origin[1])
+        #
+        # Judged as each part is sent. The authority and the path go out
+        # as written, so they are read as written. The query does not: it
+        # is taken apart and encoded again just below, which is what has
+        # always made a file URL with a space in a query value
+        # (``?file=/folder/Week 1.pdf``) fetchable, so it is read after
+        # that. And the fragment is never sent at all.
+        as_written = re.split(r"[?#]", candidate, maxsplit=1)[0]
+        problem = _unsafe_authority(as_written, known_site=self.base_url)
         if problem is not None:
             raise ValueError(problem.replace("the target", "file URL", 1))
 
@@ -2555,8 +2645,10 @@ class MoodleClient:
         ]
         query.append(("token", self._config.token))
         authenticated = urllib.parse.urlunparse(
-            target._replace(query=urllib.parse.urlencode(query))
+            target._replace(query=urllib.parse.urlencode(query), fragment="")
         )
+        if _DISALLOWED_URL_CHARS_RE.search(authenticated):
+            raise ValueError("file URL contains control characters or spaces")
 
         # And the same reconciliation: the authority the request will use
         # has to be the one that was just judged, or nothing is sent.
