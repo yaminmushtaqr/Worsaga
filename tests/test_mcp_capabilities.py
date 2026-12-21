@@ -427,75 +427,166 @@ class TestAnnotations:
         assert annotations["search_text"].openWorldHint is True
 
 
-def _files_under(root):
-    return sorted(
-        str(path.relative_to(root)) for path in root.rglob("*") if path.is_file()
-    )
+def _on_disk(root):
+    """Everything under *root*: each directory, and each file with its
+    size, modification time and a digest of its bytes.
+
+    Names alone would miss a file rewritten in place, which is the write a
+    read-only tool is most likely to make by accident.
+    """
+    import hashlib
+
+    found = {}
+    for path in sorted(root.rglob("*")):
+        name = path.relative_to(root).as_posix()
+        if path.is_dir():
+            found[name + "/"] = "directory"
+        else:
+            stat = path.stat()
+            found[name] = (
+                stat.st_size, stat.st_mtime_ns,
+                hashlib.sha256(path.read_bytes()).hexdigest(),
+            )
+    return found
 
 
-class TestWhatTheDefaultToolsLeaveBehind:
+#: The record that the one-time notice about other people's writing was
+#: shown, and the lock taken to write it. Operational state, not course
+#: data: the one thing a tool marked read-only is allowed to leave.
+NOTICE_RECORD = {"state/", "state/notices.json", "state/notices.lock"}
+
+#: The read-only tools that show that notice the first time they are used
+#: against a site: the ones that read other people's writing.
+SHOWS_THE_NOTICE = {
+    "get_course_forums", "get_forum_discussions", "get_latest_updates",
+    "get_notifications", "get_messages", "get_digest",
+}
+
+READ_ONLY_TOOLS = {
+    name for name, hints in ANNOTATIONS.items() if hints[0] is True
+}
+
+
+class TestWhatAReadOnlyToolLeavesBehind:
     """The read-only hint, checked against the disk rather than the label.
 
-    Every store, state, and download path is under ``tmp_path`` here, so a
-    file a tool creates anywhere it is allowed to write shows up.
+    Every store, state, and download path is under ``tmp_path``, and so
+    is the auto-sync record here, so a file a tool creates or rewrites
+    anywhere it is allowed to write shows up. The platform scheduler is
+    replaced by one that lists no tasks: asking the real one would make
+    this test depend on, and look at, the machine it runs on.
+
+    The server runs with every capability so the gated read-only tools
+    are the real ones, and without demo mode in the environment, as a
+    real site would be: demo mode never records the notice, which is the
+    one write these tools do make.
     """
 
-    def _calls(self, server):
-        assignment_id = server.get_assignments("ECON101")[0]["id"]
-        return {
-            "list_courses": lambda: server.list_courses(),
-            "get_deadlines": lambda: server.get_deadlines(60),
-            "get_grades": lambda: server.get_grades("ECON101"),
-            "get_grade_summary": lambda: server.get_grade_summary(),
-            "get_assignments": lambda: server.get_assignments(),
-            "get_assignment_status": lambda: server.get_assignment_status(
-                "ECON101", assignment_id,
-            ),
-            "get_calendar_events": lambda: server.get_calendar_events(),
-            "get_course_contents": lambda: server.get_course_contents("ECON101"),
-            "get_week_materials": lambda: server.get_week_materials(
-                "ECON101", "3",
-            ),
-            "search_course_content": lambda: server.search_course_content(
-                "ECON101", "week",
-            ),
-            "get_autosync_status": lambda: server.get_autosync_status(),
-            "get_connection_info": lambda: server.get_connection_info(),
-            "search_text": lambda: server.search_text("elasticity"),
-            "get_changes": lambda: server.get_changes(),
-        }
+    #: Fixed arguments the demo dataset is known to hold, so that no tool
+    #: has to be run to find another's. ``{assignment}`` is filled in
+    #: from the dataset itself.
+    CALLS = {
+        "list_courses": {},
+        "get_deadlines": {"lookahead_days": 60},
+        "get_grades": {"course_id": "ECON101"},
+        "get_grade_summary": {},
+        "get_assignments": {},
+        "get_assignment_status": {
+            "course_id": "ECON101", "assignment_id": "{assignment}",
+        },
+        "get_calendar_events": {},
+        "get_course_contents": {"course_id": "ECON101"},
+        "get_week_materials": {"course_id": "ECON101", "week": "3"},
+        "search_course_content": {"course_id": "ECON101", "query": "week"},
+        "get_autosync_status": {},
+        "get_connection_info": {},
+        "search_text": {"query": "elasticity"},
+        "get_changes": {},
+        "get_course_forums": {"course_id": "ECON101"},
+        "get_forum_discussions": {"course_id": "ECON101"},
+        "get_latest_updates": {},
+        "get_notifications": {},
+        "get_messages": {},
+        "get_digest": {"since_days": 7},
+        "get_weekly_summary": {"course_id": "ECON101", "week": "3"},
+        "extract_material": {"course_id": "ECON101", "week": "3", "index": 0},
+    }
 
-    def _run(self, name, tmp_path):
+    @pytest.fixture
+    def run(self, server_with, tmp_path, monkeypatch):
+        import subprocess
+
+        from worsaga import autosync
         from worsaga.demo import DemoMoodleClient
 
-        with patch.object(
-            mcp_server, "_get_client", return_value=DemoMoodleClient(),
-        ):
-            call = self._calls(mcp_server)[name]
-            before = _files_under(tmp_path)
-            result = call()
-        assert "error_code" not in json.dumps(result, default=str), result
-        return before, _files_under(tmp_path)
+        monkeypatch.setattr(
+            autosync, "autosync_record_path", lambda: tmp_path / "autosync.json",
+        )
+        monkeypatch.setattr(
+            autosync, "_run",
+            lambda command: subprocess.CompletedProcess(command, 0, "", ""),
+        )
+        server = server_with("all")
+        client = DemoMoodleClient()
+        # Straight from the dataset, before the baseline and without
+        # calling a tool: a tool run here could write unseen.
+        assignment = client.get_assignments_by_courses([101])[
+            "courses"][0]["assignments"][0]["id"]
 
-    def test_the_sweep_covers_the_default_profile(self):
-        from worsaga.demo import DemoMoodleClient
+        def _run(name):
+            arguments = {
+                key: assignment if value == "{assignment}" else value
+                for key, value in self.CALLS[name].items()
+            }
+            with patch.object(server, "_get_client", return_value=client):
+                before = _on_disk(tmp_path)
+                result = getattr(server, name)(**arguments)
+                after = _on_disk(tmp_path)
+                getattr(server, name)(**arguments)
+                again = _on_disk(tmp_path)
+            assert "error_code" not in json.dumps(result, default=str), result
+            return before, after, again
 
-        with patch.object(
-            mcp_server, "_get_client", return_value=DemoMoodleClient(),
-        ):
-            assert set(self._calls(mcp_server)) == DEFAULT_PROFILE
+        return _run
 
-    @pytest.mark.parametrize("name", sorted(DEFAULT_PROFILE - STORE_READERS))
-    def test_a_tool_marked_read_only_writes_no_file(self, name, tmp_path):
-        before, after = self._run(name, tmp_path)
+    def test_the_sweep_covers_every_read_only_tool_and_both_store_readers(self):
+        assert set(self.CALLS) == READ_ONLY_TOOLS | STORE_READERS
+        assert DEFAULT_PROFILE <= set(self.CALLS)
+        assert SHOWS_THE_NOTICE <= READ_ONLY_TOOLS
+
+    def test_nothing_was_there_before_the_first_call(self, run):
+        """The baseline is taken before any tool has run, so it is empty."""
+        before, _, _ = run("list_courses")
+        assert before == {}
+
+    @pytest.mark.parametrize("name", sorted(READ_ONLY_TOOLS - SHOWS_THE_NOTICE))
+    def test_a_tool_marked_read_only_changes_nothing_on_disk(self, name, run):
+        before, after, again = run(name)
         assert after == before
+        assert again == before
+
+    @pytest.mark.parametrize("name", sorted(SHOWS_THE_NOTICE))
+    def test_one_that_reads_other_peoples_writing_leaves_only_the_notice_record(
+        self, name, run,
+    ):
+        """The stated exception, and the whole of it."""
+        before, after, again = run(name)
+        created = set(after) - set(before)
+        assert "state/notices.json" in created
+        assert created <= NOTICE_RECORD
+        assert {path: after[path] for path in before} == before
+        # Shown once: the second call finds the record and writes nothing.
+        assert again == after
 
     @pytest.mark.parametrize("name", sorted(STORE_READERS))
-    def test_a_store_reader_creates_the_store_it_opens(self, name, tmp_path):
+    def test_a_store_reader_creates_the_store_it_opens(self, name, run):
         """Why these two are not read-only, and proof the check above bites."""
-        before, after = self._run(name, tmp_path)
-        created = set(after) - set(before)
+        before, after, again = run(name)
+        created = {path for path in set(after) - set(before) if path[-1] != "/"}
         assert created and all(path.endswith(".db") for path in created)
+        # Idempotent, as annotated: a second call opens what the first
+        # one made and leaves it byte for byte as it found it.
+        assert again == after
 
 
 def _seed_change_feed(client, *, forum_events=6, extra=()):
@@ -831,8 +922,12 @@ class TestChangeReplayFollowsTheProfile:
         events = self._changes(server, demo)
 
         assert [event["title"] for event in events] == ["Essay 1"]
+        # Both views: what it said before is as much the words as what it
+        # says now.
+        assert events[0]["before"] == {"grade": "58"}
         assert events[0]["after"] == {"grade": "64"}
-        assert "improved" not in json.dumps(events)
+        rendered = json.dumps(events)
+        assert "improved" not in rendered and "evidence" not in rendered
 
 
 class _ForumWatcher:
@@ -1484,6 +1579,9 @@ class TestInputCaps:
             (5000, 5000),
             (10**9, MAX_TEXT_PER_FILE),
             # Not a number at all: the default cap, not a failed call.
+            # Only a caller inside this process can send these; the
+            # schema stops a host first (see the client-session tests
+            # below).
             ("everything", MAX_TEXT_PER_FILE),
             (None, MAX_TEXT_PER_FILE),
         ],
@@ -1513,15 +1611,123 @@ class TestInputCaps:
         """The selector is checked against what is there, never followed."""
         from worsaga.demo import DemoMoodleClient
 
+        fetched = []
+
+        class _Client(DemoMoodleClient):
+            def download_file(self, fileurl, *, max_bytes=None):
+                fetched.append(fileurl)
+                return super().download_file(fileurl, max_bytes=max_bytes)
+
+        downloads = tmp_path / "downloads"
         with patch.object(
-            mcp_server, "_get_client", return_value=DemoMoodleClient(),
+            mcp_server, "_get_client", return_value=_Client(),
         ), patch.object(
-            mcp_server, "default_downloads_dir", return_value=tmp_path,
+            mcp_server, "default_downloads_dir", return_value=downloads,
         ):
             result = getattr(mcp_server, tool)("ECON101", "3", index=10**9)
-        assert "out of range" in result["error"]
-        assert result["candidates"]
-        assert list(tmp_path.iterdir()) == []
+            assert "out of range" in result["error"]
+            assert result["candidates"]
+            # Not fetched, which is the claim; an empty directory alone
+            # would also be what a fetch read in memory leaves.
+            assert fetched == []
+            assert not downloads.exists()
+            # The same call with a real index does fetch, so the counter
+            # above is one that would have moved.
+            getattr(mcp_server, tool)("ECON101", "3", index=0)
+        assert len(fetched) == 1
+
+    @pytest.mark.parametrize(
+        "sent,expected",
+        [
+            (-5, MAX_TEXT_PER_FILE),
+            (5000, 5000),
+            (10**9, MAX_TEXT_PER_FILE),
+            # The schema reads a boolean as the integer it is.
+            (True, 1),
+        ],
+    )
+    def test_a_host_meets_the_same_cap_on_the_extract_budget(
+        self, server_with, sent, expected,
+    ):
+        """Through a real client session: validated, then clamped."""
+        from test_mcp_server import call_through_a_client
+
+        server = server_with("materials")
+        seen = {}
+
+        def _capture(client, material, *, max_chars, clean):
+            seen["max_chars"] = max_chars
+            return {"pages": []}
+
+        class _Client:
+            base_url = "https://moodle.example.edu"
+
+        with patch.object(server, "_extract_material_content", _capture), \
+                patch.object(server, "_get_client", return_value=_Client()), \
+                patch.object(
+                    server, "_resolve_course_arg", lambda *a: (1, None)), \
+                patch.object(
+                    server, "_select_week_material",
+                    lambda *a: {"file_name": "notes.pdf"}):
+            result = call_through_a_client(
+                server, "extract_material",
+                {"course_id": 1, "week": "3", "max_chars": sent},
+            )
+        assert result.isError is False
+        assert seen["max_chars"] == expected
+
+    @pytest.mark.parametrize("sent", ["everything", None, 2.5, [1]])
+    def test_a_host_cannot_send_what_is_not_an_integer(self, server_with, sent):
+        """The schema refuses it before the tool runs, so nothing is read.
+
+        The fallback to the default that the in-process tests exercise is
+        for callers the schema does not stand in front of.
+        """
+        from test_mcp_server import call_through_a_client
+
+        server = server_with("materials")
+
+        def _must_not_run(*args, **kwargs):
+            raise AssertionError("the tool body ran on an argument it was not typed for")
+
+        with patch.object(server, "_get_client", _must_not_run):
+            result = call_through_a_client(
+                server, "extract_material",
+                {"course_id": 1, "week": "3", "max_chars": sent},
+            )
+        assert result.isError is True
+        assert result.structuredContent is None
+
+    @pytest.mark.parametrize(
+        "sent,expected",
+        [
+            ({"since_days": 10**9, "limit": 10**9},
+             (mcp_server.MAX_SINCE_DAYS, mcp_server.MAX_CHANGES)),
+            ({"since_days": -4, "limit": -4}, (0, 1)),
+            ({}, (7, mcp_server.MAX_CHANGES)),
+        ],
+    )
+    def test_a_host_meets_the_same_caps_on_the_change_replay(
+        self, server_with, sent, expected,
+    ):
+        from test_mcp_server import call_through_a_client
+
+        server = server_with(None)
+        seen = {}
+
+        def _capture(site, *, since_days, categories, limit, principal):
+            seen.update(since_days=since_days, limit=limit)
+            return []
+
+        class _Client:
+            base_url = "https://moodle.example.edu"
+            verified_userid = None
+
+        with patch.object(server, "_get_recent_changes", _capture), \
+                patch.object(server, "_get_client", return_value=_Client()):
+            result = call_through_a_client(server, "get_changes", sent)
+        assert result.isError is False
+        assert (seen["since_days"], seen["limit"]) == expected
 
     def test_a_non_numeric_argument_falls_back_to_the_default(self):
         assert mcp_server._bounded(
