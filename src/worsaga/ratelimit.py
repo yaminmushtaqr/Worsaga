@@ -332,6 +332,12 @@ class OriginCoordinator:
         self._now = now_fn or time.time
         self._state_path = state_path
         self._lock = threading.Lock()
+        # One look at the shared record at a time, held from the stat to
+        # the adoption of what was read. Without it a request could take
+        # another thread's half-finished look (stamp taken, deadline not
+        # yet adopted) for a finished one, and go out inside the cooldown
+        # that look was about to find.
+        self._refresh_lock = threading.Lock()
         self._slots = threading.Semaphore(self.max_in_flight)
         self._next_start = 0.0
         self._cooldown_until = 0.0
@@ -339,7 +345,7 @@ class OriginCoordinator:
         # Re-read bookkeeping: never before this monotonic instant, and
         # never when the file has not changed since the last look.
         self._next_state_check = 0.0
-        self._state_stamp: tuple[int, int] | None = None
+        self._state_stamp: tuple[int, int, int] | None = None
         self._reads_state = bool(load_state)
         if load_state:
             self._adopt_persisted_cooldown()
@@ -414,15 +420,22 @@ class OriginCoordinator:
         That second look includes what other processes recorded. A wait is
         exactly when another Worsaga process would have been refused and
         written its cooldown down, so every wait here ends by re-reading
-        the shared record, whatever the usual interval between reads.
+        the shared record, whatever the usual interval between reads. That
+        includes the wait for an in-flight slot: the requests holding the
+        slots are the ones a server refuses, and the slot can come free
+        with no gap left to wait, so that look would otherwise be the last.
         """
-        self._slots.acquire()
+        # Tried without blocking first, to know whether this request had
+        # to wait for its slot.
+        waited_for_slot = not self._slots.acquire(blocking=False)
+        if waited_for_slot:
+            self._slots.acquire()
         try:
             if self.cooldown_remaining() <= 0:
                 # Only when this process believes it is clear to go: a
                 # coordinator that is about to wait looks afterwards, when
                 # the answer is still current.
-                self._maybe_refresh_cooldown()
+                self._maybe_refresh_cooldown(after_wait=waited_for_slot)
             remaining = self.cooldown_remaining()
             if remaining > 0:
                 self._sleep(remaining)
@@ -509,13 +522,20 @@ class OriginCoordinator:
     def _path(self) -> Path:
         return self._state_path or backpressure_state_path()
 
-    def _state_fingerprint(self) -> tuple[int, int] | None:
-        """Return ``(mtime_ns, size)`` for the state file, or None if absent."""
+    def _state_fingerprint(self) -> tuple[int, int, int] | None:
+        """Return ``(file id, mtime_ns, size)`` for the state file, or None.
+
+        The file id is what tells two writes apart when the other two
+        cannot. Every write replaces the file with a new one, and two
+        records of one length written inside one tick of the file system's
+        clock (on Windows that happened to a quarter of back-to-back
+        writes) have the same size and the same modification time.
+        """
         try:
             info = self._path().stat()
         except OSError:
             return None
-        return (info.st_mtime_ns, info.st_size)
+        return (info.st_ino, info.st_mtime_ns, info.st_size)
 
     def _maybe_refresh_cooldown(self, *, after_wait: bool = False) -> None:
         """Pick up a cooldown another process recorded since the last look.
@@ -527,7 +547,7 @@ class OriginCoordinator:
         Two guards keep this off the hot path. It runs at most once per
         :data:`STATE_REFRESH_SECONDS` of monotonic time, so requests that
         go out without waiting do not stat the file each; and when it does
-        run it compares ``(mtime_ns, size)`` first, so an unchanged file
+        run it compares the file's fingerprint first, so an unchanged file
         costs one ``stat`` and no parse.
 
         *after_wait* sets the first guard aside. A request that has just
@@ -535,39 +555,63 @@ class OriginCoordinator:
         the wait, and the interval is longer than the ordinary gap between
         requests, so it would hide a cooldown written during that very
         wait. One ``stat`` per request that had to wait is the price.
+
+        One look at a time (``_refresh_lock``), guards included: a request
+        that arrives while another thread is reading the record waits for
+        what that read finds rather than skipping a look the interval says
+        was just taken.
         """
         if not self._reads_state:
             return
-        with self._lock:
-            now = self._monotonic()
-            if not after_wait and now < self._next_state_check:
+        with self._refresh_lock:
+            with self._lock:
+                now = self._monotonic()
+                if not after_wait and now < self._next_state_check:
+                    return
+                self._next_state_check = now + STATE_REFRESH_SECONDS
+            stamp = self._state_fingerprint()
+            if stamp is None or stamp == self._state_stamp:
+                self._state_stamp = stamp
                 return
-            self._next_state_check = now + STATE_REFRESH_SECONDS
-        stamp = self._state_fingerprint()
-        if stamp is None or stamp == self._state_stamp:
-            self._state_stamp = stamp
-            return
-        self._adopt_persisted_cooldown()
+            self._adopt_persisted_cooldown(stamp)
 
-    def _adopt_persisted_cooldown(self) -> None:
-        """Honour a still-future cooldown written by another process."""
-        self._state_stamp = self._state_fingerprint()
-        entry = _read_state(self._path()).get("origins", {}).get(self.origin)
-        if not isinstance(entry, dict):
-            return
-        until = _entry_until(entry)
-        remaining = until - self._now()
+    def _adopt_persisted_cooldown(self, stamp: Any = None) -> None:
+        """Honour a still-future cooldown written by another process.
+
+        *stamp* is the record's fingerprint, taken before it is read (a
+        write landing in between is then read again on the next look, not
+        missed). It is published only once what was read has been
+        adopted, so nobody comparing against it can get ahead of the
+        cooldown it stands for.
+        """
+        if stamp is None:
+            stamp = self._state_fingerprint()
+        try:
+            entry = _read_state(self._path()).get("origins", {}).get(
+                self.origin
+            )
+            if isinstance(entry, dict):
+                self._adopt_until(
+                    _entry_until(entry), str(entry.get("source", "unknown")),
+                )
+        finally:
+            self._state_stamp = stamp
+
+    def _adopt_until(self, until_ts: float, source: str) -> None:
+        """Extend the cooldown to the wall-clock *until_ts*, if it is later."""
+        remaining = until_ts - self._now()
         if remaining <= 0:
             return
         capped = min(remaining, MAX_RETRY_AFTER_SECONDS)
         with self._lock:
-            self._cooldown_until = max(
-                self._cooldown_until, self._monotonic() + capped
-            )
+            target = self._monotonic() + capped
+            if target <= self._cooldown_until:
+                return
+            self._cooldown_until = target
         logger.info(
             "Honouring a %.1fs cooldown for %s recorded by another Worsaga "
             "process (%s).",
-            capped, self.origin, entry.get("source", "unknown"),
+            capped, self.origin, source,
         )
 
     def _persist_cooldown(self, until_ts: float, source: str) -> None:
@@ -580,12 +624,20 @@ class OriginCoordinator:
         inside the same read-modify-write as the prune, so it is against
         the bytes actually on disk.
 
+        A later deadline found there is this process's too. The fingerprint
+        taken after the write marks the record as read, so a deadline
+        that was in it and not adopted now would never be looked at again.
+
         Best effort in every direction: expired entries are dropped on the
         way through, and any failure to read or write is logged at debug
         level and otherwise ignored. Two processes writing at the same
         instant can still lose one update — the file is a courtesy, not a
         lease.
         """
+        with self._refresh_lock:
+            self._write_cooldown(until_ts, source)
+
+    def _write_cooldown(self, until_ts: float, source: str) -> None:
         path = self._path()
         try:
             origins = dict(_read_state(path).get("origins", {}))
@@ -596,6 +648,7 @@ class OriginCoordinator:
                 if stored_until > until_ts and stored_until > now_ts:
                     until_ts = stored_until
                     source = str(stored.get("source") or source)
+                    self._adopt_until(until_ts, source)
             origins = {
                 key: value
                 for key, value in origins.items()

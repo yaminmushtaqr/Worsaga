@@ -651,19 +651,163 @@ class TestAnotherProcessIsRefusedDuringTheWait:
     def test_an_unchanged_record_is_not_read_again(self, tmp_path, monkeypatch):
         # Looking after every wait must stay one stat: the record is only
         # parsed when it has changed.
-        waiting, _, _, _ = self._pair(
+        waiting, other, _, waited = self._pair(
             tmp_path, min_gap=0.25, refusal=60, during_wait=0,
         )
+        # There is a record, and this process has read it and sat out the
+        # cooldown in it.
+        other.note_backpressure(retry_after="1")
+        with waiting.request_slot():
+            pass
+        assert waited == [1.0]
         reads: list[int] = []
+        looks: list[int] = []
         real_read = ratelimit._read_state
+        real_look = waiting._state_fingerprint
         monkeypatch.setattr(
             ratelimit, "_read_state",
             lambda path: reads.append(1) or real_read(path),
         )
+        monkeypatch.setattr(
+            waiting, "_state_fingerprint",
+            lambda: looks.append(1) or real_look(),
+        )
         for _ in range(5):
             with waiting.request_slot():
                 pass
+        # Each of these waited out the gap and then looked at the record,
+        # and not one of them had to parse it.
+        assert waited[1:] == [0.25] * 5
+        assert len(looks) == 5
         assert reads == []
+
+    def test_a_rewrite_of_the_same_size_in_the_same_tick_is_still_seen(
+        self, tmp_path,
+    ):
+        # Two writes of one length inside one tick of the file system's
+        # clock: their size and modification time are the same, and only
+        # the file itself (each write replaces it) tells them apart.
+        import os
+
+        waiting, other, clock, waited = self._pair(
+            tmp_path, min_gap=0.25, refusal=60, during_wait=0,
+        )
+        state = tmp_path / "backpressure.json"
+        other.note_backpressure(retry_after="0")
+        with waiting.request_slot():
+            pass
+        before = state.stat()
+        clock.sleep(1.5)
+        other.note_backpressure(retry_after="60")
+        after = state.stat()
+        assert after.st_size == before.st_size
+        os.utime(state, ns=(after.st_atime_ns, before.st_mtime_ns))
+        with waiting.request_slot() as start:
+            pass
+        assert start == 1000.0 + 1.5 + 60.0
+
+    def test_a_request_that_waited_for_its_slot_sits_it_out(self, tmp_path):
+        # The only slot is in use; the next request waits for it, and
+        # while it waits another process is refused. It is given the slot
+        # soon after this process last looked at the record, well inside
+        # the usual interval between looks, and with no gap left to wait.
+        clock = FakeClock()
+        shared = {
+            "state_path": tmp_path / "backpressure.json",
+            "load_state": True,
+            "now_fn": lambda: self.WALL + (clock.monotonic() - 1000.0),
+        }
+        waiting = _coordinator(clock, min_gap=0.25, max_in_flight=1, **shared)
+        other = _coordinator(clock, min_gap=0.25, **shared)
+        blocked = threading.Event()
+
+        class _Slots(threading.Semaphore):
+            def acquire(self, blocking=True, timeout=None):
+                if blocking and threading.current_thread() is not main:
+                    if super().acquire(blocking=False):
+                        return True
+                    blocked.set()
+                return super().acquire(blocking, timeout)
+
+        main = threading.current_thread()
+        waiting._slots = _Slots(1)
+        assert waiting.acquire() == 1000.0
+        granted: list[float] = []
+        second = threading.Thread(
+            target=lambda: granted.append(waiting.acquire()),
+        )
+        second.start()
+        assert blocked.wait(10)
+        other.note_backpressure(retry_after="60")
+        clock.sleep(0.65)  # the request in flight takes this long
+        waiting.release()
+        second.join(10)
+        assert not second.is_alive()
+        waiting.release()
+        # Sixty seconds after the refusal at 1000.0 (to within the wall
+        # clock's rounding), not the moment the slot came free.
+        assert granted == [pytest.approx(1060.0)]
+
+    def test_a_look_in_progress_is_not_taken_for_one_that_finished(
+        self, tmp_path, monkeypatch,
+    ):
+        # One request is part-way through reading a cooldown another
+        # process recorded. A second request, arriving then, must not go
+        # out on the strength of a look that has not finished: it waits
+        # for what that look finds.
+        clock = FakeClock()
+        shared = {
+            "state_path": tmp_path / "backpressure.json",
+            "load_state": True,
+            "now_fn": lambda: self.WALL + (clock.monotonic() - 1000.0),
+        }
+        waiting = _coordinator(clock, min_gap=0.25, **shared)
+        other = _coordinator(clock, min_gap=0.25, **shared)
+        other.note_backpressure(retry_after="60")
+        reading, finish = threading.Event(), threading.Event()
+        real_read = ratelimit._read_state
+
+        def slow_read(path):
+            if not reading.is_set():
+                reading.set()
+                finish.wait(10)
+            return real_read(path)
+
+        monkeypatch.setattr(ratelimit, "_read_state", slow_read)
+        granted: list[float] = []
+
+        def request():
+            granted.append(waiting.acquire())
+
+        first = threading.Thread(target=request)
+        first.start()
+        assert reading.wait(10)
+        second = threading.Thread(target=request)
+        second.start()
+        # Given a moment, a second request that did not wait for the
+        # first one's look would be granted inside the cooldown here.
+        second.join(0.3)
+        finish.set()
+        first.join(10)
+        second.join(10)
+        assert len(granted) == 2
+        assert min(granted) >= 1060.0
+
+    def test_a_longer_cooldown_found_while_recording_ours_is_kept(
+        self, tmp_path,
+    ):
+        # Refused for five seconds, this process writes that down and
+        # finds another one already asked to wait a minute. The record
+        # keeps the minute; so must this process, which has just read it.
+        waiting, other, clock, waited = self._pair(
+            tmp_path, min_gap=0.25, refusal=60, during_wait=0,
+        )
+        other.note_backpressure(retry_after="60")
+        waiting.note_backpressure(retry_after="5")
+        assert waiting.cooldown_remaining() == 60.0
+        with waiting.request_slot() as start:
+            pass
+        assert start == 1060.0
 
 
 class TestRetryBudget:
