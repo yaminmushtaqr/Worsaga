@@ -107,6 +107,7 @@ never reach the cache — see :mod:`worsaga.cache`.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sqlite3
@@ -1344,7 +1345,9 @@ def _run_sync_locked(
         # too late for one that has already been cut short for a table
         # column. What is returned now matches what was stored and what
         # the replay hands back.
-        return sanitize_payload(result)
+        cleaned = sanitize_payload(result)
+        _leave_out_unsendable_changes(cleaned)
+        return cleaned
 
     def _nothing_written(path: str, *, refused: bool) -> dict[str, Any]:
         """Return the result of a run that wrote no rows at all.
@@ -1875,6 +1878,38 @@ def _update_index_enrolment(
         retention.setdefault("removed", {})["index_documents"] = report[
             "documents_removed"
         ]
+
+
+def _leave_out_unsendable_changes(result: dict[str, Any]) -> None:
+    """Drop from *result* the change events no UTF-8 encoder will take.
+
+    A title a site sent with a lone surrogate in it, which JSON decodes
+    without complaint, is recorded like any other event, and the replay
+    already leaves such an event out (:func:`worsaga.cache._replayable`):
+    nothing can send it. In the run's own answer it made the whole result
+    unsendable, so a sync that had worked reached an MCP host as a
+    failure. It is left out here as well, and a warning says so.
+    """
+    changes = result.get("changes")
+    if not isinstance(changes, list):
+        return
+    kept = []
+    for change in changes:
+        try:
+            json.dumps(change, ensure_ascii=False).encode("utf-8")
+        except (UnicodeEncodeError, RecursionError, TypeError, ValueError):
+            continue
+        kept.append(change)
+    left_out = len(changes) - len(kept)
+    if not left_out:
+        return
+    result["changes"] = kept
+    result.setdefault("warnings", []).append(
+        f"{left_out} change {'event was' if left_out == 1 else 'events were'} "
+        "left out of this answer because the site sent text in it that "
+        "cannot be encoded as UTF-8; the cache has a record of it, which "
+        "the change history leaves out too"
+    )
 
 
 #: What the cache phase of a sync can fail with that is the store's

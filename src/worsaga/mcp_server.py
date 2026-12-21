@@ -2212,27 +2212,32 @@ def sync_now(
     cache, and instructor feedback is stored as presence plus a hash
     rather than as text unless *store_feedback* says otherwise.
 
-    The result carries an ``outcome``: ``"success"`` (every **selected**
-    category synced), ``"partial"`` (some did — see ``warnings``), or
-    ``"failed"`` (none did, so an empty ``changes`` list means "nothing
-    was fetched", not "nothing changed"). A failed run also carries
-    ``failure_class`` (``auth``, ``network``, ``rate_limited``,
-    ``service_disabled``, ``other``). ``selected_categories`` says what
-    this run collected;
+    The result carries an ``outcome``, counted in categories synced into
+    the cache: ``"success"`` (every **selected** category was),
+    ``"partial"`` (some were — see ``warnings``), or ``"failed"`` (none
+    was, so an empty ``changes`` list means "nothing was synced", not
+    "nothing changed"). A failed run also carries ``failure_class``
+    (``auth``, ``network``, ``rate_limited``, ``service_disabled``,
+    ``other``). ``selected_categories`` says what this run collected;
     a category with ``"selected": false`` in ``categories`` was not
-    collected and did not fail — its cached rows are untouched.
+    collected and did not fail — its cached rows are untouched. A change
+    whose text the site sent in a form that cannot be encoded as UTF-8
+    is left out of ``changes``, and a warning counts it.
 
     While another Worsaga process is already syncing this site, this
     returns ``{"error", "error_code": "sync_in_progress"}`` and makes no
     requests, rather than fetching every course a second time.
 
-    A cache this run cannot write to is reported one of two ways, and
-    neither says where the file is (``worsaga config`` tells the user
-    that). A cache that takes nothing from the run - a newer Worsaga
-    wrote it, or it cannot be read, opened or created - gives a
-    ``"failed"`` result with ``write_refused: true`` and one warning
-    saying which. A cache that fails while the run is writing to it
-    gives ``{"error", "error_code": "cache_unavailable"}``.
+    A cache that takes nothing from the run gives a ``"failed"`` result
+    with ``write_refused: true`` and one warning saying why: a newer
+    Worsaga wrote it, it cannot be read, opened or created, or it failed
+    while the run was writing to it (a transaction that could not start
+    or a commit that failed, after which nothing the run wrote is kept).
+    The fetch may well have worked: ``write_refused`` says the trouble is
+    the local cache, not the site or the credentials. A cache failure
+    the run could not answer itself gives ``{"error", "error_code":
+    "cache_unavailable"}``. Neither says where the file is (``worsaga
+    config`` tells the user that).
 
     Parameters
     ----------

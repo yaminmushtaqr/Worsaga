@@ -1188,6 +1188,72 @@ class TestSyncFollowsTheProfile:
         assert result["selected_categories"] == ["deadlines", "files", "grades"]
         assert "withheld_categories" not in result
 
+    def test_a_change_no_encoder_takes_does_not_cost_the_answer(
+        self, server_with,
+    ):
+        """A new discussion whose title the site sent with a lone
+        surrogate in it. The run recorded it and committed, and then its
+        own answer could not be sent: the host got a failure for a sync
+        that had worked. It is left out, as the replay leaves it out, and
+        the answer says so."""
+        from test_mcp_server import call_through_a_client
+
+        server = server_with("sync,forums")
+        client = _forum_watcher()
+        with patch.object(server, "_get_client", return_value=client):
+            server.sync_now(categories="forums")
+            client.start_a_thread()
+            client.extra_discussions.append({
+                "id": 990002, "discussion": 990002,
+                "name": "Q\ud800", "subject": "Q\ud800",
+                "userfullname": "B. Student",
+                "timemodified": int(time.time()), "created": int(time.time()),
+            })
+            result = call_through_a_client(
+                server, "sync_now", {"categories": "forums"},
+            )
+
+        assert result.isError is False
+        answer = result.structuredContent
+        assert answer["outcome"] == "success"
+        assert {event["title"] for event in answer["changes"]} == {
+            "Anyone else stuck on question 4",
+        }
+        assert any(
+            "left out of this answer" in warning
+            for warning in answer["warnings"]
+        )
+
+    def test_a_cache_that_fails_at_commit_is_described_as_it_is_answered(
+        self, server_with, monkeypatch,
+    ):
+        """The run fetched, wrote, and then the commit failed. The answer
+        is a failed run whose writes were refused; the description used
+        to promise ``cache_unavailable`` for this, and said a failed run
+        had fetched nothing."""
+        import sqlite3
+
+        from worsaga.cache import CacheStore
+
+        server = server_with("sync")
+
+        def _commit_fails(store):
+            raise sqlite3.OperationalError("disk I/O error")
+
+        monkeypatch.setattr(CacheStore, "commit", _commit_fails)
+        with patch.object(server, "_get_client", return_value=_forum_watcher()):
+            result = server.sync_now()
+
+        assert result["outcome"] == "failed"
+        assert result["write_refused"] is True
+        described = {
+            registered.name: " ".join(registered.description.split())
+            for registered in server.mcp._tool_manager.list_tools()
+        }["sync_now"]
+        assert "nothing was fetched" not in described
+        assert "a commit that failed" in described
+        assert "with ``write_refused: true``" in described
+
 
 def _watched_demo():
     """A demo client that counts each read of other people's writing."""
