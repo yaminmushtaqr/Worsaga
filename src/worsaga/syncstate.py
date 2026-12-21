@@ -10,11 +10,15 @@ security monitoring counts.
 So each run records its outcome here:
 
 - ``success`` / ``partial`` — the failure streak resets and any open
-  circuit closes. **Any** successful sync closes it, which makes a manual
-  ``worsaga sync`` the documented way back.
+  circuit closes. **Any** successful sync closes it and nothing else
+  does. Unattended runs are refused while it is open, so in practice that
+  sync is a manual ``worsaga sync`` — the documented way back.
 - ``failed`` — the streak grows and the failure is filed under one of five
   coarse classes (``auth``, ``network``, ``rate_limited``,
-  ``service_disabled``, ``other``).
+  ``service_disabled``, ``other``). A failure never *closes* the circuit:
+  while it is open, a failure of any other class leaves it open and leaves
+  the recorded class as the one that opened it. A timeout says nothing
+  about whether a rejected token has been fixed.
 - ``skipped`` — another process held the sync lock. Neither a success nor
   a failure: the counters are left exactly as they were.
 
@@ -354,9 +358,22 @@ def record_outcome(
             entry["consecutive_failures"] = (
                 (_as_int(entry.get("consecutive_failures")) or 0) + 1
             )
-            entry["failure_class"] = resolved
-            entry["circuit_open"] = resolved in CIRCUIT_CLASSES
             entry["last_failure_at"] = timestamp
+            # Only a sync that worked closes the circuit. A failure of
+            # another kind — the network was down when the user tried a
+            # manual sync, the cache refused the write — is no evidence
+            # that a rejected token has been fixed, and treating it as
+            # such would send the next unattended run straight back to
+            # the site with the same credentials. So an open circuit
+            # keeps both its flag and the class that opened it; that
+            # class is what every reader of an open circuit acts on.
+            already_open = bool(
+                entry.get("circuit_open")
+                and entry.get("failure_class") in CIRCUIT_CLASSES
+            )
+            if resolved in CIRCUIT_CLASSES or not already_open:
+                entry["failure_class"] = resolved
+                entry["circuit_open"] = resolved in CIRCUIT_CLASSES
         # "skipped" leaves the counters alone: another process was
         # syncing, which says nothing at all about whether this site is
         # reachable, and must not clear a real failure streak either.

@@ -347,6 +347,56 @@ class TestRecordOutcome:
         record_outcome(SITE, "failed", failure_class="rate_limited", now=10)
         assert circuit_state(SITE) is None
 
+    @pytest.mark.parametrize("opened_by", ["auth", "service_disabled"])
+    @pytest.mark.parametrize(
+        "later", ["network", "rate_limited", "other", None, "gibberish"],
+    )
+    def test_a_failure_of_another_kind_leaves_an_open_circuit_open(
+        self, opened_by, later,
+    ):
+        record_outcome(SITE, "failed", failure_class=opened_by, now=10)
+        state = record_outcome(SITE, "failed", failure_class=later, now=20)
+        # A timeout is no evidence that a rejected token was fixed. Closing
+        # the circuit on it would send the next unattended run back to the
+        # site with the credentials that were just refused.
+        assert state["circuit_open"] is True
+        assert state["failure_class"] == opened_by
+        entry = circuit_state(SITE)
+        assert entry is not None
+        assert entry["failure_class"] == opened_by
+        # It is still a failed run, and is counted and dated as one.
+        assert entry["consecutive_failures"] == 2
+        assert entry["last_failure_at"] == 20
+        assert entry["last_outcome"] == "failed"
+
+    def test_only_a_sync_that_worked_closes_an_open_circuit(self):
+        record_outcome(SITE, "failed", failure_class="auth", now=10)
+        for stamp, klass in enumerate(
+            ["network", "other", "rate_limited", "network"], start=20,
+        ):
+            record_outcome(SITE, "failed", failure_class=klass, now=stamp)
+            record_outcome(SITE, "skipped", now=stamp)
+            assert circuit_state(SITE) is not None
+        state = record_outcome(SITE, "success", now=99)
+        assert state["circuit_open"] is False
+        assert circuit_state(SITE) is None
+
+    def test_a_second_circuit_class_replaces_the_first(self):
+        record_outcome(SITE, "failed", failure_class="auth", now=10)
+        state = record_outcome(
+            SITE, "failed", failure_class="service_disabled", now=20,
+        )
+        # Still open, and now for the reason that is currently true: the
+        # explanation shown to the user is worded from this class.
+        assert state["circuit_open"] is True
+        assert circuit_state(SITE)["failure_class"] == "service_disabled"
+
+    def test_a_closed_circuit_still_records_the_latest_failure_class(self):
+        record_outcome(SITE, "failed", failure_class="network", now=10)
+        state = record_outcome(SITE, "failed", failure_class="other", now=20)
+        assert state["failure_class"] == "other"
+        assert state["circuit_open"] is False
+
     def test_state_is_per_site(self):
         record_outcome(SITE, "failed", failure_class="auth", now=10)
         assert circuit_state("https://other.example.edu") is None
@@ -566,6 +616,40 @@ class TestCircuitBreaker:
             _FakeClient(), cache_path=tmp_path / "cache.db", unattended=True,
         )
         assert result["outcome"] == "success"
+
+    def test_a_failed_manual_sync_of_another_kind_keeps_it_open(self, tmp_path):
+        rejected = MoodleRequestError("bad token", errorcode="invalidtoken")
+        cache_path = tmp_path / "cache.db"
+        run_sync(_FakeClient(fail=rejected), cache_path=cache_path)
+        assert circuit_state(SITE) is not None
+
+        # The user tries by hand while the network is down. The run is
+        # attempted, because a foreground run always is, and it fails for
+        # a reason that has nothing to do with the token.
+        manual = run_sync(
+            _FakeClient(fail=OSError("network down")), cache_path=cache_path,
+        )
+        assert manual["outcome"] == "failed"
+        assert manual["failure_class"] == "network"
+
+        class _Exploding(_FakeClient):
+            def get_courses(self):
+                raise AssertionError("no request may be made")
+
+        # So the next unattended run is still refused before the network.
+        result = run_sync(_Exploding(), cache_path=cache_path, unattended=True)
+        assert result["outcome"] == "failed"
+        assert result["circuit_open"] is True
+        assert result["failure_class"] == "auth"
+        assert "fix credentials" in result["warnings"][0]
+
+    def test_a_refused_run_leaves_the_record_as_it_found_it(self, tmp_path):
+        record_outcome(SITE, "failed", failure_class="auth", now=10)
+        before = read_site_state(SITE)
+        run_sync(_FakeClient(), cache_path=tmp_path / "cache.db", unattended=True)
+        # A refusal is not an attempt: it neither lengthens the streak nor
+        # touches the circuit.
+        assert read_site_state(SITE) == before
 
     def test_repeated_auth_failures_open_it_through_run_sync(self, tmp_path):
         rejected = MoodleRequestError("bad token", errorcode="invalidtoken")
