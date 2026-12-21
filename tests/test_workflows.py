@@ -608,6 +608,95 @@ class TestThePublishingWorkflow:
         # comparison, with nothing in between to change what was compared.
         assert published[0] == compared[0] + 1 == len(publish) - 1
 
+    def test_only_a_tag_publishes_and_only_after_the_build(self):
+        """The two conditions in this file, and what each one stands on.
+
+        The publishing job waits for the build job, whose steps are the
+        audit, the tests and the smoke test, and runs only for a tag. In
+        the build job only the check that the tag names the package's
+        version is conditional, on there being a tag to check; every other
+        step runs, and fails the build if it fails.
+        """
+        around = _around_the_steps("publish.yml", "publish")
+        build = _jobs("publish.yml")["build"]
+        (conditional,) = [step for step in build if ("if",) in step]
+        (built,) = [
+            index for index, step in enumerate(build)
+            if "python -m build" in _script(step)
+        ]
+
+        assert (("needs",), "build") in around
+        assert [scalar for path, scalar in around if path == ("if",)] == [
+            "github.ref_type == 'tag'",
+        ]
+        assert conditional[("if",)] == "github.ref_type == 'tag'"
+        assert _script(conditional)[0] == 'tag_version="${GITHUB_REF_NAME#v}"'
+        assert build.index(conditional) < built
+
+    @pytest.mark.parametrize("job", ["build", "publish"])
+    @pytest.mark.parametrize(
+        ("change", "passes"),
+        [
+            pytest.param(None, True, id="as-audited"),
+            pytest.param("altered", False, id="a-file-altered"),
+            pytest.param("gone", False, id="a-file-gone"),
+            pytest.param("one-more", False, id="a-file-added"),
+            pytest.param(".one-more", False, id="a-hidden-file-added"),
+            pytest.param("folder", False, id="a-folder-added"),
+        ],
+    )
+    def test_the_distributions_are_the_audited_files_and_no_others(
+        self, bash, tmp_path, job, change, passes,
+    ):
+        """Both comparisons are run: digests first, then what dist/ holds.
+
+        sha256sum -c checks only the files the manifest names, so a file
+        that appeared in dist/ after the audit passes it, and would be
+        uploaded and published with the rest. The count of what dist/
+        holds, hidden entries included, is what stops it.
+        """
+        tools = subprocess.run(
+            [bash, "-c", "command -v sha256sum && command -v find && command -v wc"],
+            capture_output=True,
+        )
+        if tools.returncode:
+            pytest.skip("this bash has no sha256sum, find or wc")
+        (step,) = [
+            step for step in _jobs("publish.yml")[job]
+            if 'sha256sum -c "$digests"' in _script(step)
+        ]
+        workspace = tmp_path / "workspace"
+        dist = workspace / "dist"
+        dist.mkdir(parents=True)
+        files = {"worsaga-0.0.0.tar.gz": b"sdist", "worsaga-0.0.0-py3-none-any.whl": b"wheel"}
+        for name, body in files.items():
+            (dist / name).write_bytes(body)
+        runner = tmp_path / "runner"
+        runner.mkdir()
+        # As the audit writes it: sha256sum's own format, LF line endings.
+        (runner / "dist-digests.txt").write_text(
+            "".join(
+                f"{hashlib.sha256(body).hexdigest()}  dist/{name}\n"
+                for name, body in files.items()
+            ),
+            encoding="utf-8", newline="\n",
+        )
+        if change == "altered":
+            (dist / "worsaga-0.0.0.tar.gz").write_bytes(b"something else")
+        elif change == "gone":
+            (dist / "worsaga-0.0.0.tar.gz").unlink()
+        elif change == "folder":
+            (dist / "more").mkdir()
+        elif change is not None:
+            (dist / change).write_bytes(b"not audited")
+
+        result = _run_step(
+            bash, step[("run",)], tmp_path, workspace,
+            {"RUNNER_TEMP": runner.as_posix(), "DIGESTS_NAME": "dist-digests.txt"},
+        )
+
+        assert (result.returncode == 0) is passes, result.stderr
+
 
 class TestMisplacedContexts:
     def test_the_runner_context_in_a_job_level_env_is_refused(self):
@@ -987,6 +1076,9 @@ class TestWhatAnOutsiderWrites:
             "github.event.head_commit.message",
             "github.event.commits[0].author.name",
             "github.head_ref",
+            "github.ref_name",
+            "github.ref",
+            "github['ref_name']",
             "GitHub.Event.Comment.Body",
             "github['event']['issue']['body']",
             "github[format('{0}', 'event')]",
@@ -1016,10 +1108,12 @@ class TestWhatAnOutsiderWrites:
             "    steps:\n"
             "      - env:\n"
             "          TITLE: ${{ github.event.pull_request.title }}\n"
+            "          REF: ${{ github.ref_name }}\n"
             "        run: |\n"
-            '          echo "$TITLE" ${{ matrix.os }} ${{ runner.temp }}\n'
+            '          echo "$TITLE" "$REF" ${{ matrix.os }} ${{ runner.temp }}\n'
             "          echo ${{ github.sha }} ${{ github.event_name }}\n"
-            "          echo ${{ github.ref_name }} ${{ format('{0}', 'event') }}\n"
+            "          echo ${{ github.ref_type }} ${{ format('{0}', 'event') }}\n"
+            "          echo ${{ github.repository }} ${{ github.run_id }}\n"
         )
 
         assert _outsider_text(text) == []
@@ -1189,8 +1283,10 @@ def _outsider_text(text: str) -> list[str]:
     command. Under ``github.event`` is the whole of what started the run --
     a pull request's title, body and branch name, commit messages, author
     names -- most of it written by whoever opened the pull request;
-    ``github.head_ref`` is that branch's name; and the whole ``github``
-    context, or one indexed by something computed, holds all of it. ``env``
+    ``github.head_ref`` is that branch's name, and ``github.ref_name`` and
+    ``github.ref`` are the name of whatever branch or tag was pushed, which
+    is as free to hold shell syntax; and the whole ``github`` context, or
+    one indexed by something computed, holds all of it. ``env``
     can hold any of those once a step has put it there. A script reads
     such values from the environment, as ``$NAME``, where the shell treats
     them as text; an expression that reads one inside a script is reported.
@@ -1206,7 +1302,9 @@ def _outsider_text(text: str) -> list[str]:
             for match in _CONTEXT_READ.finditer(_STRING.sub("''", plain)):
                 context = match.group(1).lower()
                 member = re.sub(r"[\s.]", "", match.group(2) or "").lower()
-                if context == "env" or member in ("", "[", "event", "head_ref"):
+                if context == "env" or member in (
+                    "", "[", "event", "head_ref", "ref_name", "ref",
+                ):
                     found.append(f"line {number}: ${{{{{expression}}}}}")
                     break
     return found
@@ -1321,29 +1419,38 @@ class TestEveryWorkflowKeepsTheHouseRules:
     def test_nothing_that_guards_a_change_is_optional_or_allowed_to_fail(self):
         """A job or step with `if: false`, or `continue-on-error: true`, is
         still listed, and still green. So no job or step in these files has
-        either, but one: the audit of the newest releases does not run on a
-        pull request, which does not change what upstream released (and
-        the audit of the lock does run). publish.yml is held by its own
-        tests above.
+        either, but three conditions. The audit of the newest releases does
+        not run on a pull request, which does not change what upstream
+        released (and the audit of the lock does run). And in publish.yml
+        only a tag is published, and only a tag is checked against the
+        package version, which on a dispatch against a branch there is no
+        tag to check; which step that check is, is held above.
+
+        Each one is counted: a second `if` in a job that already has one
+        is a second condition.
 
         A step's shell is GitHub's own bash, or the platform's default:
         both stop at the first command that fails, and one written out by
         hand, such as `bash {0}`, need not.
         """
-        names = sorted(set(_ALL) - {"publish.yml"})
-        guarded = {
+        guarded = sorted(
             (name, path)
-            for name in names
-            for path, _, _, _ in _nodes(_read(name))
+            for name in _ALL
+            for path, _, scalar, _ in _nodes(_read(name))
+            # Each key once, where it is written, whatever follows it.
+            if scalar is None
+            and (
+                _is_condition(path)
+                or path[:1] == ("jobs",)
+                and path[2:] in (("continue-on-error",), ("steps", "continue-on-error"))
+            )
+        )
+        conditions = sorted(
+            (name, path, scalar)
+            for name in _ALL
+            for path, _, scalar, _ in _scalars(_read(name))
             if _is_condition(path)
-            or path[:1] == ("jobs",)
-            and path[2:] in (("continue-on-error",), ("steps", "continue-on-error"))
-        }
-        conditions = {
-            path: scalar
-            for path, _, scalar, _ in _scalars(_read("dependency-audit.yml"))
-            if _is_condition(path)
-        }
+        )
         shells = {
             scalar
             for name in _ALL
@@ -1351,10 +1458,19 @@ class TestEveryWorkflowKeepsTheHouseRules:
             if path[-1:] == ("shell",)
         }
 
-        assert guarded == {("dependency-audit.yml", ("jobs", "latest", "if"))}
-        assert conditions == {
-            ("jobs", "latest", "if"): "github.event_name != 'pull_request'",
-        }
+        assert guarded == [
+            ("dependency-audit.yml", ("jobs", "latest", "if")),
+            ("publish.yml", ("jobs", "build", "steps", "if")),
+            ("publish.yml", ("jobs", "publish", "if")),
+        ]
+        assert conditions == [
+            (
+                "dependency-audit.yml", ("jobs", "latest", "if"),
+                "github.event_name != 'pull_request'",
+            ),
+            ("publish.yml", ("jobs", "build", "steps", "if"), "github.ref_type == 'tag'"),
+            ("publish.yml", ("jobs", "publish", "if"), "github.ref_type == 'tag'"),
+        ]
         assert shells == {"bash"}
         assert not any(
             "defaults" in path for name in _ALL for path, *_ in _nodes(_read(name))
@@ -1392,7 +1508,11 @@ class TestWhatTheJobsInstall:
         ]
 
         assert installs == ["uv sync --locked --all-extras"]
-        assert "uv run --no-sync python -m pytest -q" in commands
+        # Installed first: run first, the tests would find nothing to test,
+        # or test whatever the runner happened to have.
+        assert commands.index(installs[0]) < commands.index(
+            "uv run --no-sync python -m pytest -q"
+        )
 
     def test_they_still_run_on_every_system_and_python_they_did(self):
         around = _around_the_steps("ci.yml", "test")
@@ -1519,30 +1639,38 @@ class TestWhatTheJobsInstall:
         and a job that says the floor works would be running 1.28.1.
         """
         requirements = pytest.importorskip("packaging.requirements")
+        utils = pytest.importorskip("packaging.utils")
         version = pytest.importorskip("packaging.version")
-        (declared,) = re.findall(
+        (text,) = re.findall(
             r'^mcp = \["([^"]+)"\]$', _optional_dependencies(), re.M,
         )
+        declared = requirements.Requirement(text)
         (floor,) = [
-            spec.version
-            for spec in requirements.Requirement(declared).specifier
-            if spec.operator == ">="
+            spec.version for spec in declared.specifier if spec.operator == ">="
         ]
         around = dict(_around_the_steps("ci.yml", "mcp-compat"))
         held = around[("strategy", "matrix", "mcp-spec")]
         assert held.startswith("[") and held.endswith("]")
         selected = [
-            list(requirements.Requirement(_as_written(item)[0]).specifier)
+            requirements.Requirement(_as_written(item)[0])
             for item in _items(held[1:-1])
         ]
         commands = _commands("ci.yml", "mcp-compat")
 
+        # Every selection is a release of mcp. Another package at the
+        # floor's version would be installed beside the locked mcp, and
+        # the check below would ask that package which version it is.
+        assert selected and all(
+            utils.canonicalize_name(requirement.name)
+            == utils.canonicalize_name(declared.name)
+            for requirement in selected
+        ), held
         assert any(
-            len(specs) == 1
+            len(specs := list(requirement.specifier)) == 1
             and specs[0].operator == "=="
             and "*" not in specs[0].version
             and version.Version(specs[0].version) == version.Version(floor)
-            for specs in selected
+            for requirement in selected
         ), held
         assert commands[:3] == [
             "uv sync --locked --all-extras",
@@ -2384,6 +2512,73 @@ class TestThePackageSmoke:
             _script(steps[index])[1] for index in smokes
         } == {"python -m venv test-wheel", "python -m venv test-sdist"}
         assert "Provides-Extra" in self._declared_check()
+
+    @pytest.mark.parametrize(
+        "defective",
+        [
+            pytest.param(None, id="neither"),
+            pytest.param("test-wheel", id="the-wheel"),
+            pytest.param("test-sdist", id="the-sdist"),
+        ],
+    )
+    def test_each_environment_is_asked_about_its_own_package(
+        self, bash, tmp_path, defective,
+    ):
+        """The whole step is run, loop and all, on two environments.
+
+        Each environment's python names its own site-packages, which holds
+        its own metadata, and one of them may declare something else. A
+        loop that asked the same environment twice would pass whichever
+        one it left out.
+        """
+        lines = _read("ci.yml").splitlines()
+        (number,) = [
+            number for path, number, scalar, _ in _scalars(_read("ci.yml"))
+            if path == ("jobs", "package-smoke", "steps", "run")
+            and "<<'EOF'" in scalar
+        ]
+        indent = len(lines[number - 1]) - len(lines[number - 1].lstrip(" "))
+        body = []
+        for raw in lines[number:]:
+            if raw.strip() and len(raw) - len(raw.lstrip(" ")) <= indent:
+                break
+            body.append(raw)
+        # The block as YAML reads it, and the matrix value as GitHub puts
+        # it in for a Linux runner.
+        script = textwrap.dedent("\n".join(body)).strip("\n")
+        assert script.count("${{ matrix.venv-bin }}") == 1
+        script = script.replace("${{ matrix.venv-bin }}", "bin")
+
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        shutil.copy(PYPROJECT, workspace / "pyproject.toml")
+        sites = {}
+        for environment in ("test-wheel", "test-sdist"):
+            sites[environment] = tmp_path / f"{environment}-site"
+            self._metadata(
+                sites[environment],
+                "mcp-bound-lost" if environment == defective else None,
+            )
+            python = workspace / environment / "bin" / "python"
+            python.parent.mkdir(parents=True)
+            python.write_text(
+                f"#!/bin/sh\nprintf '%s' '{sites[environment].as_posix()}'\n",
+                encoding="utf-8", newline="\n",
+            )
+            python.chmod(0o755)
+
+        result = _run_step(
+            bash, script, tmp_path, workspace, {},
+            python=f'exec "{Path(sys.executable).as_posix()}" "$@"\n',
+        )
+
+        if defective is None:
+            assert result.returncode == 0, result.stderr
+            for site in sites.values():
+                assert f"in {site.as_posix()} declares what" in result.stdout
+        else:
+            assert result.returncode != 0
+            assert f"in {sites[defective].as_posix()} does not declare" in result.stderr
 
     @pytest.mark.parametrize(
         ("change", "passes"),
