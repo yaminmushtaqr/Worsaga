@@ -2523,9 +2523,12 @@ def _logout_decision(
     )
 
     try:
-        clash = _colliding_targets(creds_path).get("config")
+        clashes = _colliding_targets(creds_path)
     except (OSError, ValueError):
-        clash = None
+        clashes = {}
+    # Both files a logout deletes or rewrites: either one being another
+    # location's file as well would reach that location.
+    clash = clashes.get("config") or clashes.get("feedback_key")
     if clash is not None:
         decision["refusal"] = clash
         decision["token_stored"] = True

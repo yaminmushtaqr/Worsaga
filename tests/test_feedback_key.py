@@ -705,6 +705,49 @@ class TestListedAndRemoved:
         assert key_entry not in memory_store.entries
 
 
+class TestTheKeyFileIsALocationLikeAnyOther:
+    """An override can make the key file's name another location's file."""
+
+    def _a_store_named_like_the_key(self):
+        moved = config.feedback_key_path()
+        moved.parent.mkdir(parents=True, exist_ok=True)
+        with CacheStore(moved) as cache:
+            cache.bind_principal(SCOPE, USERID)
+            cache.commit()
+        return moved
+
+    @pytest.mark.parametrize("argv", [["logout"], ["purge", "--config", "--yes"]])
+    def test_logout_refuses_and_deletes_neither(self, argv, monkeypatch, capsys):
+        monkeypatch.delenv("WORSAGA_TOKEN")
+        path = Path(config.DEFAULT_CONFIG_PATH)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"url": SITE, "token": "t" * 32, "userid": USERID}))
+        moved = self._a_store_named_like_the_key()
+        monkeypatch.setenv("WORSAGA_CACHE_PATH", str(moved))
+        before = (path.read_bytes(), moved.read_bytes())
+
+        code, out, err = _run(argv, capsys)
+
+        assert code == 1
+        assert (path.read_bytes(), moved.read_bytes()) == before
+        assert "the feedback key and the sync cache are the same file" in (
+            " ".join((out + err).split())
+        )
+
+    def test_moving_the_key_into_the_store_leaves_a_file_that_is_no_key(
+        self, memory_store, monkeypatch,
+    ):
+        token_entry, _ = TestTheKeyInTheCredentialStore()._pointing(monkeypatch)
+        memory_store.entries[token_entry] = TestTheKeyInTheCredentialStore.TOKEN
+        key = config.load_feedback_key()
+        moved = self._a_store_named_like_the_key()
+        before = moved.read_bytes()
+
+        assert config.load_feedback_key() == key
+
+        assert moved.read_bytes() == before
+
+
 def test_a_bare_fingerprint_the_pass_keys_stays_an_older_shape():
     """An older fingerprint is itself a digest over the grade; it is keyed too."""
     from worsaga.grademeta import rekey_grade_row

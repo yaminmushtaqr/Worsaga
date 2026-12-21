@@ -1154,7 +1154,8 @@ def _store_feedback_key(
     A key still in the file — kept there before the token moved into the
     store — moves with it rather than being replaced, so moving the token
     costs no round of reports; the file copy is removed once the store
-    holds it, and on every later look while it lingers. Without *create*
+    holds it, and on every later look while it lingers, as long as it is
+    a key file (:func:`_is_key_file`). Without *create*
     nothing is written, moved or removed: the store's key, else the
     file's, else None.
     """
@@ -1188,14 +1189,41 @@ def _store_feedback_key(
                 f"system's credential store: {failure}"
             )
         key = parse_feedback_key(value)
-    try:
-        path.unlink()
-    except OSError:
-        # Absent, which is the ordinary case, or not removable now: the
-        # store's copy is the one used either way, and this is tried
-        # again on the next look.
-        pass
+    if _is_key_file(path):
+        try:
+            path.unlink()
+        except OSError:
+            # Not removable now: the store's copy is the one used either
+            # way, and this is tried again on the next look.
+            pass
     return key
+
+
+#: More than a key file ever holds: the key's hex and a line ending.
+_KEY_FILE_MAX_BYTES = 1024
+
+
+def _is_key_file(path: Path) -> bool:
+    """Whether *path* is a regular file holding a feedback key, and only that.
+
+    Asked before the file a key moved out of is deleted. Overrides can
+    make this name another location's file (``WORSAGA_CACHE_PATH`` naming
+    ``feedback.key`` beside the config file, say), and that file is not
+    the key's, whatever it is called: a link, a directory, or anything
+    that does not read as a key is left where it is. Nothing there, which
+    is the ordinary case, is not a key file either.
+    """
+    try:
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _KEY_FILE_MAX_BYTES:
+            return False
+        text = path.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return False
+    if parse_feedback_key(text) is None:
+        return False
+    remember_secret(text.strip())
+    return True
 
 
 def load_feedback_key(*, create: bool = True) -> bytes | None:
