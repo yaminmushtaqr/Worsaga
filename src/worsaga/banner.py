@@ -9,6 +9,7 @@ Narrow terminals get a compact panel that still looks intentional.
 
 from __future__ import annotations
 
+import contextlib
 import shutil
 import sys
 
@@ -210,10 +211,16 @@ def print_banner(*, force_ansi: bool = False, width: int | None = None) -> None:
     Pass *width* to override terminal-width detection (useful for testing).
     """
     ver = _get_version()
-    if _HAS_RICH and not force_ansi:
-        if _use_large_banner(width):
-            _rich_banner_large(version=ver)
+    # The stream a command prints through removes control sequences from
+    # everything written to it, because most of what a command prints was
+    # written by a course site. The banner's colour is Worsaga's own, and
+    # says so here: this is the one place that asks for it to be kept.
+    own_styling = getattr(sys.stdout, "own_styling", None)
+    with own_styling() if callable(own_styling) else contextlib.nullcontext():
+        if _HAS_RICH and not force_ansi:
+            if _use_large_banner(width):
+                _rich_banner_large(version=ver)
+            else:
+                _rich_banner_compact(version=ver)
         else:
-            _rich_banner_compact(version=ver)
-    else:
-        _ansi_banner(version=ver)
+            _ansi_banner(version=ver)

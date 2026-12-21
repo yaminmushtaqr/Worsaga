@@ -733,8 +733,11 @@ def tool(
       HTTP 429/503, and ``rate_limited`` is in :data:`ERROR_CODES`
       precisely so an agent can branch on it.
     - **Redaction.** The result is passed through
-      :func:`worsaga.redact.redact_payload`, and an exception message
-      that turns out to carry a secret is replaced rather than raised on
+      :func:`worsaga.redact.redact_payload`, which removes credentials
+      and, from every string, terminal control sequences and the
+      characters that reorder or hide text: a result is mostly a course
+      site's words, on their way to an agent host. An exception message
+      that turns out to carry either is replaced rather than raised on
       to a client that will log it. This is the MCP half of the output
       boundary; the CLI half wraps its streams.
     - **The third-party note**, appended to the docstring FastMCP uses as
@@ -758,19 +761,22 @@ def tool(
                 return redact_payload(fn(*args, **kwargs), redact_keys=True)
             except MoodleRateLimitedError as exc:
                 payload = {
-                    "error": redact_text(str(exc)),
+                    "error": redact_payload(str(exc)),
                     "error_code": "rate_limited",
                 }
                 return [payload] if as_list else payload
             except Exception as exc:
                 message = str(exc)
-                cleaned = redact_text(message)
+                # The same pass a result gets: no secret, and nothing a
+                # terminal would obey. An error message quotes the names
+                # it failed on, and those are a course site's text.
+                cleaned = redact_payload(message)
                 if cleaned == message:
                     raise
-                # The message carried a secret, so it must not travel on
-                # as-is. The type is sacrificed rather than the redaction;
-                # this only ever happens on a path that was already an
-                # unhandled failure.
+                # The message carried a secret or a control sequence, so
+                # it must not travel on as-is. The type is sacrificed
+                # rather than the cleaning; this only ever happens on a
+                # path that was already an unhandled failure.
                 raise RuntimeError(cleaned) from None
 
         ALL_TOOLS.append(fn.__name__)

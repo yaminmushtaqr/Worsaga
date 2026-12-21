@@ -19,9 +19,9 @@ import re
 
 __all__ = [
     "MAX_STRING_PAYLOAD",
-    "StreamStripper",
     "cut_text",
     "encodable_text",
+    "split_unfinished",
     "strip_control_sequences",
 ]
 
@@ -212,38 +212,25 @@ _UNFINISHED_RE = re.compile(
 _UNFINISHED_WINDOW = MAX_STRING_PAYLOAD + 8
 
 
-class StreamStripper:
-    """Strip a character stream whose sequences may arrive in pieces.
+def split_unfinished(text: str) -> tuple[str, str]:
+    """Split *text* into what is complete and an unfinished sequence's front.
 
-    ``print`` and every formatter that streams its parts can split a
-    string anywhere, so a sequence may begin in one ``write`` and end in
-    the next. Stripping each write on its own never lets a control
-    character through - every one of them is removed wherever it stands -
-    but it would leave the sequence's parameters behind as visible litter
-    and turn a ``CRLF`` split across two writes into two line breaks. So
-    the unfinished front of a sequence is held back until the rest of it
-    arrives, or until :meth:`drain` says nothing more is coming.
+    For text that arrives in pieces. ``print`` and every formatter that
+    streams its parts can split a string anywhere, so a sequence may begin
+    in one write and end in the next. Stripping each write on its own
+    never lets a control character through - every one of them is removed
+    wherever it stands - but it would leave the sequence's parameters
+    behind as visible litter and turn a ``CRLF`` split across two writes
+    into two line breaks. A caller holds the second part back, unstripped,
+    and puts it in front of whatever is written next.
 
-    What is held is bounded by :data:`MAX_STRING_PAYLOAD`, so a stream
-    that never ends a sequence does not accumulate here.
+    The second part is empty unless *text* ends inside a sequence, and is
+    never longer than a sequence may be (:data:`MAX_STRING_PAYLOAD` and a
+    few characters), so a stream that never finishes one does not make its
+    caller accumulate it.
     """
-
-    def __init__(self) -> None:
-        self._held = ""
-
-    def feed(self, text: str) -> str:
-        """Return the stripped text that is complete enough to emit."""
-        text = self._held + text
-        window = text[-_UNFINISHED_WINDOW:]
-        unfinished = _UNFINISHED_RE.search(window)
-        if unfinished is None or not unfinished.group():
-            self._held = ""
-            return strip_control_sequences(text)
-        cut = len(text) - len(unfinished.group())
-        self._held = text[cut:]
-        return strip_control_sequences(text[:cut])
-
-    def drain(self) -> str:
-        """Return whatever is still held, stripped, and forget it."""
-        held, self._held = self._held, ""
-        return strip_control_sequences(held)
+    unfinished = _UNFINISHED_RE.search(text[-_UNFINISHED_WINDOW:])
+    if unfinished is None:
+        return text, ""
+    cut = len(text) - len(unfinished.group())
+    return text[:cut], text[cut:]

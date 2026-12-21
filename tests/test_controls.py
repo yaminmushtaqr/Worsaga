@@ -9,9 +9,9 @@ import pytest
 import worsaga.controls as controls
 from worsaga.controls import (
     MAX_STRING_PAYLOAD,
-    StreamStripper,
     cut_text,
     encodable_text,
+    split_unfinished,
     strip_control_sequences,
 )
 
@@ -154,11 +154,44 @@ class TestEncodableText:
         cleaned.encode("utf-8")
 
 
-class TestStreamStripper:
+class _Stripper:
+    """The smallest caller of split_unfinished: strip a stream of pieces."""
+
+    def __init__(self):
+        self._held = ""
+
+    def feed(self, text):
+        complete, self._held = split_unfinished(self._held + text)
+        return strip_control_sequences(complete)
+
+    def drain(self):
+        held, self._held = self._held, ""
+        return strip_control_sequences(held)
+
+
+class TestSplitUnfinished:
     @staticmethod
     def _through(pieces):
-        stripper = StreamStripper()
+        stripper = _Stripper()
         return "".join(stripper.feed(piece) for piece in pieces) + stripper.drain()
+
+    @pytest.mark.parametrize(
+        "text", ["", "plain", "line\n", f"done {ESC}[0m", f"closed {ESC}]0;t{BEL}"],
+    )
+    def test_finished_text_is_all_complete(self, text):
+        assert split_unfinished(text) == (text, "")
+
+    @pytest.mark.parametrize(
+        ("text", "front"),
+        [
+            (f"a{ESC}", ESC), (f"a{ESC}[3", f"{ESC}[3"), ("a\x9b3;", "\x9b3;"),
+            (f"a{ESC}]0;ti", f"{ESC}]0;ti"), (f"a{ESC}]0;t{ESC}", f"{ESC}]0;t{ESC}"),
+            ("a\x9d0;ti", "\x9d0;ti"), ("a\r", "\r"),
+            ("a\U0001F3F4\U000E0067", "\U0001F3F4\U000E0067"),
+        ],
+    )
+    def test_the_front_of_a_sequence_is_split_off(self, text, front):
+        assert split_unfinished(text) == ("a", front)
 
     @pytest.mark.parametrize(
         "text",
@@ -188,7 +221,7 @@ class TestStreamStripper:
             assert not _obeyed(self._through(pieces)), size
 
     def test_what_is_held_back_is_bounded(self):
-        stripper = StreamStripper()
+        stripper = _Stripper()
         emitted = stripper.feed(ESC + "]" + "a" * 50_000)
         # Past the bound the sequence is unterminated: it is not kept
         # waiting for a terminator that may never come.
@@ -196,7 +229,7 @@ class TestStreamStripper:
         assert stripper.drain() == ""
 
     def test_an_unfinished_sequence_waits_for_the_rest(self):
-        stripper = StreamStripper()
+        stripper = _Stripper()
         assert stripper.feed(f"shown{ESC}[3") == "shown"
         assert stripper.feed("1mred") == "red"
         assert stripper.feed(f"{ESC}]0;ti") == ""
@@ -204,13 +237,13 @@ class TestStreamStripper:
         assert stripper.drain() == ""
 
     def test_drain_gives_up_what_never_finished(self):
-        stripper = StreamStripper()
+        stripper = _Stripper()
         assert stripper.feed(f"shown{ESC}]0;never closed") == "shown"
         assert stripper.drain() == "0;never closed"
         assert stripper.drain() == ""
 
     def test_ordinary_writes_pass_straight_through(self):
-        stripper = StreamStripper()
+        stripper = _Stripper()
         assert stripper.feed("plain text\n") == "plain text\n"
         assert stripper.feed("no newline") == "no newline"
         assert stripper.drain() == ""

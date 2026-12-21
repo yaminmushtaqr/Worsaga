@@ -83,12 +83,15 @@ already in memory in a :class:`~worsaga.config.MoodleConfig`.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import re
 import threading
 import traceback
 import urllib.parse
 from typing import Any, Iterable, Iterator, Sequence
+
+from worsaga.controls import split_unfinished, strip_control_sequences
 
 #: What a redacted value is replaced with. Says nothing about the
 #: original — not its length, not a prefix — so a captured transcript
@@ -306,16 +309,44 @@ def _strip(text: str, forms: Sequence[str]) -> str:
     return _PARAM_RE.sub(rf"\1\2{REDACTED}", cleaned)
 
 
+def _fit_to_leave(text: str, secrets: Iterable[str] | None) -> str:
+    """Return *text* with no credential and nothing a terminal would obey.
+
+    This is what the output boundary does to a string, as distinct from
+    what the storage boundary does (:func:`redact_text` alone). Text that
+    reaches the way out was written by a course site as often as by
+    Worsaga, and whoever receives it - a terminal, an agent host, a log -
+    should not have to trust it, so control sequences and the characters
+    that reorder or hide text are removed here, whatever the code that
+    built the text remembered to do.
+
+    Redacted on both sides of the stripping, because the two interfere in
+    both directions. An escape sequence is ``ESC`` plus the characters
+    after it, so stripping first can take the ``&t`` of ``&token=`` and
+    leave something no rule recognises with the value still attached; and
+    a name with a control character inside it only becomes recognisable
+    once that character has gone.
+    """
+    cleaned = redact_text(text, secrets=secrets)
+    stripped = strip_control_sequences(cleaned)
+    if stripped is cleaned:
+        return cleaned
+    return redact_text(stripped, secrets=secrets)
+
+
 def redact_payload(
     payload: Any,
     *,
     secrets: Iterable[str] | None = None,
     redact_keys: bool = False,
 ) -> Any:
-    """Return *payload* with every string inside it redacted, recursively.
+    """Return *payload* with every string inside it made fit to leave.
 
     Dicts, lists, tuples, and sets are rebuilt; scalars other than strings
-    are returned unchanged.
+    are returned unchanged. A string is redacted and stripped of control
+    sequences (:func:`_fit_to_leave`): this is the output boundary for
+    structured data, where a string inside JSON reaches its reader with
+    the escapes decoded and no stream wrapper ever saw the characters.
 
     ``redact_keys`` also rewrites mapping *keys*. It is off by default,
     because at the storage boundary a key that names a secret is *dropped*
@@ -328,11 +359,11 @@ def redact_payload(
     is the recoverable direction.
     """
     if isinstance(payload, str):
-        return redact_text(payload, secrets=secrets)
+        return _fit_to_leave(payload, secrets)
     if isinstance(payload, dict):
         return {
             (
-                redact_text(key, secrets=secrets)
+                _fit_to_leave(key, secrets)
                 if redact_keys and isinstance(key, str) else key
             ): redact_payload(
                 value, secrets=secrets, redact_keys=redact_keys,
@@ -584,6 +615,84 @@ class _HoldingRedactor:
         return redact_text(pending, secrets=self._secrets) if pending else ""
 
 
+class _HoldingCleaner(_HoldingRedactor):
+    """A holding redactor that also strips control sequences.
+
+    What a command prints is redacted, stripped, and redacted again, for
+    the reason given in :func:`_fit_to_leave`. The order decides what has
+    to be held back, and in what form:
+
+    - The first redaction is the parent's, unchanged: the whole buffer is
+      redacted **before** it is cut, at the last newline or, failing
+      that, a hold's length from the end. What is held is kept as it
+      arrived, *not yet stripped*. Stripping it early would defeat the
+      point of redacting first - a held ``ESC &t`` would be gone by the
+      time the ``oken=...`` that follows it turned up.
+    - What is about to be emitted is then stripped. A control sequence
+      can arrive across two writes, like a secret. Every control
+      character is removed wherever it stands, so nothing a terminal
+      obeys gets through however the text is split, but stripping half a
+      sequence would leave its parameters behind as visible litter. So
+      the unfinished front of a sequence at the end of that text goes
+      back into what is held, until the rest arrives or :meth:`drain`
+      says nothing more is coming; :func:`worsaga.controls.split_unfinished`
+      bounds how much that can be.
+    - The stripped text is redacted again, for a credential whose name
+      only became readable once a control character inside it had gone.
+
+    The last step sees only the text being emitted, so one case is not
+    covered, stated here rather than hidden: a credential of that hidden
+    kind, in a run longer than the hold with no line break, could be cut
+    in two with only the first part recognised. A cut in the middle of a
+    line is therefore moved back to a nearby space where there is one,
+    which a parameter cannot span. What remains needs a credential
+    disguised with a control character inside its own name, in hundreds
+    of characters with no space at all - text no Moodle produces and no
+    course author can write, since they do not have the credential.
+
+    ``keep_controls`` switches the stripping off, for the one caller that
+    writes control sequences of its own (:meth:`RedactingStream.own_styling`).
+    """
+
+    #: How far back from a mid-line cut a space is looked for.
+    _SPACE_SEARCH = 256
+
+    def __init__(self, secrets: Sequence[str] | None = None):
+        super().__init__(secrets)
+        self.keep_controls = False
+
+    def _strip(self, text: str) -> str:
+        stripped = strip_control_sequences(text)
+        if stripped is text:
+            return text
+        return redact_text(stripped, secrets=self._secrets)
+
+    def feed(self, text: str) -> str:
+        buffer = redact_text(self._pending + text, secrets=self._secrets)
+        cut = 0
+        if self._newline_is_a_boundary():
+            cut = buffer.rfind("\n") + 1
+        hold = self._hold_size()
+        if len(buffer) - cut > hold:
+            cut = len(buffer) - hold
+            space = buffer.rfind(" ", max(0, cut - self._SPACE_SEARCH), cut)
+            if space != -1:
+                cut = space + 1
+        emit, self._pending = buffer[:cut], buffer[cut:]
+        if self.keep_controls:
+            return emit
+        emit, unfinished = split_unfinished(emit)
+        self._pending = unfinished + self._pending
+        return self._strip(emit)
+
+    def drain(self) -> str:
+        pending, self._pending = self._pending, ""
+        if not pending:
+            return ""
+        pending = redact_text(pending, secrets=self._secrets)
+        return pending if self.keep_controls else self._strip(pending)
+
+
 #: Attribute names that hand back the stream *underneath* a wrapper.
 #: None of them is delegated, because each one is a way to write bytes
 #: past the redactor: ``buffer`` and ``raw`` are answered with a wrapper
@@ -624,7 +733,13 @@ class RedactingStream:
 
     Wraps ``sys.stdout``/``sys.stderr`` for the life of a CLI command so
     the guarantee is "the boundary redacts", not "every print site
-    remembered to". Attribute access falls through to the wrapped stream,
+    remembered to". It also removes terminal control sequences and the
+    characters that reorder or hide text from what is printed, on the same
+    principle: most of what a command prints was written by a course site,
+    and no print site should have to remember that. Worsaga's own styling
+    is written inside :meth:`own_styling`, which is the only way a control
+    sequence gets through. Attribute access falls through to the wrapped
+    stream,
     so ``isatty``, ``encoding``, and ``fileno`` behave as they did — which
     is what the banner, the progress reporter, and pytest's capture
     fixtures rely on.
@@ -665,8 +780,30 @@ class RedactingStream:
     def __init__(self, stream: Any, *, secrets: Sequence[str] | None = None):
         self._stream = stream
         self._secrets = None if secrets is None else tuple(secrets)
-        self._redactor = _HoldingRedactor(secrets)
+        self._redactor = _HoldingCleaner(secrets)
         self._binary_wrappers: dict[str, RedactingBytesStream] = {}
+
+    @contextlib.contextmanager
+    def own_styling(self) -> Iterator[None]:
+        """Let what is written inside the block keep its control sequences.
+
+        For Worsaga's own styling - the banner's colour - and nothing
+        else. The stream cannot tell a colour Worsaga chose from one a
+        course page smuggled in by looking at it, and does not try: the
+        code that emits the styling says so by writing it inside this
+        block, and everything written outside one is stripped. What was
+        written before the block is pushed out, stripped, on the way in,
+        and what was written inside it is pushed out on the way back, so
+        neither side's text is ever treated as the other's. Redaction
+        applies inside the block as it does everywhere.
+        """
+        self._drain()
+        self._redactor.keep_controls = True
+        try:
+            yield
+        finally:
+            self._drain()
+            self._redactor.keep_controls = False
 
     @property
     def buffer(self) -> Any:
