@@ -269,6 +269,27 @@ ALLOWED_FUNCTION_POLICIES = {
 
 ALLOWED_FUNCTIONS = frozenset(ALLOWED_FUNCTION_POLICIES)
 
+#: What to use in place of a function that ``call()`` will not make
+#: (``exposed: False``), keyed by that function. The refusal names it, so
+#: every such function needs an entry and the entry has to be something a
+#: caller can actually reach. For the two that take the id of an
+#: assignment or a forum that is a feature function, not a client method:
+#: only it knows the course, and so only it can check the id against the
+#: courses the user is enrolled in before anything is asked of Moodle.
+INTERNAL_FUNCTION_ALTERNATIVES: dict[str, str] = {
+    "core_webservice_get_site_info": "MoodleClient.site_info()",
+    "mod_assign_get_submission_status": (
+        "worsaga.assignments.get_assignment_status(client, course_id, "
+        "assignment_id), which takes the course and checks the "
+        "assignment belongs to it"
+    ),
+    "mod_forum_get_forum_discussions": (
+        "worsaga.forums.get_forum_discussions(client, course_id, "
+        "forum_id), which takes the course and checks the forum belongs "
+        "to it"
+    ),
+}
+
 #: The allowlisted functions whose responses carry other people's
 #: personal content. Derived from the policies so there is one place to
 #: declare it and no second list to fall out of step — the collection
@@ -2094,10 +2115,11 @@ class MoodleClient:
         # 3. Exposure. A policy marked ``exposed: False`` is an internal
         # mechanism of this client, not part of the surface a caller drives.
         if not internal and not policy["exposed"]:
+            instead = INTERNAL_FUNCTION_ALTERNATIVES.get(wsfunction)
             raise MoodleWriteAttemptError(
                 f"BLOCKED: '{wsfunction}' is internal to Worsaga's Moodle "
-                "client and is not callable through call(). Use the "
-                "MoodleClient method that wraps it."
+                "client and is not callable through call()."
+                + (f" Use {instead}." if instead else "")
             )
 
         # 4. Parameter policy. Only the arguments the wrapper for this

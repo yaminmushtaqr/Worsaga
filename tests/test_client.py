@@ -472,9 +472,12 @@ class TestVerifiedPrincipal:
     def test_site_info_is_not_callable_through_the_public_call(self, client):
         # exposed: False -- reachable only through MoodleClient.site_info().
         with patch("worsaga.client._open_url") as mock_urlopen:
-            with pytest.raises(MoodleWriteAttemptError, match="internal to Worsaga"):
+            with pytest.raises(
+                MoodleWriteAttemptError, match="internal to Worsaga",
+            ) as refused:
                 client.call("core_webservice_get_site_info")
         mock_urlopen.assert_not_called()
+        assert "Use MoodleClient.site_info()." in str(refused.value)
 
     def test_site_info_wrapper_still_works(self, client):
         transport = _FakeTransport(userid=7)
@@ -843,6 +846,46 @@ class TestChildObjectIds:
             with pytest.raises(MoodleWriteAttemptError, match="internal to Worsaga"):
                 client.call(wsfunction, **{param: 5})
         mock_urlopen.assert_not_called()
+
+    @pytest.mark.parametrize("wsfunction, feature", [
+        ("mod_assign_get_submission_status",
+         "worsaga.assignments.get_assignment_status(client, course_id, "),
+        ("mod_forum_get_forum_discussions",
+         "worsaga.forums.get_forum_discussions(client, course_id, "),
+    ])
+    def test_the_refusal_names_the_function_that_takes_the_course(
+        self, client, wsfunction, feature,
+    ):
+        # The client's own wrappers for these are private now. Told to
+        # "use the method that wraps it", a caller would be sent to a
+        # method it is not meant to call, and one that checks nothing.
+        with pytest.raises(MoodleWriteAttemptError) as refused:
+            client.call(wsfunction)
+        message = str(refused.value)
+        assert f"Use {feature}" in message
+        assert "method that wraps it" not in message
+        assert "._get_" not in message
+
+    def test_every_function_call_refuses_says_what_to_use_instead(self):
+        import importlib
+
+        from worsaga.client import INTERNAL_FUNCTION_ALTERNATIVES
+
+        internal = {
+            name for name, policy in ALLOWED_FUNCTION_POLICIES.items()
+            if not policy["exposed"]
+        }
+        assert set(INTERNAL_FUNCTION_ALTERNATIVES) == internal
+        for wsfunction, instead in INTERNAL_FUNCTION_ALTERNATIVES.items():
+            # The thing named exists, and is public all the way down.
+            dotted = instead.split("(")[0]
+            *path, name = dotted.split(".")
+            assert not any(part.startswith("_") for part in [*path, name])
+            owner = (
+                MoodleClient if path == ["MoodleClient"]
+                else importlib.import_module(".".join(path))
+            )
+            assert callable(getattr(owner, name)), (wsfunction, dotted)
 
     @pytest.mark.parametrize("name", [
         "get_assignment_submission_status", "get_forum_discussions",
