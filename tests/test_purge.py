@@ -228,7 +228,7 @@ class TestListingDeletesNothing:
         assert str(default_cache_path()) in out
         assert str(default_downloads_dir()) in out
         assert "Nothing was deleted" in out
-        assert "worsaga purge --all --yes" in out
+        assert "name what to remove and add --yes to the command you ran" in out
 
     def test_the_listing_counts_rows_and_documents_per_account(self, capsys):
         _fill_cache(SITE, MINE, 3)
@@ -260,7 +260,7 @@ class TestListingDeletesNothing:
         assert code == 0
         assert _snapshot(tmp_path) == before
         assert "Dry run" in out
-        assert "worsaga purge --cache --downloads --yes" in out
+        assert "run the same command again with --yes added." in out
         assert "\n--index\n" not in out
 
     def test_the_plan_follows_the_actions_pattern(self, capsys):
@@ -1365,6 +1365,37 @@ class TestStoresThisBuildCannotRead:
         assert "whose data it holds could not be determined" in " ".join(out.split())
 
 
+class TestAStoreOverrideThatIsALink:
+    """Overrides are resolved; the link is seen in the name that was given."""
+
+    @pytest.mark.parametrize("variable, store, fill", [
+        ("WORSAGA_INDEX_PATH", "index", lambda path: _fill_index(SITE, MINE, 1, path=path)),
+        ("WORSAGA_CACHE_PATH", "cache", lambda path: _fill_cache(SITE, MINE, 1, path=path)),
+    ])
+    def test_it_is_refused_and_both_are_left(
+        self, variable, store, fill, tmp_path, monkeypatch, capsys,
+    ):
+        real = tmp_path / "elsewhere" / "store.db"
+        real.parent.mkdir()
+        fill(real)
+        link = tmp_path / "link.db"
+        try:
+            os.symlink(real, link)
+        except (OSError, NotImplementedError):
+            pytest.skip("this platform will not create a symbolic link here")
+        monkeypatch.setenv(variable, str(link))
+        before = real.read_bytes()
+
+        code, out, _ = _run(
+            ["purge", f"--{store}", "--all-accounts", "--yes"], capsys,
+        )
+
+        assert code == 1
+        assert link.is_symlink()
+        assert real.read_bytes() == before
+        assert "is a symbolic link" in " ".join(out.split())
+
+
 # ── Auto-sync ─────────────────────────────────────────────────────
 
 
@@ -1487,57 +1518,158 @@ class TestDemoMode:
         }
 
 
-# ── What the preview suggests running ─────────────────────────────
+class TestDemoModeRemovesOnlyFabricatedData:
+    """Demo's sibling of a store may once have been the real store itself."""
 
+    def _moved(self, tmp_path, monkeypatch, variable, fill):
+        """Fill the store at ``*-demo.db``, then point the variable beside it."""
+        area = tmp_path / "data"
+        area.mkdir()
+        former = area / "study-demo.db"
+        monkeypatch.setenv(variable, str(former))
+        fill()
+        monkeypatch.setenv(variable, str(area / "study.db"))
+        return former
 
-def _suggested(out):
-    """The command a preview says to run, as the arguments after 'worsaga'."""
-    line = next(
-        line.strip() for line in out.splitlines()
-        if line.strip().startswith("worsaga ") and line.strip().endswith("--yes")
-    )
-    return line.split()[1:]
-
-
-class TestTheSuggestedCommand:
-    def test_it_acts_on_the_account_that_was_previewed(self, capsys):
-        """Copying the command from a --userid preview purges that account."""
-        mine = _fill_cache(SITE, MINE, 2)
-        _fill_cache(SITE, THEIRS, 2)
-
-        _, out, _ = _run(["--userid", str(THEIRS), "purge", "--cache"], capsys)
-        suggested = _suggested(out)
-        code, _, _ = _run(suggested, capsys)
-
-        assert suggested == [
-            "--userid", str(THEIRS), "purge", "--cache", "--yes",
-        ]
-        assert code == 0
-        assert _cache_rows() == {mine: 2}
-
-    def test_a_demo_preview_suggests_a_demo_purge(self, capsys):
-        _, listing, _ = _run(["--demo", "purge"], capsys)
-        _, selected, _ = _run(["--demo", "purge", "--cache"], capsys)
-
-        assert _suggested(listing) == ["--demo", "purge", "--all", "--yes"]
-        assert _suggested(selected) == ["--demo", "purge", "--cache", "--yes"]
-
-    def test_it_carries_the_site_and_the_credentials_file(
-        self, tmp_path, capsys,
+    @pytest.mark.parametrize("extra", [[], ["--all-accounts"], [
+        "--all-accounts", "--quarantined",
+    ]])
+    def test_a_former_real_cache_is_refused(
+        self, extra, tmp_path, monkeypatch, capsys,
     ):
-        creds = tmp_path / "creds.json"
-        creds.write_text(json.dumps({"url": SITE, "userid": MINE}))
+        former = self._moved(
+            tmp_path, monkeypatch, "WORSAGA_CACHE_PATH",
+            lambda: _fill_cache(SITE, MINE, 2),
+        )
+        before = former.read_bytes()
 
-        _, out, _ = _run(
-            ["--url", SITE, "--creds-path", str(creds), "purge", "--index",
-             "--quarantined"],
-            capsys,
+        code, out, _ = _run(["--demo", "purge", "--cache", *extra, "--yes"], capsys)
+
+        assert code == 1
+        assert former.read_bytes() == before
+        assert "not demo mode's" in " ".join(out.split())
+        # No flag is offered as the way to remove it.
+        assert "rows - kept (not demo data)" in out
+
+    def test_a_former_real_index_is_refused(self, tmp_path, monkeypatch, capsys):
+        former = self._moved(
+            tmp_path, monkeypatch, "WORSAGA_INDEX_PATH",
+            lambda: _fill_index(SITE, MINE, 1),
+        )
+        before = former.read_bytes()
+
+        code, out, _ = _run(
+            ["--demo", "purge", "--index", "--all-accounts", "--yes"], capsys,
         )
 
-        assert _suggested(out) == [
-            "--url", SITE, "--creds-path", str(creds),
-            "purge", "--index", "--quarantined", "--yes",
-        ]
+        assert code == 1
+        assert former.read_bytes() == before
+        assert "not demo mode's" in " ".join(out.split())
+
+    def test_rows_nobody_can_be_named_for_are_not_demos(self, capsys):
+        cache = cache_module.demo_cache_path()
+        _fill_cache(DEMO_BASE_URL, DEMO_USERID, 2, path=cache)
+        _quarantine_in_cache(2, path=cache)
+        before = cache.read_bytes()
+
+        code, out, _ = _run(
+            ["--demo", "purge", "--cache", "--quarantined", "--yes"], capsys,
+        )
+
+        assert code == 1
+        assert cache.read_bytes() == before
+        assert "not demo mode's" in " ".join(out.split())
+
+    def test_a_sibling_whose_owners_cannot_be_told_is_refused(self, capsys):
+        cache = cache_module.demo_cache_path()
+        _fill_cache(DEMO_BASE_URL, DEMO_USERID, 2, path=cache)
+        _mark_newer(cache)
+
+        code, _, _ = _run(
+            ["--demo", "purge", "--cache", "--all-accounts", "--yes"], capsys,
+        )
+
+        assert code == 1
+        assert cache.exists()
+
+    def test_demo_rows_alone_still_go(self, capsys):
+        cache = cache_module.demo_cache_path()
+        _fill_cache(DEMO_BASE_URL, DEMO_USERID, 2, path=cache)
+
+        code, _, _ = _run(["--demo", "purge", "--cache", "--yes"], capsys)
+
+        assert code == 0
+        assert not cache.exists()
+
+
+# ── What the preview says to do next ──────────────────────────────
+
+
+def _command_lines(out):
+    """Every line of *out* that is a ``worsaga`` command ready to be run."""
+    return [
+        line for line in out.splitlines()
+        if line.strip().startswith("worsaga ") and "--yes" in line
+    ]
+
+
+class TestNoCommandIsWrittenOutToCopy:
+    """A preview says to add --yes to what was run; it never rebuilds it.
+
+    A command rebuilt from the arguments cannot carry what decided the
+    preview without being one of them: a variable set for that one
+    command, or the account the preview worked out from a store.
+    """
+
+    def test_an_override_set_for_one_command_is_not_dropped(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        monkeypatch.setenv("WORSAGA_INDEX_PATH", str(tmp_path / "temporary.db"))
+        _fill_index(SITE, MINE, 1)
+
+        code, out, _ = _run(["purge", "--index"], capsys)
+
+        assert code == 0
+        assert _command_lines(out) == []
+        assert "run the same command again with --yes added." in out
+
+    def test_an_account_worked_out_from_the_store_is_not_dropped(
+        self, monkeypatch, capsys,
+    ):
+        monkeypatch.delenv("WORSAGA_USERID")
+        _fill_cache(SITE, THEIRS, 2)
+
+        _, out, _ = _run(["purge", "--cache"], capsys)
+
+        assert f"user id {THEIRS}" in out
+        assert _command_lines(out) == []
+
+    @pytest.mark.parametrize("argv", [
+        ["purge"],
+        ["purge", "--all", "--quarantined"],
+        ["--demo", "purge"],
+        ["--demo", "purge", "--cache"],
+        ["--userid", str(THEIRS), "purge", "--cache"],
+        ["--url", SITE, "purge", "--index", "--all-accounts"],
+    ])
+    def test_no_preview_writes_one_out(self, argv, capsys):
+        _, out, _ = _run(argv, capsys)
+
+        assert _command_lines(out) == []
+        assert "--yes" in out
+
+    def test_a_demo_preview_does_not_repeat_a_credentials_path(
+        self, tmp_path, capsys,
+    ):
+        """Demo mode never reads that file, so never learns the token in its name."""
+        creds = tmp_path / f"{TOKEN_LIKE}.json"
+        creds.write_text(json.dumps({"url": SITE, "token": TOKEN_LIKE}))
+
+        _, out, err = _run(
+            ["--demo", "--creds-path", str(creds), "purge", "--cache"], capsys,
+        )
+
+        assert TOKEN_LIKE not in out + err
 
     def test_a_command_that_would_repeat_a_secret_is_not_written_out(
         self, capsys,
@@ -1676,6 +1808,56 @@ class TestDownloadsRefusesMore:
 
         self._refused(capsys, reason="it is your home directory")
         assert (home / "thesis.docx").read_bytes() == b"years of work"
+
+    @pytest.mark.parametrize("name", [".git", ".GIT"])
+    def test_a_repositorys_own_git_folder_is_refused(
+        self, name, tmp_path, monkeypatch, capsys,
+    ):
+        """Its objects and refs hold no ``.git`` of their own to find."""
+        metadata = tmp_path / "thesis" / name
+        (metadata / "refs" / "heads").mkdir(parents=True)
+        (metadata / "HEAD").write_text("ref: refs/heads/main\n")
+        (metadata / "refs" / "heads" / "main").write_text("0" * 40 + "\n")
+        monkeypatch.setenv("WORSAGA_DOWNLOADS_DIR", str(metadata))
+        before = _snapshot(metadata)
+
+        self._refused(capsys, reason="git repository")
+        assert _snapshot(metadata) == before
+
+    def test_the_folder_itself_goes_only_as_a_listed_action(self, capsys):
+        downloads = _seed_downloads()
+
+        _, listing = _run_json(["purge", "--downloads"], capsys)
+        code, _ = _run_json(["purge", "--downloads", "--yes"], capsys)
+
+        removals = [
+            action["remove_dir"] for action in _target(listing, "downloads")["actions"]
+            if "remove_dir" in action
+        ]
+        assert removals == [str(downloads)]
+        assert code == 0
+        assert not downloads.exists()
+
+    def test_a_folder_that_will_not_go_is_a_failure(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        chosen = tmp_path / "course-files"
+        chosen.mkdir()
+        monkeypatch.setenv("WORSAGA_DOWNLOADS_DIR", str(chosen))
+        real = os.rmdir
+
+        def rmdir(path, *args, **kwargs):
+            if Path(path) == chosen:
+                raise PermissionError(errno.EACCES, "Access is denied")
+            return real(path, *args, **kwargs)
+
+        monkeypatch.setattr(purge.os, "rmdir", rmdir)
+
+        code, out, _ = _run(["purge", "--downloads", "--yes"], capsys)
+
+        assert code == 1
+        assert chosen.is_dir()
+        assert f"not removed: the directory {chosen}" in out
 
     @pytest.mark.skipif(sys.platform != "win32", reason="Windows junctions")
     def test_a_junction_inside_is_removed_as_itself(self, tmp_path, capsys):
@@ -2038,6 +2220,143 @@ class TestWhichAccountIsCurrent:
         assert target["status"] == "refused"
         assert "not what the preview showed" in target["error"]
         assert _cache_rows() == {other: 2}
+
+
+class TestOneCurrentAccountPerPurge:
+    """With no user id configured, every store a purge covers has to agree."""
+
+    def test_two_stores_that_name_two_accounts_are_both_refused(
+        self, monkeypatch, capsys,
+    ):
+        monkeypatch.delenv("WORSAGA_USERID")
+        in_cache = _fill_cache(SITE, MINE, 2)
+        in_index = _fill_index(SITE, THEIRS, 1)
+
+        code, result = _run_json(["purge", "--cache", "--index", "--yes"], capsys)
+
+        assert code == 1
+        assert _cache_rows() == {in_cache: 2}
+        assert _index_rows() == {in_index: 1}
+        for name in ("cache", "index"):
+            target = _target(result, name)
+            assert target["status"] == "refused", name
+            assert "more than one account" in target["error"], name
+            # Neither is "this account" when the stores disagree.
+            assert not any(group["current"] for group in target["contents"])
+
+    def test_all_accounts_is_still_every_account(self, monkeypatch, capsys):
+        monkeypatch.delenv("WORSAGA_USERID")
+        _fill_cache(SITE, MINE, 2)
+        _fill_index(SITE, THEIRS, 1)
+
+        code, _ = _run_json(
+            ["purge", "--cache", "--index", "--all-accounts", "--yes"], capsys,
+        )
+
+        assert code == 0
+        assert not default_cache_path().exists()
+        assert not default_index_path().exists()
+
+    def test_one_account_across_the_stores_is_the_current_one(
+        self, monkeypatch, capsys,
+    ):
+        monkeypatch.delenv("WORSAGA_USERID")
+        _fill_cache(SITE, MINE, 2)
+        _fill_index(SITE, MINE, 1)
+
+        _, listing = _run_json(["purge", "--cache", "--index"], capsys)
+        code, _ = _run_json(["purge", "--cache", "--index", "--yes"], capsys)
+
+        assert listing["account"]["user_id"] == MINE
+        assert listing["account"]["inferred"] is True
+        assert code == 0
+        assert not default_cache_path().exists()
+        assert not default_index_path().exists()
+
+    def test_a_store_holding_another_site_does_not_disagree(
+        self, monkeypatch, capsys,
+    ):
+        monkeypatch.delenv("WORSAGA_USERID")
+        mine = _fill_cache(SITE, MINE, 2)
+        theirs = _fill_cache(LEGACY_SITE, THEIRS, 1)
+        _fill_index(SITE, MINE, 1)
+
+        code, _ = _run_json(["purge", "--cache", "--index", "--yes"], capsys)
+
+        assert code == 0
+        assert _cache_rows() == {theirs: 1}
+        assert mine not in _cache_rows()
+        assert not default_index_path().exists()
+
+
+class TestTheRunIsThePreview:
+    """``run_purge`` carries out what the preview planned, and nothing else."""
+
+    def _owned(self, monkeypatch, token="stored-token-of-this-machine"):
+        monkeypatch.delenv("WORSAGA_TOKEN")
+        path = Path(config.DEFAULT_CONFIG_PATH)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        content = {"url": SITE, "userid": MINE}
+        if token:
+            content["token"] = token
+        path.write_text(json.dumps(content))
+        return path
+
+    def test_a_refused_token_removal_stays_refused(
+        self, tmp_path, monkeypatch,
+    ):
+        """The preview read another credentials file; the run must not forget it."""
+        owned = self._owned(monkeypatch)
+        external = tmp_path / "theirs.json"
+        external.write_text(json.dumps(
+            {"url": SITE, "token": "a-different-token-value", "userid": MINE},
+        ))
+        before = owned.read_bytes()
+
+        preview = purge.preview_purge(["config"], creds_path=external)
+        result = purge.run_purge(preview)
+
+        assert _target(preview, "config")["status"] == "refused"
+        assert result["ok"] is False
+        assert _target(result, "config")["status"] == "refused"
+        assert owned.read_bytes() == before
+
+    def test_a_token_that_appeared_after_the_preview_is_left(
+        self, monkeypatch,
+    ):
+        owned = self._owned(monkeypatch, token=None)
+        preview = purge.preview_purge(["config"])
+        owned.write_text(json.dumps(
+            {"url": SITE, "userid": MINE, "token": "arrived-after-the-preview"},
+        ))
+
+        result = purge.run_purge(preview)
+
+        assert _target(preview, "config")["actions"] == []
+        assert json.loads(owned.read_text())["token"] == "arrived-after-the-preview"
+        assert _target(result, "config")["actions"] == []
+
+    def test_a_file_the_preview_did_not_list_is_not_removed(self, monkeypatch):
+        owned = self._owned(monkeypatch)
+        preview = purge.preview_purge(["config"])
+        leftover = owned.with_name(owned.name + ".0a1b2c3d4e5f.tmp")
+        leftover.write_text("{}")
+
+        result = purge.run_purge(preview)
+
+        target = _target(result, "config")
+        assert target["status"] == "refused"
+        assert "not what the preview showed" in target["error"]
+        assert leftover.exists()
+        assert json.loads(owned.read_text())["token"] == (
+            "stored-token-of-this-machine"
+        )
+
+    def test_the_run_takes_no_credentials_of_its_own(self, tmp_path):
+        preview = purge.preview_purge(["cache"])
+
+        with pytest.raises(TypeError):
+            purge.run_purge(preview, creds_path=tmp_path / "other.json")
 
 
 # ── Locks, and files somebody may be writing ──────────────────────

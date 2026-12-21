@@ -31,9 +31,9 @@ Three rules follow from that, and they are the whole model:
   migration may defer itself, and a course that a later run has already
   rebuilt and reconciled must not have its older documents merged back
   in). Anything left is quarantined: ignored by every query, and kept in
-  the file until ``worsaga purge --quarantined`` (or each store's
-  ``purge_unattributable``) removes it; ``worsaga sync`` / ``worsaga
-  index`` rebuild what the account needs alongside it.
+  the file until ``worsaga purge --cache --index --quarantined`` (or each
+  store's ``purge_unattributable``) removes it; ``worsaga sync`` /
+  ``worsaga index`` rebuild what the account needs alongside it.
 - **A read needs a scope too.** With a verified principal the scope is
   exact. Without one, an offline read uses the single scope the store
   holds for that origin — the single-account case, which is unchanged —

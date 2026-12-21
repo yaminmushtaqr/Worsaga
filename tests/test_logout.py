@@ -466,12 +466,92 @@ class TestOneOperationOneAnswer:
         for out in (logout_out, purge_out):
             assert "https://other.test.invalid/user/managetoken.php" in out
 
+    def test_a_site_named_on_the_command_line_reaches_both(self, capsys):
+        """The environment's token is used with the site given for the run."""
+        school = "https://school.test.invalid"
+
+        outputs = [
+            _run(["--url", school, *argv], capsys)[1]
+            for argv in (["logout"], ["purge", "--config", "--yes"])
+        ]
+
+        for out in outputs:
+            assert f"{school}/user/managetoken.php" in out
+            assert TOKEN_PAGE not in out
+
+    def test_a_token_left_in_worsagas_file_is_revoked_on_its_own_site(
+        self, stored, tmp_path, monkeypatch, capsys,
+    ):
+        """Another file is in use and holds none: the token at issue is ours."""
+        monkeypatch.delenv("WORSAGA_URL")
+        external = _external_file(tmp_path, token=False)
+        monkeypatch.setenv("WORSAGA_CREDS_PATH", str(external))
+
+        outputs = [
+            _run(argv, capsys)[1]
+            for argv in (["logout"], ["purge", "--config", "--yes"])
+        ]
+
+        for out in outputs:
+            assert TOKEN_PAGE in out
+            assert "other.test.invalid/user/managetoken.php" not in out
+
+    @pytest.mark.parametrize("argv", [["logout"], ["purge", "--config", "--yes"]])
+    def test_a_site_edited_after_setup_is_not_named(
+        self, argv, memory_store, monkeypatch, capsys,
+    ):
+        """The entry was stored for the old site, which the file no longer says."""
+        monkeypatch.delenv("WORSAGA_TOKEN")
+        monkeypatch.delenv("WORSAGA_URL")
+        service, user = credstore.entry_name(SITE, 42)
+        memory_store.entries[(service, user)] = "token-stored-for-the-old-site"
+        path = Path(config.DEFAULT_CONFIG_PATH)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "url": "https://renamed.test.invalid", "userid": 42,
+            "token_store": "keyring",
+            "token_entry": {"service": service, "username": user},
+        }))
+
+        code, out, _ = _run(argv, capsys)
+
+        assert code == 0
+        assert memory_store.entries == {}
+        assert "renamed.test.invalid/user/managetoken.php" not in out
+        assert "the Moodle site you set it up for" in out
+
+    def test_the_old_site_is_named_when_it_is_given(
+        self, memory_store, monkeypatch, capsys,
+    ):
+        monkeypatch.delenv("WORSAGA_TOKEN")
+        monkeypatch.delenv("WORSAGA_URL")
+        service, user = credstore.entry_name(SITE, 42)
+        memory_store.entries[(service, user)] = "token-stored-for-the-old-site"
+        path = Path(config.DEFAULT_CONFIG_PATH)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "url": "https://renamed.test.invalid", "userid": 42,
+            "token_store": "keyring",
+            "token_entry": {"service": service, "username": user},
+        }))
+
+        _, out, _ = _run(["--url", SITE, "logout"], capsys)
+
+        assert TOKEN_PAGE in out
+
 
 class TestNoTokenIsPrinted:
     def test_a_credentials_file_named_after_its_token(
         self, tmp_path, monkeypatch, capsys,
     ):
-        """The path is displayed everywhere; the token in it never is."""
+        """The path is displayed everywhere; the token in it never is.
+
+        Each command starts with nothing remembered, as it would in a
+        process of its own: one that only passes because an earlier one
+        registered the token proves nothing about itself.
+        """
+        from worsaga.redact import forget_secrets
+
         token = "0123456789abcdef" * 2
         monkeypatch.delenv("WORSAGA_TOKEN")
         creds = tmp_path / f"{token}.json"
@@ -482,7 +562,9 @@ class TestNoTokenIsPrinted:
         for argv in (
             ["--json", "config"], ["config"], ["--demo", "--json", "doctor"],
             ["logout"], ["--json", "logout"], ["purge", "--config"],
+            ["purge", "--config", "--yes"],
         ):
+            forget_secrets()
             _, out, err = _run(argv, capsys)
             shown.append(out + err)
 

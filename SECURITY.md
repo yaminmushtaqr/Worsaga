@@ -33,8 +33,10 @@ left in a shell history, or read off a shared machine:
 2. **Remove the local copies.** `worsaga logout` takes the token out of
    wherever Worsaga keeps it — the operating system's credential store,
    Worsaga's configuration file, or both — says which, and prints the
-   address of the page in step 1; it contacts nobody, which is why step 1
-   is still yours to do. If the
+   address of the page in step 1 on the site the token was stored for
+   (or, when that site can no longer be told, says to use the one you set
+   it up for); it contacts nobody, which is why step 1 is still yours to
+   do. If the
    token was supplied through `WORSAGA_TOKEN` or a credentials file of your
    own (`WORSAGA_CREDS_PATH`, `--creds-path`), Worsaga cannot remove it:
    `logout` says where it is and exits 1, and you remove it there — a shell

@@ -40,7 +40,10 @@ anything two locations both claim.
 **Whose data.** The cache and the index can each hold several Moodle
 accounts' rows in one file (:mod:`worsaga.principal`). A purge acts on
 the *current* account — the site and user id this machine is configured
-for — plus the fabricated rows demo mode writes. Another account's rows
+for, or with no user id the one account every store the purge covers
+holds for that site, taken together — plus the fabricated rows demo
+mode writes. A demo-mode purge removes those and nothing else, and
+refuses a demo store that holds anything more. Another account's rows
 stay until ``--all-accounts``, and the older rows no account can read
 (the quarantined ones) until ``--quarantined``; both together are the
 whole file. When nothing would be left in a file it is deleted outright,
@@ -1283,13 +1286,17 @@ def _account_problem(
     groups: list[dict[str, Any]],
     account: dict[str, Any] | None,
     account_error: str | None,
+    conflict: str | None = None,
 ) -> str | None:
     """Why this store's current account cannot be told, or None.
 
     Asked whatever else is selected. A store holding real accounts' rows
     where the current one cannot be named is a request that cannot be
     carried out, and removing the demo rows or the quarantined ones
-    beside it while reporting success would hide that.
+    beside it while reporting success would hide that. *conflict* says
+    why the stores this purge covers, taken together, name no one
+    account (:func:`_one_account`); every store holding the site's rows
+    is then refused, not only the one that happens to hold two.
     """
     real = [
         group for group in groups
@@ -1309,6 +1316,8 @@ def _account_problem(
             f"whose rows these could be. {remedy}"
         )
     held = [group for group in real if group["site"] == account["site"]]
+    if conflict and held:
+        return f"{conflict}. {remedy}"
     if account.get("user_id") is None and len(held) > 1:
         return (
             f"it holds more than one account for {account['site']} and no "
@@ -1324,13 +1333,16 @@ def _mark(
     account: dict[str, Any] | None,
     quarantined: bool,
     all_accounts: bool,
+    conflict: bool = False,
 ) -> list[dict[str, Any]]:
     """Say, for each owner in a store, whether this purge removes it.
 
     ``--all-accounts`` is every account; the rows no account can read are
-    a separate choice, ``--quarantined``, whatever else is asked.
+    a separate choice, ``--quarantined``, whatever else is asked. With a
+    *conflict* between the stores (:func:`_one_account`) no account is
+    the current one, in this store or any other.
     """
-    current = _current_owner(groups, account)
+    current = None if conflict else _current_owner(groups, account)
     for group in groups:
         owner = (
             None if group["kind"] == "quarantined"
@@ -1353,7 +1365,12 @@ def _kept_lines(groups: list[dict[str, Any]], unit: str) -> list[str]:
     for group in groups:
         if group["selected"]:
             continue
-        if group["kind"] == "quarantined":
+        if group.get("kept_by_demo_mode"):
+            lines.append(
+                f"{group['rows']} {unit} stay: demo mode removes demo data "
+                "only, and from a file that holds nothing else"
+            )
+        elif group["kind"] == "quarantined":
             lines.append(
                 f"{group['rows']} older {unit} no account can read stay "
                 "(add --quarantined to remove them)"
@@ -1611,6 +1628,57 @@ def _survey(path: Path, kind: str) -> dict[str, Any]:
     return {"state": "readable", "counts": counts}
 
 
+def _new_store_target(
+    kind: str, path: Path | None, *, demo_file: bool,
+) -> dict[str, Any]:
+    """A store's entry in a preview, before anything is known about it."""
+    spec = _STORES[kind]
+    return {
+        "name": f"{kind}_demo" if demo_file else kind,
+        "flag": f"--{kind}",
+        "kind": "store",
+        "store": kind,
+        "label": f"Demo {spec['label'].lower()}" if demo_file else spec["label"],
+        "path": "" if path is None else str(path),
+        "exists": False,
+        "size_bytes": 0,
+        "unit": spec["unit"],
+        "contents": [],
+        "kept": [],
+        "actions": [],
+        "status": "planned",
+        "removal": None,
+    }
+
+
+def _given_link(variable: str) -> Path | None:
+    """The path *variable* names, when its last component is a link.
+
+    Every override is resolved before it is used, which is what lets two
+    locations be told apart and is wrong for this one question: resolved,
+    a link is the file it leads to, and that is a regular file. So the
+    name as given is looked at too, without following it. A value that is
+    not used (empty, or refused for being relative) names nothing.
+    """
+    raw = os.environ.get(variable, "").strip()
+    if not raw:
+        return None
+    try:
+        given = Path(raw).expanduser()
+    except RuntimeError:
+        given = Path(raw)
+    if not given.is_absolute():
+        return None
+    try:
+        info = os.lstat(given)
+    except OSError:
+        return None
+    junction = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1)
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) == junction:
+        return given
+    return None
+
+
 def _store_target(
     kind: str, path: Path, *, demo_file: bool, options: dict[str, Any],
 ) -> dict[str, Any]:
@@ -1624,23 +1692,7 @@ def _store_target(
     :func:`run_purge` checks the store against before it acts.
     """
     spec = _STORES[kind]
-    label = f"Demo {spec['label'].lower()}" if demo_file else spec["label"]
-    target: dict[str, Any] = {
-        "name": f"{kind}_demo" if demo_file else kind,
-        "flag": f"--{kind}",
-        "kind": "store",
-        "store": kind,
-        "label": label,
-        "path": str(path),
-        "exists": False,
-        "size_bytes": 0,
-        "unit": spec["unit"],
-        "contents": [],
-        "kept": [],
-        "actions": [],
-        "status": "planned",
-        "removal": None,
-    }
+    target = _new_store_target(kind, path, demo_file=demo_file)
     try:
         files = _store_files(path, locks=spec["locks"])
     except (OSError, ValueError) as exc:
@@ -1685,11 +1737,17 @@ def _store_target(
             "not change that. Point the variable that moved it somewhere "
             "else, or remove the file yourself if you are sure what it is."
         ))
+    demo_only = bool(options.get("demo"))
     if state in ("newer", "unreadable"):
         what = (
             survey["reason"] if state == "newer"
             else f"its contents could not be read ({survey['reason']})"
         )
+        if demo_only:
+            return _refused(target, (
+                f"{what}, so whose data it holds cannot be told, and demo "
+                f"mode removes only what demo mode wrote. {_NOT_DEMOS}"
+            ))
         if options["all_accounts"]:
             target["removal"] = "whole_file"
             target["actions"] = whole_file
@@ -1711,15 +1769,34 @@ def _store_target(
     groups = _groups(survey["counts"])
     problem = _account_problem(
         groups, options["account"], options.get("account_error"),
+        options.get("account_conflict"),
     )
     groups = _mark(
         groups,
         account=options["account"],
         quarantined=options["quarantined"],
         all_accounts=options["all_accounts"],
+        conflict=bool(options.get("account_conflict")),
     )
     target["contents"] = groups
     target["kept"] = _kept_lines(groups, spec["unit"])
+    strangers = [
+        (group["kind"], group["site"], group["user_id"] or 0)
+        for group in groups if not group.get("demo")
+    ]
+    if demo_only and strangers:
+        # Demo's sibling is named after the real store, so a real store
+        # that used to have that name — before an override moved the
+        # real one beside it — is what a demo purge would find there.
+        for group in groups:
+            group["selected"] = False
+            group["kept_by_demo_mode"] = True
+        target["kept"] = _kept_lines(groups, spec["unit"])
+        return _refused(target, (
+            f"{path} holds data that is not demo mode's "
+            f"({_owners_text(sorted(strangers))}), and demo mode removes "
+            f"only what demo mode wrote. {_NOT_DEMOS}"
+        ))
     if problem is not None and not options["all_accounts"]:
         for group in groups:
             group["selected"] = False
@@ -1784,8 +1861,9 @@ def downloads_refusal(
     command is running in or anything containing it, a directory that
     holds a file Worsaga keeps somewhere else (its config, a credentials
     file in use, a store or its sidecars, a state record, the scheduled
-    sync's files), a directory with a git repository anywhere in it
-    (Worsaga never creates one, so somebody else's work is in there), one
+    sync's files), a repository's own ``.git`` folder or a directory with
+    a git repository anywhere in it (Worsaga never creates one, so
+    somebody else's work is in there), one
     with another filesystem mounted inside it, and one whose every part
     could not be read, since an unread part has not been shown to be
     none of those. Home and working directories are compared by what the
@@ -1797,6 +1875,10 @@ def downloads_refusal(
         reason = "it is the root of a drive or filesystem"
     elif os.path.ismount(resolved):
         reason = "it is a mount point, the root of a filesystem of its own"
+    elif ".git" in (path.name.lower(), resolved.name.lower()):
+        # A repository's own folder holds its objects and refs and no
+        # ``.git`` of its own, so the look for one inside finds nothing.
+        reason = "it is a git repository's own folder"
     if reason is None:
         try:
             home: Path | None = Path.home()
@@ -1899,6 +1981,9 @@ def _downloads_target(creds_path: str | Path | None = None) -> dict[str, Any]:
         ),
         "files": tree["files"],
         "bytes": tree["bytes"],
+    }, {
+        "remove_dir": str(path),
+        "what": "the downloads directory itself, which this leaves empty",
     }]
     return target
 
@@ -2008,7 +2093,7 @@ def _state_dir_action(
         if each["status"] != "planned":
             continue
         for action in each.get("actions") or []:
-            for key in ("delete", "delete_tree"):
+            for key in ("delete", "delete_tree", "remove_dir"):
                 if key in action:
                     going.add(os.path.normcase(str(Path(action[key]))))
     if all(os.path.normcase(str(directory / name)) in going for name in names):
@@ -2276,6 +2361,74 @@ def _config_problem(owned: Path) -> str | None:
     return None
 
 
+def _site_text(stored: dict[str, Any]) -> str:
+    site = stored.get("url")
+    return site if isinstance(site, str) else ""
+
+
+def _keeps_a_token(stored: dict[str, Any]) -> bool:
+    """Whether a credentials file holds a token, or points to one in the store."""
+    return bool(stored.get("token")) or config.points_to_store(stored)
+
+
+def _stored_for(stored: dict[str, Any], url: str | None) -> str:
+    """The site a stored token was stored for, or ``""`` when that is not known.
+
+    The address setup wrote beside it. A token in the credential store is
+    in an entry named after the site it was stored for, so a file that
+    records that entry, and now gives another address, has had its
+    address changed since: the site the entry was made for is then known
+    only if it is one named for this run, and is left unnamed otherwise
+    rather than guessed.
+    """
+    beside = _site_text(stored)
+    from_env = os.environ.get("WORSAGA_URL", "")
+    if not config.points_to_store(stored):
+        return beside or url or from_env
+    try:
+        recorded = config.recorded_entry(stored)
+    except ValueError:
+        return ""
+    if recorded is None:
+        return beside
+    for site in (beside, url or "", from_env):
+        try:
+            service, _ = credstore.entry_name(config.canonical_moodle_url(site), 0)
+        except ValueError:
+            continue
+        if service.casefold() == recorded[0].casefold():
+            return site
+    return ""
+
+
+def _revocation_site(
+    *, url: str | None, external: Path | None, owned: Path | None,
+    shadowed: Path,
+) -> str:
+    """The site whose Security keys page revokes the token at issue, or ``""``.
+
+    The token in the file in use when it holds one: that is the one a
+    logout removes, or refuses to. Else a token from the environment,
+    used with the site named for the run, or the one the file in use
+    gives. Else a token Worsaga's own file still holds behind another
+    file in use. Each stored token is revoked on the site it was stored
+    for (:func:`_stored_for`), and never on the site of a file that does
+    not hold it. *owned* is Worsaga's own file when it is the one in use;
+    *shadowed* is that file whichever is.
+    """
+    named = url or os.environ.get("WORSAGA_URL", "")
+    in_use = owned if owned is not None else external
+    stored = (_read_stored(in_use) if in_use is not None else None) or {}
+    if _keeps_a_token(stored):
+        return _stored_for(stored, url)
+    if owned is not None or os.environ.get("WORSAGA_TOKEN", ""):
+        return named or _site_text(stored)
+    behind = _read_stored(shadowed) or {}
+    if _keeps_a_token(behind):
+        return _stored_for(behind, url)
+    return named or _site_text(stored)
+
+
 def _logout_decision(
     *, url: str | None = None, creds_path: str | Path | None = None,
 ) -> dict[str, Any]:
@@ -2289,37 +2442,39 @@ def _logout_decision(
     otherwise.
     """
     owned = _owned_config_path()
-    external, owned_in_use = _active_credentials(creds_path)
-    remaining = _token_sources(creds_path)
     decision: dict[str, Any] = {
         "config_path": str(owned),
-        "remaining": remaining,
+        "remaining": [],
         "remove_token": False,
         "store_action": None,
         "leftovers": [],
         "key_actions": [],
         "refusal": None,
         "note": None,
-        "token_stored": bool(remaining),
+        "token_stored": False,
+        "site": "",
+        "revoke_url": "",
     }
-    in_use = external if external is not None else (
-        owned if owned_in_use else None
+    try:
+        external, owned_in_use = _active_credentials(creds_path)
+        remaining = _token_sources(creds_path)
+    except OSError as exc:
+        # Which file a run would read is the first thing a logout has to
+        # know, and it is not known: nothing can be said to be clear.
+        named = _named_credentials(creds_path) or owned
+        decision.update(token_stored=True, refusal=(
+            f"the credentials file {named} could not be looked at "
+            f"({_reason(exc)}), so which token a run would use, and where "
+            "it is kept, is not known. Nothing was removed."
+        ))
+        return decision
+    decision["remaining"] = remaining
+    decision["token_stored"] = bool(remaining)
+    site = _revocation_site(
+        url=url, external=external, owned=owned if owned_in_use else None,
+        shadowed=owned,
     )
-    stored = (_read_stored(in_use) if in_use is not None else None) or {}
-    stored_url = stored.get("url") if isinstance(stored.get("url"), str) else ""
-    # The site the token belongs to: the address stored beside it, when
-    # the file in use holds one or points to the credential store (setup
-    # writes the two together); else the one named now, or the one the
-    # environment configures, which is where a token from the environment
-    # is used.
-    site = (
-        (stored_url if stored.get("token") or config.points_to_store(stored)
-         else "")
-        or url
-        or os.environ.get("WORSAGA_URL", "")
-        or stored_url
-    )
-    decision["revoke_url"] = token_page_url(site)
+    decision["revoke_url"] = token_page_url(site) if site else ""
     decision["site"] = (
         decision["revoke_url"][: -len(MOODLE_TOKEN_PAGE)] if decision["revoke_url"] else ""
     )
@@ -2360,6 +2515,7 @@ def _logout_decision(
         decision["refusal"] = problem + "."
         decision["token_stored"] = True
         return decision
+    stored = _read_stored(owned) or {}
     holds = bool(stored.get("token"))
     store_action, store_problem = _store_preview(stored)
     decision["remove_token"] = holds
@@ -2394,7 +2550,40 @@ def _logout_decision(
     return decision
 
 
-def _config_target(creds_path: str | Path | None = None) -> dict[str, Any]:
+def _token_actions(decision: dict[str, Any]) -> list[dict[str, Any]]:
+    """What a logout *decision* would remove, as the actions of a preview."""
+    actions: list[dict[str, Any]] = []
+    if decision["store_action"] is not None:
+        actions.append(dict(decision["store_action"]))
+    if decision["remove_token"]:
+        actions.append({
+            "remove_token": decision["config_path"],
+            "what": "the stored token; the site address stays",
+        })
+    actions.extend(
+        {"delete": path, "what": "unfinished write of the config file",
+         "bytes": _size_or_zero(Path(path))}
+        for path in decision["leftovers"]
+    )
+    actions.extend(
+        {key: value for key, value in action.items()
+         if key not in ("service", "username", "backend")}
+        for action in decision.get("key_actions") or []
+    )
+    return actions
+
+
+def _action_key(action: dict[str, Any]) -> tuple[str, str]:
+    """What makes two actions the same one: the verb and what it acts on."""
+    for verb in ("remove_token", "delete", "delete_tree", "remove_dir"):
+        if verb in action:
+            return verb, os.path.normcase(str(action[verb]))
+    return "", ""
+
+
+def _config_target(
+    creds_path: str | Path | None = None, url: str | None = None,
+) -> dict[str, Any]:
     owned = _owned_config_path()
     try:
         size = _size(owned)
@@ -2412,28 +2601,18 @@ def _config_target(creds_path: str | Path | None = None) -> dict[str, Any]:
         "status": "planned",
         "note": "the same operation as 'worsaga logout'; never part of --all",
     }
-    decision = _logout_decision(creds_path=creds_path)
+    decision = _logout_decision(url=url, creds_path=creds_path)
+    # Kept with the target, so that a run that does nothing — the preview
+    # refused, or found nothing — still says where the token is revoked.
+    target.update(
+        token_stored=decision["token_stored"], site=decision["site"],
+        revoke_url=decision["revoke_url"],
+    )
     if decision["remaining"]:
         target["remaining"] = decision["remaining"]
     if decision["refusal"]:
         return _refused(target, decision["refusal"])
-    if decision["store_action"] is not None:
-        target["actions"].append(decision["store_action"])
-    if decision["remove_token"]:
-        target["actions"].append({
-            "remove_token": str(owned),
-            "what": "the stored token; the site address stays",
-        })
-    target["actions"].extend(
-        {"delete": path, "what": "unfinished write of the config file",
-         "bytes": _size_or_zero(Path(path))}
-        for path in decision["leftovers"]
-    )
-    target["actions"].extend(
-        {key: value for key, value in action.items()
-         if key not in ("service", "username", "backend")}
-        for action in decision["key_actions"]
-    )
+    target["actions"] = _token_actions(decision)
     if not target["actions"]:
         if decision["note"]:
             target["status"] = "nothing"
@@ -2501,6 +2680,14 @@ _DEMO_SKIP = (
     "and this is the real one. Run the purge without --demo to remove it"
 )
 
+#: The end of every refusal of a demo store holding more than demo data.
+_NOT_DEMOS = (
+    "--all-accounts and --quarantined do not change that. Nothing in it "
+    "was touched: it may be a real store, left where demo's file goes by "
+    "an override that has since moved the real one. Run the purge "
+    "without --demo to see it for what it is."
+)
+
 #: The selections demo mode never reaches, as a skipped target describes
 #: each: ``(flag name, kind, label)``.
 _DEMO_SKIPPED = {
@@ -2528,24 +2715,83 @@ def _skipped_in_demo(name: str) -> dict[str, Any]:
 def _store_target_for(
     kind: str, *, demo_file: bool, options: dict[str, Any],
 ) -> dict[str, Any]:
-    """:func:`_store_target` for the configured path, or why there is none."""
+    """:func:`_store_target` for the configured path, or why there is none.
+
+    A store whose override names a link is refused as a link here, by
+    the name that was given, before it is described as the file the
+    link leads to.
+    """
     spec = _STORES[kind]
     try:
         path = spec["demo_path"]() if demo_file else spec["path"]()
     except (OSError, ValueError) as exc:
-        label = f"Demo {spec['label'].lower()}" if demo_file else spec["label"]
-        return {
-            "name": f"{kind}_demo" if demo_file else kind,
-            "flag": f"--{kind}", "kind": "store", "store": kind,
-            "label": label, "path": "", "exists": False, "size_bytes": 0,
-            "unit": spec["unit"], "contents": [], "kept": [], "actions": [],
-            "status": "refused", "removal": None,
-            "error": (
-                f"where it is could not be worked out ({exc}). Nothing was "
-                "touched."
-            ),
-        }
+        return _refused(_new_store_target(kind, None, demo_file=demo_file), (
+            f"where it is could not be worked out ({exc}). Nothing was "
+            "touched."
+        ))
+    link = None if demo_file else _given_link(spec["variable"])
+    if link is not None:
+        target = _new_store_target(kind, link, demo_file=demo_file)
+        target["exists"] = True
+        return _refused(target, (
+            f"{link} is a symbolic link (to {path}), and Worsaga neither "
+            "follows a link to a store nor removes one in its place. "
+            f"Nothing was touched. Point {spec['variable']} at the file "
+            "itself."
+        ))
     return _store_target(kind, path, demo_file=demo_file, options=options)
+
+
+def _one_account(
+    account: dict[str, Any] | None, covered: Iterable[str],
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Settle the current account once, across every store *covered*.
+
+    ``(account, conflict)``. Only a configured site with no user id needs
+    this: each store then answers with the one account it holds for the
+    site, and two stores could each name a different one in one purge.
+    So the accounts every store holds for the site are taken together.
+    One account is the current one, for every store, and is named in
+    *account* as worked out (``inferred``). More than one is *conflict*,
+    and every store holding the site's rows is refused unless all
+    accounts are asked for.
+    """
+    if account is None or account.get("user_id") is not None:
+        return account, None
+    site = account["site"]
+    held: dict[int, list[str]] = {}
+    for kind in ("cache", "index"):
+        if kind not in covered:
+            continue
+        spec = _STORES[kind]
+        for path_of, label in (
+            (spec["path"], spec["label"].lower()),
+            (spec["demo_path"], f"demo {spec['label'].lower()}"),
+        ):
+            try:
+                path = path_of()
+                survey = _survey(path, kind) if _lstat(path) else None
+            except (OSError, ValueError):
+                continue
+            if survey is None or survey["state"] != "readable":
+                continue
+            for group in _groups(survey["counts"]):
+                if group["kind"] == "account" and group["site"] == site:
+                    held.setdefault(int(group["user_id"]), []).append(label)
+    if len(held) == 1:
+        (user_id,) = held
+        return {**account, "user_id": user_id, "inferred": True}, None
+    if len(held) > 1:
+        where = "; ".join(
+            f"user id {user_id} in the {' and the '.join(labels)}"
+            for user_id, labels in sorted(held.items())
+        )
+        return account, (
+            f"the stores this purge covers hold more than one account for "
+            f"{site} ({where}) and no user id is configured, so there is no "
+            "telling which is the current one"
+        )
+    return account, None
 
 
 def preview_purge(
@@ -2557,6 +2803,7 @@ def preview_purge(
     all_accounts: bool = False,
     demo: bool = False,
     creds_path: str | Path | None = None,
+    url: str | None = None,
 ) -> dict[str, Any]:
     """Describe what a purge of *selection* would remove. Changes nothing.
 
@@ -2568,6 +2815,13 @@ def preview_purge(
     *account* is the current account (:func:`configured_account`);
     *account_error* says why it could not be worked out, and then a store
     holding any real account's rows is refused unless ``all_accounts``.
+    An account with no user id is settled here, once, for every store
+    (:func:`_one_account`), and the preview carries the result.
+
+    *creds_path* and *url* are the credentials file and the site named
+    for this command. The preview keeps both, with every other decision
+    it made, and :func:`run_purge` takes them from it and from nowhere
+    else.
 
     The result follows the pattern of the ``auto-sync`` previews: a
     ``dry_run`` flag and an ``actions`` list of exactly what would be (or,
@@ -2593,13 +2847,21 @@ def preview_purge(
         )
     chosen = tuple(name for name in SELECTIONS if name in requested)
     covered = chosen or SELECTIONS
-    if not demo:
+    conflict = None
+    if demo:
+        # Demo mode reads no credentials, so it has none to carry.
+        creds_path = url = None
+    else:
         _remember_stored_tokens(creds_path, look_in_store=True)
+        if not account_error:
+            account, conflict = _one_account(account, covered)
     options = {
         "account": account,
         "account_error": account_error,
+        "account_conflict": conflict,
         "quarantined": bool(quarantined),
         "all_accounts": bool(all_accounts),
+        "demo": bool(demo),
     }
     try:
         clashes = _colliding_targets(None if demo else creds_path)
@@ -2625,7 +2887,7 @@ def preview_purge(
         if "state" in covered:
             targets.append(_with_clash(_state_target(), clashes))
         if CONFIG_SELECTION in covered:
-            targets.append(_config_target(creds_path))
+            targets.append(_config_target(creds_path, url))
         for target in targets:
             if target["name"] == "state":
                 _state_dir_action(target, targets)
@@ -2648,6 +2910,8 @@ def preview_purge(
         "all_accounts": bool(all_accounts),
         "demo_mode": bool(demo),
         "account": account,
+        "creds_path": str(creds_path) if creds_path else None,
+        "url": url or None,
         "targets": targets,
         "actions": _flat_actions(targets),
         "warnings": warnings,
@@ -2659,6 +2923,8 @@ def preview_purge(
     }
     if account_error:
         preview["account_error"] = account_error
+    if conflict:
+        preview["account_conflict"] = conflict
     if summary is not None:
         preview["autosync"] = summary
     return preview
@@ -2688,15 +2954,16 @@ def _flat_actions(targets: list[dict[str, Any]]) -> list[dict[str, Any]]:
 _FAILED_STATUSES = frozenset({"failed", "busy", "refused"})
 
 
-def run_purge(
-    preview: dict[str, Any], *, creds_path: str | Path | None = None,
-) -> dict[str, Any]:
+def run_purge(preview: dict[str, Any]) -> dict[str, Any]:
     """Carry out *preview* and return it, with what actually happened.
 
     The preview is the one :func:`preview_purge` built for an explicit
     selection; a preview nothing was selected for is refused, because "show
-    me everything" must never become "delete everything". Each target
-    ends with a ``status``:
+    me everything" must never become "delete everything". Everything the
+    run goes by is the preview's — the account, the credentials file and
+    the site it read, every refusal — so nothing it is told afterwards
+    can make it act on something else; a target the preview did not plan
+    is not carried out. Each target ends with a ``status``:
 
     - ``deleted`` — its files are gone;
     - ``purged`` — the selected accounts' rows are gone and the rest of
@@ -2725,15 +2992,16 @@ def run_purge(
     options = {
         "account": preview.get("account"),
         "account_error": preview.get("account_error"),
+        "account_conflict": preview.get("account_conflict"),
         "quarantined": bool(preview.get("quarantined")),
         "all_accounts": bool(preview.get("all_accounts")),
+        "demo": bool(preview.get("demo_mode")),
     }
+    creds_path = preview.get("creds_path")
     for target in preview["targets"]:
         if target["kind"] == "token":
-            # Logout decides for itself, the refused cases included, so
-            # that its answer and its exit status are logout's.
             if target["status"] != "skipped":
-                _purge_token(target, creds_path)
+                _purge_token(target, url=preview.get("url"), creds_path=creds_path)
             continue
         if target["status"] != "planned":
             for group in target.get("contents") or []:
@@ -2943,12 +3211,14 @@ def _not_attempted(target: dict[str, Any]) -> None:
 def _purge_tree(
     target: dict[str, Any], creds_path: str | Path | None = None,
 ) -> None:
-    """Empty the downloads directory, then remove it if that leaves it bare.
+    """Empty the downloads directory.
 
     Looked at again first: the preview may be minutes old, and what makes a
     directory not Worsaga's to empty can appear in that time. Afterwards
     the directory is looked at once more, so a subdirectory that would
-    not go is reported, not taken for gone.
+    not go is reported, not taken for gone. The directory itself goes
+    afterwards as the action the preview listed for it, with the same
+    check that it is gone as any other directory a purge removes.
     """
     top = Path(target["path"])
     fresh = _downloads_target(creds_path)
@@ -3031,24 +3301,65 @@ def _purge_tree(
         return
     action["result"] = "deleted"
     target["status"] = "deleted"
-    try:
-        os.rmdir(top)
-    except FileNotFoundError:
-        pass
-    except OSError as exc:
-        # Everything in it is gone, which was the request; the directory
-        # itself staying is said, with why.
-        target["note"] = (
-            f"everything in it was deleted; the empty directory itself was "
-            f"left in place ({_why(exc)})"
-        )
+
+
+def _unrun_logout(target: dict[str, Any]) -> dict[str, Any]:
+    """What a logout the preview did not plan says: nothing removed, and why.
+
+    So that a ``purge --config`` that does nothing — refused, or with
+    nothing to remove — still gives a logout's answer, revocation advice
+    included, without a logout being carried out.
+    """
+    result = _new_logout_result()
+    result.update(
+        refused=target["status"] == "refused",
+        token_stored=bool(target.get("token_stored")),
+        config_path=target["path"],
+        site=target.get("site", ""),
+        revoke_url=target.get("revoke_url", ""),
+        remaining=list(target.get("remaining") or []),
+    )
+    if target.get("error"):
+        result["error"] = target["error"]
+    return result
 
 
 def _purge_token(
-    target: dict[str, Any], creds_path: str | Path | None,
+    target: dict[str, Any], *, url: str | None,
+    creds_path: str | Path | None,
 ) -> None:
-    """Remove the stored token; ``purge --config`` is ``logout``."""
-    result = logout(creds_path=creds_path)
+    """Remove the stored token as the preview planned; ``purge --config`` is ``logout``.
+
+    A token removal the preview refused stays refused, and one it found
+    nothing to do for does nothing: the run does not ask again and act
+    on the new answer. One it planned is decided again — the same
+    decision as ``logout`` makes, from the credentials file and site the
+    preview was made for — and carried out only if it removes nothing
+    the preview did not list.
+    """
+    if target["status"] != "planned":
+        target["logout"] = _unrun_logout(target)
+        return
+    decision = _logout_decision(url=url, creds_path=creds_path)
+    listed = {_action_key(action) for action in target["actions"]}
+    unlisted = [
+        action for action in _token_actions(decision)
+        if _action_key(action) not in listed
+    ]
+    if decision["refusal"] or unlisted:
+        why = decision["refusal"] or (
+            f"it would also remove {unlisted[0].get('delete') or unlisted[0].get('remove_token')}"
+        )
+        target.update(status="refused", error=(
+            f"the stored token is not what the preview showed: "
+            f"{why.rstrip('.')}. Nothing was removed; run the purge again to "
+            "see what it would remove now."
+        ))
+        _not_attempted(target)
+        target["logout"] = _unrun_logout(target)
+        return
+    result = _new_logout_result()
+    _carry_out_logout(decision, result)
     done = []
     for place in result.get("removed_from") or []:
         if place["place"] == "credential_store":
@@ -3570,25 +3881,14 @@ def logout(
     ``refused`` is True when nothing could be done at all, as opposed to
     something failing part-way. ``token_stored`` says whether a token was
     stored or in use anywhere when it started, which is when the token
-    is worth revoking; ``revoke_url`` is where, built from the address
-    stored beside that token. Removing the local copy does not stop it
+    is worth revoking; ``revoke_url`` is where: the Security keys page of
+    the site that token was stored for, and empty when that site cannot
+    be named with confidence (an address edited since a token was put in
+    the credential store, say), when the advice is to revoke it on the
+    site it was set up for. Removing the local copy does not stop it
     working, and only the site it belongs to can do that.
     """
-    owned = _owned_config_path()
-    result: dict[str, Any] = {
-        "logged_out": False,
-        "token_removed": False,
-        "refused": False,
-        "token_stored": False,
-        "config_path": str(owned),
-        "site": "",
-        "revoke_url": "",
-        "remaining": [],
-        "removed_from": [],
-        "leftovers_removed": [],
-        "feedback_key_removed": [],
-        "demo_mode": bool(demo),
-    }
+    result = _new_logout_result(demo=demo)
     if demo:
         # Demo mode has no credentials, and the real ones are not
         # something a demo command should reach.
@@ -3600,7 +3900,36 @@ def logout(
         return result
 
     _remember_stored_tokens(creds_path, look_in_store=True)
-    decision = _logout_decision(url=url, creds_path=creds_path)
+    _carry_out_logout(_logout_decision(url=url, creds_path=creds_path), result)
+    return result
+
+
+def _new_logout_result(*, demo: bool = False) -> dict[str, Any]:
+    """A logout's answer before anything has been done."""
+    return {
+        "logged_out": False,
+        "token_removed": False,
+        "refused": False,
+        "token_stored": False,
+        "config_path": str(_owned_config_path()),
+        "site": "",
+        "revoke_url": "",
+        "remaining": [],
+        "removed_from": [],
+        "leftovers_removed": [],
+        "feedback_key_removed": [],
+        "demo_mode": bool(demo),
+    }
+
+
+def _carry_out_logout(decision: dict[str, Any], result: dict[str, Any]) -> None:
+    """Do what a logout *decision* says, and record it in *result*.
+
+    Nothing the decision does not name: the token in Worsaga's own file
+    when it holds one, the credential store's entry when the decision
+    found one there, and the unfinished writes it listed.
+    """
+    owned = Path(decision["config_path"])
     result.update(
         site=decision["site"], revoke_url=decision["revoke_url"],
         remaining=decision["remaining"], token_stored=decision["token_stored"],
@@ -3608,7 +3937,7 @@ def logout(
     if decision["refusal"]:
         result["error"] = decision["refusal"]
         result["refused"] = True
-        return result
+        return
     if decision["note"]:
         result["note"] = decision["note"]
 
@@ -3660,8 +3989,13 @@ def logout(
                 )
     elif pointed:
         store_cleared = False
+    # The file is rewritten for the token the decision found in it, or to
+    # drop the note pointing at a store entry just removed; for nothing
+    # else, so a token that arrived since the decision is not taken.
     try:
-        if config.remove_stored_token(owned, forget_store=store_cleared):
+        if (decision["remove_token"] or (pointed and store_cleared)) and (
+            config.remove_stored_token(owned, forget_store=store_cleared)
+        ):
             removed_from.append({"place": "config_file", "path": str(owned)})
     except (OSError, ValueError) as exc:
         failures.append(
@@ -3686,7 +4020,6 @@ def logout(
         result["error"] = "; ".join(failures) + "."
     else:
         result["logged_out"] = True
-    return result
 
 
 __all__ = [

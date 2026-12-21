@@ -3967,6 +3967,13 @@ def _purge_fate(group: dict, *, done: bool) -> str:
         if not done:
             return "would be removed"
         return "removed" if group.get("result") == "removed" else "NOT removed"
+    if group.get("kept_by_demo_mode"):
+        # No flag changes this: demo mode removes demo data only, from a
+        # file that holds nothing else.
+        return (
+            "kept (the file holds more than demo data)" if group.get("demo")
+            else "kept (not demo data)"
+        )
     if group["kind"] == "quarantined":
         return "kept (add --quarantined to remove it)"
     return "kept (--all-accounts removes every account's rows)"
@@ -4047,11 +4054,15 @@ def _purge_action_line(
     return json.dumps(action, default=str)  # pragma: no cover - unknown verb
 
 
-def _print_purge(result: dict, *, rerun: str | None = None) -> None:
+def _print_purge(result: dict) -> None:
     """Print a purge preview or result, grouped by the flag that selects it.
 
-    *rerun* is the command that carries out a preview, when it can be
-    written out (see :func:`_purge_rerun`).
+    A preview ends by saying to run the same command again with ``--yes``
+    added, and never with a command to copy. One rebuilt from the
+    arguments cannot carry what decided the preview without being an
+    argument — a variable set for that one command, the account worked
+    out from what the stores hold — and a copy of it would act on
+    whatever those are wherever it is run.
     """
     done = not result["dry_run"]
     if done:
@@ -4075,6 +4086,11 @@ def _print_purge(result: dict, *, rerun: str | None = None) -> None:
             f"user id {account['user_id']}" if account.get("user_id")
             else "user id not configured"
         )
+        if account.get("inferred"):
+            user += (
+                " (not configured: the one account the stores hold for "
+                "this site)"
+            )
         print(f"Current account: {account['site']}, {user}.")
 
     for flag in _PURGE_FLAGS:
@@ -4146,8 +4162,7 @@ def _print_purge(result: dict, *, rerun: str | None = None) -> None:
     if result["selected"]:
         print(
             "Nothing was deleted. To delete the above, run the same command "
-            "again with --yes added"
-            + (f":\n  {rerun}" if rerun else ".")
+            "again with --yes added."
         )
     else:
         print(
@@ -4158,90 +4173,18 @@ def _print_purge(result: dict, *, rerun: str | None = None) -> None:
         )
         print(
             "Nothing was deleted. To delete, name what to remove and add "
-            "--yes to the command you ran"
-            + (f", for example:\n  {rerun}" if rerun else ".")
+            "--yes to the command you ran."
         )
 
 
-def _purge_flags(result: dict) -> list[str]:
-    """The purge flags that select what *result* covers."""
-    if not result["selected"]:
-        return ["--all"]
-    flags = [f"--{name}" for name in result["selection"]]
-    if set(ALL_SELECTIONS) <= set(result["selection"]):
-        flags = ["--all"] + [
-            f"--{name}" for name in result["selection"]
-            if name not in ALL_SELECTIONS
-        ]
-    if result.get("quarantined"):
-        flags.append("--quarantined")
-    if result.get("all_accounts"):
-        flags.append("--all-accounts")
-    return flags
-
-
-#: A word a shell reads as itself, unquoted, in POSIX shells, cmd.exe and
-#: PowerShell alike.
-_PLAIN_WORD = re.compile(r"[A-Za-z0-9_+=:,./\\-]+")
-
-
-def _shell_word(word: str) -> str | None:
-    """Return *word* as a shell reads it back, or None if that is not safe.
-
-    POSIX shells take single quotes literally. Windows has two shells
-    with different rules, and double quotes are the one form both read
-    literally — as long as the word holds nothing either expands inside
-    them, so a word that does is not offered at all.
-    """
-    if _PLAIN_WORD.fullmatch(word):
-        return word
-    if os.name != "nt":
-        import shlex
-
-        return shlex.quote(word)
-    if any(char in word for char in '"`$%!\r\n'):
-        return None
-    return f'"{word}"'
-
-
-def _purge_rerun(args: argparse.Namespace, flags: list[str]) -> str | None:
-    """The command that carries out the preview *args* produced, or None.
-
-    Built from every option that decided what the preview covered: demo
-    mode, the site, the user id and the credentials file the current
-    account was read from, then the selection, its modifiers and
-    ``--yes``. Leaving any of them out made the suggested command act on
-    a different account than the one shown, and a demo preview suggest a
-    purge of the real data. A token option is never repeated, since a
-    purge needs none.
-
-    None when an option cannot be written back safely — it holds a
-    secret, or a character no quoting carries into every shell — and the
-    person is then told to add ``--yes`` to the command they ran.
-    """
-    words = ["worsaga"]
-    if _demo_mode(args):
-        words.append("--demo")
-    if args.url:
-        words += ["--url", str(args.url)]
-    if args.userid is not None:
-        words += ["--userid", str(args.userid)]
-    creds_path = getattr(args, "creds_path", None)
-    if creds_path:
-        # Absolute, so the copied command names the same file wherever
-        # it is run from.
-        words += ["--creds-path", os.path.abspath(str(creds_path))]
-    words += ["purge", *flags, "--yes"]
-    if any(redact_text(word) != word for word in words):
-        return None
-    quoted = [_shell_word(word) for word in words]
-    if any(word is None for word in quoted):
-        return None
-    return " ".join(word for word in quoted if word is not None)
-
-
 def _print_revocation(result: dict) -> None:
-    """Say that the token still works, and where its owner revokes it."""
+    """Say that the token still works, and where its owner revokes it.
+
+    Where is the Security keys page of the site the token was stored
+    for. When that site cannot be named with confidence the page is
+    described instead, on the site it was set up for, rather than
+    another site's address given.
+    """
     print(
         "\nThe token itself still works on the server until it is revoked "
         "there, and nothing was sent to Moodle. To revoke it, open your "
@@ -4252,8 +4195,8 @@ def _print_revocation(result: dict) -> None:
         print(f"  {result['revoke_url']}")
     else:
         print(
-            "  (your Moodle site) > profile menu > Preferences > Security "
-            "keys"
+            "  on the Moodle site you set it up for: profile menu > "
+            "Preferences > Security keys"
         )
 
 
@@ -4366,15 +4309,16 @@ def cmd_purge(args: argparse.Namespace) -> None:
         all_accounts=args.all_accounts,
         demo=demo,
         creds_path=creds_path,
+        url=args.url,
     )
     if args.yes:
-        result = run_purge(result, creds_path=creds_path)
+        result = run_purge(result)
 
     if _emit_data(args, result):
         if not result["ok"]:
             sys.exit(1)
         return
-    _print_purge(result, rerun=_purge_rerun(args, _purge_flags(result)))
+    _print_purge(result)
     for target in result["targets"]:
         if target.get("logout") and _wants_revocation(target["logout"]):
             _print_revocation(target["logout"])
