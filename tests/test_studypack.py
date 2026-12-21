@@ -367,3 +367,586 @@ class TestMcpSurface:
                 _econ_course_id(), "3", output_dir="..",
             )
         assert result.get("error_code") == "invalid_output_dir"
+
+
+# ── A pack is passive Markdown ──────────────────────────────────
+#
+# Everything a pack embeds was written by somebody else. These tests read
+# packs the way a viewer does - through a real CommonMark parser with raw
+# HTML switched on, which is the most permissive viewer there is - and
+# check that nothing in them is live.
+
+
+class _PackClient:
+    """Offline client serving one week whose every name and file is chosen."""
+
+    base_url = "https://moodle.example.com"
+
+    def __init__(self, files, *, shortname="T101", fullname="Testing 101",
+                 section_name="Week 1"):
+        self.files = list(files.items())
+        self.shortname = shortname
+        self.fullname = fullname
+        self.section_name = section_name
+
+    def get_courses(self):
+        return [{"id": 1, "shortname": self.shortname, "fullname": self.fullname}]
+
+    def get_course_contents(self, course_id):
+        modules = [
+            {
+                "id": 100 + i,
+                "name": name,
+                "modname": "resource",
+                "contents": [{
+                    "type": "file",
+                    "filename": name,
+                    "fileurl": f"{self.base_url}/pluginfile.php/{i}",
+                    "filesize": len(data),
+                    "timemodified": 1000,
+                }],
+            }
+            for i, (name, data) in enumerate(self.files)
+        ]
+        return [{"id": 10, "section": 1, "name": self.section_name,
+                 "modules": modules}]
+
+    def download_file(self, fileurl):
+        return self.files[int(fileurl.rsplit("/", 1)[-1])][1]
+
+
+_PLAIN_TEXT = (
+    b"Elasticity measures how strongly demand responds to price.\n"
+    b"Demand is elastic when quantity changes more than price does.\n"
+)
+
+
+def _parse(markdown):
+    """Parse *markdown* as the most permissive ordinary viewer would."""
+    from markdown_it import MarkdownIt
+
+    parser = MarkdownIt("commonmark", {"html": True})
+    parser.enable(["table", "strikethrough"])
+    return parser.parse(markdown)
+
+
+def _every(tokens):
+    """Yield every token, including the children of inline ones."""
+    for token in tokens:
+        yield token
+        yield from _every(token.children or [])
+
+
+def _shape(markdown):
+    """Return the pack's top-level block structure."""
+    return [
+        (token.type, token.tag)
+        for token in _parse(markdown)
+        if token.level == 0 and token.nesting >= 0
+    ]
+
+
+def _shown(token):
+    """Return the text an inline token displays."""
+    return "".join(
+        child.content for child in token.children
+        if child.type in ("text", "text_special")
+    )
+
+
+def _headings(markdown):
+    """Return ``(tag, displayed text)`` for every heading in the pack."""
+    tokens = _parse(markdown)
+    return [
+        (token.tag, _shown(tokens[index + 1]))
+        for index, token in enumerate(tokens)
+        if token.type == "heading_open"
+    ]
+
+
+def _fences(markdown):
+    """Return ``(info, content)`` for every fenced block in the pack."""
+    return [
+        (token.info, token.content)
+        for token in _parse(markdown) if token.type == "fence"
+    ]
+
+
+#: Token types that make a viewer do something: emit raw HTML, fetch an
+#: image, or offer a link.
+_ACTIVE = {"html_block", "html_inline", "image", "link_open"}
+
+
+def _assert_passive(markdown):
+    active = [
+        (token.type, token.content or token.attrs)
+        for token in _every(_parse(markdown)) if token.type in _ACTIVE
+    ]
+    assert not active, active
+
+
+#: The structure every one-file, one-page pack has, and the only structure
+#: one may have whatever its file is called or contains.
+_ONE_FILE_SHAPE = [
+    ("blockquote_open", "blockquote"),   # provenance header
+    ("heading_open", "h1"),              # title
+    ("paragraph_open", "p"),             # "From the Moodle course ..."
+    ("heading_open", "h2"),              # Study notes
+    ("bullet_list_open", "ul"),
+    ("paragraph_open", "p"),             # how the notes were built
+    ("heading_open", "h2"),              # Materials
+    ("table_open", "table"),
+    ("heading_open", "h2"),              # the file
+    ("fence", "code"),                   # its text
+]
+
+#: Text that would be live, or would restructure the pack, if it were
+#: emitted as Markdown.
+_HOSTILE_TEXT = {
+    "script": "<script>alert(1)</script>",
+    "img-onerror": "<img src=x onerror=alert(1)>",
+    "iframe": '<iframe src="https://attacker.invalid/frame"></iframe>',
+    "event-handler": '<a href="#" onclick="alert(1)">notes</a>',
+    "html-comment": "<!-- hidden from the reader --> shown",
+    "remote-image": "![pixel](https://tracker.invalid/open.png)",
+    "reference-image": "![pixel][t] [t]: https://tracker.invalid/open.png",
+    "javascript-link": "[notes](javascript:alert(1))",
+    "data-link": "[notes](data:text/html;base64,PHNjcmlwdD4=)",
+    "autolink": "<https://attacker.invalid/login>",
+    "javascript-autolink": "<javascript:alert(1)>",
+    "entity-tag": "&lt;script&gt;alert(1)&lt;/script&gt;",
+    "numeric-entity-tag": "&#60;img src=x onerror=alert(1)&#62;",
+    "heading": "# Injected heading",
+    "heading-on-a-new-line": "notes\n## Injected heading\n",
+    "setext-heading": "notes\n=====\n",
+    "code-fence": "```\nnot closed",
+    "tilde-fence": "~~~\nnot closed",
+    "block-quote": "> quoted",
+    "table-row": "a | b |\n| --- | --- |\n| c | d",
+    "rule": "notes\n\n---\n\nmore",
+    "list": "notes\n\n- one\n- two",
+    "attribute-list": 'notes {: onclick="alert(1)"}',
+    "maths": "$\\href{javascript:alert(1)}{notes}$",
+    "emphasis": "**bold** _italic_ ~~struck~~ `code`",
+    "backslash-at-the-end": "notes\\",
+}
+
+_HOSTILE = pytest.mark.parametrize(
+    "hostile", list(_HOSTILE_TEXT.values()), ids=list(_HOSTILE_TEXT),
+)
+
+
+class TestMarkdownLiteral:
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("a * b * c", r"a \* b \* c"),
+            ("x**2 + y**2", r"x\*\*2 + y\*\*2"),
+            ("snake_case_name", r"snake\_case\_name"),
+            ("vector<int> v", r"vector\<int\> v"),
+            ("<script>alert(1)</script>", r"\<script\>alert(1)\</script\>"),
+            ("![p](https://t.invalid/p.png)", r"!\[p\](https://t.invalid/p.png)"),
+            ("[n](javascript:alert(1))", r"\[n\](javascript:alert(1))"),
+            ("C:\\notes\\w3", r"C:\\notes\\w3"),
+            ("# heading", r"\# heading"),
+            ("a | b", r"a \| b"),
+            ("~~x~~", r"\~\~x\~\~"),
+            ("`code`", r"\`code\`"),
+            ("costs $5 or $6", r"costs \$5 or \$6"),
+            ("{: onclick}", r"\{: onclick\}"),
+            ("&lt;b&gt;", r"\&lt;b\&gt;"),
+            ("&#60;b&#62;", r"\&\#60;b\&\#62;"),
+            ("R&D", r"R\&D"),
+        ],
+    )
+    def test_markup_characters_are_escaped(self, text, expected):
+        assert studypack.markdown_literal(text) == expected
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Week 3 - Elasticity and Market Responses",
+            "Supply & demand (elastic): 50% of cases, e.g. P = MC!",
+            "ECON101-week3-lecture-slides.pdf",
+            "1986 was a good year. So was 1987 - and 1988 + 1989 = more.",
+            "Caf\u00e9 \u7ecf\u6d4e\u5b66 \u0627\u0644\u0627\u0642\u062a\u0635\u0627\u062f \U0001F468\u200D\U0001F469\u200D\U0001F467",
+            "https://moodle.example.com/course/view.php?id=7",
+        ],
+    )
+    def test_ordinary_text_is_left_exactly_as_it_is(self, text):
+        assert studypack.markdown_literal(text) == text
+
+    def test_text_is_flattened_to_one_line(self):
+        assert studypack.markdown_literal(" a\nb\r\nc\td \u2028e ") == "a b c d e"
+
+    def test_control_sequences_are_removed(self):
+        assert studypack.markdown_literal("we\x1b[31mek\x1b[0m 3\x07") == "week 3"
+
+    def test_none_is_empty_and_zero_is_not(self):
+        assert studypack.markdown_literal(None) == ""
+        assert studypack.markdown_literal(0) == "0"
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("- item", r"\- item"),
+            ("+ item", r"\+ item"),
+            ("=====", r"\====="),
+            ("---", r"\---"),
+            ("1. item", r"1\. item"),
+            ("12) item", r"12\) item"),
+            ("1986 was a good year", "1986 was a good year"),
+            ("plain", "plain"),
+        ],
+    )
+    def test_block_markers_are_escaped_only_where_a_block_starts(
+        self, text, expected,
+    ):
+        assert studypack.markdown_literal(text, block_start=True) == expected
+        # Midway through a line they are ordinary characters.
+        assert studypack.markdown_literal(text) == text
+
+    @pytest.mark.parametrize(
+        "text",
+        list(_HOSTILE_TEXT.values()) + [
+            "a * b * c and x**2", "snake_case __init__", "if (a < b && b > c)",
+            "| x | y |", "- item", "1. item", "+ item", "=====", "> quote",
+            "\\*not escaped\\*", "trailing\\", "&amp; &copy; &#169; AT&T",
+            "[x]: https://attacker.invalid", "<b>bold</b>", "a\\\\b",
+        ],
+    )
+    def test_the_result_renders_as_the_characters_that_went_in(self, text):
+        """The claim itself, checked by a parser rather than by eye."""
+        expected = " ".join(text.split())
+        for prefix, block_start in (("", True), ("- ", True), ("# ", False),
+                                    ("Name: ", False)):
+            tokens = _parse(prefix + studypack.markdown_literal(
+                text, block_start=block_start,
+            ))
+            inline = [token for token in tokens if token.type == "inline"]
+            assert len(inline) == 1, (prefix, [t.type for t in tokens])
+            shown = _shown(inline[0])
+            assert shown == ("Name: " + expected if prefix == "Name: " else expected)
+            # Nothing but text: no emphasis, code span, link, image or HTML.
+            assert {child.type for child in inline[0].children} <= {
+                "text", "text_special",
+            }
+
+
+class TestFencedBlock:
+    @pytest.mark.parametrize("run", range(0, 12))
+    def test_the_fence_outruns_every_backtick_run_in_the_text(self, run):
+        text = f"before\n{'`' * run}\nafter {'`' * max(0, run - 1)} inline"
+        lines = studypack.fenced_block(text)
+        fence = "`" * max(3, run + 1)
+        assert lines[0] == f"{fence}text"
+        assert lines[-1] == fence
+        assert lines[1:-1] == text.split("\n")
+        # No line of the text is a closing fence for the one that was used.
+        closing = re.compile(rf"^ {{0,3}}`{{{len(fence)},}}\s*$")
+        assert not any(closing.match(line) for line in lines[1:-1])
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "```\n</pre><script>alert(1)</script>",
+            "````\n# Injected heading",
+            "   ```\n![pixel](https://tracker.invalid/open.png)",
+            "```text\n```\n```\n[x](javascript:alert(1))",
+            "~~~\n<img src=x onerror=alert(1)>",
+            "`````````` ten\n``````````\n<iframe src=x>",
+            "a\n\n\n```\n\n\n<b>after blank lines</b>",
+        ],
+    )
+    def test_text_cannot_close_its_fence(self, text):
+        markdown = "\n".join(studypack.fenced_block(text)) + "\n\n## Next\n"
+        tokens = _parse(markdown)
+        assert [(t.type, t.tag) for t in tokens if t.level == 0
+                and t.nesting >= 0] == [("fence", "code"), ("heading_open", "h2")]
+        assert _fences(markdown) == [("text", text + "\n")]
+        _assert_passive(markdown)
+
+    def test_ordinary_text_is_kept_verbatim(self):
+        # Maths, identifiers, code, a table: none of it is touched, in the
+        # file or as displayed.
+        text = (
+            "Revenue = p * q, and x**2 + y**2 = r**2\n"
+            "Call compute_price_elasticity(old_price, new_price)\n"
+            "std::vector<int> v; if (a < b && b > c) { return v[0]; }\n"
+            "| Price | Quantity |\n"
+            "| ----- | -------- |\n"
+            "| 10    | 5        |"
+        )
+        lines = studypack.fenced_block(text)
+        assert lines == ["```text", *text.split("\n"), "```"]
+        assert _fences("\n".join(lines)) == [("text", text + "\n")]
+
+    def test_line_endings_and_control_sequences_are_normalised(self):
+        lines = studypack.fenced_block("one\r\ntwo\rthree\x1b[31m red\x1b[0m")
+        assert lines == ["```text", "one", "two", "three red", "```"]
+
+
+class TestPackIsPassiveMarkdown:
+    def _build(self, files=None, **names):
+        client = _PackClient(files or {"reading.txt": _PLAIN_TEXT}, **names)
+        return build_study_pack(client, 1, 1, now=1_700_000_000)
+
+    def test_an_ordinary_pack_has_the_expected_structure(self):
+        result = self._build()
+        markdown = result["markdown"]
+        assert _shape(markdown) == _ONE_FILE_SHAPE
+        assert _headings(markdown) == [
+            ("h1", "T101: Week 1 - Week 1"),
+            ("h2", "Study notes"),
+            ("h2", "Materials"),
+            ("h2", "reading.txt"),
+        ]
+        assert _fences(markdown) == [("text", _PLAIN_TEXT.decode().strip() + "\n")]
+        _assert_passive(markdown)
+
+    @_HOSTILE
+    @pytest.mark.parametrize(
+        "slot", ["shortname", "fullname", "section_name", "file_name"],
+    )
+    def test_a_hostile_name_changes_nothing_but_the_words(self, slot, hostile):
+        if slot == "file_name":
+            result = self._build({f"{hostile}.txt": _PLAIN_TEXT})
+        elif slot == "section_name":
+            result = self._build(section_name=f"Week 1 {hostile}")
+        else:
+            result = self._build(**{slot: f"T101 {hostile}"})
+        markdown = result["markdown"]
+        _assert_passive(markdown)
+        assert _shape(markdown) == _ONE_FILE_SHAPE
+        headings = _headings(markdown)
+        assert [tag for tag, _ in headings] == ["h1", "h2", "h2", "h2"]
+        assert headings[1:3] == [("h2", "Study notes"), ("h2", "Materials")]
+
+    @_HOSTILE
+    def test_a_hostile_file_name_is_shown_as_the_characters_it_is(self, hostile):
+        name = f"{hostile}.txt"
+        markdown = self._build({name: _PLAIN_TEXT})["markdown"]
+        shown = " ".join(name.split())
+        # Once as the file's heading, once in the materials table.
+        assert _headings(markdown)[-1] == ("h2", shown)
+        tokens = _parse(markdown)
+        cells = [
+            _shown(tokens[index + 1])
+            for index, token in enumerate(tokens) if token.type == "td_open"
+        ]
+        assert cells == [shown, f"{len(_PLAIN_TEXT)} B", "1"]
+
+    @_HOSTILE
+    def test_hostile_page_text_stays_inside_its_fence(self, hostile):
+        # Prose around it so the cleaner keeps the page; the hostile text
+        # is on lines of its own, where a block would have to start.
+        text = (
+            "Elasticity measures how strongly demand responds to price.\n"
+            f"{hostile}\n"
+            f"Read this next to the example: {hostile}\n"
+            "Demand is elastic when quantity changes more than price does.\n"
+        )
+        markdown = self._build({"reading.txt": text.encode()})["markdown"]
+        _assert_passive(markdown)
+        assert _shape(markdown) == _ONE_FILE_SHAPE
+        fences = _fences(markdown)
+        assert len(fences) == 1 and fences[0][0] == "text"
+        # Whatever the cleaner kept of it is there as written.
+        assert f"Read this next to the example: {hostile.splitlines()[0]}" in fences[0][1]
+
+    @pytest.mark.parametrize(
+        "page_text",
+        [
+            "```\n</pre><script>alert(1)</script>",
+            "First line\n```\n## Injected heading\n![p](https://tracker.invalid/p.png)",
+            "````````\n<img src=x onerror=alert(1)>",
+            "   ```\n[notes](javascript:alert(1))",
+        ],
+    )
+    def test_a_fence_terminator_in_page_text_ends_nothing(
+        self, page_text, monkeypatch,
+    ):
+        # Fed in below the cleaner, which drops a line of bare backticks
+        # as noise: the fence has to hold for any text it is given.
+        def fake_extract(data, name, **kwargs):
+            return {
+                "filename": name, "file_type": "pdf", "warnings": [],
+                "pages": [
+                    {"page": 1, "text": page_text, "markdown": page_text,
+                     "image_count": 0, "has_low_text_density": True,
+                     "warnings": []},
+                    {"page": 2, "text": "Second page.", "markdown": "Second page.",
+                     "image_count": 0, "has_low_text_density": True,
+                     "warnings": []},
+                ],
+            }
+
+        monkeypatch.setattr(studypack, "extract_file_structured", fake_extract)
+        markdown = self._build()["markdown"]
+        _assert_passive(markdown)
+        assert _fences(markdown) == [
+            ("text", page_text.strip() + "\n"), ("text", "Second page.\n"),
+        ]
+        assert _headings(markdown)[3:] == [
+            ("h2", "reading.txt"), ("h3", "Page 1"), ("h3", "Page 2"),
+        ]
+
+    def test_hostile_study_notes_are_list_items_and_nothing_else(
+        self, monkeypatch,
+    ):
+        bullets = [
+            "# Injected heading",
+            "- nested item",
+            "1. numbered item",
+            "> quoted",
+            "<img src=x onerror=alert(1)>",
+            "![pixel](https://tracker.invalid/open.png)",
+            "[notes](javascript:alert(1))",
+            "Revenue = p * q where q_1 < q_2",
+        ]
+        monkeypatch.setattr(
+            studypack, "build_summary",
+            lambda *a, **k: {"bullets": bullets, "method": "extractive"},
+        )
+        result = self._build()
+        markdown = result["markdown"]
+        _assert_passive(markdown)
+        assert _shape(markdown) == _ONE_FILE_SHAPE
+        tokens = _parse(markdown)
+        items = [
+            _shown(tokens[index + 2])
+            for index, token in enumerate(tokens)
+            if token.type == "list_item_open"
+        ]
+        assert items == bullets
+        # One flat list: no item opened a block of its own.
+        assert [t.type for t in tokens].count("bullet_list_open") == 1
+        assert not any(t.type in ("ordered_list_open", "blockquote_open")
+                       and t.level > 0 for t in tokens)
+        # The metadata copy is data, not Markdown, and is left unescaped.
+        assert result["bullets"] == bullets
+
+    def test_the_week_asked_for_is_escaped_like_any_other_text(self):
+        hostile = "<img src=x onerror=alert(1)>"
+        client = _PackClient(
+            {"reading.txt": _PLAIN_TEXT}, section_name=f"Revision {hostile}",
+        )
+        result = build_study_pack(client, 1, hostile, now=1_700_000_000)
+        _assert_passive(result["markdown"])
+        assert _shape(result["markdown"]) == _ONE_FILE_SHAPE
+
+    def test_names_are_decoded_from_moodle_before_they_are_escaped(self):
+        # Moodle sends a bare ampersand as "&amp;". The pack shows what the
+        # course page shows, not the entity and not a broken one.
+        result = self._build(
+            shortname="ECON101", fullname="Economics &amp; R&amp;D <b>Policy</b>",
+            section_name="Week 1 - Supply &amp; demand",
+        )
+        tokens = _parse(result["markdown"])
+        paragraphs = [
+            _shown(tokens[index + 1])
+            for index, token in enumerate(tokens) if token.type == "paragraph_open"
+            and token.level == 0
+        ]
+        assert 'From the Moodle course "Economics & R&D Policy".' in paragraphs
+        assert _headings(result["markdown"])[0] == (
+            "h1", "ECON101: Week 1 - Week 1 - Supply & demand",
+        )
+
+    def test_ordinary_punctuation_in_page_text_is_untouched(self):
+        text = (
+            "Revenue is p * q, so marginal revenue is p * (1 + 1/e).\n"
+            "The helper compute_price_elasticity takes old_price and new_price.\n"
+            "In the code, std::vector<double> holds prices where p[i] < p[i+1].\n"
+            "Price | Quantity demanded\n"
+            "Ten pounds | Five units\n"
+        )
+        markdown = self._build({"reading.txt": text.encode()})["markdown"]
+        for line in text.strip().split("\n"):
+            assert f"\n{line}\n" in markdown
+        assert _fences(markdown) == [("text", text.strip() + "\n")]
+
+    def test_no_control_sequence_reaches_the_pack_or_its_metadata(self):
+        esc = "\x1b[31m\x1b]0;owned\x07\x9b2J\u202e"
+        result = self._build(
+            {f"read{esc}ing.txt": (
+                b"Elasticity \x1b[8mmeasures\x1b[0m how demand responds.\n"
+                b"Demand is elastic when quantity\rchanges more than price.\n"
+            )},
+            shortname=f"T101{esc}", fullname=f"Testing{esc} 101",
+            section_name=f"Week 1{esc}",
+        )
+
+        def strings(value):
+            if isinstance(value, str):
+                yield value
+            elif isinstance(value, dict):
+                for item in value.values():
+                    yield from strings(item)
+            elif isinstance(value, list):
+                for item in value:
+                    yield from strings(item)
+
+        for text in strings(result):
+            for ch in text:
+                assert not (ord(ch) < 0x20 and ch != "\n"), (text, ch)
+                assert not 0x7F <= ord(ch) <= 0x9F, (text, ch)
+                assert ch != "\u202e", text
+        assert result["course_shortname"] == "T101"
+        assert result["section_name"] == "Week 1"
+        assert result["files"][0]["file_name"] == "reading.txt"
+        assert result["suggested_filename"] == "T101-week-1-study-pack.md"
+        assert _headings(result["markdown"])[0] == ("h1", "T101: Week 1 - Week 1")
+
+    def test_progress_and_warnings_name_files_without_control_sequences(self):
+        from worsaga.client import DownloadError
+
+        class _Failing(_PackClient):
+            def download_file(self, fileurl):
+                raise DownloadError("network", "connection reset\x1b[2J")
+
+        seen = []
+        client = _Failing({"read\x1b[31ming.txt": _PLAIN_TEXT})
+        result = build_study_pack(client, 1, 1, on_file=seen.append)
+        assert seen == ["reading.txt"]
+        assert result["warnings"] == ["Skipped reading.txt: connection reset"]
+
+    def test_an_unmatched_week_lists_sections_without_control_sequences(self):
+        client = _PackClient(
+            {"reading.txt": _PLAIN_TEXT},
+            shortname="T101\x1b[31m", section_name="Week 1\x1b]0;owned\x07",
+        )
+        with pytest.raises(WeekNotFoundError) as exc_info:
+            build_study_pack(client, 1, "zzz_nonsense")
+        assert exc_info.value.available_sections == ["Week 1"]
+        assert "\x1b" not in str(exc_info.value)
+        assert "T101" in str(exc_info.value)
+
+    def test_provenance_header_escapes_what_it_is_given(self):
+        lines = studypack.provenance_header(
+            site_url="https://moodle.example.com",
+            course_label="<b>T101</b>",
+            week="1\n\n# Injected heading",
+            generated_at=0,
+        )
+        assert len(lines) == 4 and lines[3] == ""
+        assert lines[1] == (
+            r"> Source: https://moodle.example.com - \<b\>T101\</b\>, "
+            r"week 1 \# Injected heading."
+        )
+        markdown = "\n".join(lines)
+        _assert_passive(markdown)
+        assert _shape(markdown) == [("blockquote_open", "blockquote")]
+
+    def test_the_demo_pack_is_passive_through_the_cli(self, tmp_path, capsys):
+        main(["--demo", "study-pack", "ECON101", "--week", "3",
+              "--output", str(tmp_path), "-q"])
+        capsys.readouterr()
+        content = next(tmp_path.glob("*.md")).read_text(encoding="utf-8")
+        _assert_passive(content)
+        fences = _fences(content)
+        assert len(fences) == 4 and {info for info, _ in fences} == {"text"}
+        assert "elasticity" in fences[0][1].lower()
+        assert [tag for tag, _ in _headings(content)] == [
+            "h1", "h2", "h2", "h2", "h2", "h2", "h2",
+        ]
