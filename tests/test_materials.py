@@ -410,6 +410,8 @@ class TestTokenFreeUrlKey:
         "https://www.example.org?",
         "https://www.example.org;v=2",
         "#top",
+        # A page routed by its fragment, with a query of its own there.
+        "https://www.example.org#/reading?page=2&sort=new",
     ])
     def test_an_ordinary_url_keeps_the_key_it_always_had(self, url):
         assert _token_free_url_key(url) == _key_as_it_was(url)
@@ -567,6 +569,12 @@ class TestTokenFreeUrlKey:
         ("https://www.example.org;v=2;sesskey+={}", "https://www.example.org"),
         ("https://www.example.org#token%20={}", "https://www.example.org"),
         ("https://www.example.org#a=1&access_token+={}", "https://www.example.org"),
+        # A fragment holding a query of its own, the way a page routed by
+        # its fragment is linked.
+        ("https://www.example.org#?token+={}", "https://www.example.org"),
+        ("https://www.example.org#/callback?access_token%20={}",
+         "https://www.example.org"),
+        ("https://www.example.org#/a?b=1?sesskey+={}", "https://www.example.org"),
         ("?token%20={}", ""),
         (";token+={}", ""),
     ], ids=[
@@ -575,7 +583,8 @@ class TestTokenFreeUrlKey:
         "escaped twice", "name too long to read", "user-info",
         "tab in the host", "tab in the user-info", "newline and a port",
         "no scheme", "after the host", "second after the host",
-        "fragment", "second in the fragment", "query alone",
+        "fragment", "second in the fragment", "query in the fragment",
+        "query after a route", "second query in the fragment", "query alone",
         "path parameter alone",
     ])
     def test_what_was_left_out_is_never_handed_back(self, url, front):

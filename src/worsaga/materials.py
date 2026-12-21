@@ -206,10 +206,14 @@ def _holds_a_named_credential(text: str) -> bool:
 
     For the parts of a URL the query parser does not take apart: path
     parameters, a fragment, and whatever follows a ``;`` in an authority.
+    A ``?`` begins a piece too, because a fragment can hold a query of
+    its own: a page routed by its fragment reads ``#/callback?name=value``
+    the way a server reads a query string, and without the split the
+    name read here would be ``/callback?name``.
     """
     return any(
         _names_a_credential(piece.partition("=")[0])
-        for piece in re.split(r"[&;]", text)
+        for piece in re.split(r"[&;?]", text)
         if "=" in piece
     )
 
