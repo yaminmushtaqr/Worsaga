@@ -1634,22 +1634,28 @@ def _not_its_own(
     return "; ".join(parts) or None
 
 
+#: The table that shows a database is a store of each kind: the one it
+#: keeps its own record in, whose columns nothing else would choose.
+#: Every release has made it, together with the rest of the store's
+#: tables, so no store is without it. The other tables are no evidence
+#: on their own: a table of settings is anybody's, ``pages(doc_id, page,
+#: text)`` is how anybody's notes might be kept, and a log of runs with
+#: a site and a summary could be any tool's.
+_EVIDENCE = {"cache": "items", "index": "documents"}
+
+
 def _compared(
     kind: str, objects: dict[str, tuple[str, frozenset[str] | None]],
 ) -> bool:
-    """Whether a table that is Worsaga's own, column for column, is there.
+    """Whether the table that shows a file is a store of *kind* is there.
 
-    Not the table of settings, which anybody's database may have, and not
-    one known by its name alone - what SQLite keeps behind a full-text
-    table, or a full-text table it cannot read. Without one, nothing in
-    the file shows it is a store, whatever it is called.
+    It has to be the store's own record (:data:`_EVIDENCE`), column for
+    column. Without it, nothing in the file shows it is a store, whatever
+    its tables are called and however they are shaped.
     """
-    own = _own_columns(kind)
-    return any(
-        otype == "table" and name != "meta" and own.get(name) is not None
-        and columns == own[name]
-        for name, (otype, columns) in objects.items()
-    )
+    name = _EVIDENCE[kind]
+    own = _own_columns(kind).get(name)
+    return own is not None and objects.get(name) == ("table", own)
 
 
 def _survey(path: Path, kind: str) -> dict[str, Any]:
@@ -1668,8 +1674,9 @@ def _survey(path: Path, kind: str) -> dict[str, Any]:
 
     What a database holds is judged before what its version marker
     says: a marker is one row anybody's table of that name can hold,
-    and a file is taken for a store this build cannot read only on the
-    evidence of tables that are Worsaga's own, column for column.
+    and a file is taken for a store at all, readable or not, only on the
+    evidence of the store's own record, column for column
+    (:func:`_compared`).
     """
     spec = _STORES[kind]
     info = _lstat(path)
@@ -1729,10 +1736,10 @@ def _survey(path: Path, kind: str) -> dict[str, Any]:
         if not _compared(kind, objects):
             return {
                 "state": "foreign",
-                "reason": "none of its tables is one Worsaga keeps its data "
-                          "in, column for column: what it holds is known by "
-                          "name alone, so it is not known to be one of "
-                          "Worsaga's stores",
+                "reason": f"it has no {_EVIDENCE[kind]} table shaped as "
+                          f"Worsaga's {spec['label'].lower()} makes it, and "
+                          "what else it holds could be anybody's, so it is "
+                          "not known to be one of Worsaga's stores",
             }
         if newer:
             return {

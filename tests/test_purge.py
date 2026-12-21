@@ -2315,6 +2315,74 @@ class TestAFileThatIsNotAWorsagaStore:
         assert default_index_path().read_bytes() == before
         assert "not shaped like Worsaga's" in " ".join(out.split())
 
+    @pytest.mark.parametrize("marker", [None, "1", "99"])
+    @pytest.mark.parametrize("extra", [
+        [], ["--all-accounts"], ["--all-accounts", "--quarantined"],
+    ])
+    def test_a_notes_database_with_a_common_pages_table_is_not_the_index(
+        self, extra, marker, capsys,
+    ):
+        """Pages of somebody's notes, shaped as anybody would shape them.
+
+        The search index's full-text table has these three columns too,
+        but nothing about them is Worsaga's alone: only its own table of
+        documents shows a file is the index, with or without a version
+        marker beside it.
+        """
+        conn = sqlite3.connect(default_index_path())
+        try:
+            conn.execute(
+                "CREATE TABLE pages (doc_id INTEGER, page INTEGER, text TEXT)"
+            )
+            conn.execute("INSERT INTO pages VALUES (1, 1, 'lecture notes')")
+            if marker is not None:
+                conn.execute(
+                    "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+                )
+                conn.execute(
+                    "INSERT INTO meta VALUES ('schema_version', ?)", (marker,),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+        before = default_index_path().read_bytes()
+
+        _, listing = _run_json(["purge", "--index", *extra], capsys)
+        code, out, _ = _run(["purge", "--index", *extra, "--yes"], capsys)
+
+        target = _target(listing, "index")
+        assert target["removal"] is None
+        assert target["actions"] == []
+        assert code == 1
+        assert default_index_path().read_bytes() == before
+        assert "not known to be one of Worsaga's stores" in " ".join(out.split())
+
+    @pytest.mark.parametrize("extra", [[], ["--all-accounts", "--quarantined"]])
+    def test_a_log_of_runs_alone_is_not_the_cache(self, extra, capsys):
+        """Another tool's record of its runs, under the cache's name for one."""
+        conn = sqlite3.connect(default_cache_path())
+        try:
+            conn.execute(
+                "CREATE TABLE sync_runs (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                " site TEXT NOT NULL, started_at INTEGER NOT NULL,"
+                " finished_at INTEGER NOT NULL, summary TEXT NOT NULL)"
+            )
+            conn.execute(
+                "INSERT INTO sync_runs (site, started_at, finished_at, summary)"
+                " VALUES ('photos', 1, 2, 'ok')"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        before = default_cache_path().read_bytes()
+
+        _, listing = _run_json(["purge", "--cache", *extra], capsys)
+        code, _, _ = _run(["purge", "--cache", *extra, "--yes"], capsys)
+
+        assert _target(listing, "cache")["removal"] is None
+        assert code == 1
+        assert default_cache_path().read_bytes() == before
+
     def test_a_version_marker_does_not_make_other_tables_worsagas(
         self, capsys,
     ):
