@@ -1712,8 +1712,19 @@ def _supported(material: dict[str, Any]) -> bool:
 
 
 def _fetchable(file_url: Any) -> bool:
-    """Whether *file_url* is something a download could be asked for."""
+    """Whether *file_url* is something a download could be asked for.
+
+    Can be asked for, not will be: the client still refuses a link that
+    does not lead to the site (``invalid_url``).
+    """
     return isinstance(file_url, str) and bool(file_url.strip())
+
+
+#: :class:`~worsaga.client.DownloadError` codes for a download refused
+#: here, before any request left: by the client, for a link that does not
+#: lead to the site, and by the MCP server's download policy. Neither is a
+#: file fetched from anybody's Moodle, which is what the budget counts.
+_REFUSED_BEFORE_ANY_REQUEST = frozenset({"invalid_url", "download_refused"})
 
 
 #: What ``index`` reports for an index this build cannot read at all.
@@ -2235,6 +2246,12 @@ def build_text_index(
                 try:
                     data = client.download_file(material["file_url"])
                 except DownloadError as exc:
+                    if exc.code in _REFUSED_BEFORE_ANY_REQUEST:
+                        # Nothing was fetched, so nothing is spent. Charged,
+                        # a file refused on every run held the place of the
+                        # one after it, run after run, and a build of one
+                        # file never reached a file it could read.
+                        fetches -= 1
                     failed += 1
                     course_complete = False
                     warnings.append(f"{shortname or cid}: {shown_name}: {exc}")

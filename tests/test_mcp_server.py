@@ -1472,6 +1472,79 @@ class TestConfigurationErrorsNameNoLocalFile:
         assert _names_no_local_path(result, tmp_path)
 
 
+class _ARefusedFileFirst:
+    """One course: a file the policy refuses, listed before one it allows."""
+
+    base_url = "https://moodle.test.invalid"
+    verified_userid = 4242
+
+    def __init__(self):
+        self.downloads = []
+
+    def get_courses(self):
+        return [{"id": 201, "shortname": "ECON101", "fullname": "Economics"}]
+
+    def get_course_contents(self, course_id):
+        def module(module_id, name, mimetype):
+            return {"id": module_id, "name": name, "modname": "resource",
+                    "contents": [{
+                        "type": "file", "filename": name, "filepath": "/",
+                        "fileurl": f"{self.base_url}/pluginfile.php/{name}",
+                        "filesize": 40, "mimetype": mimetype,
+                        "timemodified": 1000,
+                    }]}
+
+        return [{"id": 10, "section": 1, "name": "Week 1", "modules": [
+            module(100, "bad.txt", "application/x-msdownload"),
+            module(101, "good.txt", "text/plain"),
+        ]}]
+
+    def download_file(self, fileurl):
+        self.downloads.append(fileurl)
+        return b"Elasticity measures how demand responds to price."
+
+
+class TestAPolicyRefusalSpendsNoDownload:
+    """A file refused before any request is made is not a file fetched.
+
+    Charged to the budget, a refused file listed first took the only
+    place a one-file build had, on every run, and the file after it was
+    never reached: two builds, no downloads, "budget exhausted, run
+    again".
+    """
+
+    def test_the_next_permitted_file_is_indexed(self):
+        client = _ARefusedFileFirst()
+        with patch.object(mcp_server, "_get_client", return_value=client):
+            result = mcp_server.build_search_index(max_files=1)
+            found = mcp_server.search_text("elasticity")
+        assert result["files_indexed"] == 1
+        assert result["files_failed"] == 1
+        assert result["budget_exhausted"] is False
+        assert [w for w in result["warnings"] if "bad.txt" in w]
+        assert [url.rsplit("/", 1)[-1] for url in client.downloads] == [
+            "good.txt",
+        ]
+        assert [hit["file_name"] for hit in found["hits"]] == ["good.txt"]
+
+    def test_a_link_refused_as_malformed_spends_nothing_either(self):
+        from worsaga.client import DownloadError
+        from worsaga.textindex import build_text_index
+
+        client = _ARefusedFileFirst()
+        fetch = client.download_file
+
+        def download_file(fileurl):
+            if fileurl.endswith("bad.txt"):
+                raise DownloadError("invalid_url", "'bad.txt': not this site")
+            return fetch(fileurl)
+
+        client.download_file = download_file
+        result = build_text_index(client, max_files=1)
+        assert result["files_indexed"] == 1
+        assert result["budget_exhausted"] is False
+
+
 class TestUnreadableStores:
     """The default tools that open a store, on one this build cannot use.
 
