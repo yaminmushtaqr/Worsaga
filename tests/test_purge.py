@@ -1451,6 +1451,110 @@ class TestAStoreOverrideThatIsALink:
         assert "is a symbolic link" in " ".join(out.split())
 
 
+def _link_directory(real, link, kind):
+    """Make *link* lead to the directory *real*: a symbolic link or a junction."""
+    if kind == "junction":
+        if sys.platform != "win32":
+            pytest.skip("junctions are Windows's")
+        import _winapi
+
+        _winapi.CreateJunction(str(real), str(link))
+        return
+    try:
+        os.symlink(real, link, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("this platform will not create a symbolic link here")
+
+
+class TestEveryLocationThatIsALink:
+    """A downloads or state directory, or a store where it is by default,
+    named by a link: the purge neither follows it nor removes it."""
+
+    @pytest.mark.parametrize("kind", ["symlink", "junction"])
+    def test_a_downloads_directory_is_not_emptied(
+        self, kind, tmp_path, monkeypatch, capsys,
+    ):
+        real = tmp_path / "somebody's folder"
+        real.mkdir()
+        (real / "thesis.docx").write_bytes(b"years of work")
+        link = tmp_path / "downloads-link"
+        _link_directory(real, link, kind)
+        monkeypatch.setenv("WORSAGA_DOWNLOADS_DIR", str(link))
+
+        code, out, _ = _run(["purge", "--downloads", "--yes"], capsys)
+
+        assert code == 1
+        assert (real / "thesis.docx").read_bytes() == b"years of work"
+        assert os.path.lexists(link)
+        said = " ".join(out.split())
+        assert f"refusing to empty {link}" in said
+        assert "symbolic link" in said or "junction" in said
+
+    @pytest.mark.parametrize("kind", ["symlink", "junction"])
+    def test_a_state_directory_is_not_emptied(
+        self, kind, tmp_path, monkeypatch, capsys,
+    ):
+        real = tmp_path / "state-elsewhere"
+        monkeypatch.setenv("WORSAGA_STATE_DIR", str(real))
+        records = _seed_state()
+        link = tmp_path / "state-link"
+        _link_directory(real, link, kind)
+        monkeypatch.setenv("WORSAGA_STATE_DIR", str(link))
+        before = _snapshot(real)
+
+        code, out, _ = _run(["purge", "--state", "--yes"], capsys)
+
+        assert code == 1
+        assert _snapshot(real) == before and all(path.exists() for path in records)
+        assert os.path.lexists(link)
+        assert f"{link} is a" in " ".join(out.split())
+
+    def test_a_store_where_it_is_by_default(self, tmp_path, monkeypatch, capsys):
+        """No override to look at: the platform's own name for it is a link."""
+        import platformdirs
+
+        data = tmp_path / "data"
+        data.mkdir()
+        monkeypatch.setattr(platformdirs, "user_data_dir", lambda *a, **k: str(data))
+        monkeypatch.delenv("WORSAGA_CACHE_PATH")
+        real = tmp_path / "elsewhere.db"
+        _fill_cache(SITE, MINE, 1, path=real)
+        try:
+            os.symlink(real, data / "cache.db")
+        except (OSError, NotImplementedError):
+            pytest.skip("this platform will not create a symbolic link here")
+        assert default_cache_path() == real.resolve()
+        before = real.read_bytes()
+
+        code, out, _ = _run(
+            ["purge", "--cache", "--all-accounts", "--yes"], capsys,
+        )
+
+        assert code == 1
+        assert real.read_bytes() == before
+        assert (data / "cache.db").is_symlink()
+        assert "is a symbolic link" in " ".join(out.split())
+
+    @pytest.mark.parametrize("kind", ["symlink", "junction"])
+    def test_a_link_further_up_is_how_the_place_is_spelled(
+        self, kind, tmp_path, monkeypatch, capsys,
+    ):
+        """macOS's /var is a link to /private/var: a parent is followed."""
+        real = tmp_path / "real-parent"
+        real.mkdir()
+        spelled = tmp_path / "spelled-parent"
+        _link_directory(real, spelled, kind)
+        monkeypatch.setenv("WORSAGA_DOWNLOADS_DIR", str(spelled / "downloads"))
+        downloads = _seed_downloads()
+
+        code, _, _ = _run(["purge", "--downloads", "--yes"], capsys)
+
+        assert code == 0
+        assert not downloads.exists()
+        assert not (real / "downloads").exists()
+        assert real.is_dir() and os.path.lexists(spelled)
+
+
 # ── Auto-sync ─────────────────────────────────────────────────────
 
 

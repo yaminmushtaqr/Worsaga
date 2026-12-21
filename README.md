@@ -1302,8 +1302,13 @@ What that does and does not do:
   SQLite at all, or a database holding anything Worsaga never creates — a
   table of another name, or one that shares a name with one of Worsaga's
   and has other columns, whatever version marker it carries — is refused
-  whatever flags are given. So is a store override that is a symbolic
-  link: the purge neither follows it nor removes it in the file's place.
+  whatever flags are given. So is a store, the downloads directory or the
+  state directory whose own name is a link — a symbolic link or, on
+  Windows, a junction — whether an override names it or it is where
+  Worsaga puts it by default: the purge neither follows it nor removes it
+  in its place. A link further up the path (macOS's `/var`, say) is how
+  the system spells the place, and is followed as everything else
+  follows it.
   `--all-accounts` removes a store this version cannot read — one a newer
   Worsaga wrote, or a damaged one, made of Worsaga's own tables — as a
   whole file, and says that whose data it held could not be told. Two

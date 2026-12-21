@@ -86,6 +86,8 @@ import time
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
+import platformdirs
+
 from worsaga import autosync
 from worsaga import cache as cache_store
 from worsaga import config
@@ -1078,10 +1080,15 @@ def _downloads_location(creds_path: str | Path | None) -> dict[str, Any]:
         # home directory or a drive is not walked to answer "where are
         # things": it is reported as not Worsaga's, which is the useful
         # part.
-        unsafe = (
-            downloads_refusal(downloads, others=_other_locations(creds_path))
-            if there else None
-        )
+        named = _given_link("downloads")
+        if named is not None:
+            unsafe: str | None = _linked_downloads(*named, downloads)
+        elif there:
+            unsafe = downloads_refusal(
+                downloads, others=_other_locations(creds_path),
+            )
+        else:
+            unsafe = None
         if unsafe is not None:
             entry["note"] = (
                 f"not measured. 'worsaga purge --downloads' answers: {unsafe}"
@@ -1677,31 +1684,63 @@ def _new_store_target(
     }
 
 
-def _given_link(variable: str) -> Path | None:
-    """The path *variable* names, when its last component is a link.
+def _data_dir() -> Path:
+    """Where the stores, the downloads and the state live by default.
 
-    Every override is resolved before it is used, which is what lets two
-    locations be told apart and is wrong for this one question: resolved,
-    a link is the file it leads to, and that is a regular file. So the
-    name as given is looked at too, without following it. A value that is
-    not used (empty, or refused for being relative) names nothing.
+    As the platform names it, before anything resolves it.
     """
+    return Path(platformdirs.user_data_dir(config._APP_NAME))
+
+
+#: Each location a purge deletes or empties: the variable that moves it,
+#: and where it is otherwise, both as named, before anything resolves
+#: them (:func:`worsaga.config.default_state_dir` and the others resolve
+#: both the same way).
+_NAMED_LOCATIONS: dict[str, tuple[str, Any]] = {
+    "cache": ("WORSAGA_CACHE_PATH", lambda: _data_dir() / "cache.db"),
+    "index": ("WORSAGA_INDEX_PATH", lambda: _data_dir() / "search.db"),
+    "downloads": ("WORSAGA_DOWNLOADS_DIR", lambda: _data_dir() / "downloads"),
+    "state": ("WORSAGA_STATE_DIR", _data_dir),
+}
+
+
+def _given_link(name: str) -> tuple[Path, str] | None:
+    """The location *name* as named, and what link it is, if it is one.
+
+    Every location is resolved before it is used, which is what lets two
+    of them be told apart and is wrong for this one question: resolved,
+    a link is what it leads to, and that is a regular file or directory.
+    So the name as given — the override, or where the platform puts it
+    when there is none — is looked at too, without following it: a
+    symbolic link, or a Windows junction or mount point, which follow the
+    same way and which ``is_symlink`` does not report on every supported
+    Python. Only the last component is: a parent that is a link (macOS's
+    ``/var``, say) is how the system spells a place, and is followed as
+    everything else follows it. ``(path, "a symbolic link")`` or
+    ``(path, "a junction")``, else None.
+    """
+    variable, default = _NAMED_LOCATIONS[name]
     raw = os.environ.get(variable, "").strip()
-    if not raw:
-        return None
+    given: Path | None = None
+    if raw:
+        try:
+            given = Path(raw).expanduser()
+        except RuntimeError:
+            given = Path(raw)
+        if not given.is_absolute():
+            # Refused for being relative, so the default is used.
+            given = None
     try:
-        given = Path(raw).expanduser()
-    except RuntimeError:
-        given = Path(raw)
-    if not given.is_absolute():
-        return None
-    try:
+        given = given or default()
         info = os.lstat(given)
-    except OSError:
+    except (OSError, ValueError):
         return None
-    junction = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1)
-    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) == junction:
-        return given
+    if stat.S_ISLNK(info.st_mode):
+        return given, "a symbolic link"
+    if getattr(info, "st_reparse_tag", 0) == getattr(
+        stat, "IO_REPARSE_TAG_MOUNT_POINT", -1,
+    ):
+        return given, "a junction"
     return None
 
 
@@ -1968,6 +2007,17 @@ def downloads_refusal(
     )
 
 
+def _linked_downloads(link: Path, what: str, path: Path) -> str:
+    """Why the downloads directory named by a link is not emptied."""
+    return (
+        f"refusing to empty {link}: it is {what} (to {path}). Worsaga only "
+        "clears a downloads directory that is its own, and neither follows a "
+        "link to one nor removes the link in its place. Point "
+        "WORSAGA_DOWNLOADS_DIR at the directory itself, or remove what you "
+        "want gone from it yourself."
+    )
+
+
 def _downloads_target(creds_path: str | Path | None = None) -> dict[str, Any]:
     target: dict[str, Any] = {
         "name": "downloads",
@@ -1985,6 +2035,10 @@ def _downloads_target(creds_path: str | Path | None = None) -> dict[str, Any]:
     try:
         path = config.default_downloads_dir()
         target["path"] = str(path)
+        named = _given_link("downloads")
+        if named is not None:
+            target.update(path=str(named[0]), exists=True, measured=False)
+            return _refused(target, _linked_downloads(*named, path))
         target["exists"] = path.is_dir()
         if not target["exists"]:
             if os.path.lexists(path):
@@ -2052,6 +2106,16 @@ def _state_target() -> dict[str, Any]:
             "been recorded"
         ),
     }
+    named = _given_link("state")
+    if named is not None:
+        link, what = named
+        target.update(path=str(link), exists=True)
+        return _refused(target, (
+            f"{link} is {what} (to {directory}), and Worsaga neither follows "
+            "a link to its state directory nor removes one in its place. "
+            "Nothing was touched. Point WORSAGA_STATE_DIR at the directory "
+            "itself."
+        ))
     try:
         files = [item for item in _state_files() if item["exists"]]
     except OSError as exc:
@@ -2810,9 +2874,9 @@ def _store_target_for(
 ) -> dict[str, Any]:
     """:func:`_store_target` for the configured path, or why there is none.
 
-    A store whose override names a link is refused as a link here, by
-    the name that was given, before it is described as the file the
-    link leads to.
+    A store whose name is a link, whether an override gave it or it is
+    the default, is refused as a link here, by that name, before it is
+    described as the file the link leads to (:func:`_given_link`).
     """
     spec = _STORES[kind]
     try:
@@ -2822,15 +2886,15 @@ def _store_target_for(
             f"where it is could not be worked out ({exc}). Nothing was "
             "touched."
         ))
-    link = None if demo_file else _given_link(spec["variable"])
-    if link is not None:
+    named = None if demo_file else _given_link(kind)
+    if named is not None:
+        link, what = named
         target = _new_store_target(kind, link, demo_file=demo_file)
         target["exists"] = True
         return _refused(target, (
-            f"{link} is a symbolic link (to {path}), and Worsaga neither "
-            "follows a link to a store nor removes one in its place. "
-            f"Nothing was touched. Point {spec['variable']} at the file "
-            "itself."
+            f"{link} is {what} (to {path}), and Worsaga neither follows a "
+            "link to a store nor removes one in its place. Nothing was "
+            f"touched. Point {spec['variable']} at the file itself."
         ))
     return _store_target(kind, path, demo_file=demo_file, options=options)
 
