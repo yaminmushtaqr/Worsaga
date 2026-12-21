@@ -54,10 +54,13 @@ otherwise.
 and ``worsaga search-text`` promise to make no network request, so in a
 fresh process they have no verified identity. With one account on an
 origin that costs nothing. With two, neither can be attributed, so both
-report nothing rather than showing one account's data to the other; a
-command that authenticates (``worsaga sync``) is what resolves it, and in
-a warmed-up process — the MCP server after a sync — the identity is
-already known and the read is exact.
+report nothing rather than showing one account's data to the other. A
+command-line read never verifies an identity, so there the remedy is a
+store of each account's own (``WORSAGA_CACHE_PATH``,
+``WORSAGA_INDEX_PATH``) or removing every account's rows
+(``--all-accounts``) and syncing again. In a warmed-up process — the MCP
+server after a sync — the identity is already known and the read is
+exact.
 """
 
 from __future__ import annotations
