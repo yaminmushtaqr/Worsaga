@@ -638,7 +638,10 @@ def _build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--userid", dest="setup_userid", default=None, action=_UserIdOption, metavar="ID", help="Moodle user ID")
     sp.add_argument(
         "--save-to", dest="setup_save_to",
-        choices=("auto", "keyring", "file"), default="auto",
+        # None, not "auto", when it was not typed: --move-to-keyring
+        # refuses it typed at all, and the default is worked out where it
+        # is used.
+        choices=("auto", "keyring", "file"), default=None,
         help=(
             "Where to keep the token. auto (the default): the operating "
             "system's credential store (Windows Credential Manager, macOS "
@@ -5058,16 +5061,18 @@ def _refuse_move_with_other_options(args: argparse.Namespace) -> None:
     """
     if not getattr(args, "setup_move_to_keyring", False):
         return
+    # Whether each option was typed, not what it says: an empty --url or
+    # --token, or --save-to spelled as its default, was still given.
     if (
-        getattr(args, "url", None) or getattr(args, "setup_url", None)
-        or getattr(args, "token", None) or getattr(args, "setup_token", None)
+        any(
+            getattr(args, dest, None) is not None
+            for dest in (
+                "url", "setup_url", "token", "setup_token",
+                "userid", "setup_userid", "setup_save_to",
+            )
+        )
         or getattr(args, "token_stdin", False)
         or getattr(args, "setup_token_stdin", False)
-        or any(
-            getattr(args, dest, None) is not None
-            for dest in ("userid", "setup_userid")
-        )
-        or getattr(args, "setup_save_to", "auto") != "auto"
     ):
         _setup_fail(
             "--move-to-keyring moves the token already in the config file, "

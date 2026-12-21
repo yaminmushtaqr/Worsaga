@@ -926,6 +926,29 @@ class TestSetupMoveToken:
         assert code == 1
         assert "takes no --url" in err
 
+    @pytest.mark.parametrize("given", [
+        ["--save-to", "auto"], ["--url="], ["--token="],
+        ["--url=", "setup"], ["--token=", "setup"],
+    ], ids=["save-to-auto", "url-empty", "token-empty",
+            "top-url-empty", "top-token-empty"])
+    def test_an_option_given_empty_or_as_its_default_is_still_given(
+        self, memory_store, config_path, capsys, given,
+    ):
+        """Typed, an option is refused whatever its value: an empty
+        --url or --token, or --save-to spelled as its default, is still
+        something --move-to-keyring takes no part in."""
+        _write(config_path, url=SITE, userid=42, token=FILE_TOKEN)
+        argv = (
+            [*given, "--move-to-keyring"] if given[-1] == "setup"
+            else ["setup", "--move-to-keyring", *given]
+        )
+
+        code, _, err = _run(argv, capsys)
+
+        assert code == 1
+        assert "takes no --url" in err
+        assert memory_store.entries == {}
+
     def test_json(self, memory_store, config_path, capsys):
         _write(config_path, url=SITE, userid=42, token=FILE_TOKEN)
 
