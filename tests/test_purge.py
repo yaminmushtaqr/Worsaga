@@ -1555,6 +1555,25 @@ class TestEveryLocationThatIsALink:
         assert real.is_dir() and os.path.lexists(spelled)
 
 
+class TestTheStateDirectoryIsNeverWhereTheCommandRuns:
+    def test_its_records_go_and_the_directory_stays(
+        self, monkeypatch, capsys,
+    ):
+        """Linux and macOS would remove an empty working directory."""
+        records = _seed_state()
+        state = default_state_dir()
+        monkeypatch.chdir(state)
+
+        code, result = _run_json(["purge", "--state", "--yes"], capsys)
+
+        assert code == 0
+        assert not any(path.exists() for path in records)
+        assert state.is_dir()
+        target = _target(result, "state")
+        assert target["status"] == "deleted"
+        assert not any("remove_dir" in action for action in target["actions"])
+
+
 # ── Auto-sync ─────────────────────────────────────────────────────
 
 

@@ -2178,6 +2178,29 @@ def _write_in_progress(
     return None
 
 
+def _kept_however_empty(directory: Path) -> bool:
+    """Whether *directory* is one a purge never removes, empty or not.
+
+    The root of a drive or filesystem, a mount point, a home directory or
+    anything holding one, and the directory the command is running in or
+    anything holding it, each compared by what the filesystem says it is
+    (:func:`_encloses`). ``WORSAGA_STATE_DIR`` can name any of them, and
+    Linux and macOS let an empty working directory be removed from under
+    the shell that is in it.
+    """
+    resolved = _resolved(directory)
+    if resolved.parent == resolved or os.path.ismount(resolved):
+        return True
+    for place in (Path.home, Path.cwd):
+        try:
+            here = place()
+        except (RuntimeError, OSError):
+            continue
+        if _encloses(resolved, here):
+            return True
+    return False
+
+
 def _state_dir_action(
     target: dict[str, Any], targets: list[dict[str, Any]],
 ) -> None:
@@ -2186,11 +2209,15 @@ def _state_dir_action(
     Only then, and only as a listed action: a directory is removed when
     the preview said it would be. Everything in it has to be on the way
     out already — a state record, or a store or a downloads directory
-    this same purge removes whole — and nothing else may be there.
+    this same purge removes whole — and nothing else may be there. Nor
+    may it be a directory no purge removes however empty it is
+    (:func:`_kept_however_empty`); its records go all the same.
     """
     if target["status"] != "planned":
         return
     directory = Path(target["path"])
+    if _kept_however_empty(directory):
+        return
     try:
         names = os.listdir(directory)
     except OSError:

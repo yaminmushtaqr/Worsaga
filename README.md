@@ -1290,6 +1290,10 @@ What that does and does not do:
   directory you put inside it is still that store or directory and goes
   as one. `--downloads` empties the downloads directory and then removes
   the empty directory itself, both as listed, and touches nothing else.
+  `--state` removes the state directory itself only when the purge has
+  left it empty, and never when it is your home directory or the directory
+  you are running in (or holds either), a drive root or a mount point:
+  the records in it go, and the directory stays.
   It refuses outright if `WORSAGA_DOWNLOADS_DIR` points at your home
   directory or the directory you are running in (or anything containing
   either, however it is spelled), a drive root or mount point, a
