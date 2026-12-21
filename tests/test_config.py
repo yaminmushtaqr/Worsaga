@@ -73,6 +73,58 @@ class TestConfigLoad:
         assert cfg.token == "file_tok"
         assert cfg.userid == 99
 
+    @pytest.mark.parametrize("url", [12345, ["https://file.example.com"], {"a": 1}, True])
+    def test_a_url_that_is_not_text_is_refused_as_a_value_error(
+        self, tmp_path, monkeypatch, url,
+    ):
+        """Every caller reports a ValueError; this was an AttributeError."""
+        for name in ("WORSAGA_URL", "WORSAGA_TOKEN", "WORSAGA_USERID"):
+            monkeypatch.delenv(name, raising=False)
+        cfg_file = tmp_path / "config.json"
+        cfg_file.write_text(json.dumps({"url": url, "token": "file_tok"}))
+
+        with pytest.raises(ValueError) as exc_info:
+            MoodleConfig.load(creds_path=cfg_file)
+
+        message = str(exc_info.value)
+        assert "'url' in the credentials file must be text" in message
+        assert "12345" not in message and "file.example.com" not in message
+
+    def test_a_url_that_is_not_text_reaches_doctor_as_an_answer(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        from worsaga.cli import main
+
+        for name in ("WORSAGA_URL", "WORSAGA_TOKEN", "WORSAGA_USERID"):
+            monkeypatch.delenv(name, raising=False)
+        cfg_file = tmp_path / "config.json"
+        cfg_file.write_text(json.dumps({"url": 12345, "token": "file_tok"}))
+        monkeypatch.setenv("WORSAGA_CREDS_PATH", str(cfg_file))
+
+        with pytest.raises(SystemExit):
+            main(["--json", "doctor"])
+
+        report = json.loads(capsys.readouterr().out)
+        assert report["ok"] is False
+
+    def test_a_url_that_is_not_text_reaches_an_mcp_host_as_an_answer(
+        self, tmp_path, monkeypatch,
+    ):
+        pytest.importorskip("mcp")
+        from worsaga import mcp_server
+
+        for name in ("WORSAGA_URL", "WORSAGA_TOKEN", "WORSAGA_USERID"):
+            monkeypatch.delenv(name, raising=False)
+        cfg_file = tmp_path / "config.json"
+        cfg_file.write_text(json.dumps({"url": 12345, "token": "file_tok"}))
+        monkeypatch.setenv("WORSAGA_CREDS_PATH", str(cfg_file))
+        monkeypatch.setattr(mcp_server, "_client", None)
+
+        answer = mcp_server.get_connection_info()
+
+        assert answer["error_code"] == "auth"
+        assert "'url' in the credentials file must be text" in answer["error"]
+
     def test_missing_url_raises(self, monkeypatch):
         monkeypatch.delenv("WORSAGA_URL", raising=False)
         monkeypatch.delenv("WORSAGA_TOKEN", raising=False)

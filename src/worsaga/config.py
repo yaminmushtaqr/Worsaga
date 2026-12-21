@@ -262,6 +262,12 @@ _BAD_FILE_TOKEN = (
     "here. Run 'worsaga setup' again to write it."
 )
 
+_BAD_FILE_URL = (
+    "The 'url' in the credentials file must be text: the Moodle site "
+    "address, in quotes. The value it holds is not repeated here. Run "
+    "'worsaga setup' again to write it."
+)
+
 
 def points_to_store(creds: object) -> bool:
     """Whether a config file's contents say the token is in the store."""
@@ -889,6 +895,11 @@ class MoodleConfig:
                 remember_secret(creds.get("token"))
                 if need_file_url:
                     resolved_url = creds.get("url", "")
+                    if resolved_url is not None and not isinstance(resolved_url, str):
+                        # A number or a list is no address, and every
+                        # caller expects a refusal it can report, not a
+                        # failure halfway through reading one.
+                        raise ValueError(_BAD_FILE_URL)
                 if need_file_token:
                     file_token = creds.get("token", "")
                     if file_token is not None and not isinstance(file_token, str):
