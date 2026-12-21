@@ -253,7 +253,9 @@ PRIVATE_FILE_NAMES='newplan[.]md|oldplan[.]md|plan-private[.]md|notes-private|se
 # the thing to look at. Links are recorded as "path -> target" and their
 # targets scanned; they are not followed. Anything in an artifact that is
 # not a regular file is a finding rather than a silent skip, which is what
-# `find -type f` used to make it.
+# `find -type f` used to make it -- and it is found in the archive's own
+# member list, before anything is unpacked, because what a link turns into
+# on disk depends on what unpacks it and on where (see unpack.py below).
 #
 # A finding says where, and which pattern: the file, the line number, and
 # the label of the scan that found it. It never prints the text that
@@ -443,6 +445,182 @@ for name, lines in (
 for message in errors:
     print(message, file=sys.stderr)
 sys.exit(1 if errors else 0)
+PY
+
+# Unpack one distribution into a directory of its own -- after reading
+# its member list and refusing anything a distribution has no business
+# holding. Nothing is written until the whole list has been accepted.
+#
+# What is refused, and why each one is a member the scans would not see:
+#
+#   - A symbolic or hard link, a device, a FIFO: anything that is not a
+#     regular file or a directory. A link is a name for some other file,
+#     and unpacking it is where the platforms part company. One tar
+#     creates the link; another, where links need a privilege, copies the
+#     target in its place or stops because the target does not exist; and
+#     unpacking a wheel turns a link entry into an ordinary file holding
+#     the target's path. Whether the audit reported the link, scanned a
+#     stand-in, or failed for an unrelated-looking reason depended on the
+#     machine. Read from the member list, the answer is the same
+#     everywhere, and it is the list an installer reads.
+#   - A name listed twice, or two names that differ only in letter case.
+#     The later one overwrites the earlier -- for the second kind, on any
+#     file system that ignores case -- so the earlier member is in the
+#     archive, is not on disk, and is never scanned.
+#   - An absolute path, or one that climbs out with "..": it would be
+#     written, if at all, somewhere the scans do not look.
+#
+# Then every member is written with a create-only open, so two members
+# cannot land on one file whatever the file system makes of their names,
+# and the files on disk are compared with the names in the list. A member
+# that did not arrive under its own name -- a file system that could not
+# hold the name, or held it as something else -- fails the audit, because
+# the scans below read the disk and would otherwise pass over it.
+#
+# Exit status: 0 unpacked, 3 refused for what the archive holds, anything
+# else could not be read. A complaint names the member and never a link's
+# target; the caller shows each line through show_safely.
+cat > "$WORK/unpack.py" <<'PY'
+import gzip
+import os
+import shutil
+import stat
+import sys
+import tarfile
+import zipfile
+
+kind, archive, destination = sys.argv[1], sys.argv[2], sys.argv[3]
+
+REFUSED = 3
+NOT_A_FILE = "a member that is neither a file nor a directory"
+TAR_KINDS = {
+    tarfile.SYMTYPE: "a symbolic link",
+    tarfile.LNKTYPE: "a hard link",
+    tarfile.CHRTYPE: "a character device",
+    tarfile.BLKTYPE: "a block device",
+    tarfile.FIFOTYPE: "a FIFO",
+}
+ZIP_KINDS = {
+    stat.S_IFLNK: "a symbolic link",
+    stat.S_IFCHR: "a character device",
+    stat.S_IFBLK: "a block device",
+    stat.S_IFIFO: "a FIFO",
+}
+
+
+def stop(status, lines):
+    for line in lines:
+        print(line, file=sys.stderr)
+    sys.exit(status)
+
+
+def tar_members(handle):
+    """Yield (name, what is wrong with its kind, is a file, how to read it)."""
+    for member in handle.getmembers():
+        if member.type in (tarfile.REGTYPE, tarfile.AREGTYPE):
+            yield member.name, None, True, lambda m=member: handle.extractfile(m)
+        elif member.type == tarfile.DIRTYPE:
+            yield member.name, None, False, None
+        else:
+            yield member.name, TAR_KINDS.get(member.type, NOT_A_FILE), False, None
+
+
+def zip_members(handle):
+    for info in handle.infolist():
+        # The upper half of the external attributes is a Unix mode when
+        # the archive was written on one, and that is where a link entry
+        # says it is a link. Zero means no type was recorded.
+        recorded = stat.S_IFMT(info.external_attr >> 16)
+        if info.is_dir():
+            wrong = None if recorded in (0, stat.S_IFDIR) else NOT_A_FILE
+            if info.file_size:
+                # Unpacking makes the directory and drops the bytes.
+                wrong = "a directory entry that carries data"
+            yield info.filename, wrong, False, None
+        elif recorded in (0, stat.S_IFREG):
+            yield info.filename, None, True, lambda i=info: handle.open(i)
+        else:
+            yield info.filename, ZIP_KINDS.get(recorded, NOT_A_FILE), False, None
+
+
+def unpack(members):
+    problems = []
+    files = []
+    exact = set()
+    folded = set()
+    for name, wrong, is_file, reader in members:
+        # Both separators, on every platform: a backslash is a separator
+        # to the file system this may be unpacked on next.
+        parts = [part for part in name.replace("\\", "/").split("/")
+                 if part not in ("", ".")]
+        key = "/".join(parts)
+        if wrong:
+            problems.append(f"{name}: {wrong}, not a regular file")
+        if not parts:
+            # The archive's own root, listed as a directory, is nothing
+            # to unpack. A file there has no name to be written under.
+            if is_file:
+                problems.append(f"{name}: a file with no name")
+            continue
+        if name.startswith(("/", "\\")) or (
+            name[1:2] == ":" and name[0].isalpha()
+        ):
+            problems.append(f"{name}: an absolute path")
+        elif ".." in parts:
+            problems.append(f"{name}: a path that climbs out with ..")
+        elif key in exact:
+            problems.append(f"{name}: listed more than once")
+        elif key.casefold() in folded:
+            problems.append(
+                f"{name}: the same name as another member but for letter case"
+            )
+        exact.add(key)
+        folded.add(key.casefold())
+        if is_file:
+            files.append((key, reader))
+    if problems:
+        stop(REFUSED, problems)
+
+    for key, reader in files:
+        # Joined by hand: os.path.join would let a part that names a
+        # drive throw away everything before it.
+        target = destination + os.sep + key.replace("/", os.sep)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with reader() as source, open(target, "xb") as sink:
+            shutil.copyfileobj(source, sink)
+
+    arrived = set()
+    for directory, _, names in os.walk(destination):
+        for name in names:
+            path = os.path.relpath(os.path.join(directory, name), destination)
+            arrived.add(path.replace(os.sep, "/"))
+    listed = {key for key, _ in files}
+    if arrived != listed:
+        stop(REFUSED, [
+            f"{len(listed - arrived)} member(s) did not arrive on disk under "
+            "their own names, so the scans would not have read them"
+        ])
+
+
+try:
+    os.makedirs(destination, exist_ok=True)
+    if kind == "sdist":
+        # Read to the end first: the tar reader stops at the end-of-archive
+        # marker, before the checksum that says the stream arrived whole.
+        with gzip.open(archive) as stream:
+            while stream.read(1 << 20):
+                pass
+        with tarfile.open(archive, "r:gz") as handle:
+            unpack(tar_members(handle))
+    else:
+        with zipfile.ZipFile(archive) as handle:
+            unpack(zip_members(handle))
+except FileExistsError:
+    stop(REFUSED, ["two members unpack to one file on this file system"])
+except Exception as error:
+    # Any failure at all fails the audit. The kind of failure is printed
+    # and nothing else: the text of one can carry a member's name.
+    stop(1, [f"not unpacked: {type(error).__name__}"])
 PY
 
 # Print the lines on stdin, indented, withholding any that would reveal
@@ -693,7 +871,7 @@ scan_classified() {
 # directory that is about to be uploaded, not of the parts of it the audit
 # happened to like. Done in Python because the checksum command is spelled
 # differently on Linux and macOS, and Python is already required here for
-# the build and the wheel scan.
+# the build and for unpacking.
 artifact_digests() {
     python - "$1" <<'PY'
 import hashlib
@@ -721,6 +899,25 @@ PY
 # sdist was covered for by the wheel beside it.
 holds_files() {
     [ -n "$(find "$1" ! -type d | head -n 1)" ]
+}
+
+# Unpack one archive into a directory of its own, or fail the audit.
+# Args: <sdist|wheel> <archive> <directory>
+unpack_artifact() {
+    local status
+    python "$WORK/unpack.py" "$1" "$2" "$3" > /dev/null 2> "$WORK/unpack.err"
+    status=$?
+    show_safely < "$WORK/unpack.err" >&2
+    if [ "$status" -eq 3 ]; then
+        fail "$2 holds what a distribution must not"
+    elif [ "$status" -ne 0 ]; then
+        # An extraction that fails must fail the audit. Left unchecked,
+        # the content scans run over an empty directory and the run
+        # reports "audit passed" having inspected nothing.
+        fail "could not extract $2"
+    elif ! holds_files "$3"; then
+        fail "$2 unpacked to no files at all"
+    fi
 }
 
 echo "== Scanning tracked files =="
@@ -833,20 +1030,8 @@ if [ "$ARTIFACT_MODE" != "none" ]; then
         # One directory per archive. Co-extracting into a shared path lets
         # a later archive overwrite an earlier one's files, which is
         # exactly the difference an audit is supposed to see.
-        mkdir -p "$ARTIFACT_DIR/sdist" "$ARTIFACT_DIR/wheel"
-        # An extraction that fails must fail the audit. Left unchecked,
-        # the content scans run over an empty directory and the run
-        # reports "audit passed" having inspected nothing.
-        if ! tar -xzf "$sdist" -C "$ARTIFACT_DIR/sdist"; then
-            fail "could not extract $sdist"
-        elif ! holds_files "$ARTIFACT_DIR/sdist"; then
-            fail "$sdist unpacked to no files at all"
-        fi
-        if ! python -m zipfile -e "$wheel" "$ARTIFACT_DIR/wheel" > /dev/null; then
-            fail "could not extract $wheel"
-        elif ! holds_files "$ARTIFACT_DIR/wheel"; then
-            fail "$wheel unpacked to no files at all"
-        fi
+        unpack_artifact sdist "$sdist" "$ARTIFACT_DIR/sdist"
+        unpack_artifact wheel "$wheel" "$ARTIFACT_DIR/wheel"
 
         # Everything that is not a directory, not just regular files:
         # `-type f` drops symbolic links and every other member kind on
@@ -861,7 +1046,9 @@ if [ "$ARTIFACT_MODE" != "none" ]; then
 
         # A distribution should hold regular files and nothing else. A
         # link, or anything else that cannot simply be read, is a member
-        # the content scans above did not open.
+        # the content scans above did not open. The unpacking refuses one
+        # from the member list before it writes anything; this asks the
+        # same question of what is actually on disk.
         if [ -s "$WORK/artifact.links" ]; then
             show_safely < "$WORK/artifact.links" >&2
             fail "symbolic link inside built artifact, which is not a regular file"

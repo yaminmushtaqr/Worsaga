@@ -79,6 +79,21 @@ Confirm the source distribution and wheel do not include credentials, local
 planning files, private deployment notes, or institution-specific data. The
 audit script also unpacks and scans both built artifacts.
 
+Before it unpacks either one it reads the archive's member list and refuses
+the whole archive if the list holds anything the scans would not then read:
+a symbolic or hard link, a device or a FIFO; a name listed twice, or two
+names that differ only in letter case, where the later member overwrites
+the earlier; an absolute path or one that climbs out with `..`. It does
+this from the list rather than from what lands on disk because the disk
+gives a different answer on each platform — one `tar` recreates a link,
+another copies the target in its place or stops because the target is
+missing, and unpacking a wheel writes a link entry out as an ordinary file.
+The members are then written out by the audit itself, each to a new file,
+and the files on disk are compared with the names in the list, so a member
+that did not arrive under its own name fails the audit instead of going
+unread. No `tar` or `unzip` is involved, so what a member list is judged to
+hold does not depend on the platform the audit runs on.
+
 Files carrying a NUL byte — the tracked screenshot, and any compiled member
 of an artifact — are scanned too, but only for the leak-shaped patterns: a
 long hex run, a key header, a token assignment, a real hostname, a local
@@ -101,7 +116,8 @@ so are the targets of symbolic links, which are never followed: the target
 string is the whole of what git stores and what an archive ships, so
 reading through a link scans some other file and leaves the link itself
 unexamined. A link inside a built artifact fails the audit outright, since
-a member that is not a regular file is a member nothing opened.
+a member that is not a regular file is a member nothing opened; its target
+is not printed.
 
 A finding says where and which pattern, and never what the text was. It
 prints the file and the line number — just the file, for one read as binary

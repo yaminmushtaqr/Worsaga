@@ -6,11 +6,12 @@ anger, the publish workflow, which is the worst possible place to discover
 a defect in it — so every mode is driven here, through bash, against a
 throwaway git work tree and a synthetic ``dist/``.
 
-The fixtures are not real distributions. The script only extracts the
-archives and greps what comes out, so a one-member tar.gz and a one-member
-zip exercise every path that matters, including the failure paths a real
-build never produces: a truncated archive, a ``dist/`` still holding an
-earlier version's files, and a ``dist/`` holding something that is neither.
+The fixtures are not real distributions. The script only reads each
+archive's member list, unpacks it and greps what comes out, so a one-member
+tar.gz and a one-member zip exercise every path that matters, including the
+failure paths a real build never produces: a truncated archive, a member
+that is a link or is listed twice, a ``dist/`` still holding an earlier
+version's files, and a ``dist/`` holding something that is neither.
 
 The work tree starts empty and each test tracks only what it needs. The
 artifact tests track nothing at all, so the tracked-file scans find nothing
@@ -24,9 +25,11 @@ import hashlib
 import io
 import os
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
+import warnings
 import zipfile
 from pathlib import Path
 
@@ -117,38 +120,7 @@ def _can_symlink() -> bool:
         return (root / "link").is_symlink()
 
 
-def _tar_keeps_symlinks() -> bool:
-    """Does the tar the script calls recreate a link member?
-
-    The audit's "not a regular file" check can only be driven where the
-    extraction produces one; a tar that refuses outright fails the audit
-    one step earlier, for a different reason.
-    """
-    if shutil.which("tar") is None:  # pragma: no cover - platform
-        return False
-    with tempfile.TemporaryDirectory() as raw:
-        root = Path(raw)
-        archive = root / "probe.tar.gz"
-        with tarfile.open(archive, "w:gz") as handle:
-            member = tarfile.TarInfo("probe/link")
-            member.type = tarfile.SYMTYPE
-            member.linkname = "elsewhere"
-            handle.addfile(member)
-        out = root / "out"
-        out.mkdir()
-        try:
-            subprocess.run(
-                ["tar", "-xzf", str(archive), "-C", str(out)],
-                capture_output=True,
-                timeout=60,
-            )
-        except OSError:  # pragma: no cover - platform
-            return False
-        return (out / "probe" / "link").is_symlink()
-
-
 SYMLINKS = _can_symlink() if not _REASON else False
-TAR_SYMLINKS = _tar_keeps_symlinks() if not _REASON else False
 
 
 def _worktree(tmp_path: Path) -> Path:
@@ -223,6 +195,56 @@ def _wheel(
         if extra is not None:
             archive.writestr(extra[0], extra[1])
     return path
+
+
+def _member(
+    name: str,
+    data: bytes = b"",
+    kind: bytes = tarfile.REGTYPE,
+    linkname: str = "",
+) -> tuple[tarfile.TarInfo, bytes]:
+    info = tarfile.TarInfo(name)
+    info.type = kind
+    info.linkname = linkname
+    info.size = len(data)
+    return info, data
+
+
+PKG_INFO = ("demo-1.0/PKG-INFO", b"Name: demo\n")
+
+
+def _sdist_of(dist: Path, *members: tuple[tarfile.TarInfo, bytes]) -> Path:
+    """Write an sdist holding exactly *members*, in that order."""
+    path = dist / "demo-1.0.tar.gz"
+    with tarfile.open(path, "w:gz") as archive:
+        for info, data in members:
+            archive.addfile(info, io.BytesIO(data) if info.isreg() else None)
+    return path
+
+
+def _wheel_of(dist: Path, *entries: tuple[str, bytes, int | None]) -> Path:
+    """Write a wheel holding exactly *entries*: (name, data, Unix mode).
+
+    A mode is what makes a zip entry a link or a device: it sits in the
+    upper half of the external attributes, which is where the tools that
+    unpack on Unix look for it.
+    """
+    path = dist / "demo-1.0-py3-none-any.whl"
+    with warnings.catch_warnings():
+        # zipfile warns about a name written twice; here that is the point.
+        warnings.simplefilter("ignore")
+        with zipfile.ZipFile(path, "w") as archive:
+            for name, data, mode in entries:
+                info = zipfile.ZipInfo(name)
+                if mode is not None:
+                    info.create_system = 3
+                    info.external_attr = mode << 16
+                archive.writestr(info, data)
+    return path
+
+
+INIT_PY = ("demo/__init__.py", b"VERSION = '1.0'\n", None)
+REFUSED = "holds what a distribution must not"
 
 
 def _truncate(path: Path) -> None:
@@ -570,32 +592,6 @@ class TestNamesAndLinks:
             in result.stderr
         assert PASSED not in result.stdout
 
-    @pytest.mark.skipif(
-        not TAR_SYMLINKS, reason="tar here cannot recreate a link member",
-    )
-    def test_a_link_inside_an_artifact_is_reported_and_fails(self, tmp_path):
-        """`find -type f` dropped it, so nothing scanned it and it passed."""
-        worktree = _worktree(tmp_path)
-        dist = _dist(worktree)
-        _wheel(dist)
-        path = dist / "demo-1.0.tar.gz"
-        data = b"Name: demo\n"
-        info = tarfile.TarInfo("demo-1.0/PKG-INFO")
-        info.size = len(data)
-        link = tarfile.TarInfo("demo-1.0/link")
-        link.type = tarfile.SYMTYPE
-        link.linkname = f"/opt/{CREDENTIAL}/secret"
-        with tarfile.open(path, "w:gz") as archive:
-            archive.addfile(info, io.BytesIO(data))
-            archive.addfile(link)
-
-        result = _run(worktree, "--dist-only")
-
-        assert result.returncode == 1
-        assert "not a regular file" in result.stderr
-        assert "demo-1.0/link -> " in result.stderr
-        assert PASSED not in result.stdout
-
     def test_a_credential_in_a_binary_artifact_member_is_caught(self, tmp_path):
         worktree = _worktree(tmp_path)
         dist = _dist(worktree)
@@ -610,56 +606,7 @@ class TestNamesAndLinks:
         assert PASSED not in result.stdout
 
 
-def _leak_in_tracked_text(worktree: Path) -> None:
-    _track(
-        worktree, "notes.txt",
-        f"an ordinary line\nLEFTWORDS {CREDENTIAL_LINE.strip()} RIGHTWORDS\n".encode(),
-    )
-
-
-def _leak_in_tracked_binary(worktree: Path) -> None:
-    _track(worktree, "blob.bin", _binary(CREDENTIAL_LINE))
-
-
-def _leak_in_tracked_wide_text(worktree: Path) -> None:
-    _track(worktree, "notes.txt", CREDENTIAL_LINE.encode("utf-16"))
-
-
-def _leak_as_tracked_name(worktree: Path) -> None:
-    _track(worktree, f"{CREDENTIAL}.py", b"nothing to see here\n")
-
-
-def _leak_as_name_of_an_unreadable_file(worktree: Path) -> None:
-    _track(worktree, f"{CREDENTIAL}.txt", b"ordinary\n").unlink()
-
-
-def _leak_in_a_private_file_name(worktree: Path) -> None:
-    _track(worktree, f"{CREDENTIAL}.secret", b"ordinary\n")
-
-
-def _leak_in_sdist_member(worktree: Path) -> None:
-    dist = _dist(worktree)
-    _sdist(dist, extra=("demo-1.0/notes.txt", CREDENTIAL_LINE.encode()))
-    _wheel(dist)
-
-
-def _leak_in_binary_wheel_member(worktree: Path) -> None:
-    dist = _dist(worktree)
-    _sdist(dist)
-    _wheel(dist, extra=("demo/blob.bin", _binary(CREDENTIAL_LINE)))
-
-
-def _leak_as_wheel_member_name(worktree: Path) -> None:
-    dist = _dist(worktree)
-    _sdist(dist)
-    _wheel(dist, extra=(f"demo/{CREDENTIAL}.py", b"nothing to see here\n"))
-
-
-def _leak_as_stray_dist_entry(worktree: Path) -> None:
-    dist = _dist(worktree)
-    _sdist(dist)
-    _wheel(dist)
-    (dist / f"{CREDENTIAL}.zip").write_bytes(b"not an archive\n")
+NOT_SHOWN = "     (not shown: this line holds one of the shapes being scanned for)"
 
 
 class TestFindingsDoNotRepeatWhatTheyFound:
@@ -670,95 +617,110 @@ class TestFindingsDoNotRepeatWhatTheyFound:
     audit's output is a CI log on a public repository. It used to print
     the matching line, the matching bytes and the matching name, which
     leaks the secret in the act of catching it.
+
+    Each test plants the same credential everywhere one kind of scan
+    looks, because the property is about the whole of what a run prints:
+    one place that still echoes it is enough to publish it.
     """
 
-    @pytest.mark.parametrize(
-        ("plant", "mode", "label", "place"),
-        [
-            pytest.param(
-                _leak_in_tracked_text, "--no-build",
-                "credential-shaped string in tracked files",
-                "     notes.txt:2",
-                id="tracked-text",
-            ),
-            pytest.param(
-                _leak_in_tracked_binary, "--no-build",
-                "credential-shaped string in a tracked binary file",
-                "     blob.bin",
-                id="tracked-binary",
-            ),
-            pytest.param(
-                _leak_in_tracked_wide_text, "--no-build",
-                "credential-shaped string in a wide-encoded tracked file",
-                "     notes.txt:1",
-                id="tracked-wide-text",
-            ),
-            pytest.param(
-                _leak_as_tracked_name, "--no-build",
-                "credential-shaped string in a tracked name or link target",
-                "     tracked name 1 (not shown: the name is the match; "
-                "see it with: git ls-files | sed -n '1p')",
-                id="tracked-name",
-            ),
-            pytest.param(
-                _leak_as_name_of_an_unreadable_file, "--no-build",
-                "could not read every tracked file",
-                "     (not shown: this line holds one of the shapes being "
-                "scanned for)",
-                id="name-in-an-error",
-            ),
-            pytest.param(
-                _leak_in_a_private_file_name, "--no-build",
-                "private/local file tracked in git",
-                "     (not shown: this line holds one of the shapes being "
-                "scanned for)",
-                id="name-in-a-list-of-names",
-            ),
-            pytest.param(
-                _leak_in_sdist_member, "--dist-only",
-                "credential-shaped string in built artifact",
-                "     sdist/demo-1.0/notes.txt:1",
-                id="artifact-text",
-            ),
-            pytest.param(
-                _leak_in_binary_wheel_member, "--dist-only",
-                "credential-shaped string in a binary file inside the built "
-                "artifact",
-                "     wheel/demo/blob.bin",
-                id="artifact-binary",
-            ),
-            pytest.param(
-                _leak_as_wheel_member_name, "--dist-only",
-                "credential-shaped string in a name or link target inside "
-                "the built artifact",
-                "     a name inside the wheel (not shown: the name is the "
-                "match)",
-                id="artifact-name",
-            ),
-            pytest.param(
-                _leak_as_stray_dist_entry, "--dist-only",
-                "expected exactly one sdist and one wheel in dist/",
-                "     (not shown: this line holds one of the shapes being "
-                "scanned for)",
-                id="dist-entry-name",
-            ),
-        ],
-    )
-    def test_the_place_is_printed_and_the_secret_is_not(
-        self, tmp_path, plant, mode, label, place,
-    ):
+    def test_tracked_findings_give_the_place_and_not_the_secret(self, tmp_path):
         worktree = _worktree(tmp_path)
-        plant(worktree)
+        _track(
+            worktree, "notes.txt",
+            f"an ordinary line\nLEFTWORDS {CREDENTIAL_LINE.strip()} RIGHTWORDS\n"
+            .encode(),
+        )
+        _track(worktree, "blob.bin", _binary(CREDENTIAL_LINE))
+        _track(worktree, "wide.txt", CREDENTIAL_LINE.encode("utf-16"))
+        # As a name: of a file, of one that cannot be read (so the name
+        # is in an error message), and of one whose name is refused for
+        # its ending (so it is in a list of names).
+        _track(worktree, f"{CREDENTIAL}.py", b"nothing to see here\n")
+        _track(worktree, f"{CREDENTIAL}.txt", b"ordinary\n").unlink()
+        _track(worktree, f"{CREDENTIAL}.secret", b"ordinary\n")
 
-        result = _run(worktree, mode)
+        result = _run(worktree, "--no-build")
 
         assert result.returncode == 1
-        assert label in result.stderr
-        assert place in result.stderr.splitlines()
+        lines = result.stderr.splitlines()
+        for label, place in [
+            ("credential-shaped string in tracked files", "     notes.txt:2"),
+            ("credential-shaped string in a tracked binary file", "     blob.bin"),
+            (
+                "credential-shaped string in a wide-encoded tracked file",
+                "     wide.txt:1",
+            ),
+            # git lists blob.bin first and then the three named for the
+            # credential, so they are names 2, 3 and 4.
+            (
+                "credential-shaped string in a tracked name or link target",
+                "     tracked name 2 (not shown: the name is the match; "
+                "see it with: git ls-files | sed -n '2p')",
+            ),
+            ("could not read every tracked file", NOT_SHOWN),
+            ("private/local file tracked in git", NOT_SHOWN),
+        ]:
+            assert f"AUDIT FAIL: {label}" in lines
+            assert place in lines
+        assert sum(line.startswith("     tracked name ") for line in lines) == 3
         assert CREDENTIAL not in _printed(result)
         # Nor the rest of the line it sat on.
         assert "RIGHTWORDS" not in _printed(result)
         assert PASSED not in result.stdout
+
+    def test_artifact_findings_give_the_place_and_not_the_secret(self, tmp_path):
+        worktree = _worktree(tmp_path)
+        dist = _dist(worktree)
+        _sdist(dist, extra=("demo-1.0/notes.txt", CREDENTIAL_LINE.encode()))
+        _wheel_of(
+            dist,
+            INIT_PY,
+            ("demo/blob.bin", _binary(CREDENTIAL_LINE), None),
+            (f"demo/{CREDENTIAL}.py", b"nothing to see here\n", None),
+        )
+
+        result = _run(worktree, "--dist-only")
+
+        assert result.returncode == 1
+        lines = result.stderr.splitlines()
+        # The place is relative to the archive, not a path into the
+        # temporary directory it was unpacked in.
+        for label, place in [
+            (
+                "credential-shaped string in built artifact",
+                "     sdist/demo-1.0/notes.txt:1",
+            ),
+            (
+                "credential-shaped string in a binary file inside the built "
+                "artifact",
+                "     wheel/demo/blob.bin",
+            ),
+            (
+                "credential-shaped string in a name or link target inside "
+                "the built artifact",
+                "     a name inside the wheel (not shown: the name is the match)",
+            ),
+        ]:
+            assert f"AUDIT FAIL: {label}" in lines
+            assert place in lines
+        assert CREDENTIAL not in _printed(result)
+        assert PASSED not in result.stdout
+
+    def test_an_entry_in_dist_named_for_a_secret_is_not_listed_by_name(
+        self, tmp_path,
+    ):
+        worktree = _worktree(tmp_path)
+        dist = _dist(worktree)
+        _sdist(dist)
+        _wheel(dist)
+        (dist / f"{CREDENTIAL}.zip").write_bytes(b"not an archive\n")
+
+        result = _run(worktree, "--dist-only")
+
+        assert result.returncode == 1
+        assert "expected exactly one sdist and one wheel" in result.stderr
+        assert NOT_SHOWN in result.stderr.splitlines()
+        assert CREDENTIAL not in _printed(result)
 
     @pytest.mark.skipif(
         os.name == "nt", reason="a file name cannot hold a colon on Windows",
@@ -792,32 +754,19 @@ class TestBytesBesideACredential:
     unseen on some machines and not others.
     """
 
-    @pytest.mark.parametrize(
-        "payload",
-        [
-            pytest.param(
-                ("see \u201c" + CREDENTIAL + "\u201d here\n").encode(),
-                id="curly-quotes",
-            ),
-            pytest.param(
-                ("caf\u00e9" + CREDENTIAL + "\u00e9\n").encode(),
-                id="accented-letters",
-            ),
-            pytest.param(
-                b"\xff" + CREDENTIAL.encode() + b"\xfe\n", id="invalid-utf-8",
-            ),
-            pytest.param(
-                ("caf\u00e9" + CREDENTIAL + "\u00e9\n").encode("latin-1"),
-                id="latin-1",
-            ),
-        ],
-    )
+    NEIGHBOURS = {
+        "curly-quotes.md": ("see \u201c" + CREDENTIAL + "\u201d here\n").encode(),
+        "accented.md": ("caf\u00e9" + CREDENTIAL + "\u00e9\n").encode(),
+        "invalid-utf-8.md": b"\xff" + CREDENTIAL.encode() + b"\xfe\n",
+        "latin-1.md": ("caf\u00e9" + CREDENTIAL + "\u00e9\n").encode("latin-1"),
+    }
+
     @pytest.mark.parametrize("locale", [None, "C.UTF-8", "en_US.UTF-8"])
-    def test_a_token_touching_other_bytes_is_still_caught(
-        self, tmp_path, payload, locale,
-    ):
+    def test_a_token_touching_other_bytes_is_still_caught(self, tmp_path, locale):
+        """Whatever the caller's locale is, the script scans in its own."""
         worktree = _worktree(tmp_path)
-        _track(worktree, "notes.md", payload)
+        for name, payload in self.NEIGHBOURS.items():
+            _track(worktree, name, payload)
 
         result = _run(
             worktree, "--no-build",
@@ -826,12 +775,10 @@ class TestBytesBesideACredential:
 
         assert result.returncode == 1
         assert "credential-shaped string in tracked files" in result.stderr
-        assert "     notes.md:1" in result.stderr.splitlines()
+        for name in self.NEIGHBOURS:
+            assert f"     {name}:1" in result.stderr.splitlines()
 
-    @pytest.mark.parametrize("neighbour", ["Z", "_", "9g"])
-    def test_a_hex_run_inside_a_longer_word_is_still_not_a_token(
-        self, tmp_path, neighbour,
-    ):
+    def test_a_hex_run_inside_a_longer_word_is_still_not_a_token(self, tmp_path):
         """The ends are ASCII word boundaries, exactly as they were.
 
         Thirty-two hex characters in the middle of a longer identifier or
@@ -841,13 +788,245 @@ class TestBytesBesideACredential:
         worktree = _worktree(tmp_path)
         _track(
             worktree, "notes.md",
-            f"{neighbour}{CREDENTIAL}{neighbour[::-1]}\n".encode(),
+            "".join(
+                f"{before}{CREDENTIAL}{after}\n"
+                for before, after in [("Z", "Z"), ("_", "_"), ("9g", "g9")]
+            ).encode(),
         )
 
         result = _run(worktree, "--no-build")
 
         assert result.returncode == 0, result.stderr
         assert PASSED in result.stdout
+
+
+class TestWhatAnArchiveMayHold:
+    """The member list is read, and judged, before anything is unpacked.
+
+    A distribution holds regular files, once each, under relative paths.
+    Anything else is a member the scans would not read, and how it used to
+    come out depended on what did the unpacking: one tar recreated a link,
+    another copied the link's target in its place or stopped because the
+    target was missing, and unpacking a wheel turned a link entry into an
+    ordinary file. The list says the same thing on every platform.
+    """
+
+    def test_sdist_members_that_are_not_files_are_refused(self, tmp_path):
+        worktree = _worktree(tmp_path)
+        dist = _dist(worktree)
+        odd = {
+            "link-to-nothing": (
+                tarfile.SYMTYPE, f"/opt/{CREDENTIAL}/secret", "a symbolic link",
+            ),
+            # A link whose target is right there. Where links need a
+            # privilege, tar copied the target in its place, and nothing
+            # on disk said the member had ever been a link.
+            "link-to-a-sibling": (tarfile.SYMTYPE, "PKG-INFO", "a symbolic link"),
+            "hard-link": (tarfile.LNKTYPE, "demo-1.0/PKG-INFO", "a hard link"),
+            "fifo": (tarfile.FIFOTYPE, "", "a FIFO"),
+            "character-device": (tarfile.CHRTYPE, "", "a character device"),
+            "block-device": (tarfile.BLKTYPE, "", "a block device"),
+        }
+        _sdist_of(
+            dist,
+            _member(*PKG_INFO),
+            *(
+                _member(f"demo-1.0/{name}", kind=kind, linkname=target)
+                for name, (kind, target, _) in odd.items()
+            ),
+            # And one whose own name is the secret.
+            _member(f"demo-1.0/{CREDENTIAL}", kind=tarfile.SYMTYPE, linkname="x"),
+        )
+        _wheel(dist)
+
+        result = _run(worktree, "--dist-only", "--manifest", "digests.txt")
+
+        assert result.returncode == 1
+        lines = result.stderr.splitlines()
+        for name, (_, _, what) in odd.items():
+            assert f"     demo-1.0/{name}: {what}, not a regular file" in lines
+        assert f"AUDIT FAIL: dist/demo-1.0.tar.gz {REFUSED}" in lines
+        # A link's target is never printed, and a member's name is shown
+        # as carefully as any other name.
+        assert NOT_SHOWN in lines
+        assert CREDENTIAL not in _printed(result)
+        assert not (worktree / "digests.txt").exists()
+        assert PASSED not in result.stdout
+
+    def test_wheel_members_that_are_not_files_are_refused(self, tmp_path):
+        """Unpacking a wheel wrote a link entry out as an ordinary file.
+
+        The file held the target's path as its text, so nothing on disk
+        said it had ever been a link and the audit passed. A directory
+        entry that carries bytes is the same kind of member: unpacking
+        makes the directory and throws the bytes away.
+        """
+        worktree = _worktree(tmp_path)
+        dist = _dist(worktree)
+        _sdist(dist)
+        odd = {
+            "link": (stat.S_IFLNK | 0o777, "a symbolic link"),
+            "fifo": (stat.S_IFIFO | 0o644, "a FIFO"),
+            "character-device": (stat.S_IFCHR | 0o644, "a character device"),
+        }
+        _wheel_of(
+            dist,
+            INIT_PY,
+            *((f"demo/{name}", b"__init__.py", mode) for name, (mode, _) in odd.items()),
+            ("demo/data/", CREDENTIAL_LINE.encode(), None),
+        )
+
+        result = _run(worktree, "--dist-only", "--manifest", "digests.txt")
+
+        assert result.returncode == 1
+        lines = result.stderr.splitlines()
+        for name, (_, what) in odd.items():
+            assert f"     demo/{name}: {what}, not a regular file" in lines
+        assert "     demo/data/: a directory entry that carries data, " \
+            "not a regular file" in lines
+        assert f"AUDIT FAIL: dist/demo-1.0-py3-none-any.whl {REFUSED}" in lines
+        assert CREDENTIAL not in _printed(result)
+        assert not (worktree / "digests.txt").exists()
+        assert PASSED not in result.stdout
+
+    def test_a_name_listed_twice_is_refused(self, tmp_path):
+        """The later member overwrites the earlier, which is never scanned.
+
+        So the credential goes in the first of each pair and the second
+        is harmless: unpacked the old way, only the harmless one was left
+        on disk -- for the names that differ in case, on any file system
+        that ignores it.
+        """
+        worktree = _worktree(tmp_path)
+        dist = _dist(worktree)
+        pairs = [("notes.txt", "notes.txt"), ("Readme.txt", "readme.txt")]
+        _sdist_of(
+            dist,
+            _member(*PKG_INFO),
+            *(
+                _member(f"demo-1.0/{name}", data)
+                for first, second in pairs
+                for name, data in [
+                    (first, CREDENTIAL_LINE.encode()), (second, b"harmless\n"),
+                ]
+            ),
+        )
+        _wheel_of(
+            dist,
+            INIT_PY,
+            *(
+                (f"demo/{name}", data, None)
+                for first, second in pairs
+                for name, data in [
+                    (first, CREDENTIAL_LINE.encode()), (second, b"harmless\n"),
+                ]
+            ),
+        )
+
+        result = _run(worktree, "--dist-only")
+
+        assert result.returncode == 1
+        lines = result.stderr.splitlines()
+        for where in ("demo-1.0", "demo"):
+            assert f"     {where}/notes.txt: listed more than once" in lines
+            assert (
+                f"     {where}/readme.txt: the same name as another member "
+                "but for letter case"
+            ) in lines
+        assert f"AUDIT FAIL: dist/demo-1.0.tar.gz {REFUSED}" in lines
+        assert f"AUDIT FAIL: dist/demo-1.0-py3-none-any.whl {REFUSED}" in lines
+        assert CREDENTIAL not in _printed(result)
+        assert PASSED not in result.stdout
+
+    def test_a_path_that_leaves_the_archive_is_refused(self, tmp_path):
+        worktree = _worktree(tmp_path)
+        dist = _dist(worktree)
+        leaving = {
+            "/srv/notes.txt": "an absolute path",
+            "D:/notes.txt": "an absolute path",
+            "demo/../../notes.txt": "a path that climbs out with ..",
+            "demo\\..\\..\\aside.txt": "a path that climbs out with ..",
+        }
+        _sdist_of(
+            dist,
+            _member(*PKG_INFO),
+            *(_member(name, b"harmless\n") for name in leaving),
+        )
+        _wheel_of(dist, INIT_PY, *((name, b"harmless\n", None) for name in leaving))
+
+        result = _run(worktree, "--dist-only")
+
+        assert result.returncode == 1
+        lines = result.stderr.splitlines()
+        for name, complaint in leaving.items():
+            # Once for each archive. Writing a zip on Windows turns a
+            # backslash into a slash, so that name may arrive either way.
+            shown = {f"     {name}: {complaint}"}
+            shown.add(next(iter(shown)).replace("\\", "/"))
+            assert sum(line in shown for line in lines) == 2, (name, lines)
+        assert f"AUDIT FAIL: dist/demo-1.0.tar.gz {REFUSED}" in lines
+        assert f"AUDIT FAIL: dist/demo-1.0-py3-none-any.whl {REFUSED}" in lines
+        assert PASSED not in result.stdout
+
+    def test_the_archive_root_listed_as_a_directory_is_not_a_problem(
+        self, tmp_path,
+    ):
+        """`tar -C dir .` lists "./" first, and that is an ordinary archive."""
+        worktree = _worktree(tmp_path)
+        dist = _dist(worktree)
+        _sdist_of(
+            dist,
+            _member("./", kind=tarfile.DIRTYPE),
+            _member("./demo-1.0", kind=tarfile.DIRTYPE),
+            _member("./demo-1.0/PKG-INFO", b"Name: demo\n"),
+        )
+        _wheel(dist)
+
+        result = _run(worktree, "--dist-only")
+
+        assert result.returncode == 0, result.stderr
+        assert PASSED in result.stdout
+
+    def test_a_member_that_cannot_be_read_back_by_name_fails(self, tmp_path):
+        """What the scans read is the disk, so a member has to be on it.
+
+        A colon in a name is an ordinary character on one file system and
+        the start of a hidden stream on another, where the bytes would be
+        written and then be nowhere a directory listing shows. Either the
+        member is unpacked and its credential is found, or it did not
+        arrive under its own name and that is the finding; what must not
+        happen is a pass.
+        """
+        worktree = _worktree(tmp_path)
+        dist = _dist(worktree)
+        _sdist(dist)
+        _wheel_of(
+            dist, INIT_PY, ("demo/notes.txt:aside", CREDENTIAL_LINE.encode(), None),
+        )
+
+        result = _run(worktree, "--dist-only", "--manifest", "digests.txt")
+
+        assert result.returncode == 1
+        assert not (worktree / "digests.txt").exists()
+        assert CREDENTIAL not in _printed(result)
+        assert PASSED not in result.stdout
+
+    def test_a_member_whose_bytes_are_damaged_fails(self, tmp_path):
+        """The list reads cleanly; the member does not match its checksum."""
+        worktree = _worktree(tmp_path)
+        dist = _dist(worktree)
+        _sdist(dist)
+        marker = b"VERSION = '1.0'\n"
+        wheel = _wheel_of(dist, INIT_PY)
+        raw = wheel.read_bytes()
+        assert raw.count(marker) == 1
+        wheel.write_bytes(raw.replace(marker, marker.replace(b"1.0", b"9.9")))
+
+        result = _run(worktree, "--dist-only")
+
+        assert result.returncode == 1
+        assert "could not extract dist/demo-1.0-py3-none-any.whl" in result.stderr
+        assert PASSED not in result.stdout
 
 
 def _plant_alternate_archive(dist: Path) -> None:
