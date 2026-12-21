@@ -2709,6 +2709,73 @@ class TestExtractMaterialBounding:
         assert len(json.dumps(bounded)) <= cap
         assert any("truncated" in w.lower() for w in bounded["warnings"])
 
+    def test_the_advice_names_only_what_can_be_asked_for(self):
+        # There is no page to ask for: the tool takes a material, not a
+        # page of one.
+        sections, blob = _section_with_big_txt(400_000)
+        client = _FakeClient(contents=sections, file_bytes=blob)
+        with patch.object(mcp_server, "_get_client", return_value=client):
+            result = mcp_server.extract_material(
+                42, "1", index=0, include_markdown=True,
+            )
+        (advice,) = [w for w in result["warnings"] if "MCP limit" in w]
+        assert "page" not in advice.replace("pages", "")
+        assert "download_material" in advice
+        import inspect
+
+        parameters = inspect.signature(mcp_server.extract_material).parameters
+        for named in ("match", "index"):
+            assert named in advice and named in parameters
+
+    def test_a_result_still_over_after_its_text_is_gone_is_cut_to_fit(self):
+        # Hundreds of pages, each nearly empty and each with a long warning
+        # of its own: emptying the text is not enough.
+        cap = mcp_server.MAX_EXTRACT_RESPONSE_CHARS
+        said = "Slide could not be parsed: " + "an unreadable shape; " * 24
+        result = {"filename": "deck.pptx", "warnings": [], "pages": [
+            {"page": n, "text": "x", "warnings": [said]}
+            for n in range(1, 301)
+        ]}
+        assert len(json.dumps(result)) > cap
+        bounded = mcp_server._bound_extract_response(result, include_markdown=False)
+        assert len(json.dumps(bounded)) <= cap
+        assert bounded["pages"][0]["page"] == 1
+        assert any("truncated" in w.lower() for w in bounded["warnings"])
+
+    @staticmethod
+    def _one_folder_of(count):
+        return [{"id": 1, "name": "Week 1", "section": 1, "modules": [{
+            "id": 10, "name": "Readings", "modname": "folder",
+            "contents": [
+                {"type": "file", "filename": f"reading-{n:04d}.pdf",
+                 "filepath": "/", "fileurl": f"https://moodle.example.com/r{n}",
+                 "filesize": 1024, "mimetype": "application/pdf",
+                 "timemodified": 0}
+                for n in range(count)
+            ],
+        }]}]
+
+    @pytest.mark.parametrize("tool", ["extract_material", "download_material"])
+    def test_a_long_candidate_list_is_bounded_and_says_so(self, tool):
+        client = _FakeClient(contents=self._one_folder_of(1_000))
+        with patch.object(mcp_server, "_get_client", return_value=client):
+            result = getattr(mcp_server, tool)(42, "1")
+        assert len(json.dumps(result)) <= mcp_server.MAX_EXTRACT_RESPONSE_CHARS
+        listed = result["candidates"]
+        assert 0 < len(listed) < 1_000
+        assert result["candidates_omitted"] == 1_000 - len(listed)
+        # The start of the list, so every index shown is still the one
+        # to pass.
+        assert [c["index"] for c in listed] == list(range(len(listed)))
+        assert f"{result['candidates_omitted']} more" in result["error"]
+
+    def test_a_short_candidate_list_is_whole(self):
+        client = _FakeClient(contents=self._one_folder_of(3))
+        with patch.object(mcp_server, "_get_client", return_value=client):
+            result = mcp_server.extract_material(42, "1")
+        assert len(result["candidates"]) == 3
+        assert "candidates_omitted" not in result
+
 
 # ── Course-argument resolution: int|str short-codes (MCP) ─────────────
 

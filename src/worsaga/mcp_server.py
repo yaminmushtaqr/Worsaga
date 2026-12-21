@@ -2061,10 +2061,54 @@ def _select_week_material(
             candidate_summary(c, i)
             for i, c in enumerate(exc.candidates)
         ]
-        return {
+        return _bounded_candidates({
             "error": str(exc),
             "candidates": candidates,
-        }
+        })
+
+
+def _bounded_candidates(answer: dict[str, Any]) -> dict[str, Any]:
+    """Return a selection error whose candidates fit the response bound.
+
+    The bound :func:`_bound_extract_response` holds a result to: a folder
+    of a thousand files otherwise came back as one answer far past it.
+    The candidates kept are the first ones, so the ``index`` each shows is
+    still the one to pass; ``candidates_omitted`` and the error say how
+    many more there are. Made fit to leave first, as the tool wrapper
+    would make it afterwards, so the size measured is the size sent.
+    """
+    answer = redact_payload(answer, redact_keys=True)
+    every = list(answer.get("candidates") or [])
+
+    def _size() -> int:
+        return len(json.dumps(answer, default=str))
+
+    if _size() <= MAX_EXTRACT_RESPONSE_CHARS:
+        return answer
+    said = str(answer.get("error") or "")
+    fits, over = 0, len(every)
+    while fits < over:
+        middle = (fits + over + 1) // 2
+        _list_candidates(answer, said, every, middle)
+        if _size() <= MAX_EXTRACT_RESPONSE_CHARS:
+            fits = middle
+        else:
+            over = middle - 1
+    _list_candidates(answer, said, every, fits)
+    return answer
+
+
+def _list_candidates(
+    answer: dict[str, Any], said: str, every: list[Any], count: int,
+) -> None:
+    """Put the first *count* of *every* in *answer*, saying what is left out."""
+    left = len(every) - count
+    answer["candidates"] = every[:count]
+    answer["candidates_omitted"] = left
+    answer["error"] = (
+        f"{said} The first {count} are listed; {left} more are not. Narrow "
+        "with match to see them."
+    )
 
 
 def _refused_file(material: dict[str, Any], *, action: str) -> dict[str, Any] | None:
@@ -2184,14 +2228,16 @@ def extract_material(
     is reduced accordingly so the combined response stays within the
     bound. If a file is too large to fit, trailing pages are truncated and
     an explicit ``warnings`` entry says so and how to get the rest
-    (re-extract a specific page, or narrow with ``match``/``index``).
+    (``download_material`` saves the whole file).
 
     Light cleaning is applied by default and preserves educational
     content — figure captions, learning objectives, references. Pages
     dominated by images are flagged rather than silently empty.
 
     If multiple materials match, returns a structured error with a
-    candidate list so the caller can refine with *match* or *index*. An
+    candidate list so the caller can refine with *match* or *index*. The
+    list is bounded like a result: past the bound, the first candidates
+    are listed and ``candidates_omitted`` counts the rest. An
     unknown course name returns ``{"error", "error_code":
     "course_not_found"}``; an ambiguous prefix returns ``{"error",
     "error_code": "course_ambiguous", "candidates"}``. A file the site
@@ -2288,11 +2334,15 @@ def _bound_extract_response(
     warnings = result.get("warnings")
     if not isinstance(warnings, list):
         warnings = result["warnings"] = []
-    warnings.append(
+    # Only what this server can be asked for: it takes a material, not a
+    # page of one, so the whole file is download_material's to give.
+    advice = (
         "Response truncated to stay within the "
-        f"~{MAX_EXTRACT_RESPONSE_CHARS}-character MCP limit; re-extract a "
-        "specific page, or narrow with match/index, for the full text."
+        f"~{MAX_EXTRACT_RESPONSE_CHARS}-character MCP limit: the last pages' "
+        "text is cut short or left out. download_material saves the whole "
+        "file; match or index picks a different material."
     )
+    warnings.append(advice)
     # Markdown duplicates text; shed it from the tail first.
     for page in reversed(pages):
         if _size() <= MAX_EXTRACT_RESPONSE_CHARS:
@@ -2313,6 +2363,24 @@ def _bound_extract_response(
             if "markdown" in page:
                 page["markdown"] = ""
             idx -= 1
+    if _size() > MAX_EXTRACT_RESPONSE_CHARS and isinstance(
+        result.get("pages"), list,
+    ):
+        # Still over with no text left: very many pages, or long warnings
+        # on each. The last pages go whole, as few as will do.
+        every = list(pages)
+        fits, over = 0, len(every)
+        while fits < over:
+            middle = (fits + over + 1) // 2
+            result["pages"] = every[:middle]
+            if _size() <= MAX_EXTRACT_RESPONSE_CHARS:
+                fits = middle
+            else:
+                over = middle - 1
+        result["pages"] = every[:fits]
+    if _size() > MAX_EXTRACT_RESPONSE_CHARS:
+        # And past even that, the warnings: all but the one saying so.
+        result["warnings"] = [advice]
     return result
 
 
