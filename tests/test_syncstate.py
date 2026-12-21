@@ -550,9 +550,14 @@ class TestStateIsSerialised:
         record_outcome(SITE, "failed", failure_class="auth", now=10)
         assert not syncstate.state_lock_path().exists()
 
-    def test_a_held_state_lock_never_blocks_a_write(self, monkeypatch):
+    def test_a_held_state_lock_is_never_written_around(
+        self, monkeypatch, caplog,
+    ):
         from worsaga.synclock import SyncLock
 
+        record_outcome(SITE, "success", now=1)
+        path = syncstate.sync_state_path()
+        before = path.read_bytes()
         holder = SyncLock(
             "worsaga-syncstate", syncstate.sync_state_path(),
             path=syncstate.state_lock_path(),
@@ -561,13 +566,22 @@ class TestStateIsSerialised:
         assert holder.acquire() is True
         monkeypatch.setattr(syncstate, "_LOCK_ATTEMPTS", 1)
         try:
-            # Advisory in the strictest sense: state this small is never
-            # worth failing a sync over.
-            state = record_outcome(SITE, "failed", failure_class="auth", now=1)
+            # State this small is never worth failing a sync over, and a
+            # write made around the holder is one its own write can land
+            # on: the caller is told what it asked, the file is left
+            # alone, and the loss is said out loud.
+            with caplog.at_level("WARNING", logger="worsaga.syncstate"):
+                state = record_outcome(
+                    SITE, "failed", failure_class="auth", now=2,
+                )
         finally:
             holder.release()
         assert state["circuit_open"] is True
-        assert read_site_state(SITE)["circuit_open"] is True
+        assert path.read_bytes() == before
+        assert any(
+            "(failed: auth) was not recorded" in record.getMessage()
+            for record in caplog.records
+        )
 
     def test_concurrent_writes_to_two_sites_both_survive(self):
         import threading
@@ -923,12 +937,11 @@ class TestTheCircuitMessageCountsSyncsNotRejections:
 
 
 class TestASkipIsNotWrittenOverAnotherWriter:
-    """The state lock is advisory, and a skip is the one outcome to drop.
+    """A skip is the one outcome not worth waiting for.
 
-    A write goes ahead without the lock when another process keeps hold of
-    it. For a run that went, its outcome matters more than the race. A
-    skipped run has nothing that must be kept, and written around a lock
-    it can replace a decision the holder was in the middle of recording.
+    It asks for the state lock once. A skipped run has nothing that must
+    be kept, and written around the lock it can replace a decision the
+    holder was in the middle of recording.
     """
 
     @pytest.fixture
@@ -963,10 +976,13 @@ class TestASkipIsNotWrittenOverAnotherWriter:
         self, busy_state_lock, monkeypatch,
     ):
         path = syncstate.sync_state_path()
+        # The two records, made while nobody holds the lock.
+        busy_state_lock.release()
         record_outcome(SITE, "failed", failure_class="auth", now=10)
         open_circuit = path.read_bytes()
         record_outcome(SITE, "success", now=20)
         closed_circuit = path.read_bytes()
+        assert busy_state_lock.acquire() is True
         path.write_bytes(open_circuit)
         real_read = syncstate._read_all
 
@@ -982,11 +998,6 @@ class TestASkipIsNotWrittenOverAnotherWriter:
         assert circuit_state(SITE) is None
         assert read_site_state(SITE)["last_outcome"] == "success"
 
-    def test_a_run_that_went_is_still_recorded(self, busy_state_lock):
-        state = record_outcome(SITE, "failed", failure_class="auth", now=1)
-        assert state["circuit_open"] is True
-        assert read_site_state(SITE)["circuit_open"] is True
-
     def test_a_skip_is_recorded_where_no_lock_can_be_made(self, no_lock_files):
         # Nobody else holds a lock there either, so there is no writer
         # to write over, and the reason is worth having.
@@ -997,45 +1008,109 @@ class TestASkipIsNotWrittenOverAnotherWriter:
 class TestARunThatWentIsNotWrittenOver:
     """The roles above, reversed: the skipped run is the one with the lock.
 
-    It has taken the state lock and read the state when it stalls. The
-    run that went cannot have the lock, and after waiting records its
-    rejection without it. When the skipped run resumes, what it read is
-    no longer what is on disk.
+    It has taken the state lock, read the state, passed every check, and
+    is about to replace the file when it stalls. The run that went cannot
+    have the lock. Whatever it wrote without it, the skip's replacement
+    would land on top of the moment it resumed.
     """
 
-    def test_a_skip_holding_the_lock_cannot_undo_a_rejection(
+    @staticmethod
+    def _outcomes_written(monkeypatch, pause=None):
+        """Record the outcome each write carries; *pause* runs before one."""
+        real_write = syncstate.write_private_file
+        written: list[str] = []
+
+        def write(path, data):
+            if pause is not None:
+                pause(json.loads(data)["sites"][SITE]["last_outcome"])
+            written.append(json.loads(data)["sites"][SITE]["last_outcome"])
+            return real_write(path, data)
+
+        monkeypatch.setattr(syncstate, "write_private_file", write)
+        return written
+
+    def test_a_run_that_cannot_have_the_lock_writes_nothing_and_says_so(
+        self, monkeypatch, caplog,
+    ):
+        import threading
+
+        # The run that went gives up after a few attempts here; how long
+        # it really waits is the next tests' subject.
+        monkeypatch.setattr(syncstate, "_LOCK_ATTEMPTS", 3)
+        monkeypatch.setattr(syncstate.time, "sleep", lambda seconds: None)
+        record_outcome(SITE, "success", now=10)
+        rejected: list[dict] = []
+
+        def stall_before_replacing(outcome):
+            if outcome != "skipped" or rejected:
+                return
+            # Another process: a process lock of its own, and the file
+            # lock is held by the skip that is about to write.
+            monkeypatch.setattr(syncstate, "_process_lock", threading.Lock())
+            with caplog.at_level("WARNING", logger="worsaga.syncstate"):
+                rejected.append(record_outcome(
+                    SITE, "failed", failure_class="auth", now=20,
+                ))
+
+        written = self._outcomes_written(monkeypatch, stall_before_replacing)
+        record_outcome(SITE, "skipped", skipped_reason="sync_in_progress", now=30)
+
+        # Told what it asked, and the rejection was never put where the
+        # skip's replacement would land on it a moment later.
+        assert rejected and rejected[0]["circuit_open"] is True
+        assert written == ["skipped"]
+        assert any(
+            "(failed: auth) was not recorded" in record.getMessage()
+            for record in caplog.records
+        )
+        # The record is the one made under the lock.
+        assert read_site_state(SITE)["last_outcome"] == "skipped"
+
+    def test_a_run_that_waits_records_on_top_of_what_the_skip_wrote(
         self, monkeypatch,
     ):
         import threading
 
-        # The run that went gives up waiting at once here; how long it
-        # really waits is the next test's subject.
-        monkeypatch.setattr(syncstate, "_LOCK_ATTEMPTS", 1)
         record_outcome(SITE, "success", now=10)
-        real_read = syncstate._read_all
-        stalled = []
+        stalled, resume = threading.Event(), threading.Event()
 
-        def read_then_stall(target=None):
-            current = real_read(target)
-            if not stalled:
-                stalled.append(True)
-                # Another process: a process lock of its own, and the
-                # file lock is held by the skip that is reading.
-                monkeypatch.setattr(syncstate, "_process_lock", threading.Lock())
-                rejected = record_outcome(
-                    SITE, "failed", failure_class="auth", now=20,
-                )
-                assert rejected["circuit_open"] is True
-            return current
+        def stall_before_replacing(outcome):
+            if outcome == "skipped":
+                stalled.set()
+                assert resume.wait(10)
 
-        monkeypatch.setattr(syncstate, "_read_all", read_then_stall)
-        record_outcome(SITE, "skipped", skipped_reason="sync_in_progress", now=30)
-        monkeypatch.setattr(syncstate, "_read_all", real_read)
-        assert stalled
+        written = self._outcomes_written(monkeypatch, stall_before_replacing)
+        skip = threading.Thread(target=lambda: record_outcome(
+            SITE, "skipped", skipped_reason="sync_in_progress", now=30,
+        ))
+        skip.start()
+        assert stalled.wait(10)
+        waits: list[float] = []
+
+        def sleep(seconds):
+            waits.append(seconds)
+            if len(waits) == 5:
+                # The skip resumes, writes, and lets go of the lock.
+                resume.set()
+                skip.join(10)
+
+        monkeypatch.setattr(syncstate.time, "sleep", sleep)
+        # Another process: a process lock of its own.
+        monkeypatch.setattr(syncstate, "_process_lock", threading.Lock())
+        try:
+            record_outcome(SITE, "failed", failure_class="auth", now=20)
+        finally:
+            resume.set()
+            skip.join(10)
+        assert not skip.is_alive()
+        assert len(waits) == 5
+        # Read again under the lock, so the skip's write is merged into,
+        # not lost and not written over with a snapshot from before it.
+        assert written == ["skipped", "failed"]
         state = read_site_state(SITE)
         assert state["last_outcome"] == "failed"
         assert state["circuit_open"] is True
-        assert circuit_state(SITE) is not None
+        assert "skipped_reason" not in state
 
     def test_a_run_that_went_waits_for_the_lock_instead_of_writing_around_it(
         self, monkeypatch,

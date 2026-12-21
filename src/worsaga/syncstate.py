@@ -82,14 +82,18 @@ lose to each other: a run skipped because another sync held the lock
 writes its outcome *outside* that lock, and could otherwise resurrect a
 circuit the other run had just cleared. So a short-lived file lock (plus a
 process-local mutex) serialises the mutation, and the read happens inside
-it so the merge is against current bytes. A run that went waits for that
-lock for up to two seconds, far longer than anybody holds it, and only
-then writes without it, because a contended state file must never turn a
-successful sync into a failed command, nor lose the record of a rejected
-token. A skipped run asks for the lock once, and even with it gives its
-write up if the file changed after it read it: the writer that could not
-wait any longer wrote around the lock, and its outcome is the one that
-matters.
+it so the merge is against current bytes. Nothing is written without that
+lock while another process holds it. A run that went waits for it for up
+to two seconds, far longer than anybody holds it. If it still cannot
+have it, the holder is stuck, and writing anyway is what let a stalled
+writer's stale snapshot land on top of a rejected token: the record is
+left as the holder leaves it, and the outcome that was not written is
+logged as a warning. That costs at most one more attempt by an unattended
+run, which records its own outcome; it never costs a command its exit
+status. A skipped run asks for the lock once, and gives its write up
+when it cannot have it. Where no lock file can be made at all, nobody
+holds one, and everybody writes; a skip then still gives its write up
+if the file changed after it read it.
 """
 
 from __future__ import annotations
@@ -224,10 +228,11 @@ def worst_failure_class(classes: list[str]) -> str:
 STATE_LOCK_TTL_SECONDS = 60
 
 #: Attempts a run that went makes to take the state lock before it gives
-#: up and writes anyway: about two seconds, against a critical section of
-#: milliseconds. Past that the holder is stuck or dead (on Windows a dead
-#: holder's lock is only cleared by age), and a skipped writer that is
-#: merely slow gives its own write up when it finds the file changed.
+#: up and leaves the record as it is: about two seconds, against a
+#: critical section of milliseconds. Past that the holder is stuck or
+#: dead (on Windows a dead holder's lock is only cleared by age, after
+#: :data:`STATE_LOCK_TTL_SECONDS`), and a write made around it could be
+#: overwritten by the holder's own as soon as it resumed.
 _LOCK_ATTEMPTS = 200
 _LOCK_RETRY_SECONDS = 0.01
 
@@ -378,18 +383,19 @@ def record_outcome(
     that was skipped (and therefore wrote *outside* the sync lock) can
     never merge its outcome onto a snapshot another process has already
     superseded — which is how a cleared circuit came back open. That
-    section is only as good as the file lock behind it. A run that went
-    waits for the lock far longer than anybody holds it, and writes
-    without it only after that: its outcome matters more than the race.
-    A skipped run carries nothing that must be kept. It asks for the lock
-    once, and its outcome is not written when the lock is busy, nor when
-    the file changed between its read and its write — a writer that gave
-    up waiting for the lock this skip was holding.
+    section is only as good as the file lock behind it, so nothing is
+    written around a lock another process holds. A run that went waits
+    for it far longer than anybody holds it; if it still cannot have it,
+    its outcome is not written, and a warning says so (see the module
+    docstring for why that is the safer loss). A skipped run carries
+    nothing that must be kept: it asks for the lock once, and its outcome
+    is not written when the lock is busy.
 
     Writing is best effort: this is an aid to unattended runs, never a
-    precondition for one, so a read-only or full disk must not turn a
-    successful sync into a failed command. The returned dict is the state
-    as computed, whether or not it reached disk.
+    precondition for one, so a read-only or full disk, or a lock nobody
+    lets go of, must not turn a successful sync into a failed command.
+    The returned dict is the state as computed, whether or not it reached
+    disk.
     """
     timestamp = int(time.time()) if now is None else int(now)
 
@@ -435,8 +441,13 @@ def record_outcome(
         # must not clear a real failure streak or touch the circuit.
         return entry
 
+    described = (
+        f"{outcome}: {failure_class}"
+        if outcome == "failed" and failure_class else outcome
+    )
     return _update_site(
         site, _mutate, path=path, needs_lock=outcome == "skipped",
+        what=f"this sync's outcome ({described})",
     )
 
 
@@ -449,17 +460,16 @@ def clear_site(site: str, *, path: Path | None = None) -> None:
 def _serialised(*, patient: bool = True):
     """Hold the process mutex and, if it can be had, the file lock.
 
-    The file lock is advisory in the strictest sense: it makes concurrent
-    writers take turns when it is available, and changes nothing when it
-    is not. State this small is not worth failing a sync over. A
-    *patient* writer tries for it :data:`_LOCK_ATTEMPTS` times; any other
-    tries once.
+    A *patient* writer tries for the file lock :data:`_LOCK_ATTEMPTS`
+    times; any other tries once. The body runs either way, since state
+    this small is never worth failing a sync over; what it may do depends
+    on what this yields.
 
     Yields whether this writer has the file to itself: True with the lock
     held, and True where no lock file can be made at all (nobody else has
-    one either). False only when another process held on to the lock
-    through every attempt, which is the one case where writing means
-    writing over somebody.
+    one either). False when another process held on to the lock through
+    every attempt, or the lock could not be asked for: writing then could
+    mean writing over somebody, and the caller does not write.
     """
     with _process_lock:
         lock = SyncLock(
@@ -480,11 +490,6 @@ def _serialised(*, patient: bool = True):
                 break
             if attempt < attempts - 1:
                 time.sleep(_LOCK_RETRY_SECONDS)
-        if not taken:
-            logger.debug(
-                "writing sync state without the file lock; another process "
-                "is holding it",
-            )
         try:
             yield taken
         finally:
@@ -498,13 +503,20 @@ def _update_site(
     *,
     path: Path | None = None,
     needs_lock: bool = False,
+    what: str = "an update to the sync state",
 ) -> dict[str, Any]:
     """Read, apply *mutate*, and write back, all inside the critical section.
 
-    *needs_lock* marks an update that is not worth writing without the
-    file lock, nor over anybody else's: it asks for the lock once, and
-    when another process has it, or wrote the file after this read it,
-    the state is computed and returned but nothing is written.
+    Nothing is written while another process holds the file lock: the
+    state is computed from the file as it stands and returned, and the
+    file is left as the holder leaves it. For an ordinary update, after
+    the long wait :func:`_serialised` gives it, that is a warning naming
+    *what* was not recorded.
+
+    *needs_lock* marks an update that is not worth waiting for: it asks
+    for the lock once, and is dropped quietly when another process has
+    it, or wrote the file after this read it (possible only where no lock
+    file can be made, so nobody holds one).
     """
     destination = path or sync_state_path()
     key = str(site)
@@ -516,13 +528,29 @@ def _update_site(
         # was held is exactly the lost update this exists to prevent.
         sites = dict(_read_all(destination))
         entry = mutate(_normalise(sites.get(key)))
-        if needs_lock and (
-            not alone or _file_bytes(destination) != before
-        ):
-            # With the lock held, a change can only be a writer that
-            # gave up waiting for it and wrote around it: a run that went,
-            # whose outcome this skip would otherwise replace with the
-            # state it read before that.
+        if not alone:
+            # The holder read the file before this did and will write it
+            # after: whatever this wrote now would either be lost under
+            # its write or, worse, land on top of it.
+            if needs_lock:
+                logger.debug(
+                    "not recording a skipped sync of %s: another process "
+                    "is writing the sync state", site,
+                )
+            else:
+                logger.warning(
+                    "%s was not recorded for %s: another Worsaga process "
+                    "has held the sync state lock (%s) for over two seconds, "
+                    "so the record was left as that process leaves it "
+                    "rather than written over. The next sync records its "
+                    "own outcome.",
+                    what[:1].upper() + what[1:], site, state_lock_path(),
+                )
+            return entry or {}
+        if needs_lock and _file_bytes(destination) != before:
+            # Without a lock file nobody holds one, and another writer
+            # can land between this read and this write. A skip has
+            # nothing worth writing over that.
             logger.debug(
                 "not recording a skipped sync of %s: another process is "
                 "writing the sync state", site,
