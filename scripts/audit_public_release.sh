@@ -1077,8 +1077,15 @@ PY
 # them: a token with a NUL in the middle of it is no match to the search,
 # and is whole again by the time it is printed. What is searched has to be
 # what is printed.
+#
+# The search writes the numbers of the lines to withhold, and a loop reads
+# them back. A loop ends the same way whether its input has run out or
+# could not be read, and a number it never heard is a line printed as it
+# stands. So the reading is held to two things it did not produce itself:
+# the search's own word on whether anything matched, and the length of the
+# list it wrote. If they do not agree with what was read, nothing is shown.
 show_safely() {
-    local hits number line status
+    local hits number line status found
     if ! tr -d '\0' > "$WORK/show.in"; then
         echo "     (not shown: these lines could not be checked for what they hold)"
         return 0
@@ -1091,9 +1098,16 @@ show_safely() {
         return 0
     fi
     hits=" "
-    while IFS=: read -r number line; do
+    found=0
+    while IFS=: read -r number line || [ -n "$number" ]; do
         hits="$hits$number "
+        found=$((found + 1))
     done < "$WORK/show.hit"
+    if { [ "$status" -eq 0 ] && [ "$found" -eq 0 ]; } \
+        || ! line=$(wc -l < "$WORK/show.hit") || [ "$found" -ne "$line" ]; then
+        echo "     (not shown: these lines could not be checked for what they hold)"
+        return 0
+    fi
     number=0
     while IFS= read -r line || [ -n "$line" ]; do
         number=$((number + 1))
@@ -1122,16 +1136,31 @@ classify_paths() {
     return "$status"
 }
 
+# Count the entries of the NUL-delimited list file "$1" into LIST_LENGTH,
+# without reading them: one NUL ends each. Two commands and no pipeline, so
+# that neither can fail unseen.
+list_length() {
+    tr -cd '\0' < "$1" > "$WORK/list.ends" || return 1
+    LIST_LENGTH=$(wc -c < "$WORK/list.ends") || return 1
+}
+
 # Fill LIST_PATHS from the NUL-delimited list file "$1", each path with
 # "./" in front of it. grep reads an operand of "-" as standard input even
 # after "--", so a tracked file of that name was never opened: grep read
 # the empty stdin of a CI job instead and reported no match.
+#
+# It fails unless it read as many entries as the list has ends. The loop
+# stops the same way at the end of the list as at a read that failed, and
+# drops a last entry that has no end to it; either would be files that are
+# never opened, in a run that says nothing about them. An entry with no
+# end is therefore counted too, which makes one more than there are ends.
 read_list() {
     LIST_PATHS=()
     [ -f "$1" ] || return 1
-    while IFS= read -r -d '' entry; do
+    while IFS= read -r -d '' entry || [ -n "$entry" ]; do
         LIST_PATHS+=("./$entry")
     done < "$1"
+    list_length "$1" && [ "${#LIST_PATHS[@]}" -eq "$LIST_LENGTH" ]
 }
 
 # Reduce the matches in "$WORK/scan.out" to the ones the exception does
@@ -1483,7 +1512,10 @@ if [ "$ARTIFACT_MODE" != "none" ]; then
         others=""
         sdist=""
         wheel=""
-        while IFS= read -r -d '' entry; do
+        # Every entry is counted as one thing or another, and the three
+        # counts have to add up to the entries the listing holds: see
+        # read_list for what a loop makes of a list it stopped reading.
+        while IFS= read -r -d '' entry || [ -n "$entry" ]; do
             if [ -f "$entry" ] && [ ! -L "$entry" ]; then
                 case "${entry##*/}" in
                     .*) ;;
@@ -1502,7 +1534,11 @@ if [ "$ARTIFACT_MODE" != "none" ]; then
             other_count=$((other_count + 1))
             others="$others$entry"$'\n'
         done < "$WORK/dist.raw"
-        if [ "$sdist_count" -ne 1 ] || [ "$wheel_count" -ne 1 ] \
+        if ! list_length "$WORK/dist.raw" || [ "$LIST_LENGTH" \
+            -ne "$((sdist_count + wheel_count + other_count))" ]; then
+            fail "could not read the listing of dist/ to its end"
+            artifacts_ready=0
+        elif [ "$sdist_count" -ne 1 ] || [ "$wheel_count" -ne 1 ] \
             || [ "$other_count" -ne 0 ]; then
             echo "dist/ holds $sdist_count sdist(s) and $wheel_count wheel(s)," \
                 "and $other_count entr(ies) that are neither" >&2

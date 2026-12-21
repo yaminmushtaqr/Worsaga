@@ -448,8 +448,26 @@ class TestDistOnly:
         assert "expected exactly one sdist and one wheel" in result.stderr
         assert PASSED not in result.stdout
 
+    @pytest.mark.parametrize(
+        ("listed", "status", "said"),
+        [
+            # The listing itself gave up after the two distributions.
+            pytest.param(
+                "", 1, "AUDIT FAIL: could not list everything in dist/",
+                id="the-listing-failed",
+            ),
+            # The listing is all there but for the mark that ends its last
+            # entry, which is how a list looks to a loop that has stopped
+            # reading it early: the loop ends, and that is all.
+            pytest.param(
+                "dist/leftover.zip", 0,
+                "AUDIT FAIL: could not read the listing of dist/ to its end",
+                id="the-listing-was-read-short",
+            ),
+        ],
+    )
     def test_a_listing_of_dist_that_stopped_half_way_is_not_a_short_directory(
-        self, tmp_path,
+        self, tmp_path, listed, status, said,
     ):
         """The inventory's own failure used to be thrown away.
 
@@ -465,8 +483,9 @@ class TestDistOnly:
         shims = _shims(
             tmp_path,
             find='if [ "$1" = dist ]; then\n'
-            "    printf 'dist/demo-1.0.tar.gz\\0dist/demo-1.0-py3-none-any.whl\\0'\n"
-            "    exit 1\n"
+            "    printf 'dist/demo-1.0.tar.gz\\0dist/demo-1.0-py3-none-any.whl\\0"
+            f"{listed}'\n"
+            f"    exit {status}\n"
             "fi\n"
             'exec /usr/bin/find "$@"\n',
         )
@@ -474,7 +493,7 @@ class TestDistOnly:
         result = _run(worktree, "--dist-only", shims=shims)
 
         assert result.returncode == 1
-        assert "AUDIT FAIL: could not list everything in dist/" in result.stderr
+        assert said in result.stderr.splitlines()
         assert PASSED not in result.stdout
 
 
@@ -642,6 +661,47 @@ class TestTrackedFileScan:
             "AUDIT FAIL: could not read and list every tracked file",
             "Public release audit FAILED with 1 finding(s).",
         ]
+
+    def test_a_list_of_files_cut_short_is_not_a_shorter_list(self, tmp_path):
+        """The scans take the names of the files to open from a list.
+
+        To the loop that reads it, a list that stops before its end looks
+        exactly like one that has ended: the loop finishes, and whatever
+        it had not got to is never opened. Nothing said so. Here the list
+        of text files loses the mark that ends its last name, and that
+        name is the file with the credential in it.
+        """
+        worktree = _worktree(tmp_path)
+        _track(worktree, "a.txt", b"ordinary\n")
+        _track(worktree, "z.txt", CREDENTIAL_LINE.encode())
+        cut = tmp_path / "cut.py"
+        cut.write_text(
+            "import sys\n"
+            "with open(sys.argv[1], 'rb') as source:\n"
+            "    listed = source.read()\n"
+            "assert listed.endswith(b'z.txt\\0')\n"
+            "with open(sys.argv[1], 'wb') as sink:\n"
+            "    sink.write(listed[:-1])\n",
+            encoding="utf-8",
+        )
+        python = Path(sys.executable).as_posix()
+        shims = _shims(
+            tmp_path,
+            python='case "$1" in */classify.py)\n'
+            f'    "{python}" "$@" || exit\n'
+            f'    exec "{python}" "{cut.as_posix()}" "$3.text" ;;\n'
+            "esac\n"
+            f'exec "{python}" "$@"\n',
+        )
+
+        result = _run(worktree, "--no-build", shims=shims)
+
+        assert result.returncode == 1
+        assert (
+            "AUDIT FAIL: could not read the list of files to scan for: "
+            "credential-shaped string in tracked files"
+        ) in result.stderr.splitlines()
+        assert PASSED not in result.stdout
 
     def test_a_name_that_is_not_text_is_still_read(self, tmp_path):
         """A file name is bytes, and need not be valid in any encoding.
@@ -1246,6 +1306,13 @@ class TestFindingsDoNotRepeatWhatTheyFound:
         line was printed as it stood. So first the tool the lines are
         taken in through is broken, then the search itself, and either
         way nothing at all may be shown.
+
+        Nor if the search worked and its answer could not be read back.
+        The list of lines to withhold is read by a loop, and a loop that
+        reads nothing, or stops early, leaves every line it did not hear
+        about looking safe. So the search says it found something and
+        its list is empty; then its list comes back as one line with no
+        end, the last thing a reading that stopped early would see.
         """
         worktree = _worktree(tmp_path)
         dist = _dist(worktree)
@@ -1257,7 +1324,12 @@ class TestFindingsDoNotRepeatWhatTheyFound:
         )
 
         result = _run(
-            worktree, "--dist-only", shims=_shims(tmp_path / "one", tr="exit 1\n"),
+            worktree, "--dist-only",
+            shims=_shims(
+                tmp_path / "one",
+                tr='case "$*" in "-d \\\\0") exit 1 ;; esac\n'
+                'exec /usr/bin/tr "$@"\n',
+            ),
         )
 
         assert result.returncode == 1
@@ -1279,6 +1351,23 @@ class TestFindingsDoNotRepeatWhatTheyFound:
         assert CREDENTIAL not in _printed(result)
         assert unchecked in result.stderr.splitlines()
         assert NOT_SHOWN not in result.stderr.splitlines()
+
+        for name, answer in [
+            ("three", '/usr/bin/grep "$@" > /dev/null; exit'),
+            ("four", '/usr/bin/grep "$@" | /usr/bin/tr -d "\\n"; exit 0'),
+        ]:
+            result = _run(
+                worktree, "--dist-only",
+                shims=_shims(
+                    tmp_path / name,
+                    grep=f'case "$*" in *show.in*) {answer} ;; esac\n'
+                    'exec /usr/bin/grep "$@"\n',
+                ),
+            )
+
+            assert result.returncode == 1, name
+            assert CREDENTIAL not in _printed(result), name
+            assert unchecked in result.stderr.splitlines(), name
 
     @POSIX_NAMES
     def test_a_colon_in_the_file_name_does_not_let_the_line_through(
