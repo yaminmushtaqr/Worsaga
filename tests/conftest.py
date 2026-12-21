@@ -315,8 +315,11 @@ def _isolated(tmp_path, pinned):
     pinned.delenv("WORSAGA_MIN_REQUEST_GAP_MS", raising=False)
     pinned.delenv("WORSAGA_MAX_IN_FLIGHT", raising=False)
     # The developer's own default sync selection: a test of the built-in
-    # default would otherwise check whatever their syncs collect.
+    # default would otherwise check whatever their syncs collect. So too
+    # their choice to keep feedback text, which tests of what a sync
+    # stores by default would otherwise inherit.
     pinned.delenv("WORSAGA_SYNC_CATEGORIES", raising=False)
+    pinned.delenv("WORSAGA_SYNC_STORE_FEEDBACK", raising=False)
 
     # Coordinators live in a module-level registry, so without this a
     # cooldown or a spent retry budget from one test would be inherited by

@@ -44,6 +44,18 @@ class TestCredentialIsolation:
         assert config_module._find_config_file() is None
 
 
+class TestTheDevelopersSyncChoicesStayOutside:
+    @pytest.mark.parametrize("name", [
+        "WORSAGA_SYNC_CATEGORIES", "WORSAGA_SYNC_STORE_FEEDBACK",
+    ])
+    def test_none_reaches_a_test(self, name, monkeypatch):
+        import os
+
+        assert name not in os.environ
+        monkeypatch.undo()  # what several tests do part-way through
+        assert name not in os.environ
+
+
 class TestStoreIsolation:
     def test_cache_and_index_default_into_tmp(self, tmp_path):
         assert default_cache_path().is_relative_to(tmp_path)
