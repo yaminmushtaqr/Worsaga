@@ -459,6 +459,31 @@ class TestRecordOutcome:
             "(Moodle rejected the credentials; no request was made)"
         )
 
+    @pytest.mark.parametrize("field", [
+        "consecutive_failures", "last_run_at", "last_failure_at",
+    ])
+    def test_a_number_too_large_for_a_float_is_left_out(self, field):
+        # Hand-written JSON: 1e999 reads back as infinity, which int()
+        # refuses with an error of its own.
+        path = syncstate.sync_state_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            '{"version": 1, "sites": {"' + SITE + '": {'
+            f'"{field}": 1e999, "circuit_open": true, '
+            '"failure_class": "auth"}}}',
+            encoding="utf-8",
+        )
+        assert field not in read_site_state(SITE)
+        entry = circuit_state(SITE)
+        assert entry is not None
+        assert syncstate.circuit_message(entry).startswith("circuit open")
+        assert syncstate.circuit_message(
+            {"consecutive_failures": float("inf"), "failure_class": "auth"}
+        ).endswith("(Moodle rejected the credentials; no request was made)")
+        # And the next run starts the count again rather than failing.
+        state = record_outcome(SITE, "failed", failure_class="auth", now=50)
+        assert state["consecutive_failures"] >= 1
+
     def test_a_corrupt_failure_class_closes_the_circuit(self):
         self._write_raw({"circuit_open": True, "failure_class": "gibberish"})
         # Fail open: the worst case is one attempted sync, whereas a

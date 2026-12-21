@@ -272,7 +272,9 @@ def _file_bytes(path: Path) -> bytes | None:
 def _as_int(value: Any) -> int | None:
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError: a JSON number too large for a float reads back
+        # as infinity, which int() refuses in a way of its own.
         return None
 
 
