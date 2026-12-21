@@ -969,6 +969,111 @@ class TestASkipIsNotWrittenOverAnotherWriter:
         assert read_site_state(SITE)["skipped_reason"] == "lock_unavailable"
 
 
+class TestARunThatWentIsNotWrittenOver:
+    """The roles above, reversed: the skipped run is the one with the lock.
+
+    It has taken the state lock and read the state when it stalls. The
+    run that went cannot have the lock, and after waiting records its
+    rejection without it. When the skipped run resumes, what it read is
+    no longer what is on disk.
+    """
+
+    def test_a_skip_holding_the_lock_cannot_undo_a_rejection(
+        self, monkeypatch,
+    ):
+        import threading
+
+        # The run that went gives up waiting at once here; how long it
+        # really waits is the next test's subject.
+        monkeypatch.setattr(syncstate, "_LOCK_ATTEMPTS", 1)
+        record_outcome(SITE, "success", now=10)
+        real_read = syncstate._read_all
+        stalled = []
+
+        def read_then_stall(target=None):
+            current = real_read(target)
+            if not stalled:
+                stalled.append(True)
+                # Another process: a process lock of its own, and the
+                # file lock is held by the skip that is reading.
+                monkeypatch.setattr(syncstate, "_process_lock", threading.Lock())
+                rejected = record_outcome(
+                    SITE, "failed", failure_class="auth", now=20,
+                )
+                assert rejected["circuit_open"] is True
+            return current
+
+        monkeypatch.setattr(syncstate, "_read_all", read_then_stall)
+        record_outcome(SITE, "skipped", skipped_reason="sync_in_progress", now=30)
+        monkeypatch.setattr(syncstate, "_read_all", real_read)
+        assert stalled
+        state = read_site_state(SITE)
+        assert state["last_outcome"] == "failed"
+        assert state["circuit_open"] is True
+        assert circuit_state(SITE) is not None
+
+    def test_a_run_that_went_waits_for_the_lock_instead_of_writing_around_it(
+        self, monkeypatch,
+    ):
+        from worsaga.synclock import SyncLock
+
+        holder = SyncLock(
+            "worsaga-syncstate", syncstate.sync_state_path(),
+            path=syncstate.state_lock_path(),
+            ttl_seconds=syncstate.STATE_LOCK_TTL_SECONDS,
+        )
+        assert holder.acquire() is True
+        waits = []
+
+        def sleep(seconds):
+            waits.append(seconds)
+            # Held through twenty retries: far longer than the critical
+            # section ever takes, and longer than writers used to wait.
+            if len(waits) == 20:
+                holder.release()
+
+        monkeypatch.setattr(syncstate.time, "sleep", sleep)
+        lock_file = syncstate.state_lock_path()
+        real_write = syncstate.write_private_file
+        lock_at_write = []
+
+        def write(path, data):
+            lock_at_write.append(json.loads(lock_file.read_text("utf-8")))
+            return real_write(path, data)
+
+        monkeypatch.setattr(syncstate, "write_private_file", write)
+        try:
+            record_outcome(SITE, "failed", failure_class="auth", now=1)
+        finally:
+            holder.release()
+        # Written once, under a lock of its own and not the holder's.
+        (held,) = lock_at_write
+        assert held["token"] != holder._token
+        assert len(waits) == 20
+        assert read_site_state(SITE)["circuit_open"] is True
+
+    def test_a_skip_does_not_wait_for_the_lock(self, monkeypatch):
+        from worsaga.synclock import SyncLock
+
+        holder = SyncLock(
+            "worsaga-syncstate", syncstate.sync_state_path(),
+            path=syncstate.state_lock_path(),
+            ttl_seconds=syncstate.STATE_LOCK_TTL_SECONDS,
+        )
+        assert holder.acquire() is True
+        waits = []
+        monkeypatch.setattr(syncstate.time, "sleep", waits.append)
+        try:
+            record_outcome(
+                SITE, "skipped", skipped_reason="sync_in_progress", now=5,
+            )
+        finally:
+            holder.release()
+        # Nothing it would write is worth holding anybody up for.
+        assert waits == []
+        assert read_site_state(SITE) == {}
+
+
 class TestARejectionIsRecordedWhateverTheCacheDoes:
     """What a run found out must reach the record even if the cache fails.
 

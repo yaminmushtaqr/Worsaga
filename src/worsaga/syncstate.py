@@ -82,10 +82,14 @@ lose to each other: a run skipped because another sync held the lock
 writes its outcome *outside* that lock, and could otherwise resurrect a
 circuit the other run had just cleared. So a short-lived file lock (plus a
 process-local mutex) serialises the mutation, and the read happens inside
-it so the merge is against current bytes. Taking that lock is best effort
-in the same way everything else here is: if it cannot be had quickly the
-write proceeds anyway, because a contended state file must never turn a
-successful sync into a failed command.
+it so the merge is against current bytes. A run that went waits for that
+lock for up to two seconds, far longer than anybody holds it, and only
+then writes without it, because a contended state file must never turn a
+successful sync into a failed command, nor lose the record of a rejected
+token. A skipped run asks for the lock once, and even with it gives its
+write up if the file changed after it read it: the writer that could not
+wait any longer wrote around the lock, and its outcome is the one that
+matters.
 """
 
 from __future__ import annotations
@@ -219,8 +223,12 @@ def worst_failure_class(classes: list[str]) -> str:
 #: so anything older than this is a crashed process, not a slow one.
 STATE_LOCK_TTL_SECONDS = 60
 
-#: Attempts to take the state lock before giving up and writing anyway.
-_LOCK_ATTEMPTS = 5
+#: Attempts a run that went makes to take the state lock before it gives
+#: up and writes anyway: about two seconds, against a critical section of
+#: milliseconds. Past that the holder is stuck or dead (on Windows a dead
+#: holder's lock is only cleared by age), and a skipped writer that is
+#: merely slow gives its own write up when it finds the file changed.
+_LOCK_ATTEMPTS = 200
 _LOCK_RETRY_SECONDS = 0.01
 
 #: Serialises mutations inside this process. The file lock covers other
@@ -251,6 +259,14 @@ def _read_all(path: Path | None = None) -> dict[str, Any]:
         return {}
     sites = state.get("sites")
     return sites if isinstance(sites, dict) else {}
+
+
+def _file_bytes(path: Path) -> bytes | None:
+    """Return the state file's bytes, or None when it cannot be read."""
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
 
 
 def _as_int(value: Any) -> int | None:
@@ -360,11 +376,13 @@ def record_outcome(
     that was skipped (and therefore wrote *outside* the sync lock) can
     never merge its outcome onto a snapshot another process has already
     superseded — which is how a cleared circuit came back open. That
-    section is only as good as the file lock behind it, and a write goes
-    ahead without the lock when another process keeps hold of it. For a
-    run that went, that is the right trade: its outcome matters more than
-    the race. A skipped run carries nothing that must be kept, so when
-    the lock stays busy its outcome is not written at all.
+    section is only as good as the file lock behind it. A run that went
+    waits for the lock far longer than anybody holds it, and writes
+    without it only after that: its outcome matters more than the race.
+    A skipped run carries nothing that must be kept. It asks for the lock
+    once, and its outcome is not written when the lock is busy, nor when
+    the file changed between its read and its write — a writer that gave
+    up waiting for the lock this skip was holding.
 
     Writing is best effort: this is an aid to unattended runs, never a
     precondition for one, so a read-only or full disk must not turn a
@@ -426,12 +444,14 @@ def clear_site(site: str, *, path: Path | None = None) -> None:
 
 
 @contextlib.contextmanager
-def _serialised():
-    """Hold the process mutex and, if it can be had quickly, the file lock.
+def _serialised(*, patient: bool = True):
+    """Hold the process mutex and, if it can be had, the file lock.
 
     The file lock is advisory in the strictest sense: it makes concurrent
     writers take turns when it is available, and changes nothing when it
-    is not. State this small is not worth failing a sync over.
+    is not. State this small is not worth failing a sync over. A
+    *patient* writer tries for it :data:`_LOCK_ATTEMPTS` times; any other
+    tries once.
 
     Yields whether this writer has the file to itself: True with the lock
     held, and True where no lock file can be made at all (nobody else has
@@ -447,7 +467,8 @@ def _serialised():
             ttl_seconds=STATE_LOCK_TTL_SECONDS,
         )
         taken = False
-        for attempt in range(_LOCK_ATTEMPTS):
+        attempts = _LOCK_ATTEMPTS if patient else 1
+        for attempt in range(attempts):
             try:
                 taken = lock.acquire()
             except OSError as exc:
@@ -455,7 +476,7 @@ def _serialised():
                 break
             if taken:
                 break
-            if attempt < _LOCK_ATTEMPTS - 1:
+            if attempt < attempts - 1:
                 time.sleep(_LOCK_RETRY_SECONDS)
         if not taken:
             logger.debug(
@@ -479,17 +500,27 @@ def _update_site(
     """Read, apply *mutate*, and write back, all inside the critical section.
 
     *needs_lock* marks an update that is not worth writing without the
-    file lock: when another process keeps hold of it, the state is
-    computed and returned but nothing is written.
+    file lock, nor over anybody else's: it asks for the lock once, and
+    when another process has it, or wrote the file after this read it,
+    the state is computed and returned but nothing is written.
     """
     destination = path or sync_state_path()
     key = str(site)
-    with _serialised() as alone:
+    with _serialised(patient=not needs_lock) as alone:
+        # Taken before the read, so a write that lands between the two is
+        # seen as a change rather than missed.
+        before = _file_bytes(destination) if needs_lock else None
         # Read inside the lock: merging onto a snapshot taken before it
         # was held is exactly the lost update this exists to prevent.
         sites = dict(_read_all(destination))
         entry = mutate(_normalise(sites.get(key)))
-        if needs_lock and not alone:
+        if needs_lock and (
+            not alone or _file_bytes(destination) != before
+        ):
+            # With the lock held, a change can only be a writer that
+            # gave up waiting for it and wrote around it: a run that went,
+            # whose outcome this skip would otherwise replace with the
+            # state it read before that.
             logger.debug(
                 "not recording a skipped sync of %s: another process is "
                 "writing the sync state", site,
