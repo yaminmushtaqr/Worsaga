@@ -1898,7 +1898,16 @@ class CacheStore:
         Refused on a cache a newer Worsaga wrote, like every other call
         that exists only to write: a write lock on a file this build will
         not write into holds up the build that can.
+
+        The pass that keys feedback digests stored before there was a key
+        is tried again first, if it was put off when the store opened (a
+        busy lock, say): a grade change recorded in this transaction takes
+        its "before" side from a stored row, and that row is keyed by
+        then, like the "after" side this build computes.
         """
+        done = self._meta_version(FEEDBACK_KEYED_META_KEY)
+        if done is None or done < FEEDBACK_KEYED_VERSION:
+            self._key_stored_digests()
         self._conn.execute("BEGIN IMMEDIATE")
 
     def commit(self) -> None:
@@ -3101,7 +3110,6 @@ class CacheStore:
         """Persist one change event (detail and key are sanitized here)."""
         now = int(time.time()) if now is None else int(now)
         item_key = sanitize_key(item_key)
-        detail = json.dumps(sanitize_payload(change), sort_keys=True, default=str)
         done = self._meta_version(FEEDBACK_KEYED_META_KEY)
         if done is None or done < FEEDBACK_KEYED_VERSION:
             # The pass that keys older digests has not run here yet, and
@@ -3112,11 +3120,45 @@ class CacheStore:
                 " SELECT ?, COALESCE(MAX(id), 0) FROM changes",
                 (FEEDBACK_UNKEYED_THROUGH_META_KEY,),
             )
+            change = self._without_plain_before(scope, category, item_key, change)
+        detail = json.dumps(sanitize_payload(change), sort_keys=True, default=str)
         self._conn.execute(
             "INSERT INTO changes (site, category, item_key, kind, detail,"
             " detected_at) VALUES (?, ?, ?, ?, ?, ?)",
             (scope, category, item_key, str(change.get("kind", "")), detail, now),
         )
+
+    def _without_plain_before(
+        self, scope: str, category: str, item_key: str, change: dict[str, Any],
+    ) -> dict[str, Any]:
+        """A change recorded while older digests wait to be keyed, without a plain one.
+
+        Its "after" side was computed by this build, with the key. Its
+        "before" side is the stored row's, recorded before the row is
+        replaced, and is a plain digest while that row's fingerprint is an
+        older shape. The keying pass leaves events recorded from here on
+        alone, so as not to key the "after" side twice, so a plain digest
+        kept here would stay plain for good: it is left out instead. The
+        event still says what else changed.
+        """
+        before = change.get("before")
+        if not (isinstance(before, dict) and before.get("feedback_hash")):
+            return change
+        row = self._conn.execute(
+            "SELECT fingerprint FROM items"
+            " WHERE site = ? AND category = ? AND item_key = ?",
+            (scope, category, item_key),
+        ).fetchone()
+        version = fingerprint_version(row[0]) if row is not None else None
+        if version is not None and version >= GRADE_FINGERPRINT_VERSION:
+            return change
+        return {
+            **change,
+            "before": {
+                field: value for field, value in before.items()
+                if field != "feedback_hash"
+            },
+        }
 
     @_reads
     def get_changes(

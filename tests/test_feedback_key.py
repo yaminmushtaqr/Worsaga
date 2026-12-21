@@ -470,11 +470,48 @@ class TestACacheFromBeforeTheKey:
                 for event in cache.get_changes(SCOPE, since_ts=0)
             }
 
-        assert events["101:11"]["before"]["feedback_hash"] == feedback_hash(SECOND, key)
         assert events["101:11"]["after"]["feedback_hash"] == feedback_hash(FIRST, key)
+        # Its "before" came from a row still waiting to be keyed: plain,
+        # and out of the pass's reach, so it was not kept.
+        assert "feedback_hash" not in events["101:11"]["before"]
         # The event from before the key is keyed, once, as ever.
         assert events["101:9"]["after"]["feedback_hash"] == feedback_hash(FIRST, key)
         assert _plain_digests(cache_path) == []
+
+    def test_a_sync_after_the_pass_was_put_off_records_both_sides_keyed(
+        self, cache_path, monkeypatch,
+    ):
+        """The pass is tried again when the sync starts writing, so a grade
+        whose number changed and whose feedback did not shows equal digests."""
+        from worsaga import cache as cache_module
+
+        client = _Gradebook()
+        _previous_release_cache(cache_path, client)
+        key = config.load_feedback_key()
+        calls = []
+
+        def busy_the_first_time(**kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                raise config.FeedbackKeyError("the store is busy")
+            return config.load_feedback_key(**kwargs)
+
+        monkeypatch.setattr(cache_module, "load_feedback_key", busy_the_first_time)
+        client.items[9] = ("72.00", FIRST)
+
+        result = _sync(client, cache_path)
+
+        (change,) = [c for c in result["changes"] if c["item_key"] == "101:9"]
+        with CacheStore(cache_path) as cache:
+            (stored,) = [
+                event for event in cache.get_changes(SCOPE, since_ts=NOW - 60)
+                if event["item_key"] == "101:9"
+            ]
+        for event in (change, stored):
+            assert event["before"]["feedback_hash"] == feedback_hash(FIRST, key)
+            assert event["after"]["feedback_hash"] == feedback_hash(FIRST, key)
+        assert _plain_digests(cache_path) == []
+        assert len(calls) > 1  # it was put off at the open
 
     def test_a_key_that_cannot_be_had_defers_the_pass_and_opens_anyway(
         self, cache_path, monkeypatch,
