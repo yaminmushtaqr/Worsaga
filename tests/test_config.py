@@ -14,6 +14,7 @@ from worsaga.config import (
     _PLATFORM_CONFIG_DIR,
     _PLATFORM_CONFIG_PATH,
     _find_config_file,
+    _load_config_file,
     canonical_moodle_url,
     default_downloads_dir,
     default_state_dir,
@@ -98,6 +99,34 @@ class TestConfigLoad:
         monkeypatch.setenv("WORSAGA_USERID", "42")
         cfg = MoodleConfig.load()
         assert cfg.userid == 42
+
+    def test_a_file_saved_with_a_byte_order_mark_is_read(
+        self, tmp_path, monkeypatch,
+    ):
+        """What Notepad and PowerShell put in front of UTF-8 they write."""
+        for name in ("WORSAGA_URL", "WORSAGA_TOKEN", "WORSAGA_USERID"):
+            monkeypatch.delenv(name, raising=False)
+        cfg_file = tmp_path / "config.json"
+        cfg_file.write_bytes(b"\xef\xbb\xbf" + json.dumps(
+            {"url": "https://file.example.com", "token": "file_tok", "userid": 99},
+        ).encode("utf-8"))
+
+        cfg = MoodleConfig.load(creds_path=cfg_file)
+
+        assert cfg.url == "https://file.example.com"
+        assert cfg.token == "file_tok"
+        assert cfg.userid == 99
+
+    def test_text_is_read_as_utf8_whatever_the_system_encoding_is(
+        self, tmp_path,
+    ):
+        # The second byte of "\u00c1" in UTF-8 is one Windows' own code
+        # page has no character for at all.
+        content = {"url": "https://file.example.com", "note": "\u00c1rea caf\u00e9"}
+        cfg_file = tmp_path / "config.json"
+        cfg_file.write_bytes(json.dumps(content, ensure_ascii=False).encode("utf-8"))
+
+        assert _load_config_file(cfg_file) == content
 
     def test_explicit_credentials_ignore_corrupt_file(self, tmp_path, monkeypatch):
         cfg_file = tmp_path / "config.json"

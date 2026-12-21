@@ -79,6 +79,16 @@ class TestTheStoredTokenIsRemoved:
         assert "site address was kept" in out
         assert STORED_TOKEN not in out + err
 
+    def test_a_config_file_saved_with_a_byte_order_mark(self, stored, capsys):
+        """Edited in Notepad, it is the same file, and the token still goes."""
+        stored.write_bytes(b"\xef\xbb\xbf" + stored.read_bytes())
+
+        code, out, err = _run(["logout"], capsys)
+
+        assert code == 0
+        assert json.loads(stored.read_text()) == {"url": SITE, "userid": 42}
+        assert STORED_TOKEN not in out + err
+
     def test_it_says_the_token_still_works_and_where_to_revoke_it(
         self, stored, capsys,
     ):

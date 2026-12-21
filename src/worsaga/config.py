@@ -235,8 +235,13 @@ def _find_config_file(explicit: str | Path | None = None) -> Path | None:
 
 
 def _load_config_file(path: Path) -> dict:
-    """Read a JSON config file and return its contents as a dict."""
-    with open(path) as f:
+    """Read a JSON config file and return its contents as a dict.
+
+    As UTF-8, which is what JSON is and what Worsaga writes, whatever the
+    system's own text encoding is; a byte-order mark in front, which
+    Windows editors and PowerShell put there, is read past.
+    """
+    with open(path, encoding="utf-8-sig") as f:
         return json.load(f)
 
 
