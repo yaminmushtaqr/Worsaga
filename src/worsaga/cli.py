@@ -3871,10 +3871,13 @@ def cmd_config(args: argparse.Namespace) -> None:
     import platform as _platform
 
     creds_path = getattr(args, "creds_path", None)
+    demo = _demo_mode(args)
     # Before any location is resolved: an override that is refused is
     # quoted back in a warning, and one holding a stored token would be
-    # printed as written if the token were not yet known.
-    remember_stored_tokens(creds_path)
+    # printed as written if the token were not yet known. Demo mode reads
+    # neither the config file nor the credential store.
+    if not demo:
+        remember_stored_tokens(creds_path)
     unknown = None
     try:
         found = _find_config_file(creds_path)
@@ -3903,7 +3906,6 @@ def cmd_config(args: argparse.Namespace) -> None:
     cache_path = default_cache_path()
     index_path = default_index_path()
     state_dir = default_state_dir()
-    demo = _demo_mode(args)
     if demo:
         # Demo mode reads neither the real config file nor the credential
         # store: the listing below reads the one, the token report both.
