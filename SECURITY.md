@@ -38,7 +38,10 @@ left in a shell history, or read off a shared machine:
    token was supplied through `WORSAGA_TOKEN` or a credentials file of your
    own (`WORSAGA_CREDS_PATH`, `--creds-path`), Worsaga cannot remove it:
    `logout` says where it is and exits 1, and you remove it there — a shell
-   profile, an MCP client's configuration, that file. The cache, index and
+   profile, an MCP client's configuration, that file. The same goes for a
+   configuration file that is a link or no longer parses: `logout` leaves
+   it as it is rather than deleting it whole, and you edit or delete it
+   yourself. The cache, index and
    downloads hold course data rather than the token; `worsaga purge` lists
    them and `worsaga purge --all --yes` deletes them. Every path is in
    [What Worsaga stores](README.md#what-worsaga-stores) in the README, and
