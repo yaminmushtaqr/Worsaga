@@ -1572,6 +1572,59 @@ class TestTheStateDirectoryIsNeverWhereTheCommandRuns:
         assert target["status"] == "deleted"
         assert not any("remove_dir" in action for action in target["actions"])
 
+    def test_entered_after_the_preview_it_still_stays(self, monkeypatch):
+        """Looked at again right before it is removed, not only when listed."""
+        records = _seed_state()
+        state = default_state_dir()
+        preview = purge.preview_purge(["state"])
+        assert any(
+            "remove_dir" in action for action in _target(preview, "state")["actions"]
+        )
+        monkeypatch.chdir(state)
+
+        result = purge.run_purge(preview)
+
+        assert not any(path.exists() for path in records)
+        assert state.is_dir()
+        target = _target(result, "state")
+        assert target["status"] == "deleted", target.get("error")
+        (action,) = [a for a in target["actions"] if "remove_dir" in a]
+        assert action["result"] == "kept"
+        assert "running" in action["note"]
+
+
+class TestTheStateDirectoryIsLookedAtAgainBeforeTheRun:
+    @pytest.mark.parametrize("kind", ["symlink", "junction"])
+    def test_one_that_has_become_a_link_is_not_followed(
+        self, kind, tmp_path, monkeypatch,
+    ):
+        """The records the preview listed are reached through the directory's
+        name: once that name is a link, they are somewhere else's."""
+        state = tmp_path / "state-dir"
+        monkeypatch.setenv("WORSAGA_STATE_DIR", str(state))
+        _seed_state()
+        preview = purge.preview_purge(["state"])
+        assert _target(preview, "state")["status"] == "planned"
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "syncstate.json").write_text('{"kept": true}')
+        state.rename(tmp_path / "state-moved")
+        _link_directory(elsewhere, state, kind)
+        before = _snapshot(elsewhere)
+
+        result = purge.run_purge(preview)
+
+        target = _target(result, "state")
+        assert target["status"] == "refused"
+        assert f"{state} has become a" in target["error"]
+        assert _snapshot(elsewhere) == before
+        assert os.path.lexists(state)
+        assert all(
+            action.get("result") == "not attempted"
+            for action in target["actions"]
+        )
+        assert result["ok"] is False
+
 
 # ── Auto-sync ─────────────────────────────────────────────────────
 

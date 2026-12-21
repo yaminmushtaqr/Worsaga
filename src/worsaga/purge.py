@@ -3459,6 +3459,14 @@ def _remove_listed_dir(target: dict[str, Any], action: dict[str, Any]) -> None:
         action["result"] = "not attempted"
         return
     path = action["remove_dir"]
+    if target["name"] == "state":
+        # Asked again now, not only when the preview listed it: the command
+        # may since have been moved into it, or the name made a link.
+        kept = _state_dir_kept(Path(path))
+        if kept is not None:
+            action["result"] = "kept"
+            action["note"] = kept
+            return
     try:
         os.rmdir(path)
     except FileNotFoundError:
@@ -3480,6 +3488,46 @@ def _remove_listed_dir(target: dict[str, Any], action: dict[str, Any]) -> None:
         target["error"] = f"{path} could not be removed: it is still there."
         return
     action["result"] = "deleted"
+
+
+def _state_dir_now_a_link() -> str | None:
+    """Say so if the state directory's name has become a link since the preview.
+
+    The records the preview listed are reached through that name, so
+    once it leads somewhere else they are somebody else's files. The
+    preview refuses a link; this is the same check, made again under the
+    locks, right before anything is removed.
+    """
+    named = _given_link("state")
+    if named is None:
+        return None
+    link, what = named
+    return (
+        f"{link} has become {what} since the preview, and Worsaga neither "
+        "follows a link to its state directory nor removes one in its "
+        "place. Nothing was touched."
+    )
+
+
+def _state_dir_kept(directory: Path) -> str | None:
+    """Why the emptied state directory is to stay after all, or None.
+
+    The protections the preview applied before listing it
+    (:func:`_kept_however_empty`, :func:`_given_link`), asked again right
+    before it is removed.
+    """
+    if _given_link("state") is not None:
+        return (
+            "it has become a link since the preview, and a link in its "
+            "place is not removed"
+        )
+    if _kept_however_empty(directory):
+        return (
+            "it is a directory no purge removes (a drive or filesystem root, "
+            "a mount point, a home directory, or where this command is "
+            "running, or one holding them), so it stays"
+        )
+    return None
 
 
 def _purge_state(target: dict[str, Any]) -> None:
@@ -3525,6 +3573,11 @@ def _purge_state(target: dict[str, Any]) -> None:
                     "is running, that lock was left by one that crashed: "
                     "delete it and run the purge again."
                 ))
+            _not_attempted(target)
+            return
+        linked = _state_dir_now_a_link()
+        if linked is not None:
+            target.update(status="refused", error=linked)
             _not_attempted(target)
             return
         writing = _write_in_progress(files)
