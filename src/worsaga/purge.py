@@ -654,6 +654,7 @@ def _inventory(
     entries: list[tuple[str, str, Path]] = [
         ("config", "Worsaga's config file", _owned_config_path()),
         ("feedback_key", "the feedback key", config.feedback_key_path()),
+        ("feedback_key", "the feedback key's lock", config.feedback_key_lock_path()),
     ]
     try:
         external = _external_credentials_file(creds_path)

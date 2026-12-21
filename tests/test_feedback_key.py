@@ -1267,6 +1267,32 @@ class TestTheKeyFileIsALocationLikeAnyOther:
             " ".join((out + err).split())
         )
 
+    @pytest.mark.parametrize("backend", ["file", "store"])
+    def test_credentials_named_like_the_keys_lock_are_refused_and_kept(
+        self, backend, memory_store, monkeypatch,
+    ):
+        """--creds-path naming the lock the key is written under.
+
+        Old enough for any lock of that name to be taken for one a stopped
+        process left; it is a credentials file all the same, and wherever
+        the key is kept, making it takes that lock first.
+        """
+        if backend == "store":
+            token_entry, _ = TestTheKeyInTheCredentialStore()._pointing(monkeypatch)
+            memory_store.entries[token_entry] = TestTheKeyInTheCredentialStore.TOKEN
+        lock = config.feedback_key_lock_path()
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text(json.dumps({"url": SITE, "token": "t" * 32, "userid": USERID}))
+        old = time.time() - 3600
+        os.utime(lock, (old, old))
+        before = lock.read_bytes()
+
+        with pytest.raises(config.FeedbackKeyError, match="the same file"):
+            config.load_feedback_key(creds_path=lock)
+
+        assert lock.read_bytes() == before
+        assert config.load_feedback_key(create=False, creds_path=lock) is None
+
     def test_moving_the_key_into_the_store_leaves_a_file_that_is_no_key(
         self, memory_store, monkeypatch,
     ):

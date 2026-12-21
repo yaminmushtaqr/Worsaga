@@ -35,7 +35,10 @@ Mechanics, deliberately minimal:
   **ownership token**. Nothing deletes a lock file whose token is not its
   own: a process that was displaced (its lock judged stale and recovered
   by somebody else) must never go on to delete its successor's lock, which
-  is how two syncs end up running at once.
+  is how two syncs end up running at once. Nor is anything deleted that
+  is not a lock record at all, however old: overrides can give a lock's
+  name to somebody's file, and then the lock cannot be had until it is
+  moved.
 - **Staleness** is judged from liveness first and time second. Where the
   standard library can answer safely — ``os.kill(pid, 0)`` on POSIX, which
   signals nothing and merely reports whether the pid exists — a *live*
@@ -145,6 +148,31 @@ def _process_is_gone(pid: int) -> bool:
 SKIPPED_BUSY = "sync_in_progress"
 SKIPPED_UNAVAILABLE = "lock_unavailable"
 
+#: The keys a lock record is written with (:meth:`SyncLock._create`),
+#: every one of them and no other. Every release has written these.
+_RECORD_KEYS = frozenset({"pid", "started_at", "site", "token"})
+
+#: Far more than a lock record ever holds. A bigger file under a lock's
+#: name is something else, and is not read further.
+_RECORD_MAX_BYTES = 4096
+
+#: What is said of a file under a lock's name that is not a lock record.
+_STRANGER = "it is not a lock Worsaga made, so it was left where it is"
+
+
+def _is_record(record: object) -> bool:
+    """Whether *record* is a lock record, as :meth:`SyncLock._create` writes one."""
+    if not isinstance(record, dict) or set(record) != _RECORD_KEYS:
+        return False
+    return (
+        all(
+            isinstance(record[key], int) and not isinstance(record[key], bool)
+            for key in ("pid", "started_at")
+        )
+        and isinstance(record["site"], str)
+        and isinstance(record["token"], str)
+    )
+
 
 class SyncLock:
     """An exclusive, interprocess lock over one site's sync.
@@ -196,6 +224,9 @@ class SyncLock:
         #: The lock is unavailable because an abandoned one is in the way
         #: and could not be removed, rather than because none can be made.
         self._abandoned_in_the_way = False
+        #: The lock is unavailable because a file that is not a lock record
+        #: has its name, and is left where it is (:meth:`_read_holder`).
+        self._stranger_in_the_way = False
 
     @property
     def held(self) -> bool:
@@ -220,18 +251,26 @@ class SyncLock:
         sync is running, and reporting one would have every run skipped
         for as long as the file stays, each blaming a process that does
         not exist. It is a lock that cannot be had, and is handled like
-        one that cannot be created.
+        one that cannot be created. So is a file under the lock's name
+        that is not a lock record (:meth:`_read_holder`), once it is old
+        enough to be no lock part-way through being written: it is never
+        removed, however old, since overrides can give one name to a lock
+        and to somebody's file, and its age says nothing about whose it
+        is.
         """
         self.skipped_reason = None
         self._abandoned_in_the_way = False
+        self._stranger_in_the_way = False
         outcome = self._create()
         if outcome != "exists":
             return self._settle(outcome)
 
         holder = self._read_holder()
-        if not self._is_stale(holder):
+        if not holder.get("whole") and not self._is_stale(holder):
             self.holder = holder
             return self._busy()
+        if holder.get("stranger"):
+            return self._settle(self._leave_stranger())
 
         logger.info(
             "Recovering an abandoned sync lock at %s (%s).",
@@ -310,16 +349,22 @@ class SyncLock:
         if outcome == "created":
             self._held = True
             return True
-        # "unavailable": the lock file could not be created at all, or an
-        # abandoned one could not be cleared out of its way.
-        what = (
-            "remove the abandoned sync lock" if self._abandoned_in_the_way
-            else "create the sync lock"
-        )
+        # "unavailable": the lock file could not be created at all, an
+        # abandoned one could not be cleared out of its way, or something
+        # that is not a lock has its name.
+        if self._stranger_in_the_way:
+            what = "take the sync lock"
+            why = _STRANGER
+        else:
+            what = (
+                "remove the abandoned sync lock" if self._abandoned_in_the_way
+                else "create the sync lock"
+            )
+            why = self._error_text()
         if self.required:
             logger.warning(
                 "could not %s at %s: %s. Not running without it.",
-                what, self.path, self._error_text(),
+                what, self.path, why,
             )
             self.skipped_reason = SKIPPED_UNAVAILABLE
             return False
@@ -328,7 +373,7 @@ class SyncLock:
         # exactly as Worsaga did before the lock existed.
         logger.warning(
             "could not %s at %s: %s. Running without it.",
-            what, self.path, self._error_text(),
+            what, self.path, why,
         )
         self._unlocked = True
         return True
@@ -358,7 +403,16 @@ class SyncLock:
         may well stop the cache being written too; a sync started by hand
         gets past the missing lock, not past that.
         """
-        if self._abandoned_in_the_way:
+        if self._stranger_in_the_way:
+            problem = (
+                f"{self.path.name} in {self.path.parent} has the sync lock's "
+                f"name, but {_STRANGER}"
+            )
+            remedy = (
+                "Unattended syncs resume once it is moved out of the way, "
+                "or deleted if it is a damaged lock"
+            )
+        elif self._abandoned_in_the_way:
             problem = (
                 f"a sync lock left in {self.path.parent} by a sync that is "
                 f"no longer running could not be removed "
@@ -493,7 +547,11 @@ class SyncLock:
                 return "removed"  # somebody else already cleared it
             # A link whose target is missing reads as "no file", but where
             # exclusive creation does not follow links it still holds the
-            # name. It is nobody's lock; remove the link itself.
+            # name. It is nobody's lock, and leads to nothing anybody
+            # keeps; remove the link itself.
+        elif current.get("stranger"):
+            # Something else since it was judged: never anybody's to remove.
+            return self._leave_stranger()
         elif current.get("token") != holder.get("token"):
             return "replaced"  # not ours to remove
         try:
@@ -505,24 +563,49 @@ class SyncLock:
             return self._unavailable(exc)
         return "removed"
 
+    def _leave_stranger(self) -> str:
+        """Leave a file that is not a lock record where it is; unavailable."""
+        self._stranger_in_the_way = True
+        self.holder = None
+        return "unavailable"
+
     def _read_holder(self) -> dict[str, Any]:
         """Return the lock file's record; ``{}`` only when there is no file.
 
-        An empty record is as unreadable as a corrupt one: it names no
-        owner and no time, and read as ``{}`` it was taken for a file that
-        had vanished, so nothing ever removed it and every run was
-        skipped. Like any unreadable lock it is judged by the file's age.
+        Anything but a lock record (:func:`_is_record`) is marked
+        ``unreadable`` and judged by the file's age, since it names no
+        owner and no time. One that holds nothing at all is what a
+        process stopped between making its lock and writing it leaves,
+        and goes once it is abandoned. One that holds anything else is a
+        ``stranger`` too, and is never removed (:meth:`acquire`):
+        overrides can give a lock's name to somebody's file. Read whole
+        and not a record (``whole``), it is not a lock part-way through
+        being written either, which reads as part of one.
         """
         try:
-            with open(self.path, encoding="utf-8") as handle:
-                record = json.load(handle)
+            with open(self.path, "rb") as handle:
+                data = handle.read(_RECORD_MAX_BYTES + 1)
         except FileNotFoundError:
             return {}
-        except (OSError, ValueError):
+        except OSError:
+            return {"unreadable": True, "stranger": True, "mtime": self._mtime()}
+        if not data.strip(b" \t\r\n\0"):
             return {"unreadable": True, "mtime": self._mtime()}
-        if not isinstance(record, dict) or not record:
-            return {"unreadable": True, "mtime": self._mtime()}
-        return record
+        if len(data) > _RECORD_MAX_BYTES:
+            record: object = None
+        else:
+            try:
+                record = json.loads(data.decode("utf-8"))
+            except ValueError:
+                return {
+                    "unreadable": True, "stranger": True, "mtime": self._mtime(),
+                }
+        if isinstance(record, dict) and _is_record(record):
+            return record
+        return {
+            "unreadable": True, "stranger": True, "whole": True,
+            "mtime": self._mtime(),
+        }
 
     def _mtime(self) -> int:
         try:

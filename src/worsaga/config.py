@@ -1509,21 +1509,26 @@ def load_feedback_key(
         )
     entry = feedback_key_entry(stored)
     path = feedback_key_path()
+    if create:
+        # Wherever the key is kept, making it takes the lock beside the
+        # key file, and may write that file.
+        _refuse_a_shared_key_file(creds_path)
     if entry is None:
-        if create:
-            _refuse_a_shared_key_file(creds_path)
         return _file_feedback_key(path, create=create)
     return _store_feedback_key(entry, path, create=create)
 
 
 def _refuse_a_shared_key_file(creds_path: str | Path | None = None) -> None:
-    """Raise if the key file's name is, by overrides, another location's file.
+    """Raise if the key file's name, or its lock's, is another location's file.
 
     ``--creds-path`` or ``WORSAGA_CREDS_PATH`` naming ``feedback.key``
     beside the config file, or a store moved there: a key written to that
     name would replace the credentials file, or the store, as a damaged
-    key. *creds_path* is the one named on the command line, which takes
-    the variable's place exactly as it does when the file is read.
+    key. Naming ``feedback.key.lock``, the lock taken while the key is
+    made, in the file or in the credential store, would have that file
+    taken for a lock. *creds_path* is the one named on the command line,
+    which takes the variable's place exactly as it does when the file is
+    read.
     """
     # Imported here: the inventory of every location imports this module.
     from worsaga.purge import _colliding_targets

@@ -457,20 +457,26 @@ class TestEveryWarningCanBeSent:
         assert "forums: the site said \\udcff" in result["warnings"]
 
     def test_a_run_skipped_for_a_lock_whose_record_is_odd(self, cache_path):
+        """Not a lock record, so it is left alone and nothing it holds is
+        quoted; what the skip does say can be sent."""
         from worsaga.principal import canonical_origin
         from worsaga.synclock import lock_path
 
         held = lock_path(canonical_origin(SITE), str(cache_path))
         held.parent.mkdir(parents=True, exist_ok=True)
-        held.write_text(json.dumps({
+        text = json.dumps({
             "pid": "7\ud800", "started_at": int(time.time()), "token": "t",
-        }), encoding="utf-8")
+        })
+        held.write_text(text, encoding="utf-8")
 
-        result = run_sync(_FakeClient(), cache_path=cache_path)
+        result = run_sync(_FakeClient(), cache_path=cache_path, unattended=True)
 
         _sendable(result)
         assert result["outcome"] == "skipped"
-        assert "pid 7\\ud800" in result["warnings"][0]
+        assert result["skipped_reason"] == "lock_unavailable"
+        assert "not a lock Worsaga made" in result["warnings"][0]
+        assert "7\\ud800" not in result["warnings"][0]
+        assert held.read_text(encoding="utf-8") == text
 
 
 class TestAForumListingThatIsNotOne:

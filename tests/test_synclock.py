@@ -178,43 +178,137 @@ class TestStaleRecovery:
         assert lock.acquire() is False
         assert "unreadable" in lock.busy_message()
 
-    def test_an_unreadable_lock_past_the_ttl_is_recovered(self, cache):
-        path = lock_path(SITE, cache)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("{corrupt", encoding="utf-8")
-        old = int(time.time()) - LOCK_TTL_SECONDS - 60
-        os.utime(path, (old, old))
-        lock = SyncLock(SITE, cache)
-        assert lock.acquire() is True
-        lock.release()
-
     @pytest.mark.parametrize("required", [False, True])
-    def test_an_empty_record_past_the_ttl_is_recovered(self, cache, required):
-        # "{}" parses, and says nothing: not who holds the lock, nor when
-        # it was taken. It used to read as a lock that had just vanished,
-        # so recovery deleted nothing, creation failed again, and every
-        # run, by hand or scheduled, was skipped for good.
+    @pytest.mark.parametrize("text", ["", "\n", "\0\0\0"], ids=[
+        "empty", "newline", "nul",
+    ])
+    def test_a_lock_that_holds_nothing_is_recovered_past_the_ttl(
+        self, cache, text, required,
+    ):
+        # What a process stopped between making its lock and writing it
+        # leaves: nothing to keep, and nothing anybody else would name so.
         path = lock_path(SITE, cache)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("{}", encoding="utf-8")
+        path.write_text(text, encoding="utf-8")
         old = int(time.time()) - LOCK_TTL_SECONDS - 60
         os.utime(path, (old, old))
         lock = SyncLock(SITE, cache, required=required)
         assert lock.acquire() is True
+        assert lock.held is True
         assert json.loads(path.read_text(encoding="utf-8"))["pid"] == os.getpid()
         lock.release()
         assert not path.exists()
 
-    def test_an_empty_record_within_the_ttl_still_blocks(self, cache):
-        # Judged by its file's age like any other lock nobody can read.
+    def test_a_lock_that_holds_nothing_within_the_ttl_still_blocks(self, cache):
+        # Its owner may be about to write it.
         path = lock_path(SITE, cache)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("{}", encoding="utf-8")
+        path.write_text("", encoding="utf-8")
         lock = SyncLock(SITE, cache)
         assert lock.acquire() is False
         assert lock.skipped_reason == SKIPPED_BUSY
         assert "unreadable" in lock.busy_message()
-        assert path.read_text(encoding="utf-8") == "{}"
+        assert path.exists()
+
+
+def _plant_other(cache, text, *, age_seconds):
+    """Put *text* under the lock's name, last changed *age_seconds* ago."""
+    path = lock_path(SITE, cache)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    when = int(time.time()) - age_seconds
+    os.utime(path, (when, when))
+    return path
+
+
+#: A credentials file, which an override can give a lock's name.
+_CREDENTIALS = json.dumps({"url": SITE, "token": "t" * 32, "userid": 7})
+
+
+class TestAFileThatIsNotALock:
+    """Something other than a lock record under a lock's name.
+
+    Overrides can make one name two things - a lock and a credentials
+    file, say - and how old a file is says nothing about whose it is. So
+    only a lock record, or a lock that holds nothing at all, is ever
+    removed; anything else stays, and the lock cannot be had while it
+    does.
+    """
+
+    @pytest.mark.parametrize("text", [
+        _CREDENTIALS,
+        "{}",
+        "{corrupt",
+        "[1, 2, 3]",
+        json.dumps({"pid": 1, "started_at": 1, "site": SITE, "token": "x",
+                    "note": "mine"}),
+        json.dumps({"pid": "1", "started_at": 1, "site": SITE, "token": "x"}),
+        "x" * 10_000,
+    ], ids=[
+        "credentials", "empty-object", "not-json", "list", "extra-key",
+        "pid-as-text", "large",
+    ])
+    def test_it_is_never_removed_however_old(self, cache, text):
+        path = _plant_other(cache, text, age_seconds=LOCK_TTL_SECONDS + 60)
+        lock = SyncLock(SITE, cache, required=True)
+
+        assert lock.acquire() is False
+
+        assert path.read_text(encoding="utf-8") == text
+        assert lock.skipped_reason == SKIPPED_UNAVAILABLE
+        assert lock.holder is None
+        message = lock.skip_message()
+        assert "already running" not in message
+        assert "not a lock Worsaga made" in message
+        assert path.name in message and str(path.parent) in message
+
+    def test_even_where_the_pid_it_seems_to_name_is_gone(self, cache, monkeypatch):
+        monkeypatch.setattr(synclock, "_process_is_gone", lambda pid: True)
+        text = json.dumps({"pid": 5, "started_at": 1, "site": SITE})
+        path = _plant_other(cache, text, age_seconds=LOCK_TTL_SECONDS + 60)
+
+        assert SyncLock(SITE, cache, required=True).acquire() is False
+
+        assert path.read_text(encoding="utf-8") == text
+
+    def test_a_run_somebody_started_goes_ahead_without_it(self, cache, caplog):
+        path = _plant_other(cache, _CREDENTIALS, age_seconds=LOCK_TTL_SECONDS + 60)
+        lock = SyncLock(SITE, cache)
+        with caplog.at_level("WARNING", logger="worsaga.synclock"):
+            assert lock.acquire() is True
+        assert lock.held is False
+        assert "not a lock Worsaga made" in caplog.text
+        assert "Running without it" in caplog.text
+        lock.release()
+        assert path.read_text(encoding="utf-8") == _CREDENTIALS
+
+    def test_one_read_whole_is_not_waited_for_as_a_sync(self, cache):
+        """No lock part-way through being written reads as a whole object."""
+        path = _plant_other(cache, _CREDENTIALS, age_seconds=0)
+        lock = SyncLock(SITE, cache, required=True)
+        assert lock.acquire() is False
+        assert lock.skipped_reason == SKIPPED_UNAVAILABLE
+        assert path.read_text(encoding="utf-8") == _CREDENTIALS
+
+    def test_one_that_cannot_be_parsed_is_waited_for_within_the_ttl(self, cache):
+        """It may be a lock part-way through being written."""
+        _plant_other(cache, "{corrupt", age_seconds=0)
+        lock = SyncLock(SITE, cache)
+        assert lock.acquire() is False
+        assert lock.skipped_reason == SKIPPED_BUSY
+        assert "unreadable" in lock.busy_message()
+
+    def test_one_that_appears_after_the_judgement_is_kept(self, cache):
+        """Judged abandoned while it held nothing; something else by the
+        time it would have gone."""
+        path = _plant_other(cache, "", age_seconds=LOCK_TTL_SECONDS + 60)
+        lock = SyncLock(SITE, cache, required=True)
+        holder = lock._read_holder()
+        path.write_text(_CREDENTIALS, encoding="utf-8")
+
+        assert lock._remove_abandoned(holder) == "unavailable"
+
+        assert path.read_text(encoding="utf-8") == _CREDENTIALS
 
 
 class TestOwnershipToken:
