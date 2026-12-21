@@ -2272,7 +2272,9 @@ class CacheStore:
                 and version >= UNKEYED_GRADE_FINGERPRINT_VERSION
             ):
                 # Written after an earlier scrub, by a sync told to keep
-                # the words (see above).
+                # the words (see above). Only then: where that scrub never
+                # landed - put off, and not run again before this upgrade -
+                # nothing says the words were chosen, and they go too.
                 continue
             replacement = self._scrubbed_grade_row(fingerprint, payload)
             if replacement is None:

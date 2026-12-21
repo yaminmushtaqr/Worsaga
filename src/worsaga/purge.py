@@ -2829,8 +2829,10 @@ def _revocation_site(
     shadowed: Path, found: tuple[str, str] | None = None,
     in_use_empty: bool = False,
 ) -> str:
-    """The site whose Security keys page revokes the token at issue, or ``""``.
+    """The site on whose Security keys page the token at issue can be revoked.
 
+    ``""`` when there is none to name. A logout revokes nothing itself:
+    it removes what it stores and names that page, where the user can.
     The token in the file in use when it holds one: that is the one a
     logout removes, or refuses to. Else a token from the environment,
     used with the site named for the run, or the one the file in use
