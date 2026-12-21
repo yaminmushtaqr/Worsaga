@@ -2110,17 +2110,28 @@ class TestAllCoursesSentinel:
 
     @pytest.mark.parametrize("blank", ["   ", " ", "\t", " \n "])
     def test_a_string_of_spaces_is_not_every_course(self, blank):
-        """It was sent, it names nothing, and it must not widen the call."""
+        """It was sent, it names nothing, and it must not widen the call.
+
+        The build resolves a named course itself, so what matters is what
+        it is handed: the name to look up, and never the "every course"
+        that is no name at all. The search resolves it before reading.
+        """
+        handed = []
+
+        def _build(client, *, course=None, week=None, max_files=0):
+            handed.append(course)
+            return {}
+
         def _must_not_run(*args, **kwargs):
             raise AssertionError("a blank course became every course")
 
         with patch.object(mcp_server, "_get_client", return_value=_demo()), \
-                patch.object(mcp_server, "_build_text_index", _must_not_run), \
+                patch.object(mcp_server, "_build_text_index", _build), \
                 patch.object(mcp_server, "_search_text_index", _must_not_run):
-            built = mcp_server.build_search_index(course_id=blank)
+            mcp_server.build_search_index(course_id=blank)
             found = mcp_server.search_text("elasticity", course_id=blank)
 
-        assert built["error_code"] == "course_not_found"
+        assert handed == [blank]
         assert found["error_code"] == "course_not_found"
 
     def test_spaces_reach_no_course_and_create_no_index(self, tmp_path):
