@@ -1353,7 +1353,7 @@ def _store_target(
 
     Read-only: the store is looked at through a read-only connection, so a
     listing never creates, migrates or re-permissions the file it is
-    describing. ``plan`` says what is to happen — ``whole_file`` (the file
+    describing. ``removal`` says what is to happen — ``whole_file`` (the file
     and what is beside it), ``litter`` (no database, but what a crash left
     beside one), or ``rows`` (the selected owners' rows) — and is what
     :func:`run_purge` checks the store against before it acts.
@@ -1374,7 +1374,7 @@ def _store_target(
         "kept": [],
         "actions": [],
         "status": "planned",
-        "plan": None,
+        "removal": None,
     }
     try:
         files = _store_files(path, locks=spec["locks"])
@@ -1399,7 +1399,7 @@ def _store_target(
         # a lock nobody released — is Worsaga's litter and goes.
         target["actions"] = whole_file
         if whole_file:
-            target["plan"] = "litter"
+            target["removal"] = "litter"
         else:
             target["status"] = "absent"
         return target
@@ -1426,7 +1426,7 @@ def _store_target(
             else f"its contents could not be read ({survey['reason']})"
         )
         if options["all_accounts"]:
-            target["plan"] = "whole_file"
+            target["removal"] = "whole_file"
             target["actions"] = whole_file
             target["warning"] = (
                 f"{what}, so whose data it holds could not be determined. "
@@ -1439,7 +1439,7 @@ def _store_target(
             "whatever it holds."
         ))
     if state == "empty":
-        target["plan"] = "whole_file"
+        target["removal"] = "whole_file"
         target["actions"] = whole_file
         return target
 
@@ -1462,10 +1462,10 @@ def _store_target(
     selected = [group for group in groups if group["selected"]]
     remaining = [group for group in groups if not group["selected"]]
     if not remaining:
-        target["plan"] = "whole_file"
+        target["removal"] = "whole_file"
         target["actions"] = whole_file
     elif selected:
-        target["plan"] = "rows"
+        target["removal"] = "rows"
         for group in selected:
             target["actions"].append(_row_action(path, group, spec["unit"]))
         target["actions"].append({
@@ -1479,7 +1479,7 @@ def _store_target(
 
 
 def _refused(target: dict[str, Any], why: str) -> dict[str, Any]:
-    target.update(status="refused", error=why, actions=[], plan=None)
+    target.update(status="refused", error=why, actions=[], removal=None)
     return target
 
 
@@ -1928,7 +1928,7 @@ def _config_problem(owned: Path) -> str | None:
     return None
 
 
-def _logout_plan(
+def _logout_decision(
     *, url: str | None = None, creds_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Work out what a logout would do, changing nothing.
@@ -1943,7 +1943,7 @@ def _logout_plan(
     owned = _owned_config_path()
     external, owned_in_use = _active_credentials(creds_path)
     remaining = _token_sources(creds_path)
-    plan: dict[str, Any] = {
+    decision: dict[str, Any] = {
         "config_path": str(owned),
         "remaining": remaining,
         "remove_token": False,
@@ -1970,9 +1970,9 @@ def _logout_plan(
         or os.environ.get("WORSAGA_URL", "")
         or stored_url
     )
-    plan["revoke_url"] = token_page_url(site)
-    plan["site"] = (
-        plan["revoke_url"][: -len(MOODLE_TOKEN_PAGE)] if plan["revoke_url"] else ""
+    decision["revoke_url"] = token_page_url(site)
+    decision["site"] = (
+        decision["revoke_url"][: -len(MOODLE_TOKEN_PAGE)] if decision["revoke_url"] else ""
     )
 
     try:
@@ -1980,66 +1980,66 @@ def _logout_plan(
     except (OSError, ValueError):
         clash = None
     if clash is not None:
-        plan["refusal"] = clash
-        plan["token_stored"] = True
-        return plan
+        decision["refusal"] = clash
+        decision["token_stored"] = True
+        return decision
 
     if not owned_in_use:
         # The file being read is not Worsaga's. Worsaga's own is not what
         # a run reads here, and is left exactly as it is — so a token in
         # it is still on this machine, and that is said.
         shadowed = _holds_token(owned)
-        plan["token_stored"] = plan["token_stored"] or shadowed
+        decision["token_stored"] = decision["token_stored"] or shadowed
         if remaining:
             text = "; ".join(item["detail"] for item in remaining)
             if shadowed:
                 text += f". Besides that, {_shadowed_note(owned)}"
-            plan["refusal"] = text + "."
+            decision["refusal"] = text + "."
         elif shadowed:
             in_use_text = (
                 f"the credentials file in use, {external}, holds no token"
                 if external is not None
                 else f"the credentials file named, {creds_path}, is not there"
             )
-            plan["refusal"] = f"{in_use_text}, but {_shadowed_note(owned)}."
+            decision["refusal"] = f"{in_use_text}, but {_shadowed_note(owned)}."
         else:
-            plan["note"] = "the credentials file in use holds no token"
-        return plan
+            decision["note"] = "the credentials file in use holds no token"
+        return decision
 
     problem = _config_problem(owned)
     if problem is not None:
-        plan["refusal"] = problem + "."
-        plan["token_stored"] = True
-        return plan
+        decision["refusal"] = problem + "."
+        decision["token_stored"] = True
+        return decision
     holds = bool(stored.get("token"))
     store_action, store_problem = _store_preview(stored)
-    plan["remove_token"] = holds
-    plan["store_action"] = store_action
-    plan["token_stored"] = (
-        plan["token_stored"] or holds or store_action is not None
+    decision["remove_token"] = holds
+    decision["store_action"] = store_action
+    decision["token_stored"] = (
+        decision["token_stored"] or holds or store_action is not None
         or config.points_to_store(stored)
     )
     try:
-        plan["leftovers"] = [str(path) for path in _temp_leftovers(owned)]
+        decision["leftovers"] = [str(path) for path in _temp_leftovers(owned)]
     except OSError as exc:
-        plan["refusal"] = (
+        decision["refusal"] = (
             f"the folder holding {owned} could not be listed "
             f"({_reason(exc)}), so an unfinished write of it, which may "
             "hold the token, could not be looked for."
         )
-        return plan
-    if plan["leftovers"]:
-        plan["token_stored"] = True
+        return decision
+    if decision["leftovers"]:
+        decision["token_stored"] = True
     if store_problem:
         # Said the way a token the environment supplies is said: in use,
         # and beyond what this run can remove.
         remaining = [*remaining, {
             "source": "credential_store", "detail": store_problem,
         }]
-        plan["remaining"] = remaining
-    if remaining and not (holds or plan["leftovers"] or store_action):
-        plan["refusal"] = "; ".join(item["detail"] for item in remaining) + "."
-    return plan
+        decision["remaining"] = remaining
+    if remaining and not (holds or decision["leftovers"] or store_action):
+        decision["refusal"] = "; ".join(item["detail"] for item in remaining) + "."
+    return decision
 
 
 def _config_target(creds_path: str | Path | None = None) -> dict[str, Any]:
@@ -2060,14 +2060,14 @@ def _config_target(creds_path: str | Path | None = None) -> dict[str, Any]:
         "status": "planned",
         "note": "the same operation as 'worsaga logout'; never part of --all",
     }
-    plan = _logout_plan(creds_path=creds_path)
-    if plan["remaining"]:
-        target["remaining"] = plan["remaining"]
-    if plan["refusal"]:
-        return _refused(target, plan["refusal"])
-    if plan["store_action"] is not None:
-        target["actions"].append(plan["store_action"])
-    if plan["remove_token"]:
+    decision = _logout_decision(creds_path=creds_path)
+    if decision["remaining"]:
+        target["remaining"] = decision["remaining"]
+    if decision["refusal"]:
+        return _refused(target, decision["refusal"])
+    if decision["store_action"] is not None:
+        target["actions"].append(decision["store_action"])
+    if decision["remove_token"]:
         target["actions"].append({
             "remove_token": str(owned),
             "what": "the stored token; the site address stays",
@@ -2075,12 +2075,12 @@ def _config_target(creds_path: str | Path | None = None) -> dict[str, Any]:
     target["actions"].extend(
         {"delete": path, "what": "unfinished write of the config file",
          "bytes": _size_or_zero(Path(path))}
-        for path in plan["leftovers"]
+        for path in decision["leftovers"]
     )
     if not target["actions"]:
-        if plan["note"]:
+        if decision["note"]:
             target["status"] = "nothing"
-            target["note"] = plan["note"]
+            target["note"] = decision["note"]
         else:
             target["status"] = "absent"
     return target
@@ -2182,7 +2182,7 @@ def _store_target_for(
             "flag": f"--{kind}", "kind": "store", "store": kind,
             "label": label, "path": "", "exists": False, "size_bytes": 0,
             "unit": spec["unit"], "contents": [], "kept": [], "actions": [],
-            "status": "refused", "plan": None,
+            "status": "refused", "removal": None,
             "error": (
                 f"where it is could not be worked out ({exc}). Nothing was "
                 "touched."
@@ -2839,7 +2839,7 @@ def _what_changed(
 ) -> str | None:
     """Say how a store differs from what its preview showed, or None.
 
-    What matters is what would be removed: the same plan, the same
+    What matters is what would be removed: the same kind of removal, the same
     owners' rows, and for a whole-file removal no file beside the store
     that the preview did not list. Counts may move — the current account
     syncing in between is still the current account — but whose rows go
@@ -2847,15 +2847,16 @@ def _what_changed(
     """
     if fresh["status"] != "planned":
         return fresh.get("error") or fresh.get("note") or f"it is now {fresh['status']}"
-    if fresh["plan"] != preview["plan"]:
+    if fresh["removal"] != preview["removal"]:
         words = {
             "whole_file": "removed as a whole file",
             "rows": "purged row by row, with other rows kept",
             "litter": "cleared of what a crash left beside it",
         }
         return (
-            f"it would now be {words.get(fresh['plan'], fresh['plan'])}, not "
-            f"{words.get(preview['plan'], preview['plan'])} as the preview said"
+            f"it would now be {words.get(fresh['removal'], fresh['removal'])}, "
+            f"not {words.get(preview['removal'], preview['removal'])} as the "
+            "preview said"
         )
     before, now = _selected_owners(preview), _selected_owners(fresh)
     if before != now:
@@ -2936,7 +2937,7 @@ def _purge_store_checked(
         _mark_owners(target, "not removed")
         _not_attempted(target)
         return
-    if target["plan"] == "rows":
+    if target["removal"] == "rows":
         _purge_rows(target, path)
     else:
         _delete_store(target, path)
@@ -3149,17 +3150,17 @@ def logout(
         return result
 
     _remember_stored_tokens(creds_path, look_in_store=True)
-    plan = _logout_plan(url=url, creds_path=creds_path)
+    decision = _logout_decision(url=url, creds_path=creds_path)
     result.update(
-        site=plan["site"], revoke_url=plan["revoke_url"],
-        remaining=plan["remaining"], token_stored=plan["token_stored"],
+        site=decision["site"], revoke_url=decision["revoke_url"],
+        remaining=decision["remaining"], token_stored=decision["token_stored"],
     )
-    if plan["refusal"]:
-        result["error"] = plan["refusal"]
+    if decision["refusal"]:
+        result["error"] = decision["refusal"]
         result["refused"] = True
         return result
-    if plan["note"]:
-        result["note"] = plan["note"]
+    if decision["note"]:
+        result["note"] = decision["note"]
 
     failures: list[str] = []
     removed_from: list[dict[str, Any]] = result["removed_from"]
@@ -3167,12 +3168,12 @@ def logout(
     # there only once the store no longer holds the token: a note dropped
     # ahead of a failed removal would leave a token nothing can find. A
     # store that cannot be reached, or an entry the file does not name,
-    # is already among the plan's ``remaining``.
+    # is already among the decision's ``remaining``.
     stored = _read_stored(owned) or {}
     entry = _store_entry_of(stored)
     pointed = config.points_to_store(stored)
     store_cleared = True
-    if entry is not None and plan["store_action"] is not None:
+    if entry is not None and decision["store_action"] is not None:
         status = credstore.status()
         service, user = credstore.entry_name(*entry)
         try:
@@ -3202,7 +3203,7 @@ def logout(
             + (_why(exc) if isinstance(exc, OSError) else str(exc))
         )
     result["token_removed"] = bool(removed_from)
-    for leftover in plan["leftovers"]:
+    for leftover in decision["leftovers"]:
         why = _remove_file(Path(leftover))
         if why is None:
             result["leftovers_removed"].append(str(leftover))
