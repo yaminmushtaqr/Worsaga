@@ -410,15 +410,18 @@ class MoodleResponseError(MoodleRequestError):
     """The reply was not a web-service response Worsaga can read.
 
     Covers an oversize body, a content type that is not JSON (a login
-    page, a captive portal, a proxy error page), and a body that does not
-    parse as JSON. Raised in place of letting a raw
-    ``json.JSONDecodeError`` escape, so callers classify one error type
-    instead of the internals of the parser.
+    page, a captive portal, a proxy error page), a body that does not
+    parse as JSON, a reply that is not HTTP at all, and an exchange some
+    part of which the standard library refused to parse — a URL, most
+    often. Raised in place of letting a raw ``json.JSONDecodeError``,
+    ``http.client.HTTPException`` or ``ValueError`` escape, so callers
+    classify one error type instead of the internals of a parser.
 
     The message names only the declared content type and the size in
-    bytes — **never** any part of the body. A response body is attacker-
-    or misconfiguration-controlled text that goes on to be printed,
-    logged, and pasted into bug reports.
+    bytes — **never** any part of the body, and never a parser's own
+    complaint. A response body is attacker- or misconfiguration-controlled
+    text that goes on to be printed, logged, and pasted into bug reports,
+    and a parser's complaint is built around whatever it was given.
     """
 
     def __init__(self, message: str):
@@ -843,15 +846,22 @@ def _read_json_response(
             "configured Moodle URL and that the token is still valid."
         )
 
+    # Parsed inside the handler, refused after it. ``raise ... from None``
+    # within the ``except`` block hid the parser's exception from a
+    # traceback and did nothing else: it stayed reachable on
+    # ``__context__``, and a ``JSONDecodeError`` keeps the whole document
+    # it was given in ``doc`` — the very body this function promises is
+    # never reproduced.
     try:
         return json.loads(body)
     except (ValueError, UnicodeDecodeError):
-        declared = content_type or "no content type"
-        raise MoodleResponseError(
-            f"Moodle's reply to '{wsfunction}' is not valid JSON "
-            f"({len(body)} bytes, {declared}). The reply body is not "
-            "reproduced here because it can contain anything."
-        ) from None
+        pass
+    declared = content_type or "no content type"
+    raise MoodleResponseError(
+        f"Moodle's reply to '{wsfunction}' is not valid JSON "
+        f"({len(body)} bytes, {declared}). The reply body is not "
+        "reproduced here because it can contain anything."
+    )
 
 
 def _download_display_name(
@@ -882,8 +892,15 @@ def _download_display_name(
     registers its token when it is built); the client passes its own
     :meth:`MoodleClient._redact_token`, which knows this client's token
     whether or not anything registered it.
+
+    A file URL the standard library will not parse has no tail to show,
+    and its complaint is not worth repeating (it can quote the authority
+    it rejected); that is ``(file)`` as well.
     """
-    path = urllib.parse.urlparse(str(fileurl or "")).path
+    try:
+        path = urllib.parse.urlparse(str(fileurl or "")).path
+    except ValueError:
+        return "(file)"
     tail = urllib.parse.unquote(path.rsplit("/", 1)[-1]) if path else ""
     return (scrub(tail) or "(file)") if tail else "(file)"
 
@@ -938,15 +955,36 @@ _DISALLOWED_URL_CHARS_RE = re.compile(r"[\x00-\x20\x7f]")
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """A redirect handler that declines to build the follow-up request.
+    """A redirect handler that never looks at where a redirect points.
 
-    Returning ``None`` from :meth:`redirect_request` means "there is no
-    next request to make": the 3xx falls through to
-    ``http_error_default`` and arrives as an
+    Every ``http_error_30x`` entry point returns ``None`` — "not handled"
+    — so the 3xx falls through to ``http_error_default`` and arrives as an
     :class:`urllib.error.HTTPError` that still carries the response
-    headers — which is exactly what :meth:`MoodleClient._next_hop` needs
-    in order to read ``Location`` and judge it before anything is fetched.
+    headers, which is exactly what :meth:`MoodleClient._next_hop` needs in
+    order to read ``Location`` and judge it before anything is fetched.
+
+    Overriding :meth:`redirect_request` alone, which is all this used to
+    do, is too late. The stock entry point parses ``Location`` *before* it
+    asks whether to follow. A target it cannot parse leaves as a bare
+    ``ValueError`` — one spelling of which quotes the authority, user-info
+    included — and a scheme it does not like leaves as an ``HTTPError``
+    whose message quotes the whole header. Either way the standard library
+    had read a redirect target, judged it, and reported on it ahead of the
+    only policy that is supposed to. So the entry points themselves are
+    replaced, and the header reaches that policy as a string nobody has
+    parsed.
+
+    :meth:`redirect_request` still declines, for an entry point a later
+    urllib might add: one this class does not know to replace would reach
+    it, and must still not be followed.
     """
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        return None
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = (
+        http_error_302
+    )
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -1577,9 +1615,16 @@ class MoodleClient:
                 download_code="network",
             )
 
+        # Joined inside the handler, refused after it. ``urlsplit``'s own
+        # complaint can quote the authority it rejected, user-info and
+        # all, and an exception raised from within the ``except`` block
+        # would carry that ``ValueError`` along as its ``__context__``.
+        target_url: str | None
         try:
             target_url = urllib.parse.urljoin(current_url, location.strip())
         except ValueError:
+            target_url = None
+        if target_url is None:
             self._refuse_redirect(
                 what,
                 status=status,
@@ -1800,13 +1845,46 @@ class MoodleClient:
         req = urllib.request.Request(
             url, data=data, headers={"User-Agent": _user_agent()},
         )
-        result = self._issue(
-            req,
-            read_fn=lambda response: _read_json_response(
-                response, wsfunction, scrub=self._redact_token,
-            ),
-            what=wsfunction,
-        )
+        # Two families the standard library raises with text of its own,
+        # built around what it was handed, and which nothing above this
+        # method expects — so each used to leave as a bare exception with
+        # that text intact:
+        #
+        # - ``http.client.HTTPException``: a reply that is not HTTP.
+        #   ``BadStatusLine`` *is* the line the server sent, and
+        #   ``UnknownProtocol`` the version it claimed.
+        # - ``ValueError``: something in the exchange that would not parse
+        #   or encode — a URL, most often, and one spelling of the
+        #   complaint quotes its authority, user-info included.
+        #
+        # Recorded in the handler and raised after it, so the original is
+        # not carried along on ``__context__`` either.
+        unusable: str | None = None
+        try:
+            result = self._issue(
+                req,
+                read_fn=lambda response: _read_json_response(
+                    response, wsfunction, scrub=self._redact_token,
+                ),
+                what=wsfunction,
+            )
+        except http.client.HTTPException as exc:
+            if isinstance(exc, OSError):
+                # ``RemoteDisconnected`` is this *and* a connection reset.
+                # It says, in fixed words, that the far end hung up, and
+                # every caller already classifies it as the connection
+                # failure it is.
+                raise
+            unusable = "the reply was not usable HTTP"
+        except ValueError:
+            unusable = "part of the exchange could not be parsed"
+        if unusable is not None:
+            raise MoodleResponseError(
+                f"The request for '{wsfunction}' could not be completed: "
+                f"{unusable}. The failure text is not reproduced here "
+                "because it can quote what the server sent or the URL that "
+                "was requested."
+            )
 
         if isinstance(result, dict) and "exception" in result:
             errorcode = self._redact_token(str(result.get("errorcode") or ""))
@@ -2127,6 +2205,21 @@ class MoodleClient:
                 "was not usable HTTP. The failure text is not reproduced "
                 "here because it can quote the request URL.",
             )
+        except ValueError:
+            # The standard library declining to parse or encode something
+            # in the exchange: a redirect target some release of urllib
+            # reads before this module's policy does, a host that will
+            # not encode for the resolver, a header that is not the
+            # number it should be. Like ``InvalidURL`` above, its message
+            # is built around what it was given — one spelling quotes a
+            # URL's authority, user-info included — and like it, nothing
+            # here used to catch it. Caught for the category alone.
+            failure = (
+                "network",
+                f"network request failed for '{name}': part of the "
+                "exchange could not be parsed. The failure text is not "
+                "reproduced here because it can quote the request URL.",
+            )
         except urllib.error.URLError as exc:
             # ``reason`` is whatever the transport put there — a socket
             # error, an SSL failure, or an OSError a handler wrapped —
@@ -2159,16 +2252,32 @@ class MoodleClient:
             raise ValueError("file URL is empty")
 
         base = urllib.parse.urlparse(self.base_url)
-        target = urllib.parse.urlparse(raw)
-        if not target.scheme and not target.netloc:
-            target = urllib.parse.urlparse(urllib.parse.urljoin(f"{self.base_url}/", raw))
+        # Every ``ValueError`` this method raises is one of its own fixed
+        # phrases, because the caller repeats the message to the user.
+        # The parser's complaints are therefore swallowed and restated
+        # after the handler: one of them quotes the authority it rejected,
+        # user-info included, and another the port it could not read.
+        target: urllib.parse.ParseResult | None
+        try:
+            target = urllib.parse.urlparse(raw)
+            if not target.scheme and not target.netloc:
+                target = urllib.parse.urlparse(
+                    urllib.parse.urljoin(f"{self.base_url}/", raw)
+                )
+        except ValueError:
+            target = None
+        if target is None:
+            raise ValueError("file URL is not a usable URL")
 
         if target.scheme.lower() not in {"http", "https"}:
             raise ValueError("file URL must be HTTP(S)")
+        target_origin: tuple[str, str, int] | None
         try:
             target_origin = _effective_origin(target)
         except ValueError:
-            raise ValueError("file URL has an invalid port") from None
+            target_origin = None
+        if target_origin is None:
+            raise ValueError("file URL has an invalid port")
         base_origin = _effective_origin(base)
         if target_origin[0] != base_origin[0]:
             raise ValueError("file URL scheme does not match Moodle base URL")

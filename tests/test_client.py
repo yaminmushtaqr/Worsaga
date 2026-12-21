@@ -5,6 +5,7 @@ import contextlib
 import email.message
 import http.client
 import inspect
+import io
 import logging
 import threading
 import urllib.error
@@ -2033,45 +2034,45 @@ class TestEveryThreeHundredIsHandled:
 # a token needs no server bug at all — so the one string every download
 # failure message is built around can be the token itself.
 
-#: A Moodle file URL whose last path segment *is* the configured token.
-TOKEN_NAMED_FILE = f"https://moodle.example.com/pluginfile.php/123/{HEX_TOKEN}"
 
-
-def _token_named_failure(code: str):
+def _token_named_failure(code: str, name: str = HEX_TOKEN):
     """Return ``(fileurl, transport script, kwargs)`` provoking *code*.
 
-    Every entry aims at a URL whose display name is the token, so each of
-    the eight declared codes gets its message built around a credential.
+    Every entry aims at a URL whose display name is *name* — the token
+    itself unless a test says otherwise — so each of the eight declared
+    codes gets its message built around a credential.
     """
+    named_file = f"https://moodle.example.com/pluginfile.php/123/{name}"
+
     def http(status: int, headers: dict | None = None):
         carried = email.message.Message()
-        for name, value in (headers or {}).items():
-            carried[name] = value
+        for header, value in (headers or {}).items():
+            carried[header] = value
         return urllib.error.HTTPError(
-            TOKEN_NAMED_FILE, status, "boom", carried, None,
+            MOODLE_FILE, status, "boom", carried, None,
         )
 
     scenarios = {
         # Refused before anything is sent — and the name is built anyway.
         "invalid_url": (
-            f"https://moodle.example.com/mod/url/view.php/{HEX_TOKEN}", [], {},
+            f"https://moodle.example.com/mod/url/view.php/{name}", [], {},
         ),
-        "empty": (TOKEN_NAMED_FILE, [_FakeResponse(b"")], {}),
+        "empty": (named_file, [_FakeResponse(b"")], {}),
         "oversize": (
-            TOKEN_NAMED_FILE, [_FakeResponse(b"abcdef")], {"max_bytes": 3},
+            named_file, [_FakeResponse(b"abcdef")], {"max_bytes": 3},
         ),
-        "auth": (TOKEN_NAMED_FILE, [http(403)], {}),
-        "not_found": (TOKEN_NAMED_FILE, [http(404)], {}),
-        "network": (TOKEN_NAMED_FILE, [urllib.error.URLError("refused")], {}),
+        "auth": (named_file, [http(403)], {}),
+        "not_found": (named_file, [http(404)], {}),
+        "network": (named_file, [urllib.error.URLError("refused")], {}),
         # Met on every attempt, so the retries run out.
         "rate_limited": (
-            TOKEN_NAMED_FILE,
+            named_file,
             [http(429, {"Retry-After": "1"})] * MAX_ATTEMPTS,
             {},
         ),
         # A cross-host scheme downgrade: judged, and refused.
         "redirect": (
-            TOKEN_NAMED_FILE,
+            named_file,
             [http(302, {"Location": "http://files.example.net/x"})],
             {},
         ),
@@ -2203,3 +2204,395 @@ class TestServerChosenStringsInWebServiceMessages:
         message = str(exc_info.value)
         assert exc_info.value.code == "network"
         assert HEX_TOKEN not in message, message
+
+
+# ── A credential that comes back percent-encoded ───────────────────
+#
+# Everything above scrubs the spellings a secret is known to have. A
+# server can hand the token back in one that is not on any list: every
+# character escaped whether it needed it or not (``%61`` for ``a``), and
+# that escaped again, to any depth. Thirty-two hex characters have exactly
+# one literal spelling, so a scrub that compares spellings sees nothing —
+# and the reader decodes it in one step. The tests below walk the depths.
+
+
+def _escaped(text: str, depth: int, *, upper: bool = False) -> str:
+    """Return *text* percent-encoded *depth* times, every character escaped.
+
+    The first layer escapes every character, including the ones nothing
+    would normally escape; each further layer escapes the escapes. Depth 0
+    is the text as it stands.
+    """
+    if depth <= 0:
+        return text
+    digits = "%{:02X}" if upper else "%{:02x}"
+    spelled = "".join(digits.format(byte) for byte in text.encode())
+    for _ in range(depth - 1):
+        spelled = spelled.replace("%", "%25")
+    return spelled
+
+
+#: How deep the sweeps go: as written, the one and two layers the literal
+#: scrub already knew, and on past the bound the decoder stops at — where
+#: the only safe answer is to say nothing at all.
+ENCODING_DEPTHS = tuple(range(12))
+
+
+def _holds_token(text: str, token: str = HEX_TOKEN) -> bool:
+    """Whether *text* gives up *token* under any amount of percent-decoding."""
+    reading = str(text)
+    for _ in range(64):
+        if token in reading:
+            return True
+        decoded = urllib.parse.unquote(reading)
+        if decoded == reading:
+            return False
+        reading = decoded
+    raise AssertionError("the text was still decoding after 64 passes")
+
+
+def _readable_text(error: BaseException, caplog=None) -> str:
+    """Everything a caller holding *error*, or reading the log, can see."""
+    parts = [str(error), repr(error)]
+    parts.extend(str(arg) for arg in error.args)
+    for attribute in ("target", "errorcode", "code"):
+        parts.append(str(getattr(error, attribute, "")))
+    if caplog is not None:
+        parts.extend(record.getMessage() for record in caplog.records)
+    return "\n".join(parts)
+
+
+def _assert_nothing_chained(error: BaseException) -> None:
+    """``raise ... from None`` hides the chain; this asserts there is none."""
+    assert error.__cause__ is None
+    assert error.__context__ is None
+
+
+def _refused_api_call(client, location, *, status=302):
+    """Drive one redirected web-service call and hand back the refusal."""
+    transport = _HopTransport([_redirect(status, location)])
+    with patch("worsaga.client._open_url", side_effect=transport):
+        with pytest.raises(MoodleRedirectError) as exc_info:
+            client.site_info()
+    assert len(transport.urls) == 1
+    return exc_info.value
+
+
+def _through_urllibs_own_handlers(status: int, location: str):
+    """An ``_open_url`` that hands a 3xx to the opener's real error chain.
+
+    ``_HopTransport`` raises the finished ``HTTPError`` itself, which
+    skips the step these tests are about: what urllib's redirect handler
+    does with a ``Location`` *before* this module's policy is asked. This
+    runs that step for real, with a synthetic response and no socket.
+    """
+    import worsaga.client as client_module
+
+    def _open(req, timeout=30):
+        headers = email.message.Message()
+        headers["Location"] = location
+        return client_module._NO_REDIRECT_OPENER.error(
+            "http", req, io.BytesIO(b""), status, "Found", headers,
+        )
+
+    return _open
+
+
+#: ``Location`` values urllib's stock redirect handler chokes on, each
+#: quoting something on its way out. The second needs a character no
+#: Latin-1 header can carry, so it is the least reachable of the three —
+#: and the one whose message quotes the user-info.
+_LOCATIONS_URLLIB_REJECTS = {
+    "unclosed-ipv6": f"http://[::1/x?sig={HEX_TOKEN}&{PRESIGNED_QUERY}",
+    "netloc-folds-to-a-delimiter": (
+        f"https://reader:{HEX_TOKEN}@files\u2100cdn-example.net/x"
+    ),
+    "scheme-not-http": (
+        f"gopher://reader:{HEX_TOKEN}@files.cdn-example.net/x?{PRESIGNED_QUERY}"
+    ),
+}
+
+
+class TestUrllibNeverParsesALocationFirst:
+    """Every 3xx reaches the policy as headers, not as a parsed URL.
+
+    Declining to *build* the follow-up request is not enough to keep
+    urllib out of it: its redirect handler parses ``Location`` before it
+    asks whether to follow, and a target it cannot parse leaves as a bare
+    ``ValueError`` — quoting the authority, user-info and all, in one
+    spelling — that no caller of this client was written to expect.
+    """
+
+    @pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+    @pytest.mark.parametrize("shape", sorted(_LOCATIONS_URLLIB_REJECTS))
+    def test_the_opener_delivers_the_3xx_untouched(self, status, shape):
+        import worsaga.client as client_module
+
+        location = _LOCATIONS_URLLIB_REJECTS[shape]
+        headers = email.message.Message()
+        headers["Location"] = location
+        req = urllib.request.Request(MOODLE_FILE)
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            client_module._NO_REDIRECT_OPENER.error(
+                "http", req, io.BytesIO(b""), status, "Found", headers,
+            )
+        error = exc_info.value
+        assert error.code == status
+        assert error.headers["Location"] == location
+        # Built by urllib's default handler around the *request*, and
+        # saying nothing about where the reply pointed.
+        assert error.url == MOODLE_FILE
+        assert HEX_TOKEN not in str(error)
+
+    def test_every_redirect_entry_point_urllib_defines_is_overridden(self):
+        """Guards against a status a future urllib learns to follow."""
+        import worsaga.client as client_module
+
+        stock = urllib.request.HTTPRedirectHandler
+        entry_points = sorted(
+            name for name in dir(stock) if name.startswith("http_error_3")
+        )
+        assert "http_error_302" in entry_points
+        for name in entry_points:
+            ours = getattr(client_module._NoRedirectHandler, name)
+            assert ours is not getattr(stock, name), name
+
+    @pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+    @pytest.mark.parametrize("shape", sorted(_LOCATIONS_URLLIB_REJECTS))
+    def test_a_download_meets_the_policy_not_the_parser(
+        self, hex_token_client, caplog, status, shape,
+    ):
+        forget_secrets()
+        location = _LOCATIONS_URLLIB_REJECTS[shape]
+        with caplog.at_level(logging.DEBUG):
+            with patch(
+                "worsaga.client._open_url",
+                side_effect=_through_urllibs_own_handlers(status, location),
+            ):
+                with pytest.raises(DownloadError) as exc_info:
+                    hex_token_client.download_file(MOODLE_FILE)
+        error = exc_info.value
+        assert error.code in {"redirect", "network"}
+        text = _readable_text(error, caplog)
+        assert not _holds_token(text), text
+        for piece in ("reader", "X-Amz", "9f8e7d6c5b4a39281706", "[::1"):
+            assert piece not in text, (piece, text)
+        _assert_nothing_chained(error)
+
+    @pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+    @pytest.mark.parametrize("shape", sorted(_LOCATIONS_URLLIB_REJECTS))
+    def test_a_web_service_call_meets_the_policy_not_the_parser(
+        self, hex_token_client, caplog, status, shape,
+    ):
+        forget_secrets()
+        location = _LOCATIONS_URLLIB_REJECTS[shape]
+        with caplog.at_level(logging.DEBUG):
+            with patch(
+                "worsaga.client._open_url",
+                side_effect=_through_urllibs_own_handlers(status, location),
+            ):
+                with pytest.raises(MoodleRedirectError) as exc_info:
+                    hex_token_client.site_info()
+        error = exc_info.value
+        assert error.status == status
+        text = _readable_text(error, caplog)
+        assert not _holds_token(text), text
+        for piece in ("reader", "X-Amz", "9f8e7d6c5b4a39281706", "[::1"):
+            assert piece not in text, (piece, text)
+        _assert_nothing_chained(error)
+
+    def test_an_ordinary_redirect_still_works_through_the_real_handlers(
+        self, hex_token_client,
+    ):
+        """Guards the guard, on the same seam the refusals were driven on."""
+        presigned = f"https://files.cdn-example.net/bucket/f.txt?{PRESIGNED_QUERY}"
+        first = _through_urllibs_own_handlers(302, presigned)
+        calls: list[str] = []
+
+        def _open(req, timeout=30):
+            calls.append(req.full_url)
+            if len(calls) == 1:
+                return first(req, timeout)
+            return _FakeResponse(b"cdn bytes")
+
+        with patch("worsaga.client._open_url", side_effect=_open):
+            assert hex_token_client.download_file(MOODLE_FILE) == b"cdn bytes"
+        assert calls[1] == presigned
+
+    def test_a_location_that_is_not_a_url_names_nothing_and_chains_nothing(
+        self, redirect_client, caplog,
+    ):
+        """The parser's complaint about it stays behind, on both paths.
+
+        The refusal used to be raised from inside the handler that caught
+        the parser's ``ValueError``, which left that exception — and
+        whatever it quoted — one attribute away on ``__context__``.
+        """
+        location = "http://reader:hunter2@[::1/bucket/notes.pdf"
+        with pytest.raises(ValueError):
+            urllib.parse.urljoin(MOODLE_FILE, location)     # the premise
+        with caplog.at_level(logging.DEBUG):
+            download = _refused_download(redirect_client, location)
+            api = _refused_api_call(redirect_client, location)
+        assert download.code == "network"
+        assert api.target == ""
+        text = _readable_text(download, caplog) + _readable_text(api)
+        for piece in ("reader", "hunter2", "[::1", "bucket", " to "):
+            assert piece not in text, (piece, text)
+        assert "not a usable URL" in str(download)
+        assert "not a usable URL" in str(api)
+        _assert_nothing_chained(download)
+        _assert_nothing_chained(api)
+
+
+class TestAParserComplaintNeverLeavesTheClient:
+    """The second half: whatever still raises ``ValueError``, it stays in.
+
+    urllib and ``http.client`` raise it for things other than a redirect —
+    a host that will not encode, a URL a later release parses differently
+    — and the text is theirs, built around a URL this module promises not
+    to repeat. Neither request path had an arm for it.
+    """
+
+    COMPLAINT = (
+        "netloc 'reader:{token}@files.cdn-example.net' contains invalid "
+        "characters under NFKC normalization"
+    )
+
+    def test_on_the_download_path(self, hex_token_client):
+        forget_secrets()
+        boom = ValueError(self.COMPLAINT.format(token=HEX_TOKEN))
+        with patch("worsaga.client._open_url", side_effect=boom):
+            with pytest.raises(DownloadError) as exc_info:
+                hex_token_client.download_file(MOODLE_FILE)
+        error = exc_info.value
+        assert error.code == "network"
+        assert not _holds_token(_readable_text(error))
+        assert "reader" not in str(error)
+        assert "file.txt" in str(error)
+        _assert_nothing_chained(error)
+
+    def test_on_the_web_service_path(self, hex_token_client):
+        forget_secrets()
+        boom = ValueError(self.COMPLAINT.format(token=HEX_TOKEN))
+        with patch("worsaga.client._open_url", side_effect=boom):
+            with pytest.raises(MoodleResponseError) as exc_info:
+                hex_token_client.site_info()
+        error = exc_info.value
+        assert not _holds_token(_readable_text(error))
+        assert "reader" not in str(error)
+        assert "core_webservice_get_site_info" in str(error)
+        _assert_nothing_chained(error)
+
+    def test_a_host_that_will_not_encode_is_one_of_them(self, hex_token_client):
+        """The real thing, not a stand-in: an over-long DNS label."""
+        with pytest.raises(UnicodeError) as premise:
+            ("a" * 70 + ".example").encode("idna")
+        assert isinstance(premise.value, ValueError)
+        with patch("worsaga.client._open_url", side_effect=premise.value):
+            with pytest.raises(DownloadError) as exc_info:
+                hex_token_client.download_file(MOODLE_FILE)
+        assert exc_info.value.code == "network"
+        assert "a" * 70 not in str(exc_info.value)
+        _assert_nothing_chained(exc_info.value)
+
+    def test_a_header_that_is_not_the_number_it_claims_is_another(
+        self, hex_token_client,
+    ):
+        """No URL involved at all, and it used to end the download raw.
+
+        A superscript two is a "digit" to ``str.isdigit`` and not a
+        number to ``int`` — and it is one byte of Latin-1, so a server
+        can put it in ``Content-Length``.
+        """
+        response = _FakeResponse(b"data", headers={"Content-Length": "\u00b2"})
+        with patch("worsaga.client._open_url", return_value=response):
+            with pytest.raises(DownloadError) as exc_info:
+                hex_token_client.download_file(MOODLE_FILE)
+        assert exc_info.value.code == "network"
+        _assert_nothing_chained(exc_info.value)
+
+    def test_an_unparsable_file_url_has_a_name_and_a_category(
+        self, hex_token_client,
+    ):
+        """The parser's own complaint quotes the authority; none of it shows."""
+        forget_secrets()
+        bad = f"https://reader:{HEX_TOKEN}@moodle\u2100example.com/pluginfile.php/1/f"
+        with pytest.raises(ValueError, match="NFKC"):
+            urllib.parse.urlparse(bad)        # the premise
+        with pytest.raises(DownloadError) as exc_info:
+            hex_token_client.download_file(bad)
+        error = exc_info.value
+        assert error.code == "invalid_url"
+        assert not _holds_token(_readable_text(error))
+        assert "reader" not in str(error)
+        _assert_nothing_chained(error)
+
+    def test_a_reply_that_is_not_json_leaves_no_body_on_the_chain(
+        self, hex_token_client,
+    ):
+        """``from None`` hid the parser's exception; it still held the body.
+
+        ``json.JSONDecodeError`` keeps the whole document it was given in
+        ``doc``, and a reply that is not JSON is exactly the reply that
+        can be anything — a proxy page quoting the request it refused.
+        """
+        forget_secrets()
+        body = f"<html>refused: wstoken={HEX_TOKEN}</html>".encode()
+        response = _FakeResponse(
+            body, headers={"Content-Type": "application/json"},
+        )
+        with patch("worsaga.client._open_url", return_value=response):
+            with pytest.raises(MoodleResponseError) as exc_info:
+                hex_token_client.site_info()
+        error = exc_info.value
+        assert "not valid JSON" in str(error)
+        assert not _holds_token(_readable_text(error))
+        _assert_nothing_chained(error)
+
+
+class TestAReplyThatIsNotHttpNeverLeavesAsItsOwnText:
+    """``http.client`` raises with the server's own words in the message.
+
+    ``BadStatusLine`` *is* the line the server sent and ``UnknownProtocol``
+    the version it claimed. The download path already caught the family;
+    a web-service call let it out raw — past every caller, none of which
+    handles it, so the command ended in a traceback quoting the line.
+    """
+
+    @pytest.mark.parametrize("depth", ENCODING_DEPTHS)
+    @pytest.mark.parametrize("build", [
+        lambda text: http.client.BadStatusLine(f"HTTP/1.1 200 {text}"),
+        lambda text: http.client.UnknownProtocol(f"HTTP/{text}"),
+        lambda text: http.client.LineTooLong(f"header line {text}"),
+        lambda text: http.client.IncompleteRead(text.encode(), 10),
+    ], ids=["BadStatusLine", "UnknownProtocol", "LineTooLong", "IncompleteRead"])
+    def test_a_web_service_call(self, hex_token_client, build, depth):
+        forget_secrets()
+        boom = build(_escaped(HEX_TOKEN, depth))
+        assert not isinstance(boom, (OSError, ValueError))      # the premise
+        with patch("worsaga.client._open_url", side_effect=boom):
+            with pytest.raises(MoodleResponseError) as exc_info:
+                hex_token_client.site_info()
+        error = exc_info.value
+        assert not _holds_token(_readable_text(error))
+        assert "core_webservice_get_site_info" in str(error)
+        assert "not usable HTTP" in str(error)
+        _assert_nothing_chained(error)
+
+    def test_a_hung_up_connection_is_still_a_connection_failure(
+        self, hex_token_client,
+    ):
+        """Guards the guard: one member of the family is also an ``OSError``.
+
+        Its text is fixed, and the sync history, the connection check and
+        the CLI all classify it as the network failure it is. Catching it
+        with the rest would have re-filed it as a bad reply.
+        """
+        boom = http.client.RemoteDisconnected(
+            "Remote end closed connection without response",
+        )
+        with patch("worsaga.client._open_url", side_effect=boom):
+            with pytest.raises(ConnectionResetError) as exc_info:
+                hex_token_client.site_info()
+        assert exc_info.value is boom
