@@ -68,6 +68,33 @@ worthless.
 - Do not paste `worsaga --json` output publicly if it includes course, grade,
   message, material, or internal Moodle information.
 
+## Supply chain
+
+What stands between an upstream problem and a Worsaga release:
+
+- **A lock that CI installs.** `uv.lock` pins every dependency, the `mcp`
+  and `yaml` extras included, and the tests run on exactly those versions.
+  A lock that no longer matches `pyproject.toml` fails the build instead
+  of being quietly re-resolved. One job installs the newest versions the
+  declared ranges allow, so that a breaking release upstream is seen early.
+- **A weekly vulnerability audit** of both sets of versions — the locked
+  ones and the newest allowed ones — against the OSV database. It also
+  runs on any change to the dependencies, and a finding fails it.
+- **Dependabot** proposes updates to the lock and to the pinned GitHub
+  Actions once a week. Nothing is merged automatically.
+- **CodeQL** analyses the Python source and the workflow files.
+- **A secret scan** reads every commit that is pushed or proposed.
+- **Workflows that can do little.** Third-party actions are pinned to
+  commits, tokens are read-only unless a job has to write, and releases go
+  to PyPI through trusted publishing, so there is no stored upload
+  credential to steal.
+
+The lock is what the project is tested with. An installation from PyPI
+resolves its own versions inside the ranges `pyproject.toml` declares, so
+keeping your own environment current is still worth doing — an advisory
+against a dependency is fixed by upgrading that dependency, and does not
+wait for a Worsaga release unless the declared range has to change.
+
 ## Scope
 
 Worsaga is read-only against Moodle and writes only to local stores on your

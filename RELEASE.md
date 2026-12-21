@@ -224,6 +224,39 @@ after its distributions reach PyPI: PyPI will not replace a filename that has
 already been published. If history or release contents must change, increment
 the package version and create a new tag.
 
+## Repository settings the workflows rely on
+
+These live in the repository's settings on GitHub, not in a file, so no
+test and no workflow can check them:
+
+- **Code scanning's default setup stays off.** `codeql.yml` is the advanced
+  setup. With default setup switched on as well, GitHub refuses the results
+  a workflow uploads. To move to default setup, delete `codeql.yml` first.
+- **The dependency graph stays on**, as it is by default for a public
+  repository. Without it `dependency-review.yml` fails on every pull
+  request.
+- **Dependabot alerts and security updates** are switched on in the
+  settings. `.github/dependabot.yml` only schedules the weekly version
+  updates, and its one-week delay applies to those alone.
+- **Two jobs are not ones to require before merging.** "Latest dependency
+  versions (not from uv.lock)" fails when a release upstream breaks
+  something, whatever the pull request changed. "Dependency audit" runs
+  only when the dependencies change, and a required check that never
+  reports leaves a pull request waiting for ever.
+- **Scheduled runs stop after 60 days without activity** in a public
+  repository: the weekly audit and code scan are then switched off until
+  they are re-enabled from the Actions tab.
+
+Dependabot keeps the pinned actions and `uv.lock` current. It does not see
+two versions that are written inside the workflows and raised by hand: the
+uv version (`version:` in `ci.yml` and `dependency-audit.yml`, which must
+agree), and the gitleaks version with its digest in `ci.yml`.
+
+When the dependency audit fails, the workflow file lists the ways forward
+in order: take the fixed version into the lock, change the declared range,
+or — only where no fix exists yet — add an `--ignore-until-fixed` with the
+reason beside it, which stops applying by itself once a fix is released.
+
 ## Publish via trusted publishing
 
 The `publish.yml` workflow publishes tagged releases to PyPI using trusted
