@@ -3125,6 +3125,29 @@ class TestOnlyAFinishedCourseSupersedesItsOlderDocuments:
         # CS210 was, and is untouched by any of this.
         assert _hits(path, "binary")
 
+    def test_a_failure_that_is_only_remembered_still_leaves_it_unfinished(
+        self, tmp_path, monkeypatch,
+    ):
+        """Not downloading the file again is not the same as having it."""
+        path = tmp_path / "search.db"
+        client = _CourseFilesClient()
+        client.files[101]["notes.docx"] = _docx("Scarcity and opportunity cost.")
+        _legacy_index(path, client=client)
+        client.files[101]["notes.docx"] = b"truncated in transit"
+        defer_the_keying(
+            monkeypatch, TextIndexStore, "_namespace_documents_locked",
+        )
+        build_text_index(client, index_path=path)
+        client.requests.clear()
+        again = build_text_index(client, index_path=path)
+        monkeypatch.undo()
+
+        assert again["files_failed"] == 1
+        assert "download:notes.docx" not in client.requests
+        # Adopted, because ECON101 was never recorded as rebuilt in full.
+        assert _hits(path, "scarcity")
+        assert _hits(path, "elasticity")
+
     @pytest.mark.parametrize("position", range(1, 13))
     def test_a_pass_landing_mid_reconciliation_brings_nothing_back(
         self, tmp_path, monkeypatch, position,

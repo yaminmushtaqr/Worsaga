@@ -199,6 +199,15 @@ CREATE TABLE IF NOT EXISTS documents (
     indexed_at INTEGER NOT NULL,
     UNIQUE (site, doc_key)
 );
+CREATE TABLE IF NOT EXISTS extraction_failures (
+    site TEXT NOT NULL,
+    doc_key TEXT NOT NULL,
+    course_id INTEGER NOT NULL,
+    fingerprint TEXT NOT NULL,
+    version TEXT NOT NULL,
+    failed_at INTEGER NOT NULL,
+    PRIMARY KEY (site, doc_key)
+);
 """
 
 _FTS_SCHEMA = """
@@ -828,6 +837,9 @@ class TextIndexStore:
                     "DELETE FROM documents WHERE site = ?", (key,),
                 )
                 self._conn.execute(
+                    "DELETE FROM extraction_failures WHERE site = ?", (key,),
+                )
+                self._conn.execute(
                     "DELETE FROM meta WHERE key IN (?, ?)",
                     (
                         principal_meta_key(key),
@@ -1048,6 +1060,63 @@ class TextIndexStore:
         ).fetchone()
         return row[0] if row else None
 
+    def extraction_failed_before(
+        self, scope: str, doc_key: str, fingerprint: str,
+    ) -> bool:
+        """Whether this file, as it is now, already failed with this build.
+
+        True when a failure is on record for the document with the same
+        *fingerprint* and the running Worsaga's version. Either one
+        changing is a reason to look again: the file was replaced, or
+        the extractor that could not read it may have been.
+        """
+        row = self._conn.execute(
+            "SELECT fingerprint, version FROM extraction_failures"
+            " WHERE site = ? AND doc_key = ?",
+            (scope, sanitize_key(doc_key)),
+        ).fetchone()
+        return row is not None and tuple(row) == (
+            fingerprint, _running_version(),
+        )
+
+    @_mutates
+    def record_extraction_failure(
+        self,
+        scope: str,
+        doc_key: str,
+        course_id: int,
+        fingerprint: str,
+        *,
+        now: int | None = None,
+    ) -> None:
+        """Remember that this file's text could not be extracted.
+
+        Against the file's *fingerprint* and the running version, and
+        nothing else: no name, no text. The document the index already
+        holds for the file, if it holds one, is not touched — an older
+        copy that could be read is still the best there is.
+
+        Without the record a file that cannot be read was downloaded
+        again by every build, for the same result, and with a small file
+        budget it used the budget up before any file behind it was
+        reached. See :meth:`extraction_failed_before` for when it stops
+        applying; a successful :meth:`upsert_document` removes it.
+        """
+        now = int(time.time()) if now is None else int(now)
+        self._conn.execute(
+            "INSERT INTO extraction_failures (site, doc_key, course_id,"
+            " fingerprint, version, failed_at) VALUES (?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT (site, doc_key) DO UPDATE SET"
+            " course_id = excluded.course_id,"
+            " fingerprint = excluded.fingerprint,"
+            " version = excluded.version,"
+            " failed_at = excluded.failed_at",
+            (
+                scope, sanitize_key(doc_key), int(course_id), fingerprint,
+                _running_version(), now,
+            ),
+        )
+
     @_mutates
     def upsert_document(
         self,
@@ -1121,6 +1190,11 @@ class TextIndexStore:
                 "INSERT INTO pages (text, doc_id, page) VALUES (?, ?, ?)",
                 [(text, doc_id, page) for page, text in stored_pages],
             )
+            # It could be read this time, so nothing is on record against it.
+            self._conn.execute(
+                "DELETE FROM extraction_failures"
+                " WHERE site = ? AND doc_key = ?", (scope, doc_key),
+            )
             self._conn.execute("COMMIT")
         except BaseException:
             self._conn.execute("ROLLBACK")
@@ -1185,6 +1259,19 @@ class TextIndexStore:
             )
             self._conn.executemany(
                 "DELETE FROM documents WHERE id = ?", stale,
+            )
+            # A failure on record for a file the course no longer offers
+            # is a record of nothing.
+            gone = [
+                (scope, doc_key) for (doc_key,) in self._conn.execute(
+                    "SELECT doc_key FROM extraction_failures"
+                    " WHERE site = ? AND course_id = ?",
+                    (scope, int(course_id)),
+                ).fetchall() if doc_key not in keep
+            ]
+            self._conn.executemany(
+                "DELETE FROM extraction_failures"
+                " WHERE site = ? AND doc_key = ?", gone,
             )
             if complete:
                 self._record_rebuilt_locked(scope, course_id)
@@ -1376,15 +1463,41 @@ def _coverage_without_opening(
         conn.close()
 
 
-def _is_section_list(sections: Any) -> bool:
-    """Whether a course-contents reply has the shape of one.
+def _running_version() -> str:
+    """Return the version of the Worsaga that is running."""
+    from worsaga import __version__
 
-    A list of section records, possibly empty. Anything else is a reply
-    that says nothing about what the course holds.
+    return str(__version__)
+
+
+def _unreadable(result: dict[str, Any]) -> list[str]:
+    """Return why an extraction result is a file that could not be read.
+
+    Empty when it could. The extractor reports failure in two shapes and
+    success with nothing to show in a third, and only the third is a
+    document:
+
+    - no pages and a reason — the file could not be opened as what its
+      name says it is;
+    - pages, every one of them empty *and* carrying its own reason — it
+      opened, and then each slide or page failed in turn. A deck with
+      one unparseable slide comes back like this, with nothing said at
+      the top level, and used to be stored as an indexed file with no
+      text;
+    - anything else, including no pages and no reason, or empty pages
+      nobody complained about (a scanned deck: its warning is about the
+      file as a whole, not a page) — read, and this is what was in it.
     """
-    return isinstance(sections, list) and all(
-        isinstance(section, dict) for section in sections
-    )
+    pages = result.get("pages") or []
+    if not pages:
+        return [str(reason) for reason in result.get("warnings") or []]
+    reasons: list[str] = []
+    for page in pages:
+        said = page.get("warnings") or []
+        if str(page.get("text", "")).strip() or not said:
+            return []
+        reasons.extend(str(reason) for reason in said)
+    return list(dict.fromkeys(reasons))
 
 
 def build_text_index(
@@ -1441,9 +1554,14 @@ def build_text_index(
 
     Individual files that fail to download or extract do not change the
     outcome; they are counted in ``files_failed`` and named in
-    ``warnings``. A file whose extraction failed outright is one of
-    them: whatever the index already held for it is kept, and it is
-    fetched again by the next build.
+    ``warnings``, so a build in which every file failed is still a
+    ``success`` with nothing indexed. A file whose text could not be
+    extracted is one of them: whatever the index already held for it is
+    kept, and the failure is remembered against the file's fingerprint
+    and this Worsaga's version
+    (:meth:`TextIndexStore.record_extraction_failure`). Until one of
+    those changes the file is not downloaded again; it is still counted
+    as failed and named, in a warning that says it has not changed.
 
     *refusal* is for a caller that has already asked :func:`build_refusal`
     and been told no, usually to skip a request of its own. Passing the
@@ -1619,9 +1737,12 @@ def build_text_index(
                 # written under now, before anything is looked up or
                 # reconciled by it.
                 store.scrub_keys(scope)
+        fetches = 0
         for course in courses:
             cid = course["id"]
-            shortname = str(course.get("shortname", ""))
+            # Printable, like every file name below: it goes into
+            # warnings a terminal has to be able to show.
+            shortname = storable_text(str(course.get("shortname", "")))
             try:
                 sections = client.get_course_contents(cid)
             except MoodleWriteAttemptError:
@@ -1691,15 +1812,30 @@ def build_text_index(
                 if store.get_fingerprint(scope, doc_key) == fingerprint:
                     unchanged += 1
                     continue
-                if indexed + failed >= max_files:
-                    budget_exhausted = True
-                    course_complete = False
-                    break
-
                 file_name = str(material.get("file_name", ""))
                 # For everything said about the file. A name SQLite will
                 # not bind is one a terminal will not print either.
                 shown_name = storable_text(file_name)
+                if store.extraction_failed_before(scope, doc_key, fingerprint):
+                    # The same bytes this same build could not read.
+                    # Asking the server for them again would cost a
+                    # download and a place in the budget for an answer
+                    # already known. Still a failed file, and still not
+                    # a finished course.
+                    failed += 1
+                    course_complete = False
+                    warnings.append(
+                        f"{shortname or cid}: {shown_name}: not fetched - it "
+                        "has not changed since its text could not be "
+                        "extracted"
+                    )
+                    continue
+                if fetches >= max_files:
+                    budget_exhausted = True
+                    course_complete = False
+                    break
+                fetches += 1
+
                 if on_file is not None:
                     on_file(shown_name)
                 try:
@@ -1717,25 +1853,42 @@ def build_text_index(
                     )
                     continue
 
-                result = extract_file_structured(
-                    data, file_name, max_chars=MAX_TEXT_PER_FILE, clean=True,
-                )
+                try:
+                    result = extract_file_structured(
+                        data, file_name, max_chars=MAX_TEXT_PER_FILE,
+                        clean=True,
+                    )
+                except Exception as exc:
+                    # One file's parser giving up in a way nobody
+                    # foresaw (an XML declaration naming an encoding
+                    # that does not exist raises ``LookupError``) is
+                    # that file's failure, not the end of the build.
+                    logger.debug("extraction of %r raised", shown_name,
+                                 exc_info=True)
+                    result = {"warnings": [
+                        "text could not be extracted "
+                        f"({type(exc).__name__})"
+                    ]}
                 pages = [
                     (page.get("page", 0), page.get("text", ""))
-                    for page in result.get("pages", [])
+                    for page in result.get("pages") or []
                 ]
-                for warning in result.get("warnings", []):
+                reasons = _unreadable(result)
+                for warning in dict.fromkeys(
+                    [*(result.get("warnings") or []), *reasons]
+                ):
                     warnings.append(
                         f"{shortname or cid}: {shown_name}: {warning}"
                     )
-                if not pages and result.get("warnings"):
-                    # The extractor reports a file it could not read at
-                    # all as no pages and the reason why; a file it read
-                    # and found empty has no reason to give. The first
-                    # is a failed file, not an indexed one: storing it
+                if reasons:
+                    # A failed file, not an indexed one: storing it
                     # would replace whatever the index already held for
-                    # it with nothing, and mark it as up to date so that
-                    # no later build looked again.
+                    # it with nothing. What is recorded instead is only
+                    # that it failed, so that the next build does not
+                    # download the same bytes to find out again.
+                    store.record_extraction_failure(
+                        scope, doc_key, cid, fingerprint, now=started_at,
+                    )
                     failed += 1
                     course_complete = False
                     continue

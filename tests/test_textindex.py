@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from worsaga.cli import main
-from worsaga.client import MoodleWriteAttemptError
+from worsaga.client import DownloadError, MoodleWriteAttemptError
 from worsaga.demo import DemoMoodleClient
 from worsaga.principal import scope_key
 from worsaga.textindex import (
@@ -823,17 +823,22 @@ class TestAFileThatCouldNotBeReadIsNotAnIndexedFile:
         return client
 
     @pytest.mark.parametrize("name", ["deck.pptx", "notes.docx", "paper.pdf"])
-    def test_it_is_counted_as_failed_and_fetched_again(self, index_path, name):
+    def test_it_is_counted_as_failed_and_asked_for_once(self, index_path, name):
         client = self._client(name, b"this is not that kind of file")
         result = build_text_index(client, index_path=index_path)
 
         assert (result["files_indexed"], result["files_failed"]) == (0, 1)
         assert result["index"]["documents"] == 0
         assert [w for w in result["warnings"] if "could not be parsed" in w]
-        # Nothing was recorded as up to date, so the next build looks again.
+        # Not recorded as indexed, and not downloaded again to find out
+        # the same thing: still a failed file, and the warning says why
+        # nothing was fetched.
         again = build_text_index(client, index_path=index_path)
-        assert again["files_failed"] == 1
-        assert client.downloads == 2
+        assert (again["files_indexed"], again["files_failed"]) == (0, 1)
+        assert again["files_unchanged"] == 0
+        assert again["outcome"] == "success"
+        assert [w for w in again["warnings"] if "has not changed" in w]
+        assert client.downloads == 1
 
     def test_the_copy_already_indexed_is_kept(self, index_path):
         client = self._client("notes.docx", _docx("Convex duality notes"))
@@ -858,6 +863,298 @@ class TestAFileThatCouldNotBeReadIsNotAnIndexedFile:
         again = build_text_index(client, index_path=index_path)
         assert again["files_unchanged"] == 1
         assert client.downloads == 1
+
+
+def _pptx(*slides):
+    """Return a PPTX-shaped archive whose slides are the given XML bytes."""
+    import io
+    import zipfile
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for number, body in enumerate(slides, 1):
+            archive.writestr(f"ppt/slides/slide{number}.xml", body)
+    return buffer.getvalue()
+
+
+def _slide(text):
+    return (
+        '<p:sld xmlns:p="http://schemas.openxmlformats.org/'
+        'presentationml/2006/main" xmlns:a="http://schemas.openxmlformats'
+        '.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p>'
+        f"<a:r><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree>"
+        "</p:cSld></p:sld>"
+    ).encode()
+
+
+def _failures_on_record(path):
+    conn = sqlite3.connect(path)
+    try:
+        return conn.execute(
+            "SELECT doc_key, fingerprint, version FROM extraction_failures"
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+class TestAFailedExtractionIsRemembered:
+    """By the file's fingerprint and the Worsaga that failed, and no longer.
+
+    A file that could not be read used to be downloaded again by every
+    build, to fail the same way, and with a small file budget it used the
+    budget up before any file behind it was reached.
+    """
+
+    BROKEN = b"this is not that kind of file"
+
+    def _client(self, **files):
+        client = _DownloadCountingClient()
+        client.files = {name.replace("_", "."): data for name, data in files.items()}
+        client.module_ids = {
+            name: 100 + position for position, name in enumerate(client.files)
+        }
+        return client
+
+    def test_what_is_on_record_is_a_fingerprint_and_a_version(self, index_path):
+        import worsaga
+
+        build_text_index(self._client(deck_pptx=self.BROKEN), index_path=index_path)
+        [(doc_key, fingerprint, version)] = _failures_on_record(index_path)
+        assert doc_key.startswith("1:") and len(fingerprint) == 64
+        assert version == worsaga.__version__
+
+    def test_an_index_from_before_there_was_a_record_gains_one(
+        self, index_path,
+    ):
+        """The table is new and the index format's version is not."""
+        client = self._client(deck_pptx=self.BROKEN, b_txt=b"convex duality")
+        with TextIndexStore(index_path):
+            pass
+        conn = sqlite3.connect(index_path, isolation_level=None)
+        try:
+            conn.execute("DROP TABLE extraction_failures")
+        finally:
+            conn.close()
+
+        for _ in range(2):
+            result = build_text_index(client, index_path=index_path)
+            assert result["files_failed"] == 1
+        assert client.downloads == 2
+        assert len(_failures_on_record(index_path)) == 1
+        # And once it is there, opening the index goes back to writing
+        # nothing.
+        digest = _file_digest(index_path)
+        search_text_index(SITE, "duality", index_path=index_path)
+        assert _file_digest(index_path) == digest
+
+    def test_a_file_that_changed_is_tried_again(self, index_path):
+        client = self._client(deck_pptx=self.BROKEN)
+        build_text_index(client, index_path=index_path)
+        build_text_index(client, index_path=index_path)
+        assert client.downloads == 1
+
+        client.files["deck.pptx"] = _pptx(_slide("Opportunity cost"))
+        fixed = build_text_index(client, index_path=index_path)
+        assert (fixed["files_indexed"], fixed["files_failed"]) == (1, 0)
+        assert client.downloads == 2
+        assert _failures_on_record(index_path) == []
+        assert search_text_index(SITE, "opportunity", index_path=index_path)["hits"]
+
+        after = build_text_index(client, index_path=index_path)
+        assert (after["files_unchanged"], after["files_failed"]) == (1, 0)
+        assert client.downloads == 2
+
+    def test_a_file_that_changed_and_still_fails_is_recorded_afresh(
+        self, index_path,
+    ):
+        client = self._client(deck_pptx=self.BROKEN)
+        build_text_index(client, index_path=index_path)
+        [(_, first, _)] = _failures_on_record(index_path)
+        client.files["deck.pptx"] = self.BROKEN + b", only longer"
+        build_text_index(client, index_path=index_path)
+        build_text_index(client, index_path=index_path)
+        [(_, second, _)] = _failures_on_record(index_path)
+        assert first != second
+        assert client.downloads == 2
+
+    def test_another_worsaga_tries_again(self, index_path, monkeypatch):
+        """The extractor that could not read it may not be this one."""
+        import worsaga
+
+        client = self._client(deck_pptx=self.BROKEN)
+        build_text_index(client, index_path=index_path)
+        monkeypatch.setattr(worsaga, "__version__", "99.0.0")
+        again = build_text_index(client, index_path=index_path)
+        assert again["files_failed"] == 1
+        assert client.downloads == 2
+        assert not [w for w in again["warnings"] if "has not changed" in w]
+        build_text_index(client, index_path=index_path)
+        assert client.downloads == 2
+
+    def test_it_does_not_use_up_the_budget_of_the_files_behind_it(
+        self, index_path,
+    ):
+        client = self._client(a_pptx=self.BROKEN, b_txt=b"convex duality")
+        first = build_text_index(client, index_path=index_path, max_files=1)
+        assert (first["files_indexed"], first["files_failed"]) == (0, 1)
+        assert first["budget_exhausted"] is True
+
+        second = build_text_index(client, index_path=index_path, max_files=1)
+        assert (second["files_indexed"], second["files_failed"]) == (1, 1)
+        assert search_text_index(SITE, "duality", index_path=index_path)["hits"]
+        assert client.downloads == 2
+
+        third = build_text_index(client, index_path=index_path, max_files=1)
+        assert (third["files_unchanged"], third["files_failed"]) == (1, 1)
+        assert third["budget_exhausted"] is False
+        assert client.downloads == 2
+
+    def test_the_copy_already_indexed_stays_the_one_searched(self, index_path):
+        client = self._client(notes_docx=_docx("Convex duality notes"))
+        build_text_index(client, index_path=index_path)
+        client.files["notes.docx"] = self.BROKEN
+        for _ in range(3):
+            result = build_text_index(client, index_path=index_path)
+            assert result["files_failed"] == 1
+            assert result["files_removed"] == 0
+            assert search_text_index(
+                SITE, "duality", index_path=index_path,
+            )["hits"]
+        assert client.downloads == 2
+
+    def test_a_file_the_course_no_longer_offers_leaves_no_record(
+        self, index_path,
+    ):
+        client = self._client(a_pptx=self.BROKEN, b_txt=b"convex duality")
+        build_text_index(client, index_path=index_path)
+        assert len(_failures_on_record(index_path)) == 1
+        del client.files["a.pptx"]
+        result = build_text_index(client, index_path=index_path)
+        assert result["files_failed"] == 0
+        assert _failures_on_record(index_path) == []
+
+    def test_a_week_scoped_build_removes_no_record(self, index_path):
+        client = self._client(a_pptx=self.BROKEN, b_txt=b"convex duality")
+        build_text_index(client, index_path=index_path)
+        del client.files["a.pptx"]
+        build_text_index(client, index_path=index_path, week=1)
+        assert len(_failures_on_record(index_path)) == 1
+
+    def test_purging_the_account_removes_the_record(self, index_path):
+        build_text_index(self._client(deck_pptx=self.BROKEN), index_path=index_path)
+        with TextIndexStore(index_path) as store:
+            store.purge_scope(SCOPE)
+        assert _failures_on_record(index_path) == []
+
+    def test_a_download_that_failed_is_not_remembered(self, index_path):
+        """That is the server's answer on the day, not the file's."""
+        client = self._client(a_txt=b"convex duality")
+        real = client.download_file
+        state = {"down": True}
+
+        def _download(fileurl):
+            if state["down"]:
+                client.downloads += 1
+                raise DownloadError("http_error", "could not fetch it")
+            return real(fileurl)
+
+        client.download_file = _download
+        assert build_text_index(client, index_path=index_path)["files_failed"] == 1
+        assert _failures_on_record(index_path) == []
+        state["down"] = False
+        assert build_text_index(client, index_path=index_path)["files_indexed"] == 1
+        assert client.downloads == 2
+
+
+class TestAFileThatFailedPageByPage:
+    """Pages that are each empty *and* each say why are not a document.
+
+    A deck whose only slide will not parse comes back as one page with no
+    text and a warning on the page, and nothing said about the file as a
+    whole. It was stored as an indexed file with no text, in place of
+    whatever had been readable before.
+    """
+
+    def _client(self, name, data):
+        client = _DownloadCountingClient()
+        client.files = {name: data, "other.txt": b"gradient descent"}
+        client.module_ids = {name: 100, "other.txt": 101}
+        return client
+
+    def test_a_deck_whose_only_slide_will_not_parse_is_a_failed_file(
+        self, index_path,
+    ):
+        client = self._client("deck.pptx", _pptx(_slide("Opportunity cost")))
+        build_text_index(client, index_path=index_path)
+        assert search_text_index(SITE, "opportunity", index_path=index_path)["hits"]
+
+        client.files["deck.pptx"] = _pptx(b"<broken")
+        result = build_text_index(client, index_path=index_path)
+
+        assert (result["files_indexed"], result["files_failed"]) == (0, 1)
+        assert [w for w in result["warnings"] if "could not be parsed" in w]
+        assert search_text_index(SITE, "opportunity", index_path=index_path)["hits"]
+        assert len(_failures_on_record(index_path)) == 1
+
+    def test_a_deck_with_one_slide_that_parses_is_still_indexed(self, index_path):
+        client = self._client(
+            "deck.pptx", _pptx(_slide("Opportunity cost"), b"<broken"),
+        )
+        result = build_text_index(client, index_path=index_path)
+        assert (result["files_indexed"], result["files_failed"]) == (2, 0)
+        assert search_text_index(SITE, "opportunity", index_path=index_path)["hits"]
+
+    @pytest.mark.parametrize("extracted, indexed", [
+        # Every page raised on its own.
+        ({"pages": [
+            {"page": 1, "text": "", "warnings": ["Text extraction failed."]},
+            {"page": 2, "text": " ", "warnings": ["Text extraction failed."]},
+        ], "warnings": []}, False),
+        # A scanned deck: read, nothing in it, and the remark is about
+        # the file, not a page.
+        ({"pages": [{"page": 1, "text": "", "warnings": []}],
+          "warnings": ["No extractable text (image-only)."]}, True),
+        # One page that failed among pages that did not.
+        ({"pages": [
+            {"page": 1, "text": "", "warnings": ["Text extraction failed."]},
+            {"page": 2, "text": "", "warnings": []},
+        ], "warnings": []}, True),
+        # Nothing at all, and nothing said: an empty file.
+        ({"pages": [], "warnings": []}, True),
+    ], ids=["every page failed", "image only", "one page failed", "empty"])
+    def test_what_counts_as_read(
+        self, index_path, monkeypatch, extracted, indexed,
+    ):
+        from worsaga import textindex
+
+        monkeypatch.setattr(
+            textindex, "extract_file_structured",
+            lambda data, name, **kwargs: dict(extracted, file_type="pdf"),
+        )
+        client = _DownloadCountingClient()
+        client.files = {"paper.pdf": b"%PDF-1.7"}
+        client.module_ids = {"paper.pdf": 100}
+        result = build_text_index(client, index_path=index_path)
+        assert (result["files_indexed"], result["files_failed"]) == (
+            (1, 0) if indexed else (0, 1)
+        )
+        assert len(_failures_on_record(index_path)) == (0 if indexed else 1)
+
+    def test_an_extractor_that_raises_costs_that_file_not_the_build(
+        self, index_path,
+    ):
+        """An XML declaration naming an encoding that does not exist."""
+        client = self._client("deck.pptx", _pptx(
+            b'<?xml version="1.0" encoding="no-such-encoding"?><a/>',
+        ))
+        result = build_text_index(client, index_path=index_path)
+
+        assert result["outcome"] == "success"
+        assert (result["files_indexed"], result["files_failed"]) == (1, 1)
+        assert [w for w in result["warnings"] if "LookupError" in w]
+        assert search_text_index(SITE, "gradient", index_path=index_path)["hits"]
+        build_text_index(client, index_path=index_path)
+        assert client.downloads == 2
 
 
 class TestAReplyThatIsNotACourseIsNotAnEmptyCourse:
@@ -993,6 +1290,35 @@ class TestTextSqliteWillNotBind:
         result = build_text_index(client, index_path=index_path)
         assert result["outcome"] == "success"
         assert result["files_indexed"] == 2
+
+    def test_a_course_short_name_is_printable_in_every_warning(
+        self, index_path,
+    ):
+        """A warning is printed; one that cannot be encoded raises there."""
+        client = self._client()
+        client.get_courses = lambda: [
+            {"id": 1, "shortname": f"T{self.ODD}", "fullname": "Testing"},
+        ]
+        real = client.download_file
+
+        def _download(fileurl):
+            if "alpha" in fileurl:
+                raise DownloadError("http_error", "could not fetch it")
+            return real(fileurl)
+
+        client.download_file = _download
+        result = build_text_index(client, index_path=index_path)
+        assert result["files_failed"] == 1 and result["warnings"]
+        for warning in result["warnings"]:
+            warning.encode("utf-8")
+        for course in result["courses"]:
+            course["course_shortname"].encode("utf-8")
+
+        client.fail_contents = True
+        failed = build_text_index(client, index_path=index_path)
+        assert failed["warnings"]
+        for warning in failed["warnings"]:
+            warning.encode("utf-8")
 
     def test_page_text_is_made_storable_at_the_store(self, index_path):
         with TextIndexStore(index_path) as store:
