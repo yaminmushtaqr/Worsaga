@@ -56,7 +56,10 @@ depends on one optional extra:
   `pip install "worsaga[secure]"`), the token is kept in the operating
   system's credential store — Windows Credential Manager, the macOS
   Keychain, or a Secret Service keyring such as GNOME Keyring or KWallet on
-  Linux — and the config file holds only the site address and user id.
+  Linux — and the config file holds the site address, the user id and the
+  name of the store entry, never the token. What setup looks for is the
+  `keyring` package itself, so a `keyring` installed into the same
+  environment some other way counts too.
 - **Without it**, the token is kept in the config file in plain text, and
   setup says so, names the file, and says how to get the credential store
   instead. If you install the extra later, `worsaga setup --move-to-keyring`
@@ -1248,7 +1251,7 @@ structured data.
 | `--downloads` | Everything in Worsaga's downloads directory, unfinished downloads and anything you saved into it with `--output` included, and then the empty directory itself |
 | `--state` | The cooldown, sync-outcome and notice records in the state directory, with their lock files and any unfinished writes |
 | `--all` | `--cache`, `--index`, `--downloads` and `--state` together. **Never the token** |
-| `--config` | The stored token. The same operation as `worsaga logout`, and never part of `--all` |
+| `--config` | The stored token and the feedback key kept with it. The same operation as `worsaga logout`, and never part of `--all` |
 | `--quarantined` | With `--cache` or `--index`: also the older rows no account can read. Only this flag removes them |
 | `--all-accounts` | With `--cache` or `--index`: every account's rows, not only the current one's. With `--quarantined` as well, the whole file |
 
@@ -1333,7 +1336,9 @@ What that does and does not do:
   file, or both — says which, and keeps the site address. The feedback key
   goes with it, so a cache you keep afterwards confirms nothing about the
   feedback it once saw; set up again and keep that cache, and its graded
-  items with feedback are reported as updated once. An entry for
+  items with feedback are reported as updated once. Feedback text you chose
+  to keep with `--store-feedback` is cache data, not configuration: it
+  stays in the cache until `purge --cache` removes it. An entry for
   another site or account is left alone. If the config file says the
   token is in the credential store and the store cannot be reached, or
   has no such entry, logout says so and exits 1, and the file keeps saying

@@ -138,9 +138,12 @@ Cache invariants:
   useful for tests). Demo mode uses a sibling file of its own
   (`cache.db` → `cache-demo.db`; the search index likewise).
 - Rows are keyed by Moodle site **and** account (the user id the site
-  reports), so two accounts on one machine never see each other's rows.
-  Rows from before that keying that no account can be shown to own are
-  quarantined: kept, ignored by every query, and removed only by
+  reports). A run that authenticates reads only its own account's rows.
+  An offline read (`worsaga changes`, `worsaga search-text`) has no
+  verified identity: when the store holds one account for the site it
+  reads that one, and when it holds two it reads neither. Rows from before
+  that keying that no account can be shown to own are quarantined: kept,
+  ignored by every query, and removed only by
   `worsaga purge ... --quarantined`.
 - A sync prunes recorded changes after 180 days and disappeared items
   after 90 (`WORSAGA_RETAIN_CHANGES_DAYS`,
@@ -167,8 +170,11 @@ Cache invariants:
   whatever a row contains, and none may write to a store it cannot read.
 - A failed category fetch is a warning + skip (`"synced": false`), never an
   empty snapshot. A category that was not *selected* is a different thing:
-  `"selected": false`, no events, cached rows untouched, and excluded from
-  the run's `outcome`.
+  `"selected": false`, no events, its rows not compared or rewritten, and
+  excluded from the run's `outcome`. Retention is the one exception: it
+  applies to the whole account at the end of any sync that synced
+  something, so old recorded changes and an unenrolled course's rows go
+  whichever categories that run collected.
 
 ## Output expectations
 

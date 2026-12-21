@@ -46,7 +46,12 @@ left in a shell history, or read off a shared machine:
    yourself. `logout` also removes the key the cache's feedback digests are
    made with (see below), which is kept with the token. The cache, index and
    downloads hold course data rather than the token; `worsaga purge` lists
-   them and `worsaga purge --all --yes` deletes them. Every path is in
+   them and `worsaga purge --all --yes` deletes the downloads, the state
+   records and the current account's rows (another account's rows, and
+   older rows no account can be shown to own, need `--all-accounts` and
+   `--quarantined` as well). Feedback text you chose to keep with
+   `--store-feedback` is in the cache, not the configuration, so `logout`
+   leaves it and `purge --cache` removes it. Every path is in
    [What Worsaga stores](README.md#what-worsaga-stores) in the README, and
    `worsaga config` prints where each one is on your machine.
 3. **Report it privately** — via the Security tab, as above — if you think
@@ -72,8 +77,10 @@ worthless.
   (`pipx install "worsaga[mcp,secure]"` or `pip install "worsaga[secure]"`),
   `worsaga setup` keeps the token in the operating system's credential
   store — Windows Credential Manager, the macOS Keychain, or a Secret
-  Service keyring on Linux — and the config file holds only the site
-  address and user id. Without it, the token is kept in the config file in
+  Service keyring on Linux — and the config file holds the site address,
+  the user id and the name of the store entry, never the token (setup looks
+  for the `keyring` package itself, however it was installed). Without it,
+  the token is kept in the config file in
   **plain text**, and setup says so in as many words. **Anyone with access
   to your OS user account can read a plain-text token**, and so can any
   program you run. A token already in the file moves into the store with
