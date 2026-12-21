@@ -984,6 +984,26 @@ class TestWhatARecordCarries:
         )
         assert record["file_name"] == "a.pdf"
 
+    @pytest.mark.parametrize("blank", ["", "   "], ids=repr)
+    def test_a_blank_type_or_file_name_is_no_type_or_name(self, blank):
+        from worsaga.materials import FileRecordError
+
+        for field in ("type", "filename"):
+            entry = {**_file("notes.pdf"), field: blank}
+            with pytest.raises(FileRecordError, match="no type or no file"):
+                extract_materials(
+                    _course_with(_file("a.pdf"), entry), COURSE_ID,
+                )
+
+    def test_a_link_or_a_body_with_a_blank_name_is_still_read(self):
+        """Only a stored file always has a name; a link's may come blank."""
+        link = {**_file("ignored"), "type": "url", "filename": ""}
+        body = {**_file("ignored"), "type": "content", "filename": ""}
+        records = extract_materials(
+            _course_with(_file("a.pdf"), link, body), COURSE_ID,
+        )
+        assert [record["file_name"] for record in records] == ["a.pdf", ""]
+
     def test_a_very_long_name_is_not_read_and_not_listed(self):
         """Past the bound the scrub stops reading, so nothing vouches for it."""
         from worsaga.redact import MAX_SERVER_TEXT_CHARS

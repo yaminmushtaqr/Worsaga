@@ -66,6 +66,15 @@ class FileRecordError(ValueError):
     """A course's contents listed a file record Moodle did not send intact."""
 
 
+def _named(value: object) -> bool:
+    """Return True when *value* is text with something in it besides spaces.
+
+    A file record's type, and a file's name, said as "" say no more than
+    leaving them out does.
+    """
+    return isinstance(value, str) and bool(value.strip())
+
+
 # ── Week / section matching ──────────────────────────────────────
 
 _WEEK_PATTERNS = [
@@ -492,6 +501,11 @@ def extract_materials(
         a file left out of a course's listing reads as a file withdrawn:
         the search index deleted its copy and a sync recorded it removed.
         The whole course is refused instead, so nothing is decided from it.
+        A blank type is refused the same way, and so is a blank name on a
+        record of type ``file``: a file Moodle stores always has a name. A
+        link's or a page body's name is left as sent, because a link
+        named in nothing but characters a file name cannot hold reaches
+        here as ""; refusing it would refuse the course on every run.
     """
     materials: list[dict] = []
     seen: set[str] = set()
@@ -504,8 +518,12 @@ def extract_materials(
                 for file_info in contents:
                     if not (
                         isinstance(file_info, dict)
-                        and isinstance(file_info.get("type"), str)
+                        and _named(file_info.get("type"))
                         and isinstance(file_info.get("filename"), str)
+                        and (
+                            file_info["type"] != "file"
+                            or _named(file_info["filename"])
+                        )
                     ):
                         raise FileRecordError(
                             "the reply listed a file with no type or no file "

@@ -346,8 +346,11 @@ class TestAContentsReplyThatIsNotACourse:
 
     @pytest.mark.parametrize(
         "field, value",
-        [("type", None), ("type", 7), ("filename", None), ("filename", 7)],
-        ids=["no type", "a numeric type", "no name", "a numeric name"],
+        [("type", None), ("type", 7), ("type", ""), ("type", "  "),
+         ("filename", None), ("filename", 7), ("filename", ""),
+         ("filename", "  ")],
+        ids=["no type", "a numeric type", "an empty type", "a blank type",
+             "no name", "a numeric name", "an empty name", "a blank name"],
     )
     def test_a_file_record_without_its_type_or_name_removes_nothing(
         self, cache_path, field, value,
