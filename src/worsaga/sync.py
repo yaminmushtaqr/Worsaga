@@ -1648,10 +1648,13 @@ def _run_sync_locked(
                         )
 
                 if change is not None:
-                    changes.append({**change, "category": name, "item_key": item_key})
-                    cache.record_change(
+                    # Reported as stored: the store may leave out a digest
+                    # it cannot key, and a replay of this event must show
+                    # what this run showed.
+                    stored = cache.record_change(
                         scope, name, item_key, change, now=started_at,
                     )
+                    changes.append({**stored, "category": name, "item_key": item_key})
 
                 cache.upsert_item(
                     scope, name, item_key, fingerprint, payload, now=started_at,

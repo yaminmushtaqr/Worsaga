@@ -3137,8 +3137,14 @@ class CacheStore:
         change: dict[str, Any],
         *,
         now: int | None = None,
-    ) -> None:
-        """Persist one change event (detail and key are sanitized here)."""
+    ) -> dict[str, Any]:
+        """Persist one change event (detail and key are sanitized here).
+
+        Returns the event as it was stored. A sync reports that value and
+        not the one it passed in: what is left out or redacted here would
+        otherwise be in the live result and missing from every replay of
+        the same event.
+        """
         now = int(time.time()) if now is None else int(now)
         item_key = sanitize_key(item_key)
         done = self._meta_version(FEEDBACK_KEYED_META_KEY)
@@ -3152,12 +3158,14 @@ class CacheStore:
                 (FEEDBACK_UNKEYED_THROUGH_META_KEY,),
             )
             change = self._without_plain_before(scope, category, item_key, change)
-        detail = json.dumps(sanitize_payload(change), sort_keys=True, default=str)
+        stored = sanitize_payload(change)
+        detail = json.dumps(stored, sort_keys=True, default=str)
         self._conn.execute(
             "INSERT INTO changes (site, category, item_key, kind, detail,"
             " detected_at) VALUES (?, ?, ?, ?, ?, ?)",
             (scope, category, item_key, str(change.get("kind", "")), detail, now),
         )
+        return stored
 
     def _without_plain_before(
         self, scope: str, category: str, item_key: str, change: dict[str, Any],

@@ -696,6 +696,46 @@ class TestACacheFromBeforeTheKey:
         assert _plain_digests(cache_path) == []
         assert len(calls) > 1  # it was put off at the open
 
+    def test_a_sync_whose_pass_never_ran_returns_the_event_it_stored(
+        self, cache_path, monkeypatch,
+    ):
+        """The open and the retry both fail, and the sync still writes.
+
+        The recorded event leaves out the stored row's plain digest, which
+        nothing would ever key. The result the sync hands back is that same
+        event, not the one it had before storing it: a plain digest there
+        would confirm a guess at the old words, and the replay of the same
+        event would not show it.
+        """
+        from worsaga import cache as cache_module
+
+        client = _Gradebook()
+        _previous_release_cache(cache_path, client)
+        key = config.load_feedback_key()
+        calls = []
+
+        def always_busy(**kwargs):
+            calls.append(kwargs)
+            raise config.FeedbackKeyError("the store is busy")
+
+        monkeypatch.setattr(cache_module, "load_feedback_key", always_busy)
+        client.items[9] = ("72.00", FIRST)
+
+        result = _sync(client, cache_path)
+
+        assert len(calls) >= 2  # at the open, and again at the write
+        (change,) = [c for c in result["changes"] if c["item_key"] == "101:9"]
+        with CacheStore(cache_path) as cache:
+            (stored,) = [
+                event for event in cache.get_changes(SCOPE, since_ts=NOW - 60)
+                if event["item_key"] == "101:9"
+            ]
+        assert change["before"] == stored["before"]
+        assert change["after"] == stored["after"]
+        assert "feedback_hash" not in change["before"]
+        assert change["after"]["feedback_hash"] == feedback_hash(FIRST, key)
+        assert feedback_digest(FIRST) not in json.dumps(result)
+
     def test_a_key_that_cannot_be_had_defers_the_pass_and_opens_anyway(
         self, cache_path, monkeypatch,
     ):
