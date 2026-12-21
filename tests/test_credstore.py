@@ -432,6 +432,10 @@ class TestReadingSavingDeleting:
             credstore.save_token(SERVICE, USER, TOKEN)
         assert "could not be put back" in str(caught.value)
         assert OLD_TOKEN not in str(caught.value)
+        # Deleted before the add that failed, twice: nothing is left, and
+        # that is said rather than left to be found later.
+        assert memory_store.entries == {}
+        assert "no token is left" in str(caught.value)
 
     def test_one_that_cannot_be_put_back_after_an_interruption_is_said_too(
         self, memory_store, monkeypatch, capsys,

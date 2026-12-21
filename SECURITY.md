@@ -91,18 +91,28 @@ worthless.
   entry is kept on this machine only, not roamed with the profile, unless
   you set `KEYRING_PROPERTY_PERSIST` yourself, and an entry that would
   last only until sign-out is rewritten when the token moves there.
-- **Which site gets the token.** A stored token is only ever sent to the
-  site it was stored for: a `--url` or `WORSAGA_URL` naming another site
-  is refused, and the token for that site has to be given explicitly. A
-  site address that contains the token itself is refused by setup before
-  anything is sent or saved.
+- **Which site gets the token.** A token in the credential store is only
+  ever sent to the site it was stored for: its entry is named for that
+  site, so a config file whose address has been changed since is refused
+  rather than given the token, and so is a `--url` or `WORSAGA_URL` naming
+  another site. A token kept in plain text in the config file goes to the
+  address written in that same file. Nothing else records which site it
+  was issued for, so changing that address is your statement of where the
+  token belongs; a `--url` or `WORSAGA_URL` naming a site other than the
+  file's is still refused, and the token for that site has to be given
+  explicitly. A site address that contains the token itself is refused by
+  setup before anything is sent or saved.
 - **What is never lost.** Setup and `--move-to-keyring` read what a
   credential store entry held before replacing it, and put it back if the
   write, the check that it reads back, or the config file write that
-  follows fails. The config file names the entry setup wrote, so `logout`
-  removes that entry, and reports it when it cannot be found rather than
-  saying the token is gone. An error from the store about reading an
-  entry never repeats what the store said, which could include the token.
+  follows fails. On macOS the `keyring` package replaces a Keychain item
+  by deleting it before it adds the new one, so if adding the new token
+  and putting the old one back both fail, no token is left in the store;
+  setup says so, and the token has to be set up again. The config file
+  names the entry setup wrote, so `logout` removes that entry, and
+  reports it when it cannot be found rather than saying the token is
+  gone. An error from the store about reading an entry never repeats what
+  the store said, which could include the token.
 - **File permissions.** The config file and every store Worsaga writes are
   owner-only: mode `0600` (directories `0700`) on Linux and macOS. On
   Windows, which has no such modes, each file and directory Worsaga creates

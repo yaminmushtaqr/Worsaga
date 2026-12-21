@@ -697,8 +697,14 @@ def _put_back(
     except CredentialStoreError as exc:
         return f"and checking it failed: {exc}"
     except Exception as exc:  # noqa: BLE001 - restated, without a chain
-        after = written
         failure = _describe(exc)
+        # Read, not assumed: a store that deletes an entry before it adds
+        # its replacement (the macOS Keychain's backend does) may now hold
+        # nothing at all.
+        try:
+            after = _read(backend, service, username)
+        except CredentialStoreError:
+            after = written
     else:
         failure = None
     if after == previous:
@@ -723,6 +729,10 @@ def _put_back(
     return (
         f"and the {label} the entry held before could not be put back"
         + (f" ({failure})" if failure else "")
+        + (
+            f": no {label} is left in {_backend_name(backend)} for this "
+            "entry at all" if after is None else ""
+        )
     )
 
 

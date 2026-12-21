@@ -1504,6 +1504,33 @@ class TestSetupKeepsWhatItWrote:
         assert "Removed an earlier token" not in out
 
 
+class TestAStoreThatDeletesBeforeItAdds:
+    def test_setup_says_when_no_token_is_left(
+        self, memory_store, site_answers, config_path, capsys, monkeypatch,
+    ):
+        """The macOS backend removes an item before adding its replacement.
+
+        When adding the new token and putting the old one back both fail,
+        the store holds neither, and setup has to say so.
+        """
+        memory_store.entries[(SERVICE, USER)] = FILE_TOKEN
+
+        def delete_then_fail(service, username, password):
+            memory_store.entries.pop((service, username), None)
+            raise RuntimeError("User interaction is not allowed")
+
+        monkeypatch.setattr(memory_store, "set_password", delete_then_fail)
+
+        code, out, err = _run(["setup", "--url", SITE, "--token", STORE_TOKEN], capsys)
+
+        assert code != 0
+        assert memory_store.entries == {}
+        said = " ".join(err.split())
+        assert "could not be put back" in said
+        assert "no token is left" in said
+        assert FILE_TOKEN not in out + err and STORE_TOKEN not in out + err
+
+
 class TestWhatTheFileHeldIsAccountedFor:
     def test_setup_over_a_file_it_cannot_read_says_what_it_left(
         self, memory_store, site_answers, config_path, capsys,
