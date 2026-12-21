@@ -38,13 +38,16 @@
 # there rather than reaching the index.
 #
 # Whichever mode scans artifacts, dist/ must hold exactly one sdist, exactly
-# one wheel, and nothing else, and both must extract. A leftover from an
-# earlier version would otherwise be scanned here and uploaded by a `twine
-# upload dist/*`; an archive that cannot be read would be scanned as an
-# empty directory and reported as passing; and any other entry -- an archive
-# in a third format, a directory, a hidden file -- is invisible to a check
-# that counts only *.tar.gz and *.whl, while still being taken by anything
-# that uploads the whole directory.
+# one wheel, and nothing else, and each of the two must extract to at least
+# one file. A leftover from an earlier version would otherwise be scanned
+# here and uploaded by a `twine upload dist/*`; an archive that cannot be
+# read, or that holds nothing, would be scanned as an empty directory and
+# reported as passing; and any other entry -- an archive in a third format,
+# a directory, a hidden file -- is invisible to a check that counts only
+# *.tar.gz and *.whl, while still being taken by anything that uploads the
+# whole directory. A name that starts with a dot is always "anything else",
+# whatever it ends in: the tools that take dist/* never see it, so it is not
+# one of the two distributions being published.
 
 set -u
 
@@ -560,6 +563,16 @@ for path in sorted(directory.iterdir(), key=lambda entry: entry.as_posix()):
 PY
 }
 
+# Does the directory "$1" hold anything at all that is not a directory?
+#
+# Asked of each archive's own directory, never of the two together. An
+# archive that unpacks to nothing has nothing in it for the scans to find,
+# so it reads exactly like a clean one -- and checked together, an empty
+# sdist was covered for by the wheel beside it.
+holds_files() {
+    [ -n "$(find "$1" ! -type d | head -n 1)" ]
+}
+
 echo "== Scanning tracked files =="
 
 if ! git ls-files -z > "$WORK/tracked.raw"; then
@@ -611,20 +624,33 @@ if [ "$ARTIFACT_MODE" != "none" ]; then
     # directory both ship an archive in a third format that nothing here
     # ever opened. Symlinks are refused for the same reason -- what is
     # audited would not have to be what is read at upload time.
+    #
+    # The two paths found here are the ones unpacked and scanned below. They
+    # used to be found a second time, by a dist/*.tar.gz and a dist/*.whl
+    # glob, and a glob does not match a name that starts with a dot: a
+    # dot-named archive was counted here as the sdist, hashed into the
+    # manifest, and then never opened, so the audit passed having read one
+    # distribution and vouched for two. One enumeration cannot disagree
+    # with itself, and a dot-named entry is refused rather than adopted.
     if [ "$artifacts_ready" -eq 1 ]; then
         sdist_count=0
         wheel_count=0
         other_count=0
         others=""
+        sdist=""
+        wheel=""
         while IFS= read -r -d '' entry; do
             if [ -f "$entry" ] && [ ! -L "$entry" ]; then
                 case "${entry##*/}" in
+                    .*) ;;
                     *.tar.gz)
                         sdist_count=$((sdist_count + 1))
+                        sdist="$entry"
                         continue
                         ;;
                     *.whl)
                         wheel_count=$((wheel_count + 1))
+                        wheel="$entry"
                         continue
                         ;;
                 esac
@@ -659,27 +685,20 @@ if [ "$ARTIFACT_MODE" != "none" ]; then
         # One directory per archive. Co-extracting into a shared path lets
         # a later archive overwrite an earlier one's files, which is
         # exactly the difference an audit is supposed to see.
-        index=0
-        for sdist in dist/*.tar.gz; do
-            [ -e "$sdist" ] || continue
-            index=$((index + 1))
-            mkdir -p "$ARTIFACT_DIR/sdist-$index"
-            # An extraction that fails must fail the audit. Left
-            # unchecked, the content scans run over an empty directory and
-            # the run reports "audit passed" having inspected nothing.
-            if ! tar -xzf "$sdist" -C "$ARTIFACT_DIR/sdist-$index"; then
-                fail "could not extract $sdist"
-            fi
-        done
-        index=0
-        for wheel in dist/*.whl; do
-            [ -e "$wheel" ] || continue
-            index=$((index + 1))
-            mkdir -p "$ARTIFACT_DIR/wheel-$index"
-            if ! python -m zipfile -e "$wheel" "$ARTIFACT_DIR/wheel-$index" > /dev/null; then
-                fail "could not extract $wheel"
-            fi
-        done
+        mkdir -p "$ARTIFACT_DIR/sdist" "$ARTIFACT_DIR/wheel"
+        # An extraction that fails must fail the audit. Left unchecked,
+        # the content scans run over an empty directory and the run
+        # reports "audit passed" having inspected nothing.
+        if ! tar -xzf "$sdist" -C "$ARTIFACT_DIR/sdist"; then
+            fail "could not extract $sdist"
+        elif ! holds_files "$ARTIFACT_DIR/sdist"; then
+            fail "$sdist unpacked to no files at all"
+        fi
+        if ! python -m zipfile -e "$wheel" "$ARTIFACT_DIR/wheel" > /dev/null; then
+            fail "could not extract $wheel"
+        elif ! holds_files "$ARTIFACT_DIR/wheel"; then
+            fail "$wheel unpacked to no files at all"
+        fi
 
         # Everything that is not a directory, not just regular files:
         # `-type f` drops symbolic links and every other member kind on
@@ -687,11 +706,6 @@ if [ "$ARTIFACT_MODE" != "none" ]; then
         # this section exists to close.
         if ! (cd "$ARTIFACT_DIR" && find . ! -type d -print0) > "$WORK/artifact.raw"; then
             fail "could not enumerate the files unpacked from the artifacts"
-        fi
-        # Both archives extracted and produced nothing is the vacuous pass
-        # this whole section exists to refuse.
-        if [ ! -s "$WORK/artifact.raw" ]; then
-            fail "the artifacts unpacked to no files at all"
         fi
         if ! classify_paths "$ARTIFACT_DIR" "$WORK/artifact" < "$WORK/artifact.raw"; then
             fail "could not read every file unpacked from the artifacts"

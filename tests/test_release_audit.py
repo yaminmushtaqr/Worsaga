@@ -189,13 +189,20 @@ def _dist(worktree: Path) -> Path:
     return path
 
 
-def _sdist(dist: Path, name: str = "demo-1.0.tar.gz") -> Path:
+def _sdist(
+    dist: Path,
+    name: str = "demo-1.0.tar.gz",
+    extra: tuple[str, bytes] | None = None,
+) -> Path:
     path = dist / name
-    data = b"Name: demo\n"
-    member = tarfile.TarInfo("demo-1.0/PKG-INFO")
-    member.size = len(data)
+    files = [("demo-1.0/PKG-INFO", b"Name: demo\n")]
+    if extra is not None:
+        files.append(extra)
     with tarfile.open(path, "w:gz") as archive:
-        archive.addfile(member, io.BytesIO(data))
+        for member_name, data in files:
+            member = tarfile.TarInfo(member_name)
+            member.size = len(data)
+            archive.addfile(member, io.BytesIO(data))
     return path
 
 
@@ -250,6 +257,64 @@ class TestDistOnly:
 
         assert result.returncode == 1
         assert "expected exactly one sdist and one wheel" in result.stderr
+        assert PASSED not in result.stdout
+
+
+def _empty_sdist(dist: Path) -> None:
+    tarfile.open(dist / "demo-1.0.tar.gz", "w:gz").close()
+
+
+def _sdist_of_directories(dist: Path) -> None:
+    member = tarfile.TarInfo("demo-1.0/src")
+    member.type = tarfile.DIRTYPE
+    with tarfile.open(dist / "demo-1.0.tar.gz", "w:gz") as archive:
+        archive.addfile(member)
+
+
+def _empty_wheel(dist: Path) -> None:
+    zipfile.ZipFile(dist / "demo-1.0-py3-none-any.whl", "w").close()
+
+
+def _wheel_of_directories(dist: Path) -> None:
+    with zipfile.ZipFile(dist / "demo-1.0-py3-none-any.whl", "w") as archive:
+        archive.writestr("demo/", b"")
+
+
+class TestEmptyArtifacts:
+    """Each archive has to unpack to something, on its own account.
+
+    An archive with nothing in it gives the scans nothing to find, which
+    reads exactly like a clean one. Emptiness used to be asked of the two
+    archives together, so an empty sdist was covered for by the wheel
+    beside it and the pair passed.
+    """
+
+    @pytest.mark.parametrize(
+        ("plant", "other", "named"),
+        [
+            pytest.param(_empty_sdist, _wheel, ".tar.gz", id="empty-sdist"),
+            pytest.param(
+                _sdist_of_directories, _wheel, ".tar.gz", id="directories-only-sdist",
+            ),
+            pytest.param(_empty_wheel, _sdist, ".whl", id="empty-wheel"),
+            pytest.param(
+                _wheel_of_directories, _sdist, ".whl", id="directories-only-wheel",
+            ),
+        ],
+    )
+    def test_an_empty_archive_fails_beside_a_real_one(
+        self, tmp_path, plant, other, named,
+    ):
+        worktree = _worktree(tmp_path)
+        dist = _dist(worktree)
+        plant(dist)
+        other(dist)
+
+        result = _run(worktree, "--dist-only", "--manifest", "digests.txt")
+
+        assert result.returncode == 1
+        assert f"{named} unpacked to no files at all" in result.stderr
+        assert not (worktree / "digests.txt").exists()
         assert PASSED not in result.stdout
 
 
@@ -586,6 +651,45 @@ class TestUnexpectedArtifactSet:
         assert "1 sdist(s) and 1 wheel(s)" in result.stderr
         assert "1 entr(ies) that are neither" in result.stderr
         assert "expected exactly one sdist and one wheel" in result.stderr
+        assert PASSED not in result.stdout
+
+    @pytest.mark.parametrize("hidden", ["sdist", "wheel"])
+    def test_a_dot_named_archive_does_not_stand_in_for_the_real_one(
+        self, tmp_path, hidden,
+    ):
+        """It was counted as the distribution and then never opened.
+
+        The count matched a dot-named archive by its ending, and the scan
+        looked for its archives with a glob, which skips a name that starts
+        with a dot. So this dist/ counted as one sdist and one wheel, the
+        hidden one was hashed into the manifest, and the audit passed
+        having read only the other -- which is why the fixture carries a
+        credential: nothing would have seen it.
+        """
+        worktree = _worktree(tmp_path)
+        dist = _dist(worktree)
+        if hidden == "sdist":
+            _sdist(
+                dist, ".demo-1.0.tar.gz",
+                extra=("demo-1.0/notes.txt", CREDENTIAL_LINE.encode()),
+            )
+            _wheel(dist)
+            expected = "0 sdist(s) and 1 wheel(s)"
+        else:
+            _sdist(dist)
+            _wheel(
+                dist, ".demo-1.0-py3-none-any.whl",
+                extra=("demo/notes.txt", CREDENTIAL_LINE.encode()),
+            )
+            expected = "1 sdist(s) and 0 wheel(s)"
+
+        result = _run(worktree, "--dist-only", "--manifest", "digests.txt")
+
+        assert result.returncode == 1
+        assert expected in result.stderr
+        assert "1 entr(ies) that are neither" in result.stderr
+        assert "expected exactly one sdist and one wheel" in result.stderr
+        assert not (worktree / "digests.txt").exists()
         assert PASSED not in result.stdout
 
     def test_second_wheel_fails(self, tmp_path):

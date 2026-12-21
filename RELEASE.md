@@ -31,8 +31,13 @@ that expands `dist/*`. The audit refuses a `dist/` holding anything other
 than exactly one sdist, exactly one wheel and nothing else — a stray
 archive in a third format, a directory and a hidden file all fail it, since
 an entry the audit does not recognise is an entry it never opened and the
-upload takes it anyway — and it refuses an archive it cannot extract rather
-than scanning the empty directory that would leave.
+upload takes it anyway. A name that starts with a dot is a hidden file
+whatever it ends in: `dist/.demo-1.0.tar.gz` is not the sdist, because
+nothing that expands `dist/*` ever sees it. The two archives the count
+found are the two that are unpacked and scanned, and each has to unpack to
+at least one file of its own — the audit refuses an archive it cannot
+extract, or one with nothing in it, rather than scanning the empty
+directory that would leave.
 
 Add `--manifest PATH` if something downstream should check the artifacts
 against what was audited. It writes the sha256 of every file in `dist/` in
