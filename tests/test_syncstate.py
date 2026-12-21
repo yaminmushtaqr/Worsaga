@@ -981,6 +981,67 @@ class TestAStateFileThatCannotBeUsed:
         assert problem is not None
         assert "not a folder but a file" in problem
 
+    @staticmethod
+    def _link(tmp_path, *, to_a_record):
+        """``syncstate.json`` as a symbolic link, to a good record or nothing."""
+        target = tmp_path / "elsewhere.json"
+        if to_a_record:
+            target.write_text('{"version": 1, "sites": {}}', encoding="utf-8")
+        path = syncstate.sync_state_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            path.symlink_to(target)
+        except (OSError, NotImplementedError):
+            pytest.skip("this environment cannot create symbolic links")
+        return target
+
+    @pytest.mark.parametrize("to_a_record", [True, False], ids=["to-a-record", "dangling"])
+    def test_a_link_in_its_place_is_one_nothing_can_be_recorded_in(
+        self, tmp_path, to_a_record,
+    ):
+        # The private writer refuses a link, so a rejected token could
+        # never be recorded through it, however well it reads.
+        target = self._link(tmp_path, to_a_record=to_a_record)
+        before = target.read_bytes() if to_a_record else None
+
+        problem = syncstate.state_problem()
+        result = run_sync(
+            _NoRequests(), cache_path=tmp_path / "cache.db", unattended=True,
+        )
+
+        assert problem is not None
+        assert "symbolic link" in problem
+        assert result["outcome"] == "failed"
+        assert result["state_unreadable"] is True
+        if to_a_record:
+            assert target.read_bytes() == before
+        else:
+            assert not target.exists()
+
+    def test_a_link_made_while_the_lock_is_taken_stops_the_run_too(
+        self, tmp_path, monkeypatch,
+    ):
+        """The look under the sync lock applies the same rule."""
+        from worsaga import sync as sync_module
+
+        real_acquire = sync_module.SyncLock.acquire
+        state_lock = syncstate.state_lock_path()
+        link = self._link
+
+        def acquire(lock):
+            if lock.path != state_lock and not syncstate.sync_state_path().is_symlink():
+                link(tmp_path, to_a_record=True)
+            return real_acquire(lock)
+
+        monkeypatch.setattr(sync_module.SyncLock, "acquire", acquire)
+        client = _CountingClient()
+
+        result = run_sync(client, cache_path=tmp_path / "cache.db", unattended=True)
+
+        assert result["outcome"] == "failed"
+        assert result["state_unreadable"] is True
+        assert client.course_fetches == 0
+
     def test_a_state_folder_not_made_yet_is_no_reason_to_stop(
         self, tmp_path, monkeypatch,
     ):

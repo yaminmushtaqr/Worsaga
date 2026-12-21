@@ -1942,7 +1942,9 @@ class TestSyncNowPausesOnAStateFileItCannotUse:
         assert received.isError is False
         return received
 
-    @pytest.mark.parametrize("spoiled", ["not-json", "folder-is-a-file"])
+    @pytest.mark.parametrize("spoiled", [
+        "not-json", "folder-is-a-file", "link-to-a-record", "dangling-link",
+    ])
     def test_it_makes_no_request_and_names_no_place(
         self, spoiled, server_with, tmp_path, monkeypatch,
     ):
@@ -1954,6 +1956,18 @@ class TestSyncNowPausesOnAStateFileItCannotUse:
             state = syncstate.sync_state_path()
             state.parent.mkdir(parents=True, exist_ok=True)
             state.write_text("{bad", encoding="utf-8")
+        elif spoiled in ("link-to-a-record", "dangling-link"):
+            # Read through, a link to a good record looked like one; the
+            # private writer refuses a link, so nothing could be recorded.
+            target = tmp_path / "elsewhere.json"
+            if spoiled == "link-to-a-record":
+                target.write_text('{"version": 1, "sites": {}}', encoding="utf-8")
+            state = syncstate.sync_state_path()
+            state.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                state.symlink_to(target)
+            except (OSError, NotImplementedError):
+                pytest.skip("this environment cannot create symbolic links")
         else:
             blocker = tmp_path / "state-is-a-file"
             blocker.write_text("x", encoding="utf-8")

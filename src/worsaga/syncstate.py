@@ -121,7 +121,11 @@ from worsaga.client import (
     is_service_disabled_error,
 )
 from worsaga.config import default_state_dir
-from worsaga.secureio import write_private_file
+from worsaga.secureio import (
+    SecureWriteError,
+    _refuse_unsafe_destination,
+    write_private_file,
+)
 from worsaga.synclock import SKIPPED_BUSY, SKIPPED_UNAVAILABLE, SyncLock
 
 logger = logging.getLogger(__name__)
@@ -326,12 +330,24 @@ def state_problem(path: Path | None = None) -> str | None:
     recorded in it (:func:`_update_site`), so a token the site has just
     rejected would never open one: an unattended run stops on this
     rather than go back with it every time (:func:`worsaga.sync.run_sync`).
+
+    So does whatever the private writer will not write over, a symbolic
+    link above all: a reader follows one to a good record, or finds
+    nothing behind it, and the writer refuses it either way.
     """
     destination = path or sync_state_path()
     try:
         _load_sites(destination)
     except _Unreadable as unread:
         return f"the sync state file {destination} {unread}"
+    try:
+        _refuse_unsafe_destination(destination)
+    except SecureWriteError:
+        return (
+            f"the sync state file {destination} is a symbolic link, or "
+            "something else that is not a regular file, which the sync "
+            "state is never written through"
+        )
     return None
 
 
