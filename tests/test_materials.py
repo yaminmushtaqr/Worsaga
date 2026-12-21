@@ -777,11 +777,15 @@ class TestWhatARecordCarries:
 
     @pytest.mark.parametrize("name,unreadable", HIDING, ids=HIDING_IDS)
     def test_a_name_hiding_a_credential_is_not_listed(self, name, unreadable):
-        (record,) = extract_materials(_course_with(_file(name)), COURSE_ID)
+        sections = _course_with(_file(name))
+        (record,) = extract_materials(sections, COURSE_ID)
         # The name the file is saved under, extension and all: that is
         # what the search index and the extractors pick a parser by.
         assert record["file_name"] == "download.pdf"
-        assert re.fullmatch(r"(?:\d{1,20}:)*[0-9a-f]{16}~.+", record["dedupe_key"])
+        # The module's id stays in front of the tag, where the stores put
+        # the course id in front of it in turn.
+        module_id = sections[0]["modules"][0]["id"]
+        assert re.fullmatch(rf"{module_id}:[0-9a-f]{{16}}~.+", record["dedupe_key"])
         for field in ("file_name", "dedupe_key"):
             assert not _gives_up(record[field], unreadable), field
 
@@ -851,8 +855,11 @@ class TestWhatARecordCarries:
         sections = _course_with(_file("slides.pdf", address), links=(link,))
         records = extract_materials(sections, COURSE_ID)
         assert [record["file_name"] for record in records] == ["slides.pdf", ""]
-        for record in records:
-            assert re.fullmatch(r"(?:\d{1,20}:)*[0-9a-f]{16}~.+", record["dedupe_key"])
+        module_ids = [module["id"] for module in sections[0]["modules"]]
+        for record, module_id in zip(records, module_ids, strict=True):
+            assert re.fullmatch(
+                rf"{module_id}:[0-9a-f]{{16}}~.+", record["dedupe_key"],
+            )
             assert not _gives_up(record["dedupe_key"], KEY_SECRET)
         assert records[0]["dedupe_key"] != records[1]["dedupe_key"]
 
@@ -873,11 +880,13 @@ class TestWhatARecordCarries:
     def test_every_other_name_and_key_is_exactly_as_it_was_built(self, name):
         """Pinned, because the stores find a file's row by this text.
 
-        They rewrite a key that shows a credential themselves, from
-        ``course:key`` as built, and file the row under a digest of that
-        whole string. Given a key already rewritten they would compute a
-        different one: the row they hold would not be found, and the file
-        would be indexed again and announced as new. And a name struck
+        They file it under ``course:key`` through one mapping, so a key
+        built differently here is a row they do not hold: the file is
+        indexed again and announced as new. A key that shows a credential
+        as written is left as built too. Cleaning it here would land on
+        the same row, since the leading ids stay outside the digest, but
+        it is struck wherever it is printed or stored, and a listing
+        rewrites only what nothing further out can mend. And a name struck
         here loses its extension with the value (``lexer_token=int.txt``
         would read ``lexer_token=***``), which is how the index decides
         a file can be read at all.

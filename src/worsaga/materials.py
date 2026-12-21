@@ -336,19 +336,20 @@ def _listed_key(key: str) -> str:
     As built, byte for byte, unless it hides a credential behind
     percent-escapes (:func:`_hides_a_credential`). Then it goes through
     :func:`worsaga.cache.sanitize_key`, the mapping the stores file rows
-    under: the words are withheld and a short digest of the key as built
-    stands in for them, so two such files are still two. Prefixing that
-    result with a course id, which is how the sync cache and the text
-    index key a file, gives a string that mapping leaves alone, so what
-    a listing shows is what the row is filed under.
+    under: the module id stays in front, the words after it are withheld,
+    and a short digest of those words as built stands in for them, so
+    two such files are still two. Prefixing that result with a course
+    id, which is how the sync cache and the text index key a file, gives
+    a string that mapping leaves alone, so what a listing shows is what
+    the row is filed under.
 
-    Every other key is left exactly as it was, including one that shows
-    a credential as written. That is deliberate. The stores rewrite such
-    a key themselves, from ``course:key`` as built, and the digest they
-    file the row under is of that whole string. Handed a key already
-    rewritten they would compute a different one, and every row they
-    hold for such a file would be met as a stranger: indexed a second
-    time and announced as new.
+    Every other key is left exactly as it was built, including one that
+    shows a credential as written. Whatever prints or stores such a key
+    strikes the credential where it stands — the stores with this same
+    mapping, when they file the row under ``course:key`` — so there is
+    nothing for a listing to mend. Cleaning it here as well would land
+    on the same row, because the leading ids stay outside the digest,
+    but a listing would show a digest where the key as built was enough.
     """
     return sanitize_key(key) if _hides_a_credential(key) else key
 
