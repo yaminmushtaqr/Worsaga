@@ -3719,7 +3719,17 @@ def _purge_state(target: dict[str, Any]) -> None:
             if lock.acquire():
                 held.append(lock)
                 continue
-            if lock.skipped_reason == SKIPPED_UNAVAILABLE:
+            if lock.skipped_reason == SKIPPED_UNAVAILABLE and (
+                lock._stranger_in_the_way
+            ):
+                target.update(status="refused", error=(
+                    f"{lock.path} has the name of the lock its writers take, "
+                    "but is not a lock Worsaga made, so it was left where it "
+                    "is, and the state records are not removed without that "
+                    "lock. Nothing was touched. Move that file out of the "
+                    "way, or delete it if it is a damaged lock."
+                ))
+            elif lock.skipped_reason == SKIPPED_UNAVAILABLE:
                 target.update(status="refused", error=(
                     f"the lock at {lock.path} could not be created "
                     f"({lock._error_text()}), and the state records are not "

@@ -1272,7 +1272,12 @@ def run_sync(
                 f"cannot be told. {STATE_REMEDY}; a 'worsaga sync' you start "
                 "yourself still runs"
             )
-            logger.info("Skipping the unattended sync of %s: %s", site, message)
+            # The result says where the file is; this line, which an MCP
+            # host may show among the server's logs, does not.
+            logger.info(
+                "Skipping the sync of %s: the sync state file cannot be "
+                "used, so no request was made", site,
+            )
             return _no_run_result(
                 site,
                 started_at=started_at,

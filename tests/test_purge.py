@@ -2824,6 +2824,29 @@ class TestLocksAndLiveFiles:
         assert "could not be created" in target["error"]
         assert _cache_rows() == {mine: 2}
 
+    @pytest.mark.parametrize("text", [
+        json.dumps({"url": SITE, "userid": 7}), " " * 4097 + "years of notes",
+    ], ids=["somebody's-json", "larger-than-any-lock"])
+    def test_a_file_under_the_state_lock_s_name_is_said_to_be_that(
+        self, capsys, text,
+    ):
+        """Not a lock that could not be created for an unknown reason."""
+        files = _seed_state()
+        lock = syncstate.state_lock_path()
+        lock.write_text(text, encoding="utf-8")
+        old = time.time() - 3600
+        os.utime(lock, (old, old))
+
+        code, result = _run_json(["purge", "--state", "--yes"], capsys)
+
+        assert code == 1
+        target = _target(result, "state")
+        assert target["status"] == "refused"
+        assert "is not a lock Worsaga made" in target["error"]
+        assert "unknown error" not in target["error"]
+        assert lock.read_text(encoding="utf-8") == text
+        assert all(path.exists() for path in files)
+
     def test_a_state_lock_a_live_writer_holds_stops_the_state_purge(
         self, capsys,
     ):
