@@ -868,6 +868,34 @@ class TestKeysBuiltFromServerText:
         with CacheStore(cache_path) as cache:
             (key,) = cache.get_items(SCOPE, "files")
         assert CREDENTIAL not in key
+        # And on disk, not only in what a read hands back: a read cleans
+        # keys on the way out, so it would say this of a row nobody moved.
+        assert self._keys_on_disk(cache_path) == [key]
+
+    def _keys_on_disk(self, cache_path):
+        conn = sqlite3.connect(cache_path)
+        try:
+            return [row[0] for row in conn.execute(
+                "SELECT item_key FROM items WHERE category = 'files'"
+            ).fetchall()]
+        finally:
+            conn.close()
+
+    def test_a_name_two_rules_meet_in_is_not_new_on_every_sync(
+        self, cache_path,
+    ):
+        """A hex run with a parameter behind it: cleaned once where the
+        key is built and once where it is stored, and the two differed."""
+        client = _FakeClient()
+        entry = client.contents[0]["modules"][0]["contents"][0]
+        entry["filename"] = "a" * 32 + "_token=x.pdf"
+        entry["fileurl"] = f"{SITE}/webservice/pluginfile.php/10/notes.pdf"
+        run_sync(client, cache_path=cache_path)
+        for _ in range(2):
+            again = run_sync(client, cache_path=cache_path)
+            assert again["changes"] == []
+            assert again["categories"]["files"]["new"] == 0
+        assert len(self._keys_on_disk(cache_path)) == 1
 
     def test_files_whose_names_only_look_like_a_parameter_stay_apart(
         self, cache_path,

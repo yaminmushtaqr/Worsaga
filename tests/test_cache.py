@@ -1417,20 +1417,105 @@ class TestAKeyThatChangedKeepsItsIdentity:
         "odd\ud800name.pdf",
         "token=",
         "~",
+        # One rule uncovering something for the other: with the hex run
+        # in front of it the name is too long to be a parameter's, and
+        # with the run replaced it is one.
+        "201:10:" + "a" * 32 + "_token=x.pdf:/0",
+        "201:10:" + "a" * 32 + "wstoken=foo.txt:/0",
+        "201:10:" + "ab12" * 8 + "_sesskey=abc123.pdf:/|x",
+        "201:10:" + "a" * 32 + "_" + "b" * 32 + "_token=x.pdf",
+        "201:10:" + "a" * 32 + "_token=" + "c" * 32 + ".pdf",
+        "201:10:" + "a" * 32 + "_to%6Ben=x.pdf",
     ], ids=[
         "parameter-shaped name", "bare token", "sesskey", "encoded separator",
         "token escaped once", "token escaped three deep",
         "parameter name escaped", "settles", "never settles",
         "surrogate beside hex", "surrogate", "empty value", "separator",
+        "parameter behind a hex run", "wstoken behind a hex run",
+        "sesskey behind a hex run", "parameter behind two hex runs",
+        "hex value behind a hex run", "escaped parameter behind a hex run",
     ])
     def test_sanitizing_twice_changes_nothing_more(self, key):
         """A key read back from the store goes through the same call."""
-        from worsaga.cache import sanitize_key
+        from worsaga.cache import _KEY_TAG_SEPARATOR, sanitize_key
 
         remember_secret(CREDENTIAL)
         once = sanitize_key(key)
         assert sanitize_key(once) == once
         assert sanitize_key(sanitize_key(once)) == once
+        # One tag at most: a second would be a second identity.
+        assert once.count(_KEY_TAG_SEPARATOR) == key.count(
+            _KEY_TAG_SEPARATOR,
+        ) + (once != key)
+
+    @pytest.mark.parametrize("name", ["_token", "wstoken", "_sesskey"])
+    def test_a_parameter_behind_a_hex_run_does_not_keep_its_value(self, name):
+        """The value used to survive the first pass and go to disk."""
+        from worsaga.cache import _KEY_TAG_SEPARATOR, sanitize_key
+
+        key = "201:10:" + "a" * 32 + f"{name}=keepsake.pdf:/0"
+        cleaned = sanitize_key(key)
+        assert "keepsake" not in cleaned
+        assert "a" * 32 not in cleaned
+        # Settled, not given up on: what was never secret is still there.
+        assert cleaned.split(_KEY_TAG_SEPARATOR, 1)[1].startswith("201:10:")
+
+    def test_a_result_cleaning_would_change_again_is_withheld(
+        self, monkeypatch,
+    ):
+        """The mapping is checked for being stable, not trusted to be.
+
+        Every caller cleans a key where it is built and again where it is
+        stored. Should the rules ever disagree with themselves about some
+        text, the key is the tag and the placeholder, which they never
+        change, rather than a row nothing can find again.
+        """
+        from worsaga import cache as cache_module
+        from worsaga.cache import _KEY_TAG_SEPARATOR, sanitize_key
+
+        monkeypatch.setattr(
+            cache_module, "_key_text", lambda text: text.replace("x", "yx", 1),
+        )
+        unsettled = sanitize_key("201:10:x.pdf")
+        tag, _, shown = unsettled.partition(_KEY_TAG_SEPARATOR)
+        assert len(tag) == 16 and shown == REDACTED
+        monkeypatch.undo()
+        assert sanitize_key(unsettled) == unsettled
+
+    def test_a_file_named_that_way_is_one_row_however_often_it_is_seen(
+        self, tmp_path,
+    ):
+        """Written under one key and looked up under another, it was new
+        on every run."""
+        from worsaga.cache import sanitize_key
+
+        key = "201:10:" + "a" * 32 + "_token=x.pdf:/0"
+        with CacheStore(tmp_path / "cache.db") as store:
+            for now in (1, 2, 3):
+                found = store.get_items(self.SCOPE, "files").get(
+                    sanitize_key(key),
+                )
+                assert (found is None) == (now == 1)
+                store.upsert_item(self.SCOPE, "files", key, "fp", {}, now=now)
+            assert len(store.get_items(self.SCOPE, "files")) == 1
+            assert store.scrub_keys(self.SCOPE) == 0
+
+    def test_a_dictionary_key_that_is_a_secret_is_dropped(self):
+        """Names were checked; what a key *said* never was."""
+        from worsaga.cache import sanitize_payload
+
+        remember_secret(CREDENTIAL)
+        payload = {
+            "module_name": {CREDENTIAL: "oops"},
+            "nested": [{f"see {CREDENTIAL}": 1, "kept": 2}],
+            "wstoken=abc": 3,
+            "100%25.pdf": 4,
+        }
+        cleaned = sanitize_payload(payload)
+        assert cleaned == {
+            "module_name": {}, "nested": [{"kept": 2}], "100%25.pdf": 4,
+        }
+        assert CREDENTIAL not in json.dumps(cleaned)
 
     def test_a_token_nobody_registered_is_still_not_stored(self, tmp_path):
         """A rotated token: the registry only knows the current one."""

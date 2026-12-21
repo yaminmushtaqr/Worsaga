@@ -724,6 +724,11 @@ def _is_banned_key(key: Any) -> bool:
     return lowered in _BANNED_KEYS or "token" in lowered
 
 
+def _holds_a_secret(key: Any) -> bool:
+    """Whether a dictionary key is itself something redaction would change."""
+    return isinstance(key, str) and redact_text(key) != key
+
+
 def sanitize_payload(value: Any) -> Any:
     """Return *value* safe to persist: no token keys, no token values.
 
@@ -741,12 +746,18 @@ def sanitize_payload(value: Any) -> Any:
 
     Keys are dropped rather than rewritten, so ``redact_keys`` stays off:
     rewriting a key named after a token would put it back in the payload.
+    The same goes for a key that *is* a secret rather than being named
+    after one — a record keyed by the token itself, which only a
+    malformed reply produces. The walk used to look at names and never at
+    what a key said, so such a key went to disk and into the result with
+    every value under it carefully redacted. A key its own redaction
+    would change is dropped with its value.
     """
     if isinstance(value, dict):
         return {
             key: sanitize_payload(item)
             for key, item in value.items()
-            if not _is_banned_key(key)
+            if not _is_banned_key(key) and not _holds_a_secret(key)
         }
     if isinstance(value, (list, tuple, set, frozenset)):
         return [sanitize_payload(item) for item in value]
@@ -772,6 +783,12 @@ _KEY_TAG_CHARS = 16
 #: identifier can hold, so no pattern applied to the text can reach back
 #: across it into the tag.
 _KEY_TAG_SEPARATOR = "~"
+
+#: How many times the rules that clean a key are applied to each other's
+#: output before the text is given up on and withheld. Each rule can
+#: uncover something for the other, and every pass that changes anything
+#: removes at least one thing, so real text settles in two or three.
+_KEY_CLEAN_PASSES = 8
 
 
 def storable_text(text: str) -> str:
@@ -810,11 +827,28 @@ def _key_text(text: str) -> str:
     at the decoding bound, nothing but the placeholder: there is no span
     of the text as written to cut out, the same reasoning as
     :func:`worsaga.redact.redact_server_text`.
+
+    The two rules are applied until neither finds anything more, because
+    each can uncover something for the other. The parameter rule only
+    looks a bounded way back for a name, so ``token=`` behind a long hex
+    run is not a parameter to it — until the hex run has been replaced,
+    and then it is. Applied once each, that left the value in the key
+    and, worse for a key, made cleaning the result a second time give a
+    different answer: the row was written under one key and looked up
+    under another, on every run. Text that has not settled within
+    :data:`_KEY_CLEAN_PASSES` is withheld like text that will not decode.
     """
-    cleaned = _TOKEN_SHAPED_RE.sub(REDACTED, redact_text(text))
+    cleaned = text
+    for _ in range(_KEY_CLEAN_PASSES):
+        again = _TOKEN_SHAPED_RE.sub(REDACTED, redact_text(cleaned))
+        if again == cleaned:
+            break
+        cleaned = again
+    else:
+        return REDACTED
     readings, converged = decoded_readings(cleaned)
     if not converged or any(
-        _shows_a_credential(reading) for reading in readings[1:]
+        _shows_a_credential(reading) for reading in readings
     ):
         return REDACTED
     return cleaned
@@ -859,7 +893,10 @@ def sanitize_key(key: Any) -> str:
     store and one built from a live item pass through the same call:
     writes, lookups, reconciliation, the key-moving passes
     (:meth:`CacheStore.scrub_keys`) and the replay all use this one
-    mapping.
+    mapping. Every caller relies on that — a key is sanitized where it
+    is built and again where it is stored — so it is checked rather than
+    assumed: a result the mapping would change again is replaced by the
+    tag and the placeholder, which it never does.
     """
     raw = str(key)
     # Escaped before anything is looked for, so that what is looked at is
@@ -867,7 +904,10 @@ def sanitize_key(key: Any) -> str:
     text = _key_text(storable_text(raw))
     if text == raw:
         return raw
-    return f"{_key_tag(raw)}{_KEY_TAG_SEPARATOR}{text}"
+    tagged = f"{_key_tag(raw)}{_KEY_TAG_SEPARATOR}{text}"
+    if _key_text(tagged) != tagged:
+        return f"{_key_tag(raw)}{_KEY_TAG_SEPARATOR}{REDACTED}"
+    return tagged
 
 
 def _decoded(stored: Any) -> Any:
