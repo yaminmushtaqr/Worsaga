@@ -754,6 +754,80 @@ class TestASecretIsRedactedBeforeItIsCut:
         assert _longest_piece(json.dumps(result, default=str)) < 6
 
 
+class EscapedSecretDemoClient(DemoMoodleClient):
+    """The demo site with a file whose text puts an escape before the token.
+
+    ``ESC`` followed by a hexadecimal digit is a complete escape sequence,
+    so stripping before redacting took the token's first character and
+    left thirty-one that nothing recognised any more.
+    """
+
+    PAGE = (
+        "Elasticity measures how strongly demand responds to price.\n"
+        f"Copied with the link to the file: \x1b{TOKEN_LIKE} and more.\n"
+        "Demand is elastic when quantity changes more than price does.\n"
+    )
+
+    def get_course_contents(self, course_id):
+        sections = super().get_course_contents(course_id)
+        for section in sections:
+            if "Week 3" in section.get("name", ""):
+                section["modules"].append({
+                    "id": 990003, "name": "Escaped handout",
+                    "modname": "resource",
+                    "contents": [{
+                        "type": "file", "filename": "escaped-handout.txt",
+                        "fileurl": f"{self.base_url}/pluginfile.php/escaped.txt",
+                        "filesize": len(self.PAGE), "timemodified": 1000,
+                        "mimetype": "text/plain",
+                    }],
+                })
+        return sections
+
+    def download_file(self, fileurl, **kwargs):
+        if fileurl.endswith("/escaped.txt"):
+            return self.PAGE.encode()
+        return super().download_file(fileurl, **kwargs)
+
+
+class TestExtractedTextIsRedactedBeforeItIsStripped:
+    @pytest.mark.parametrize("structured", [[], ["--json"]])
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["extract", "ECON101", "--week", "3", "--match", "escaped"],
+            ["extract", "ECON101", "--week", "3", "--match", "escaped", "--raw"],
+            ["summary", "ECON101", "--week", "3"],
+            ["study-pack", "ECON101", "--week", "3", "--stdout"],
+        ],
+    )
+    def test_no_command_prints_most_of_the_token(self, argv, structured, capsys):
+        remember_secret(TOKEN_LIKE)
+        with patch.object(cli, "DemoMoodleClient", EscapedSecretDemoClient):
+            main(["--demo", *structured, *argv])
+        captured = capsys.readouterr()
+        assert "Elasticity" in captured.out or "elastic" in captured.out
+        assert _longest_piece(captured.out + captured.err) < 6
+
+    @pytest.mark.parametrize(
+        ("tool", "arguments"),
+        [
+            ("extract_material", {"match": "escaped", "clean": False}),
+            ("extract_material", {"match": "escaped"}),
+            ("get_weekly_summary", {}),
+            ("export_study_pack", {"include_markdown": True}),
+        ],
+    )
+    def test_no_tool_returns_most_of_the_token(self, tool, arguments, tmp_path):
+        remember_secret(TOKEN_LIKE)
+        client = EscapedSecretDemoClient()
+        with patch.object(mcp_server, "_get_client", return_value=client), \
+             patch.object(mcp_server, "default_downloads_dir", return_value=tmp_path):
+            result = getattr(mcp_server, tool)("ECON101", "3", **arguments)
+        assert "error" not in result, result
+        assert _longest_piece(json.dumps(result)) < 6
+
+
 class TestCutToLeave:
     def test_a_secret_is_redacted_before_the_cut(self):
         text = f"Lecture {TOKEN_LIKE} slides"

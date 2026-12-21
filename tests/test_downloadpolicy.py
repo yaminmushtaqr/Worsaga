@@ -135,6 +135,22 @@ class TestWhatIsRefused:
             environ = {downloadpolicy.RISKY_DOWNLOADS_ENV: value}
             assert downloadpolicy.refusal("setup.exe", environ=environ) is None
 
+    def test_a_name_is_redacted_before_it_is_stripped_in_both_messages(self):
+        from worsaga.redact import remember_secret
+
+        # Shaped like a token, assembled so no tracked file holds one.
+        secret = "6d5c4b3a" + "29180f7e" + "6d5c4b3a" + "29180f7e"
+        remember_secret(secret)
+        # An escape followed by a hexadecimal digit is a whole escape
+        # sequence: stripped first, the name kept 31 of the 32 characters.
+        name = f"\x1b{secret}.exe"
+        for message in (
+            downloadpolicy.refusal(name, environ={})["error"],
+            downloadpolicy.caution(name),
+        ):
+            assert secret[1:] not in message
+            assert "is a program or an installer" in message
+
     def test_the_refusal_says_what_and_who_can_change_it(self):
         refused = downloadpolicy.refusal("setup.exe", environ={})
         assert refused["error_code"] == "download_refused"

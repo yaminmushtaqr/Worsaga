@@ -373,6 +373,10 @@ _SCOTLAND = "\U0001F3F4\U000E0067\U000E0062\U000E0073\U000E0063\U000E0074\U000E0
 _ENGLAND = "\U0001F3F4\U000E0067\U000E0062\U000E0065\U000E006E\U000E0067\U000E007F"
 _WALES = "\U0001F3F4\U000E0067\U000E0062\U000E0077\U000E006C\U000E0073\U000E007F"
 
+#: Shaped like a Moodle token, and assembled from pieces so that no
+#: tracked file holds such a run.
+_SECRET = "9a8b7c6d" + "5e4f3a2b" + "1c0d9e8f" + "7a6b5c4d"
+
 
 def _tagged(text):
     """Return *text* spelt in invisible tag characters."""
@@ -825,6 +829,44 @@ class TestExtractFileText:
             )["pages"][0]
             assert not _has_controls(page["text"]), limit
         assert extract_file_text(data, "notes.txt", max_chars=15) == f"12345678{_SCOTLAND}"
+
+    @pytest.mark.parametrize("clean", [False, True])
+    @pytest.mark.parametrize(
+        ("text", "kept"),
+        [
+            # An escape followed by a hexadecimal digit is a whole escape
+            # sequence, so stripping first took the secret's first
+            # character with it and left 31 that no rule recognises.
+            (f"Lecture notes \x1b{_SECRET} and more words after it.", _SECRET[1:]),
+            # ... and the "&t" of a parameter's name.
+            (
+                "Lecture notes view.php?id=7\x1b&token=VISIBLE1234 and more.",
+                "VISIBLE1234",
+            ),
+        ],
+    )
+    def test_text_is_redacted_before_it_is_stripped(self, text, kept, clean):
+        from worsaga.redact import remember_secret
+
+        remember_secret(_SECRET)
+        data = text.encode()
+        flat = extract_file_text(data, "notes.txt", clean=clean)
+        pages = extract_file_structured(data, "notes.txt", clean=clean)["pages"]
+        assert "Lecture notes" in flat
+        assert kept not in flat
+        assert kept not in pages[0]["text"]
+        assert kept not in pages[0]["markdown"]
+
+    def test_a_name_is_redacted_before_it_is_stripped_and_still_routed(self):
+        from worsaga.redact import remember_secret
+
+        remember_secret(_SECRET)
+        result = extract_file_structured(b"Some study notes.", f"\x1b{_SECRET}.txt")
+        # Read as the text file its name says it is, and shown without
+        # the 31 characters stripping alone would have left.
+        assert result["file_type"] == "txt"
+        assert result["pages"][0]["text"] == "Some study notes."
+        assert _SECRET[1:] not in result["filename"]
 
     def test_raw_text_has_no_control_sequences(self):
         # Boilerplate cleaning is off by default here. Stripping what a

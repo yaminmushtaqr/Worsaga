@@ -63,6 +63,7 @@ import os
 import unicodedata
 
 from worsaga.controls import strip_control_sequences
+from worsaga.redact import fit_to_leave
 
 __all__ = [
     "ALLOW_VALUE",
@@ -225,7 +226,7 @@ def refusal(
     kind = risk_kind(*names, declared_type=declared_type)
     if kind is None or risky_downloads_allowed(environ):
         return None
-    shown = strip_control_sequences(str(names[0] if names else "")) or "This file"
+    shown = fit_to_leave(str(names[0] if names else "")) or "This file"
     return {
         "error": (
             f"{shown} is {RISK_KINDS[kind]}, so it was not {action}. Worsaga "
@@ -251,7 +252,7 @@ def caution(*names: object, declared_type: object = "") -> str | None:
     kind = risk_kind(*names, declared_type=declared_type)
     if kind is None:
         return None
-    shown = strip_control_sequences(str(names[0] if names else "")) or "This file"
+    shown = fit_to_leave(str(names[0] if names else "")) or "This file"
     return (
         f"Caution: {shown} is {RISK_KINDS[kind]}. Worsaga never opens what "
         "it saves; check what it is before you open it."

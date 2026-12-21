@@ -23,7 +23,7 @@ from xml.etree import ElementTree as ET
 # Re-exported: this is where the stripper lived first, and callers import
 # it from here.
 from worsaga.controls import strip_control_sequences
-from worsaga.redact import cut_to_leave
+from worsaga.redact import cut_to_leave, fit_to_leave
 
 
 # ── Constants ────────────────────────────────────────────────────
@@ -313,9 +313,11 @@ def clean_text(
 
     Terminal control sequences and the invisible characters that reorder
     or hide text are removed first (:func:`strip_control_sequences`), so
-    no line is judged, counted, or returned with one in it.
+    no line is judged, counted, or returned with one in it - and with
+    credentials redacted on both sides of that, for the reason
+    :func:`worsaga.redact.fit_to_leave` gives.
     """
-    lines = strip_control_sequences(text).split("\n")
+    lines = fit_to_leave(text).split("\n")
 
     # Pass 1: count line frequencies to detect repeated headers.
     # Lines appearing 3+ times are almost certainly per-slide headers.
@@ -611,8 +613,10 @@ def extract_file_text(
         return ""
     # Not part of boilerplate cleaning, which a caller may switch off:
     # "give me the raw text" asks for the document's words, not for its
-    # author's instructions to the reader's terminal.
-    text = strip_control_sequences(text)
+    # author's instructions to the reader's terminal. Redacted on both
+    # sides of the stripping, and before anything else reads the text
+    # (see :func:`worsaga.redact.fit_to_leave`).
+    text = fit_to_leave(text)
     if clean:
         text = clean_text(text, aggressive=aggressive)
     # Cut with the helper that redacts the whole text first: a secret cut
@@ -742,24 +746,28 @@ def extract_file_structured(
     Unsupported formats and extraction failures are reported through
     the top-level ``warnings`` list, never as exceptions.
     """
-    # The name is echoed back, and its extension is quoted in a warning.
-    filename = strip_control_sequences(filename)
+    # Which extractor reads the file is decided on the name as it was
+    # given (routing_extension strips it for that purpose and nothing
+    # else). The name is also echoed back and its extension quoted in a
+    # warning, and those are made fit to be shown separately.
     ext = routing_extension(filename)
+    shown = fit_to_leave(str(filename))
+    shown_ext = ext if ext in _EXTRACTORS else routing_extension(shown)
     result: dict = {
-        "filename": filename,
-        "file_type": ext.lstrip(".") or "unknown",
+        "filename": shown,
+        "file_type": shown_ext.lstrip(".") or "unknown",
         "pages": [],
         "warnings": [],
     }
     if ext not in _EXTRACTORS:
-        if ext in {".ppt", ".doc"}:
+        if shown_ext in {".ppt", ".doc"}:
             result["warnings"].append(
-                f"Legacy format {ext} is not supported; "
-                f"convert the file to {ext}x."
+                f"Legacy format {shown_ext} is not supported; "
+                f"convert the file to {shown_ext}x."
             )
         else:
             result["warnings"].append(
-                f"Unsupported file type: {ext or 'no extension'}."
+                f"Unsupported file type: {shown_ext or 'no extension'}."
             )
         return result
 
@@ -779,10 +787,12 @@ def extract_file_structured(
 
     # Before anything else reads the text, and whether or not boilerplate
     # cleaning was asked for: the raw view of a document is still printed
-    # to a terminal. Doing it here also means the header counts below are
-    # taken over what the reader will see.
+    # to a terminal. Redacted on both sides of the stripping (see
+    # :func:`worsaga.redact.fit_to_leave`), and doing it here means the
+    # header counts and the budget below are taken over what the reader
+    # will see.
     for raw in raw_pages:
-        raw["text"] = strip_control_sequences(raw["text"])
+        raw["text"] = fit_to_leave(raw["text"])
 
     # Repeated headers/footers recur across pages, so frequency counting
     # must span the whole document — per-page counts would never reach

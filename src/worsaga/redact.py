@@ -309,7 +309,7 @@ def _strip(text: str, forms: Sequence[str]) -> str:
     return _PARAM_RE.sub(rf"\1\2{REDACTED}", cleaned)
 
 
-def _fit_to_leave(text: str, secrets: Iterable[str] | None) -> str:
+def fit_to_leave(text: str, *, secrets: Iterable[str] | None = None) -> str:
     """Return *text* with no credential and nothing a terminal would obey.
 
     This is what the output boundary does to a string, as distinct from
@@ -325,7 +325,15 @@ def _fit_to_leave(text: str, secrets: Iterable[str] | None) -> str:
     after it, so stripping first can take the ``&t`` of ``&token=`` and
     leave something no rule recognises with the value still attached; and
     a name with a control character inside it only becomes recognisable
-    once that character has gone.
+    once that character has gone. Anything else that strips somebody
+    else's text before it is shown, counted or kept calls this rather
+    than :func:`~worsaga.controls.strip_control_sequences` on its own,
+    for the same reason.
+
+    What this protects against is an accident: a credential reflected
+    into text by a server, an error or a log line. It does not try to
+    reassemble a secret that somebody who already holds it has split on
+    purpose across a control sequence.
     """
     cleaned = redact_text(text, secrets=secrets)
     stripped = strip_control_sequences(cleaned)
@@ -350,7 +358,7 @@ def cut_to_leave(
     no later pass will ever match it: a file named after the token, cut
     to a 30-character column, printed 27 of its 32 characters. So the
     whole value is redacted first, then stripped of control sequences and
-    redacted again (:func:`_fit_to_leave`), and only then cut.
+    redacted again (:func:`fit_to_leave`), and only then cut.
 
     The cut never ends part-way through the redaction marker, where a
     lone ``*`` or ``**`` would read as part of the text, nor part-way
@@ -359,7 +367,7 @@ def cut_to_leave(
     loss and counts toward *limit*; a *limit* with no room for it gets a
     plain cut.
     """
-    fitted = _fit_to_leave(str(text), secrets)
+    fitted = fit_to_leave(str(text), secrets=secrets)
     if len(fitted) <= limit:
         return fitted
     if len(marker) >= limit:
@@ -387,7 +395,7 @@ def redact_payload(
 
     Dicts, lists, tuples, and sets are rebuilt; scalars other than strings
     are returned unchanged. A string is redacted and stripped of control
-    sequences (:func:`_fit_to_leave`): this is the output boundary for
+    sequences (:func:`fit_to_leave`): this is the output boundary for
     structured data, where a string inside JSON reaches its reader with
     the escapes decoded and no stream wrapper ever saw the characters.
 
@@ -404,11 +412,11 @@ def redact_payload(
     is the recoverable direction.
     """
     if isinstance(payload, str):
-        return _fit_to_leave(payload, secrets)
+        return fit_to_leave(payload, secrets=secrets)
     if isinstance(payload, dict):
         return {
             (
-                _fit_to_leave(key, secrets)
+                fit_to_leave(key, secrets=secrets)
                 if redact_keys and isinstance(key, str) else key
             ): redact_payload(
                 value, secrets=secrets, redact_keys=redact_keys,
@@ -664,7 +672,7 @@ class _HoldingCleaner(_HoldingRedactor):
     """A holding redactor that also strips control sequences.
 
     What a command prints is redacted, stripped, and redacted again, for
-    the reason given in :func:`_fit_to_leave`. The order decides what has
+    the reason given in :func:`fit_to_leave`. The order decides what has
     to be held back, and in what form:
 
     - The first redaction is the parent's, unchanged: the whole buffer is
@@ -1115,6 +1123,7 @@ __all__ = [
     "RedactingLogFilter",
     "RedactingStream",
     "decoded_readings",
+    "fit_to_leave",
     "forget_secrets",
     "install_log_redaction",
     "known_secrets",
