@@ -558,7 +558,7 @@ class TestUpdateCommand:
         "[tool]\n"
         'requirements = [{ name = "worsaga", extras = ["mcp"] }]\n'
         "entrypoints = [\n"
-        '    { name = "worsaga", install-path = "/home/a/.local/bin/worsaga",'
+        '    { name = "worsaga", install-path = "/opt/tools/bin/worsaga",'
         ' from = "worsaga" },\n'
         "]\n\n[tool.options]\n"
     )
