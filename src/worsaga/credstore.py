@@ -701,7 +701,7 @@ def _put_back(
     written.
     """
     try:
-        current = _read(backend, service, username)
+        current = _read(backend, service, username, what=label)
     except CredentialStoreError:
         current = written
     if current == previous and (
@@ -717,7 +717,7 @@ def _put_back(
             _ask(backend.delete_password, service, username)
         else:
             _write(backend, service, username, previous, persistence=persistence)
-        after = _read(backend, service, username)
+        after = _read(backend, service, username, what=label)
     except CredentialStoreError as exc:
         return f"and checking it failed: {exc}"
     except Exception as exc:  # noqa: BLE001 - restated, without a chain
@@ -726,7 +726,7 @@ def _put_back(
         # its replacement (the macOS Keychain's backend does) may now hold
         # nothing at all.
         try:
-            after = _read(backend, service, username)
+            after = _read(backend, service, username, what=label)
         except CredentialStoreError:
             after = written
     else:

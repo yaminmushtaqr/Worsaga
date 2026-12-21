@@ -735,6 +735,41 @@ class TestAChainIsWrittenOnlyWhereItWasChecked:
         assert "cannot be told" in status.reason
 
 
+class TestARollbackNamesWhatWasBeingStored:
+    def test_a_feedback_key_put_back_unchecked_is_not_called_a_token(
+        self, memory_store, monkeypatch,
+    ):
+        """The write fails, the entry is cleared again, and the store
+        then cannot be read to check that: what its error may hold is the
+        feedback key, and the reason given says so."""
+        reads = []
+        real_get = memory_store.get_password
+
+        def get(service, username):
+            reads.append(username)
+            if len(reads) > 1:
+                raise RuntimeError("the store went away")
+            return real_get(service, username)
+
+        def refuse(service, username, password):
+            raise RuntimeError("disk full")
+
+        monkeypatch.setattr(memory_store, "get_password", get)
+        monkeypatch.setattr(memory_store, "set_password", refuse)
+        monkeypatch.setattr(memory_store, "delete_password", lambda s, u: None)
+        key_service, key_user = credstore.key_entry_name(SERVICE, USER)
+
+        with pytest.raises(CredentialStoreError) as exc:
+            credstore.save_token(
+                key_service, key_user, "k" * 64, what="feedback key",
+            )
+
+        said = str(exc.value)
+        assert "and checking it failed" in said
+        assert "could include the feedback key" in said
+        assert "token" not in said
+
+
 class TestAnInterruptedWrite:
     def test_what_was_there_is_put_back_before_it_goes_on(
         self, memory_store, monkeypatch,
