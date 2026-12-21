@@ -45,12 +45,14 @@ written or removed.
 **What is never lost.** Before an entry is replaced, what it holds is
 read and registered; when the write or the check that it reads back
 fails, or is interrupted, that is put back (some backends delete before
-they add) and the restore is checked. In Windows Credential Manager the
-persistence an entry has is read from the entry rather than assumed, a
+they add) and the restore is checked; a restore that fails while an
+interruption goes on up is said on stderr. In Windows Credential
+Manager the persistence an entry has is read from the entry rather than
+assumed, one that cannot be read is never taken for the one wanted, a
 rewrite is checked for it, and what is put back keeps the persistence
 it had. Windows Credential Manager's backend copies an entry it is
 about to replace to a second name; that copy is removed whichever way
-the write ends, and said when it cannot be.
+the write ends, an interruption included, and said when it cannot be.
 
 **What an error may say.** A token is registered with the output
 redactor before it is handed to a backend, and the moment a backend
@@ -67,6 +69,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import sys
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -541,6 +544,12 @@ def _persist_setting(backend: Any) -> int | None:
         return None
 
 
+#: What :func:`_entry_persistence` says of an entry in a store that keeps
+#: entries for a set length of time, when how long this one is kept could
+#: not be read. Never one of Windows' own numbers.
+_UNREAD = -1
+
+
 def _entry_persistence(backend: Any, service: str, username: str) -> int | None:
     """The persistence the entry itself has now, in Windows' own numbers.
 
@@ -548,24 +557,29 @@ def _entry_persistence(backend: Any, service: str, username: str) -> int | None:
     finds it to read the password: an entry written earlier (by hand, by
     another program, under another setting) keeps what it was written
     with, whatever the backend is set to now. None for a store with no
-    such setting, for no entry, and for one that cannot be read this way.
+    such setting, and for no entry. :data:`_UNREAD` when the store has
+    the setting and this entry's could not be read: that is not the same
+    as a store without one, and is never taken for the persistence wanted.
     """
     if _persist_setting(backend) is None:
         return None
     resolve = getattr(backend, "_resolve_credential", None)
     if not callable(resolve):
-        return None
+        return _UNREAD
     try:
         found = resolve(service, username)
-    except Exception:  # noqa: BLE001 - unknown, then
+    except Exception:  # noqa: BLE001 - unknown, and said to be
+        return _UNREAD
+    if found is None:
         return None
-    return _number(found.get("Persist")) if isinstance(found, dict) else None
+    persistence = _number(found.get("Persist")) if isinstance(found, dict) else None
+    return _UNREAD if persistence is None else persistence
 
 
 def _persistence_kept(
     backend: Any, service: str, username: str, wanted: int | None,
 ) -> bool:
-    """Whether the entry has the persistence *wanted*, as far as can be told."""
+    """Whether the entry is known to have the persistence *wanted*."""
     if wanted is None:
         return True
     return _entry_persistence(backend, service, username) in (None, wanted)
@@ -725,7 +739,15 @@ def _store_and_check(
             f"{name} did not give back the {label} it was given, so it was "
             "not kept there"
         )
-    if not _persistence_kept(backend, service, username, wanted):
+    if wanted is None:
+        return None
+    kept = _entry_persistence(backend, service, username)
+    if kept == _UNREAD:
+        return (
+            f"{name} could not say how long it will keep the {label}, so it "
+            "was not kept there"
+        )
+    if kept not in (None, wanted):
         return (
             f"{name} did not keep the {label} with the persistence it was "
             "set to, so it was not kept there"
@@ -763,33 +785,47 @@ def save_token(
         else _entry_persistence(backend, service, username)
     )
     wanted = _persist_setting(backend)
+    # An entry whose persistence could not be read is written again and
+    # checked like any other, never taken to be kept as long as wanted;
+    # and there is no saying what to give it back, so what goes back
+    # gets what the store is set to.
+    restore = None if persistence == _UNREAD else persistence
     if previous == token and persistence in (None, wanted):
         return SavedToken(
             service, username, name, previous, changed=False,
-            previous_persistence=persistence, store=backend,
+            previous_persistence=restore, store=backend,
         )
     try:
         failure = _store_and_check(
             backend, service, username, token, label=label, wanted=wanted,
         )
-    except BaseException:
-        # Interrupted part-way (Ctrl+C): what was there goes back first.
-        _put_back(
-            backend, service, username, previous,
-            written=token, persistence=persistence, label=label,
-        )
-        raise
-    if failure is None:
-        note = _drop_displaced(
+        note = None if failure is not None else _drop_displaced(
             backend, service, username, previous, whose=f"An earlier {label}",
         )
+    except BaseException:
+        # Interrupted part-way (Ctrl+C), the tidying after a write that
+        # went through included: what was there goes back first, and
+        # what could not be put back is said before the interruption
+        # goes on up.
+        problem = _put_back(
+            backend, service, username, previous,
+            written=token, persistence=restore, label=label,
+        )
+        if problem is not None:
+            print(
+                f"Warning: interrupted while storing the {label} in {name}, "
+                f"{problem}",
+                file=sys.stderr,
+            )
+        raise
+    if failure is None:
         return SavedToken(
             service, username, name, previous, notes=(note,) if note else (),
-            previous_persistence=persistence, store=backend,
+            previous_persistence=restore, store=backend,
         )
     problem = _put_back(
         backend, service, username, previous,
-        written=token, persistence=persistence, label=label,
+        written=token, persistence=restore, label=label,
     )
     if problem is None:
         raise CredentialStoreError(f"{failure}; the entry was left as it was")

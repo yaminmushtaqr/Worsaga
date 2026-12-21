@@ -370,6 +370,63 @@ class TestWritingTheConfig:
 
         assert memory_store.entries == {(SERVICE, USER): FILE_TOKEN}
 
+    def test_a_config_that_already_says_it_all_is_not_rewritten(
+        self, memory_store, config_path, monkeypatch,
+    ):
+        """The same site and account set up again makes the same file.
+
+        Rewriting it and failing found the file already holding what it
+        should, took that for the write having gone through, and reported
+        the failure with the new token kept and the earlier one gone.
+        """
+        MoodleConfig.write_config(SITE, FILE_TOKEN, 42, token_storage="keyring")
+        before = config_path.read_bytes()
+        attempts = []
+
+        def refuse(*args, **kwargs):
+            attempts.append(args)
+            raise PermissionError(13, "Permission denied")
+
+        monkeypatch.setattr(config, "write_private_file", refuse)
+
+        MoodleConfig.write_config(SITE, STORE_TOKEN, 42, token_storage="keyring")
+
+        assert attempts == []
+        assert config_path.read_bytes() == before
+        assert memory_store.entries == {(SERVICE, USER): STORE_TOKEN}
+
+    def test_a_seeded_config_and_store_are_both_as_they_were_after_a_failure(
+        self, memory_store, config_path, monkeypatch,
+    ):
+        _write(config_path, url=SITE, userid=42, token=FILE_TOKEN)
+        before = config_path.read_bytes()
+        memory_store.entries[(SERVICE, USER)] = "token-left-in-the-store-0003"
+        _refuse_the_file(monkeypatch)
+
+        with pytest.raises(PermissionError):
+            MoodleConfig.write_config(SITE, STORE_TOKEN, 42, token_storage="keyring")
+
+        assert config_path.read_bytes() == before
+        assert memory_store.entries == {
+            (SERVICE, USER): "token-left-in-the-store-0003",
+        }
+
+    def test_nothing_reaches_the_store_when_the_file_cannot_be_made(
+        self, memory_store, config_path, monkeypatch,
+    ):
+        """What the file will say is worked out before the store changes."""
+        def interrupted(*args, **kwargs):
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(config.json, "dumps", interrupted)
+
+        with pytest.raises(KeyboardInterrupt):
+            MoodleConfig.write_config(SITE, STORE_TOKEN, 42, token_storage="keyring")
+
+        monkeypatch.undo()
+        assert memory_store.entries == {}
+        assert not config_path.exists()
+
     def test_a_user_id_given_as_text_is_written_as_a_number(
         self, memory_store, config_path,
     ):
@@ -1414,6 +1471,8 @@ def windows_vault(monkeypatch):
     """
     windows = pytest.importorskip("keyring.backends.Windows")
     vault = {}
+    # Each credential's persistence, which the API always reads back.
+    persistence = {}
 
     class CredError(Exception):
         def __init__(self, winerror, funcname):
@@ -1434,6 +1493,7 @@ def windows_vault(monkeypatch):
             return {
                 "TargetName": found[0], "UserName": found[1],
                 "CredentialBlob": found[2].encode("utf-16"),
+                "Persist": persistence[TargetName.casefold()],
             }
 
         @staticmethod
@@ -1442,9 +1502,11 @@ def windows_vault(monkeypatch):
                 credential["TargetName"], credential["UserName"],
                 credential["CredentialBlob"],
             )
+            persistence[credential["TargetName"].casefold()] = credential["Persist"]
 
         @staticmethod
         def CredDelete(Type, TargetName):  # noqa: N802, N803 - the API's names
+            persistence.pop(TargetName.casefold(), None)
             if vault.pop(TargetName.casefold(), None) is None:
                 raise CredError(1168, "CredDelete")
 
@@ -1560,8 +1622,63 @@ class TestWindowsPersistenceIsReadNotAssumed:
 
         assert memory_vault.held() == {SERVICE: (USER, FILE_TOKEN, LOCAL_MACHINE)}
 
+    def test_a_persistence_that_cannot_be_read_keeps_the_files_token(
+        self, vault, config_path, monkeypatch,
+    ):
+        """Unreadable is not "this store has no such setting".
+
+        The token reads back; only looking up how long the entry is kept
+        fails. That was taken for the length wanted, and the move took
+        away the one copy that outlasts a sign-out.
+        """
+        _hold(vault, FILE_TOKEN, SESSION)
+        _write(config_path, url=SITE, userid=42, token=FILE_TOKEN)
+        before = config_path.read_bytes()
+        backend = credstore._find_backend()
+        real_resolve = backend._resolve_credential
+
+        def reads(service, username):
+            found = real_resolve(service, username)
+            return found and found.value
+
+        def unreadable(service, username):
+            raise OSError(5, "Access is denied")
+
+        monkeypatch.setattr(backend, "get_password", reads)
+        monkeypatch.setattr(backend, "_resolve_credential", unreadable)
+
+        with pytest.raises(credstore.CredentialStoreError, match="how long"):
+            config.move_token_to_store()
+
+        assert config_path.read_bytes() == before
+        assert set(vault.held()) == {SERVICE}
+        assert vault.held()[SERVICE][:2] == (USER, FILE_TOKEN)
+
 
 class TestTheCopyWindowsMovesAside:
+    def test_an_interruption_while_it_is_removed_puts_the_earlier_token_back(
+        self, vault, monkeypatch,
+    ):
+        """The write went through; the tidying after it was cut short."""
+        _hold(vault, FILE_TOKEN, LOCAL_MACHINE)
+        backend = credstore._find_backend()
+        real_get = backend.get_password
+        interrupted = []
+
+        def get(service, username):
+            if service == COPY and not interrupted:
+                interrupted.append(service)
+                raise KeyboardInterrupt
+            return real_get(service, username)
+
+        monkeypatch.setattr(backend, "get_password", get)
+
+        with pytest.raises(KeyboardInterrupt):
+            credstore.save_token(SERVICE, USER, STORE_TOKEN)
+
+        assert interrupted == [COPY]
+        assert vault.held() == {SERVICE: (USER, FILE_TOKEN, LOCAL_MACHINE)}
+
     def test_is_removed_when_the_write_itself_fails(self, vault):
         """The backend moved the earlier token aside before it failed."""
         _hold(vault, FILE_TOKEN, LOCAL_MACHINE)
@@ -1652,6 +1769,25 @@ class TestAnInterruptionBeforeTheFileIsWritten:
         with pytest.raises(KeyboardInterrupt):
             config.move_token_to_store()
 
+        assert memory_store.entries == {}
+        assert config_path.read_bytes() == before
+
+    def test_a_move_cut_short_while_the_file_is_made_reaches_no_store(
+        self, memory_store, config_path, monkeypatch,
+    ):
+        """What the file will say is worked out before the store changes."""
+        _write(config_path, url=SITE, userid=42, token=FILE_TOKEN)
+        before = config_path.read_bytes()
+
+        def interrupted(*args, **kwargs):
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(config.json, "dumps", interrupted)
+
+        with pytest.raises(KeyboardInterrupt):
+            config.move_token_to_store()
+
+        monkeypatch.undo()
         assert memory_store.entries == {}
         assert config_path.read_bytes() == before
 

@@ -433,6 +433,31 @@ class TestReadingSavingDeleting:
         assert "could not be put back" in str(caught.value)
         assert OLD_TOKEN not in str(caught.value)
 
+    def test_one_that_cannot_be_put_back_after_an_interruption_is_said_too(
+        self, memory_store, monkeypatch, capsys,
+    ):
+        """Ctrl+C goes on up, and what it left behind is not kept quiet."""
+        memory_store.entries[(SERVICE, USER)] = OLD_TOKEN
+        attempts = []
+
+        def delete_then_stop(service, username, password):
+            attempts.append(password)
+            memory_store.entries.pop((service, username), None)
+            if len(attempts) == 1:
+                raise KeyboardInterrupt
+            raise RuntimeError("locked")
+
+        monkeypatch.setattr(memory_store, "set_password", delete_then_stop)
+
+        with pytest.raises(KeyboardInterrupt):
+            credstore.save_token(SERVICE, USER, TOKEN)
+
+        err = capsys.readouterr().err
+        assert attempts == [TOKEN, OLD_TOKEN]
+        assert "interrupted while storing the token" in err
+        assert "could not be put back" in err
+        assert OLD_TOKEN not in err and TOKEN not in err
+
     def test_the_same_token_again_writes_nothing(self, memory_store):
         memory_store.entries[(SERVICE, USER)] = TOKEN
 

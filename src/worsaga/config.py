@@ -942,7 +942,9 @@ class MoodleConfig:
         :class:`worsaga.credstore.CredentialStoreError` says why, and if
         the file then cannot be written, or the write is interrupted
         before the file is in place, the store is put back the way it
-        was. Lines worth telling the user are appended to *notes*.
+        was. A file that already says exactly what would be written (the
+        same site and account, set up again) is not rewritten. Lines
+        worth telling the user are appended to *notes*.
 
         The user id is made a whole number first (``"42"`` is 42), and a
         site address that holds the token itself is refused.
@@ -963,14 +965,25 @@ class MoodleConfig:
             return write_private_file(dest, json.dumps(payload, indent=2) + "\n")
         prepare_private_destination(dest)
         service, username = credstore.entry_name(canonical_url, userid)
-        saved = credstore.save_token(service, username, token)
         payload = {
             "url": canonical_url,
             "userid": userid,
             TOKEN_STORE_FIELD: KEYRING,
             TOKEN_ENTRY_FIELD: {"service": service, "username": username},
         }
+        # Made before the store is touched, so that nothing between the
+        # store's write and the file's can fail without being undone.
         text = json.dumps(payload, indent=2) + "\n"
+        # The same site and account set up again, with another token,
+        # makes the same file. It is left as it is: rewriting it changes
+        # nothing, and a rewrite that failed would find the file already
+        # saying all it should and could not tell that from success.
+        unchanged = _holds_text(dest, text)
+        saved = credstore.save_token(service, username, token)
+        if unchanged:
+            if notes is not None:
+                notes.extend(saved.notes)
+            return dest
         failure = None
         try:
             written = write_private_file(dest, text)
@@ -1513,11 +1526,13 @@ def move_token_to_store(path: Path | None = None) -> dict:
             "both, run 'worsaga setup' again."
         )
     prepare_private_destination(dest)
-    saved = credstore.save_token(service, user, token)
     kept = {key: value for key, value in stored.items() if key != "token"}
     kept[TOKEN_STORE_FIELD] = KEYRING
     kept[TOKEN_ENTRY_FIELD] = {"service": service, "username": user}
+    # Made before the store is touched, so that nothing between the
+    # store's write and the file's can fail without being undone.
     text = json.dumps(kept, indent=2) + "\n"
+    saved = credstore.save_token(service, user, token)
     failure = None
     interrupted = None
     try:
