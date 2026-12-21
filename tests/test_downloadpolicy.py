@@ -290,12 +290,28 @@ class TestTheMcpServer:
         assert result["error_code"] == "download_refused", result
         assert result["reason"] == "program"
 
-    def test_extraction_of_a_file_it_cannot_read_is_unchanged(self, monkeypatch):
+    @pytest.mark.parametrize(
+        ("name", "file_type"),
+        [
+            ("setup.exe", "exe"), ("notes.docm", "docm"), ("helper.py", "py"),
+            ("lecture\u202e\x1b[0m.exe", "exe"), ("starter-code.zip", "zip"),
+        ],
+    )
+    def test_extraction_of_a_file_it_cannot_read_fetches_nothing(
+        self, monkeypatch, name, file_type,
+    ):
+        # Reported as unsupported, as before, and decided on the name the
+        # extractor would be given before anything is fetched.
         monkeypatch.delenv(downloadpolicy.RISKY_DOWNLOADS_ENV, raising=False)
-        result = _extract("setup.exe")
+        client = RiskyDemoClient()
+        with patch.object(mcp_server, "_get_client", return_value=client):
+            result = mcp_server.extract_material(
+                "ECON101", "3", index=_index_of(name),
+            )
         assert result.get("error_code") != "download_refused", result
-        assert result["file_type"] == "exe"
+        assert result["file_type"] == file_type
         assert result["pages"] == []
+        assert client.fetched == []
 
     def test_extraction_of_a_document_is_unchanged(self, monkeypatch):
         monkeypatch.delenv(downloadpolicy.RISKY_DOWNLOADS_ENV, raising=False)

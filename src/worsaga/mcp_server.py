@@ -188,12 +188,12 @@ from worsaga.extraction import (
 )
 from worsaga.materials import (
     MaterialSelectionError,
-    _repeatable_file_name,
     _sanitize_filename,
     build_course_contents,
     candidate_summary,
     download_material as _download_material,
     extract_material_content as _extract_material_content,
+    extraction_file_name,
     get_section_materials,
     listed_file_name,
     material_display_name,
@@ -1954,24 +1954,6 @@ def _select_week_material(
         }
 
 
-def _extractor_name(material: dict[str, Any]) -> str:
-    """Return the name :func:`worsaga.materials.extract_material_content`
-    hands the extractor for *material*.
-
-    The same steps in the same order, so that what is judged is what is
-    read: a module's name standing in for a missing file name is scrubbed
-    and then flattened, which drops a trailing dot - ``read.txt.`` is read
-    as text although, as shown, it has no extension at all.
-    """
-    file_name = material.get("file_name", "")
-    if file_name:
-        return _repeatable_file_name(file_name, fallback="material")
-    return _sanitize_filename(
-        _repeatable_file_name(material.get("module_name", ""), fallback="material"),
-        fallback="material",
-    )
-
-
 def _refused_file(material: dict[str, Any], *, action: str) -> dict[str, Any] | None:
     """Return the download policy's refusal for *material*, or ``None``.
 
@@ -1984,7 +1966,7 @@ def _refused_file(material: dict[str, Any], *, action: str) -> dict[str, Any] | 
     it cannot read is reported as unsupported, as before.
     """
     shown = material_display_name(material)
-    read_as = _extractor_name(material)
+    read_as = extraction_file_name(material)
     if action == "read" and routing_extension(read_as) not in SUPPORTED_EXTENSIONS:
         return None
     return downloadpolicy.refusal(

@@ -166,6 +166,27 @@ class TestExtractMaterialContent:
         assert len(result["pages"][0]["text"]) <= 20
         assert any("truncated" in w for w in result["warnings"])
 
+    @pytest.mark.parametrize(
+        ("file_name", "warning"),
+        [
+            ("setup.exe", "Unsupported file type: .exe."),
+            ("starter-code.zip", "Unsupported file type: .zip."),
+            ("handout.doc", "Legacy format .doc is not supported"),
+            ("lecture\u202e\x1b[0m.exe", "Unsupported file type: .exe."),
+            ("README", "Unsupported file type: no extension."),
+        ],
+    )
+    def test_a_file_nothing_reads_is_not_fetched(self, file_name, warning):
+        # The extractor would turn it away on its name alone, so the
+        # bytes - up to the download limit - would be fetched for nothing.
+        material = dict(_materials()[0], file_name=file_name)
+        client = _mock_client()
+        result = extract_material_content(client, material)
+        client.download_file.assert_not_called()
+        assert result["pages"] == [] and result["page_count"] == 0
+        assert any(w.startswith(warning) for w in result["warnings"]), result
+        assert result["module_name"] == "Lecture Notes"
+
     def test_no_token_or_file_url_in_result(self):
         material = _materials()[0]
         result = extract_material_content(_mock_client(), material)

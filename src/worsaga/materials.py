@@ -20,7 +20,12 @@ from typing import TYPE_CHECKING
 from worsaga.cache import sanitize_key
 from worsaga.client import DownloadError
 from worsaga.config import default_downloads_dir
-from worsaga.extraction import MAX_TEXT_PER_FILE, extract_file_structured
+from worsaga.extraction import (
+    MAX_TEXT_PER_FILE,
+    SUPPORTED_EXTENSIONS,
+    extract_file_structured,
+    routing_extension,
+)
 from worsaga.models import (
     course_module_file_record,
     course_module_record,
@@ -1148,6 +1153,27 @@ def download_material(
     return result
 
 
+def extraction_file_name(material: dict) -> str:
+    """Return the name :func:`extract_material_content` reads *material* as.
+
+    The extractor is picked by this name's extension
+    (:func:`worsaga.extraction.routing_extension`), so anything that
+    judges whether a file would be read - the MCP server's download
+    policy - asks here, and what is judged is what is read. Its file
+    name, scrubbed once (:func:`_repeatable_file_name`). A module's name
+    standing in for a missing one is scrubbed and then flattened, as in
+    :func:`download_material`, which drops a trailing dot: ``read.txt.``
+    is read as text although, as shown, it has no extension at all.
+    """
+    file_name = material.get("file_name", "")
+    if file_name:
+        return _repeatable_file_name(file_name, fallback="material")
+    return _sanitize_filename(
+        _repeatable_file_name(material.get("module_name", ""), fallback="material"),
+        fallback="material",
+    )
+
+
 def extract_material_content(
     client: "MoodleClient",
     material: dict,
@@ -1161,7 +1187,9 @@ def extract_material_content(
     Downloads the file through the authenticated client (token never
     exposed) and runs :func:`worsaga.extraction.extract_file_structured`
     on the bytes. Nothing is written to disk — use
-    :func:`download_material` to save the file itself.
+    :func:`download_material` to save the file itself. A file whose name
+    (:func:`extraction_file_name`) no extractor reads is not fetched at
+    all, and the result says it is not supported, as it always did.
 
     Parameters
     ----------
@@ -1199,21 +1227,14 @@ def extract_material_content(
             "invalid_url", "Material has no file_url - cannot extract.",
         )
 
-    # Once, before the name reaches the extractor or the result; and a
-    # module's name standing in for one is scrubbed before it is
-    # flattened, as in :func:`download_material`.
-    file_name = material.get("file_name", "")
-    if file_name:
-        file_name = _repeatable_file_name(file_name, fallback="material")
+    file_name = extraction_file_name(material)
+    if routing_extension(file_name) not in SUPPORTED_EXTENSIONS:
+        # The extractor turns such a file away on its name alone, so it
+        # is not fetched: the bytes, up to the download limit, would be
+        # thrown away unread.
+        data = b""
     else:
-        file_name = _sanitize_filename(
-            _repeatable_file_name(
-                material.get("module_name", ""), fallback="material",
-            ),
-            fallback="material",
-        )
-
-    data = client.download_file(file_url)
+        data = client.download_file(file_url)
     if data is None:
         # Defensive: the real client raises, but stand-ins may return None.
         raise DownloadError("empty", f"Download failed for '{file_name}'.")
