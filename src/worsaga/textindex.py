@@ -605,9 +605,29 @@ class TextIndexStore:
         self.close()
 
     def close(self) -> None:
-        if self._conn.in_transaction:
-            self._conn.execute("ROLLBACK")
-        self._conn.close()
+        # Closed whether or not the rollback works, as the cache's is: a
+        # failed ROLLBACK must not leave the connection open, holding its
+        # lock on the file. The rollback's own error still reaches the
+        # caller.
+        try:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+        finally:
+            self._conn.close()
+
+    def _rollback_quietly(self) -> None:
+        """Undo the open transaction, if there still is one, raising nothing.
+
+        For a write that failed: SQLite has already rolled back the
+        transaction a full disk or an I/O error ends, and an unconditional
+        ROLLBACK then raised "no transaction is active" over the failure
+        that mattered.
+        """
+        try:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+        except sqlite3.Error:  # pragma: no cover - nothing left to do
+            pass
 
     # ── Keying ────────────────────────────────────────────────────
 
@@ -832,7 +852,7 @@ class TextIndexStore:
             self._record_rebuilt_locked(scope, course_id)
             self._conn.execute("COMMIT")
         except BaseException:
-            self._conn.execute("ROLLBACK")
+            self._rollback_quietly()
             raise
 
     def _record_rebuilt_locked(self, scope: str, course_id: int) -> None:
@@ -974,7 +994,7 @@ class TextIndexStore:
                 )
             self._conn.execute("COMMIT")
         except BaseException:
-            self._conn.execute("ROLLBACK")
+            self._rollback_quietly()
             raise
         return int(removed)
 
@@ -1029,7 +1049,7 @@ class TextIndexStore:
                 )
             self._conn.execute("COMMIT")
         except BaseException:
-            self._conn.execute("ROLLBACK")
+            self._rollback_quietly()
             raise
         return int(removed)
 
@@ -1068,7 +1088,7 @@ class TextIndexStore:
             moved = self._scrub_keys_locked(scope)
             self._conn.execute("COMMIT")
         except BaseException:
-            self._conn.execute("ROLLBACK")
+            self._rollback_quietly()
             raise
         return moved
 
@@ -1329,7 +1349,7 @@ class TextIndexStore:
             )
             self._conn.execute("COMMIT")
         except BaseException:
-            self._conn.execute("ROLLBACK")
+            self._rollback_quietly()
             raise
 
     @_mutates
@@ -1409,7 +1429,7 @@ class TextIndexStore:
                 self._record_rebuilt_locked(scope, course_id)
             self._conn.execute("COMMIT")
         except BaseException:
-            self._conn.execute("ROLLBACK")
+            self._rollback_quietly()
             raise
         return len(stale)
 
@@ -1650,7 +1670,7 @@ class TextIndexStore:
                     self._conn.execute("DELETE FROM meta WHERE key = ?", (key,))
             self._conn.execute("COMMIT")
         except BaseException:
-            self._conn.execute("ROLLBACK")
+            self._rollback_quietly()
             raise
         return {
             "unenrolled": lost, "restored": restored, "deleted": deleted,

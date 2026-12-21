@@ -197,6 +197,82 @@ class TestTextIndexStore:
         with pytest.raises(sqlite3.OperationalError):
             TextIndexStore(index_path)
 
+    def test_a_rollback_that_fails_still_closes_the_file(self, index_path):
+        """A ROLLBACK that raises (a disk gone away) must not leave the
+        connection open, holding its write lock on the file."""
+        store = TextIndexStore(index_path)
+        connection = store._conn
+        connection.execute("BEGIN IMMEDIATE")
+
+        class _RollbackFails:
+            in_transaction = True
+
+            def execute(self, sql, *args):
+                if sql == "ROLLBACK":
+                    raise sqlite3.OperationalError("disk I/O error")
+                return connection.execute(sql, *args)
+
+            def close(self):
+                connection.close()
+
+        store._conn = _RollbackFails()
+        with pytest.raises(sqlite3.OperationalError, match="disk I/O"):
+            store.close()
+        with pytest.raises(sqlite3.ProgrammingError):
+            connection.execute("SELECT 1")
+        other = sqlite3.connect(index_path, timeout=0)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            other.execute("ROLLBACK")
+        finally:
+            other.close()
+
+    @pytest.mark.parametrize("write", [
+        lambda store: store.record_course_rebuilt(SITE, 1),
+        lambda store: store.purge_scope(SITE),
+        lambda store: store.purge_unattributable(),
+        lambda store: store.scrub_keys(SITE),
+        lambda store: store.upsert_document(
+            SITE, "1:doc", "fp1", {"course_id": 1}, [(1, "text")],
+        ),
+        lambda store: store.reconcile_course(SITE, 1, set()),
+        lambda store: store.apply_enrolment(
+            SITE, {1: "ECON101"}, now=1, disappeared_days=0,
+            keep_unenrolled=False,
+        ),
+    ], ids=[
+        "record_course_rebuilt", "purge_scope", "purge_unattributable",
+        "scrub_keys", "upsert_document", "reconcile_course", "apply_enrolment",
+    ])
+    def test_a_write_sqlite_already_ended_raises_its_own_error(
+        self, index_path, write,
+    ):
+        """A full disk ends the transaction itself, and is what is said.
+
+        Rolling back again afterwards raised "no transaction is active"
+        in its place.
+        """
+        store = TextIndexStore(index_path)
+        connection = store._conn
+
+        class _DiskFills:
+            def execute(self, sql, *args):
+                if sql == "COMMIT":
+                    connection.execute("ROLLBACK")  # SQLite's own, on SQLITE_FULL
+                    raise sqlite3.OperationalError("database or disk is full")
+                return connection.execute(sql, *args)
+
+            def __getattr__(self, name):
+                return getattr(connection, name)
+
+        store._conn = _DiskFills()
+        try:
+            with pytest.raises(sqlite3.OperationalError, match="disk is full"):
+                write(store)
+            assert not connection.in_transaction
+        finally:
+            connection.close()
+
     def _put(self, store, *, doc_key="1:doc", pages=None, meta=None,
              fingerprint="fp1"):
         store.upsert_document(
