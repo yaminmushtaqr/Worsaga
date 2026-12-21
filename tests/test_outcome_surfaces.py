@@ -706,3 +706,224 @@ class TestMcpToolsReportRateLimiting:
         assert "@mcp.tool()" not in source
         assert len(re.findall(r"^@tool\($", source, re.M)) == 26
         assert len(server.ALL_TOOLS) == 26
+
+
+def _index_result(outcome, **extra):
+    payload = {
+        "site": SITE,
+        "indexed_at": 1_800_000_000,
+        "outcome": outcome,
+        "write_refused": False,
+        "courses": [],
+        "courses_failed": 0,
+        "files_indexed": 0,
+        "files_unchanged": 0,
+        "files_failed": 0,
+        "files_removed": 0,
+        "files_skipped_unsupported": 0,
+        "pages_indexed": 0,
+        "budget_exhausted": False,
+        "index": {"documents": 0, "pages": 0, "courses": 0,
+                  "last_indexed_at": None},
+        "warnings": [],
+        "index_path": "/tmp/search.db",
+    }
+    payload.update(extra)
+    return payload
+
+
+def _newer_index(path):
+    """An index as a later Worsaga might leave it."""
+    import sqlite3
+
+    conn = sqlite3.connect(path, isolation_level=None)
+    try:
+        conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+        conn.execute("INSERT INTO meta VALUES ('schema_version', '99')")
+    finally:
+        conn.close()
+
+
+class TestCliIndexExitCode:
+    """``worsaga index`` used to print "Indexed" and exit 0 for all of these."""
+
+    FAILURES = [
+        ("write_refused", "could not be updated",
+         "nothing was indexed: the search index was written by a newer "
+         "Worsaga"),
+        ("unverified_account", "could not be verified",
+         "nothing was indexed: this run verified no Moodle account"),
+        ("fetch_failed", "no course's contents could be fetched",
+         "ECON101: contents fetch failed: network down"),
+    ]
+
+    @pytest.mark.parametrize("reason, headline, warning", FAILURES)
+    def test_a_build_that_indexed_nothing_exits_one(
+        self, capsys, reason, headline, warning,
+    ):
+        failed = _index_result(
+            "failed", failure_reason=reason, warnings=[warning],
+            write_refused=reason == "write_refused",
+        )
+        with patch.object(cli_module, "build_text_index", return_value=failed):
+            with pytest.raises(SystemExit) as exc:
+                main(["--demo", "index", "-q"])
+        assert exc.value.code == 1
+        captured = capsys.readouterr()
+        assert "Indexed" not in captured.out + captured.err
+        assert captured.err.startswith("Error: ")
+        assert headline in captured.err
+        assert warning in captured.err
+
+    def test_a_refused_index_does_not_blame_the_connection(self, capsys):
+        failed = _index_result(
+            "failed", failure_reason="write_refused", write_refused=True,
+            warnings=["nothing was indexed: written by a newer Worsaga"],
+        )
+        with patch.object(cli_module, "build_text_index", return_value=failed):
+            with pytest.raises(SystemExit):
+                main(["--demo", "index", "-q"])
+        err = capsys.readouterr().err
+        assert "fetched" not in err and "verified" not in err
+
+    @pytest.mark.parametrize("flag", ["--json", "--yaml"])
+    @pytest.mark.parametrize("reason", [r for r, _, _ in FAILURES])
+    def test_structured_modes_carry_the_outcome_and_the_exit_code(
+        self, capsys, flag, reason,
+    ):
+        failed = _index_result(
+            "failed", failure_reason=reason,
+            write_refused=reason == "write_refused",
+        )
+        with patch.object(cli_module, "build_text_index", return_value=failed):
+            with pytest.raises(SystemExit) as exc:
+                main(["--demo", flag, "index"])
+        assert exc.value.code == 1
+        out = capsys.readouterr().out
+        if flag == "--json":
+            payload = json.loads(out)
+            assert payload["outcome"] == "failed"
+            assert payload["failure_reason"] == reason
+            assert payload["write_refused"] is (reason == "write_refused")
+        else:
+            assert "outcome: failed" in out
+            assert f"failure_reason: {reason}" in out
+
+    def test_success_exits_zero_and_says_indexed(self, capsys):
+        with patch.object(
+            cli_module, "build_text_index",
+            return_value=_index_result("success"),
+        ):
+            main(["--demo", "index", "-q"])
+        assert capsys.readouterr().out.startswith("Indexed ")
+
+    def test_partial_exits_zero_and_does_not_claim_the_lot(self, capsys):
+        partial = _index_result(
+            "partial", courses_failed=2,
+            warnings=["CS210: contents fetch failed: network down"],
+        )
+        with patch.object(cli_module, "build_text_index", return_value=partial):
+            main(["--demo", "index", "-q"])
+        captured = capsys.readouterr()
+        assert captured.out.startswith("Partly indexed ")
+        assert "2 course(s)" in captured.out
+        assert "CS210: contents fetch failed" in captured.err
+
+    def test_a_real_refused_build_end_to_end(self, capsys, tmp_path, monkeypatch):
+        """Not patched: the real build, against a real newer index."""
+        from worsaga.textindex import demo_index_path
+
+        index = tmp_path / "search.db"
+        monkeypatch.setenv("WORSAGA_INDEX_PATH", str(index))
+        _newer_index(demo_index_path(index))
+
+        with pytest.raises(SystemExit) as exc:
+            main(["--demo", "index", "-q"])
+        assert exc.value.code == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "could not be updated" in captured.err
+        assert "newer Worsaga" in captured.err
+
+        with pytest.raises(SystemExit) as exc:
+            main(["--demo", "--json", "index"])
+        assert exc.value.code == 1
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["outcome"] == "failed"
+        assert payload["write_refused"] is True
+        assert payload["failure_reason"] == "write_refused"
+
+    def test_a_named_course_is_not_resolved_for_an_index_that_takes_nothing(
+        self, capsys, tmp_path, monkeypatch,
+    ):
+        """Resolving the name is a request, and the answer is already no."""
+        from worsaga.textindex import demo_index_path
+
+        index = tmp_path / "search.db"
+        monkeypatch.setenv("WORSAGA_INDEX_PATH", str(index))
+        _newer_index(demo_index_path(index))
+
+        def _explode(client, course):
+            raise AssertionError("the course must not be resolved")
+
+        monkeypatch.setattr(cli_module, "_resolve_course_id", _explode)
+        with pytest.raises(SystemExit) as exc:
+            main(["--demo", "index", "ECON101", "-q"])
+        assert exc.value.code == 1
+        assert "could not be updated" in capsys.readouterr().err
+
+    def test_a_named_course_is_still_resolved_for_an_ordinary_index(
+        self, capsys, tmp_path, monkeypatch,
+    ):
+        monkeypatch.setenv("WORSAGA_INDEX_PATH", str(tmp_path / "search.db"))
+        main(["--demo", "--json", "index", "ECON101"])
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["outcome"] == "success"
+        assert [c["course_shortname"] for c in payload["courses"]] == ["ECON101"]
+
+
+class TestMcpBuildSearchIndex:
+    def _server(self, monkeypatch, tmp_path):
+        from worsaga import mcp_server
+        from worsaga.demo import DemoMoodleClient
+
+        index = tmp_path / "search.db"
+        monkeypatch.setenv("WORSAGA_INDEX_PATH", str(index))
+        monkeypatch.setattr(
+            mcp_server, "_get_client", lambda: DemoMoodleClient(),
+        )
+        return mcp_server, index
+
+    def test_the_payload_carries_the_outcome(self, monkeypatch, tmp_path):
+        mcp_server, _ = self._server(monkeypatch, tmp_path)
+        result = mcp_server.build_search_index(max_files=2)
+        assert result["outcome"] == "success"
+        assert result["write_refused"] is False
+
+    def test_a_refused_index_is_a_structured_failure_not_a_quiet_success(
+        self, monkeypatch, tmp_path,
+    ):
+        from worsaga.textindex import demo_index_path
+
+        mcp_server, index = self._server(monkeypatch, tmp_path)
+        _newer_index(demo_index_path(index))
+
+        def _explode(client, course_id):
+            raise AssertionError("the course must not be resolved")
+
+        monkeypatch.setattr(mcp_server, "_resolve_course_arg", _explode)
+        result = mcp_server.build_search_index(course_id="ECON101")
+
+        assert result["outcome"] == "failed"
+        assert result["failure_reason"] == "write_refused"
+        assert result["write_refused"] is True
+        assert result["files_indexed"] == 0
+        assert [w for w in result["warnings"] if "newer Worsaga" in w]
+
+    def test_the_outcome_is_documented_for_the_agent(self):
+        from worsaga import mcp_server
+
+        doc = mcp_server.build_search_index.__doc__
+        for word in ("outcome", "write_refused", "unverified_account",
+                     "fetch_failed", "courses_failed"):
+            assert word in doc

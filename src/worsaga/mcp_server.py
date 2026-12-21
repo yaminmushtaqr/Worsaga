@@ -155,6 +155,7 @@ from worsaga.summaries import build_weekly_summary, format_bullets
 from worsaga.textindex import (
     INDEX_MAX_FILES_PER_RUN,
     TextIndexError,
+    build_refusal as _index_build_refusal,
     build_text_index as _build_text_index,
     search_text_index as _search_text_index,
 )
@@ -1610,6 +1611,19 @@ def build_search_index(
     on failed fetches, and never from week-scoped builds). Tokens and
     authenticated URLs are never stored.
 
+    The result carries an ``outcome``: ``"success"`` (every course asked
+    for was read, which includes finding nothing new), ``"partial"``
+    (``courses_failed`` courses could not be read - see ``warnings``), or
+    ``"failed"`` (nothing could be indexed, so the zero counts mean "the
+    build did not happen", not "nothing changed"). A failed build also
+    carries ``failure_reason``: ``write_refused`` (the local index was
+    written by a newer Worsaga and takes nothing from this one;
+    ``write_refused`` is ``true`` and no request was made),
+    ``unverified_account`` (no Moodle account could be verified), or
+    ``fetch_failed`` (no course's contents could be fetched). Files that
+    fail individually are counted in ``files_failed`` and do not change
+    the outcome.
+
     Parameters
     ----------
     course_id : int | str
@@ -1628,11 +1642,16 @@ def build_search_index(
         raisable from here.
     """
     client = _get_client()
-    # ``0`` is this tool's documented "all enrolled courses" sentinel, not a
-    # course id to resolve.
-    resolved, error = _resolve_course_arg(client, course_id or None)
-    if error is not None:
-        return error
+    resolved = None
+    # Confirming a course is a request to Moodle, and an index that will
+    # take nothing from this build is known without making one; the build
+    # below then reports the refusal as its outcome.
+    if _index_build_refusal(client) is None:
+        # ``0`` is this tool's documented "all enrolled courses" sentinel,
+        # not a course id to resolve.
+        resolved, error = _resolve_course_arg(client, course_id or None)
+        if error is not None:
+            return error
     try:
         return _build_text_index(
             client,

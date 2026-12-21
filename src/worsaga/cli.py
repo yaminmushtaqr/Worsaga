@@ -124,6 +124,7 @@ from worsaga.studypack import build_study_pack, write_study_pack
 from worsaga.summaries import build_weekly_summary, format_bullets
 from worsaga.textindex import (
     INDEX_MAX_FILES_PER_RUN,
+    build_refusal,
     build_text_index,
     default_index_path,
     search_text_index,
@@ -1805,10 +1806,45 @@ def cmd_search(args: argparse.Namespace) -> None:
         )
 
 
+def _fail_index(result: dict) -> None:
+    """Report an index build that indexed nothing and exit non-zero.
+
+    The sibling of :func:`_fail_sync`, for the same reason: every count
+    in such a result is zero, exactly as it is for a build that found
+    nothing new, so "Indexed <site>" and exit 0 told a person and a
+    scheduler alike that a build which never happened had gone fine. The
+    headline says which of the three it was, because each sends the
+    reader somewhere different; the detail is in the warnings below it.
+    """
+    reason = result.get("failure_reason")
+    if reason == "write_refused":
+        headline = (
+            "the index could not be updated - nothing was written to the "
+            "local search index."
+        )
+    elif reason == "unverified_account":
+        headline = (
+            "nothing was indexed - the Moodle account behind this run "
+            "could not be verified."
+        )
+    else:
+        headline = (
+            "the index build failed - no course's contents could be "
+            f"fetched from {result.get('site', 'Moodle')}."
+        )
+    print(f"Error: {headline}", file=sys.stderr)
+    for warning in result.get("warnings") or []:
+        print(f"  {warning}", file=sys.stderr)
+    sys.exit(1)
+
+
 def cmd_index(args: argparse.Namespace) -> None:
     client = _client(args)
     course_id = None
-    if args.course is not None:
+    # Resolving a course name is a request to Moodle, and an index that
+    # will take nothing from this build is known without making one. The
+    # build below then reports the refusal itself.
+    if args.course is not None and build_refusal(client) is None:
         course_id = _resolve_course_id(client, args.course)
 
     def _on_file(filename: str) -> None:
@@ -1823,10 +1859,24 @@ def cmd_index(args: argparse.Namespace) -> None:
         on_file=_on_file,
     )
 
+    outcome = result.get("outcome", "success")
     if _emit_data(args, result):
+        # Structured mode has the outcome in the payload it just printed,
+        # but the exit code has to agree with it.
+        if outcome == "failed":
+            sys.exit(1)
         return
+    if outcome == "failed":
+        _fail_index(result)
 
-    print(f"Indexed {result['site']}")
+    if outcome == "partial":
+        print(
+            f"Partly indexed {result['site']} - "
+            f"{result.get('courses_failed', 0)} course(s) could not be "
+            "read (see warnings)"
+        )
+    else:
+        print(f"Indexed {result['site']}")
     removed = result.get("files_removed", 0)
     removed_note = f", {removed} removed" if removed else ""
     print(
