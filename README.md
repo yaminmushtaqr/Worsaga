@@ -689,7 +689,10 @@ changes` replays, then rebuilds the database file so the words are not left
 behind in freed pages. Feedback you asked 0.8.2 to keep, by syncing with
 `--store-feedback` or `WORSAGA_SYNC_STORE_FEEDBACK=1`, is kept: the grade
 rows that sync stored it in still hold it after the upgrade, as rows a sync
-of this version stores with the same option do. The change events are
+of this version stores with the same option do. That relies on 0.8.2
+having finished its own one-time scrub of the cache, which it does the
+first time it opens one; in a cache where it had not, the text is removed
+like any older cache's. The change events are
 scrubbed all the same. The grade rows it scrubs are re-fingerprinted to the
 new shape at the same time, so the first sync afterwards is an ordinary
 comparison: nothing is reported for a gradebook that did not change, and an

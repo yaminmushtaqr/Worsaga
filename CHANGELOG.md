@@ -48,7 +48,10 @@ changes what a script or an MCP host sees.
   directory, or an entry beside the token in the credential store) and the
   older digests are converted in place, so nothing is reported as changed.
   Two items with identical feedback still have equal digests. Feedback
-  text you chose to keep with `--store-feedback` in 0.8.2 is kept.
+  text you chose to keep with `--store-feedback` in 0.8.2 is kept, as long
+  as 0.8.2 had finished its own one-time feedback scrub of that cache (it
+  does on the first open); otherwise it is removed like any older
+  cache's.
 - **One-time "updated" reports.** Worsaga now removes terminal control
   sequences and invisible direction-override characters from Moodle's text,
   and reads HTML entities and tags in the right order. A grade or forum
@@ -153,15 +156,14 @@ changes what a script or an MCP host sees.
 - **`worsaga logout`** (and `purge --config`) removes the stored token, from
   the credential store and/or the config file, and the feedback key kept
   with it; keeps the site address; and prints where to revoke the token on
-  the site itself (an address that would show the token is described
-  instead of printed, and a token found only in the credential store is
-  revoked on the site its entry was made for). It refuses rather than
-  deletes a config that is a
-  link or does not parse, reports a credential-store entry it could not
-  find or remove instead of claiming success, and refuses when a copy of
-  the token would stay in another field of the config. Feedback text you
-  kept with `--store-feedback` is cache data: logout leaves it, and
-  `purge --cache --yes` removes it.
+  the site itself (an address that would show the token is described instead
+  of printed, and for a token found only in the credential store the page
+  named is on the site its entry was made for). It refuses rather than
+  deletes a config that is a link or does not parse, reports a credential-
+  store entry it could not find or remove instead of claiming success, and
+  refuses when a copy of the token would stay in another field of the
+  config. Feedback text you kept with `--store-feedback` is cache data:
+  logout leaves it, and `purge --cache --yes` removes it.
 - **Optional credential-store storage: the `secure` extra.** With
   `pip install "worsaga[secure]"` (or any `keyring` installed alongside),
   `worsaga setup` keeps the token in the operating system's credential
@@ -256,9 +258,9 @@ changes what a script or an MCP host sees.
   extractor crashed, counts as failed, keeps its previous copy, and is not
   downloaded again until the file or Worsaga changes; a file some of whose
   pages could not be read is indexed with a warning naming it. A malformed
-  contents reply, or a file entry without a link, a type or a name (blank
-  counts as missing), is a failed course whose existing documents are
-  kept. `search-text --course` decides whether a code is ambiguous over
+  contents reply, or (when a whole course is indexed) a file entry
+  without a link, a type or a name (blank counts as missing), is a failed
+  course whose existing documents are kept. `search-text --course` decides whether a code is ambiguous over
   the courses it would show. Names with invalid Unicode no longer abort;
   searching an index already in the current format no longer writes to it
   (an older one is upgraded once, as any open does); a file refused before
