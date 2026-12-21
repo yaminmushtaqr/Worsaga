@@ -510,7 +510,8 @@ def _systemd_exec_start_argv(line):
     "%%" is a percent sign and no other specifier is expected here;
     "$NAME" would be substituted unless the program carries the ":"
     prefix; and the program, once unquoted, may hold no quote of either
-    kind, no backslash, no DEL and no control character, or the line is
+    kind, no backslash, none of the glob characters "*", "?" and "[" (as
+    of systemd 261), no DEL and no control character, or the line is
     refused. Raises AssertionError for anything systemd would refuse or
     read differently. Nothing here imports Worsaga.
     """
@@ -555,8 +556,11 @@ def _systemd_exec_start_argv(line):
     program = argv[0]
     assert program.startswith("/"), program
     assert not any(
-        ch in "\"'\\\x7f" or ord(ch) < 32 for ch in program
+        ch in "\"'\\*?[\x7f" or ord(ch) < 32 for ch in program
     ), f"systemd refuses the program {program!r}"
+    assert not any(
+        ch == "\x7f" or ord(ch) < 32 for word in argv for ch in word
+    ), f"a control character in {line!r}"
     return argv
 
 
@@ -596,13 +600,17 @@ class TestSystemdQuoting:
         "/home/o'brien/.venv/bin/python",
         '/srv/say "hi"/bin/python',
         "/srv/back\\slash/bin/python",
+        "/home/student/[Fall]/bin/python",
+        "/srv/what?/bin/python",
+        "/srv/star*/bin/python",
     ])
     def test_an_interpreter_systemd_will_not_name_runs_through_env(
         self, interpreter,
     ):
         # Quoting is not enough for the program itself: systemd refuses
-        # one whose path holds a quote of either kind or a backslash,
-        # however it is written. As an argument to env it is fine.
+        # one whose path holds a quote of either kind, a backslash or a
+        # glob character, however it is written. As an argument to env it
+        # is fine.
         line = self._exec_start(interpreter)
         assert line.startswith("/usr/bin/env ")
         assert _systemd_exec_start_argv(line) == [
@@ -627,6 +635,7 @@ class TestSystemdQuoting:
     @pytest.mark.parametrize("interpreter", [
         # env would read the path as a variable to set.
         "/home/o'brien/a=b/bin/python",
+        "/home/student/[a=b]/bin/python",
         # Nothing carries a control character through a unit file.
         "/home/user/new\nline/bin/python",
     ])
@@ -640,8 +649,12 @@ class TestSystemdQuoting:
         "/home/user/50% done/bin/python",
         "/home/user/dir$1/.venv/bin/python",
         "/home/o'brien/.venv/bin/python",
+        "/home/student/[Fall]/bin/python",
     ])
     def test_every_line_reads_back_as_the_command(self, interpreter):
+        # The 3.10 program has "[" in it, which is fine in an argument:
+        # only the program is held to the stricter rule.
+        assert "[" in autosync._SAFE_PATH_PROGRAM
         command = [interpreter, "-c", autosync._SAFE_PATH_PROGRAM, "sync"]
         argv = _systemd_exec_start_argv(autosync._systemd_exec_start(command))
         if argv[0] == "/usr/bin/env":

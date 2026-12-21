@@ -684,13 +684,17 @@ def _systemd_quote(part: str) -> str:
     return text
 
 
+#: DEL and the control characters: no line of a unit file can carry one,
+#: in the program or in an argument.
+_SYSTEMD_CONTROL = frozenset({"\x7f"} | {chr(code) for code in range(1, 32)})
+
 #: What systemd refuses in the program to execute however it is quoted:
-#: either quote, a backslash, DEL and the control characters. The manual
-#: does not list them; config_parse_exec() checks the unquoted program
-#: with string_is_safe(), which rejects exactly these.
-_SYSTEMD_UNSAFE_PROGRAM = frozenset("\"'\\\x7f") | {
-    chr(code) for code in range(1, 32)
-}
+#: either quote, a backslash, the glob characters ``*``, ``?`` and ``[``,
+#: and the control characters. The manual does not list them;
+#: config_parse_exec() checks the unquoted program with string_is_safe(),
+#: which in systemd 261 rejects all of these, the glob characters
+#: included.
+_SYSTEMD_UNSAFE_PROGRAM = frozenset("\"'\\*?[") | _SYSTEMD_CONTROL
 
 #: The program a unit runs when the interpreter's own path is one systemd
 #: will not take as a program. It is only an argument then, and an
@@ -711,17 +715,17 @@ def _systemd_exec_start(command: list[str]) -> str:
 
     An interpreter path systemd will not take as the program (see
     :data:`_SYSTEMD_UNSAFE_PROGRAM`; an apostrophe in a home directory is
-    the likely one) is started through ``/usr/bin/env`` instead, with the
-    absolute path as env's first argument. Two paths cannot be written at
-    all, and raise ValueError: one that still needs env and has an ``=``
-    in it, which env would take for a variable to set, and one with a
-    control character, which no line of a unit file can carry.
+    the likely one, a ``[`` in a folder name the next) is started through
+    ``/usr/bin/env`` instead, with the absolute path as env's first
+    argument. Two paths cannot be written at all, and raise ValueError:
+    one that still needs env and has an ``=`` in it, which env would take
+    for a variable to set, and a command with a control character
+    anywhere, which no line of a unit file can carry. That last check is
+    on its own: the glob characters are refused only as the program, and
+    an argument may hold them (Python 3.10's ``-c`` program does).
     """
     first, *rest = command
-    if any(
-        ch in _SYSTEMD_UNSAFE_PROGRAM and ch not in "\"'\\"
-        for part in command for ch in part
-    ):
+    if any(ch in _SYSTEMD_CONTROL for part in command for ch in part):
         raise ValueError(
             "the scheduled command contains a control character, which "
             "a systemd unit file cannot hold"
@@ -732,7 +736,7 @@ def _systemd_exec_start(command: list[str]) -> str:
                 f"systemd will not run {first} as a program, and through "
                 f"{_SYSTEMD_ENV} the '=' in it would be read as a variable "
                 "to set. Install Worsaga in an environment whose path has "
-                "no quote or backslash in it"
+                "no quote, backslash, '*', '?' or '[' in it"
             )
         command = [_SYSTEMD_ENV, first, *rest]
     if any("$" in part for part in command):
