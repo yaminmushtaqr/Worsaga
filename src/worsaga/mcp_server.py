@@ -186,12 +186,14 @@ from worsaga.extraction import (
 )
 from worsaga.materials import (
     MaterialSelectionError,
+    _repeatable_file_name,
     _sanitize_filename,
     build_course_contents,
     candidate_summary,
     download_material as _download_material,
     extract_material_content as _extract_material_content,
     get_section_materials,
+    listed_file_name,
     material_display_name,
     search_course_content as _search_content,
     sections_matching_week,
@@ -1742,13 +1744,17 @@ def get_weekly_summary(course_id: int | str, week: str) -> dict[str, Any]:
     ``error_code="week_not_found"``, ``available_sections``) instead of
     fabricating fallback notes. A section that matches but has no materials
     is a valid empty state and returns normal fallback notes.
+
+    A file that ``download_material()`` would refuse as one that acts when
+    opened is not fetched or read here either; a ``warnings`` entry says
+    so.
     """
     client = _get_client()
     resolved, error = _resolve_course_arg(client, course_id)
     if error is not None:
         return error
     try:
-        result = build_weekly_summary(client, resolved, week)
+        result = build_weekly_summary(_PolicedFetches(client), resolved, week)
     except CourseNotFoundError as exc:
         return _course_not_found(exc)
     except WeekNotFoundError as exc:
@@ -1910,26 +1916,104 @@ def _select_week_material(
         }
 
 
+def _extractor_name(material: dict[str, Any]) -> str:
+    """Return the name :func:`worsaga.materials.extract_material_content`
+    hands the extractor for *material*.
+
+    The same steps in the same order, so that what is judged is what is
+    read: a module's name standing in for a missing file name is scrubbed
+    and then flattened, which drops a trailing dot - ``read.txt.`` is read
+    as text although, as shown, it has no extension at all.
+    """
+    file_name = material.get("file_name", "")
+    if file_name:
+        return _repeatable_file_name(file_name, fallback="material")
+    return _sanitize_filename(
+        _repeatable_file_name(material.get("module_name", ""), fallback="material"),
+        fallback="material",
+    )
+
+
 def _refused_file(material: dict[str, Any], *, action: str) -> dict[str, Any] | None:
     """Return the download policy's refusal for *material*, or ``None``.
 
     The file is judged by every name it goes by - as the site sent it, as
-    it is shown, and as it would be saved - and by the type the site
-    declares for it (:mod:`worsaga.downloadpolicy`). Reading it into
-    memory for extraction is refused the same way, but only when the
-    extractor would read it at all: one it cannot read is reported as
-    unsupported, as before.
+    it is shown, as it would be saved and as the extractor would be given
+    it - and by the type the site declares for it
+    (:mod:`worsaga.downloadpolicy`). Reading it into memory for extraction
+    is refused the same way, but only when the extractor would read it at
+    all, which is decided on the name the extractor would be given: one
+    it cannot read is reported as unsupported, as before.
     """
     shown = material_display_name(material)
-    if action == "read" and routing_extension(shown) not in SUPPORTED_EXTENSIONS:
+    read_as = _extractor_name(material)
+    if action == "read" and routing_extension(read_as) not in SUPPORTED_EXTENSIONS:
         return None
     return downloadpolicy.refusal(
         shown,
         material.get("file_name") or material.get("module_name") or "",
         _sanitize_filename(shown),
+        read_as,
         declared_type=material.get("mime_type", ""),
         action=action,
     )
+
+
+class _PolicedFetches:
+    """A client whose file downloads an agent's request is allowed to make.
+
+    :func:`get_weekly_summary`, :func:`export_study_pack` and
+    :func:`build_search_index` fetch the files of a course and read them
+    as surely as ``extract_material`` does, through orchestrators the
+    command line shares. The policy is the MCP server's, so it is applied
+    here, at the one call every one of them makes for a file's bytes,
+    rather than taught to each of them: every file entry in a contents
+    reply passed through this client is remembered with the name the
+    site gave it and the type it declared, and a download of one the
+    policy refuses is refused before anything is fetched. The
+    orchestrators already turn a failed download into a warning naming
+    the file, and the refusal's message says why.
+
+    The file is judged on the name as sent and the name the orchestrators
+    give the extractor (:func:`worsaga.materials.listed_file_name`), with
+    the declared type. A link never seen in a contents reply - none of
+    the three fetches one - is not judged. Everything else is the
+    client's own.
+    """
+
+    def __init__(self, client: Any):
+        self._client = client
+        self._files: dict[str, list[tuple[str, str]]] = {}
+
+    def get_course_contents(self, course_id: Any) -> Any:
+        sections = self._client.get_course_contents(course_id)
+        for section in sections if isinstance(sections, list) else ():
+            modules = section.get("modules") if isinstance(section, dict) else None
+            for module in modules if isinstance(modules, list) else ():
+                contents = module.get("contents") if isinstance(module, dict) else None
+                for entry in contents if isinstance(contents, list) else ():
+                    if not isinstance(entry, dict):
+                        continue
+                    url = entry.get("fileurl")
+                    if isinstance(url, str) and url.strip():
+                        self._files.setdefault(url.strip(), []).append((
+                            str(entry.get("filename") or ""),
+                            str(entry.get("mimetype") or ""),
+                        ))
+        return sections
+
+    def download_file(self, fileurl: Any, *args: Any, **kwargs: Any) -> Any:
+        for name, declared in self._files.get(str(fileurl or "").strip(), ()):
+            refused = downloadpolicy.refusal(
+                name, listed_file_name(name),
+                declared_type=declared, action="read",
+            )
+            if refused is not None:
+                raise DownloadError("download_refused", refused["error"])
+        return self._client.download_file(fileurl, *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.__dict__["_client"], name)
 
 
 @tool(
@@ -2486,7 +2570,9 @@ def build_search_index(
     which every file failed is still ``"success"``, so read
     ``files_failed``. A file whose text could not be extracted is not
     downloaded again until the file or Worsaga changes; it stays in
-    ``files_failed``, with a warning that says it has not changed.
+    ``files_failed``, with a warning that says it has not changed. A file
+    that ``download_material()`` would refuse as one that acts when opened
+    is not fetched either, and is counted and named the same way.
 
     A ``write_refused`` result carries one warning saying what is wrong
     with the index, and an index that the build could not open or create
@@ -2530,7 +2616,7 @@ def build_search_index(
         # courses" sentinel, not a course id to resolve, however it is
         # spelled.
         result = _build_text_index(
-            client,
+            _PolicedFetches(client),
             course=None if _means_all_courses(course_id) else course_id,
             week=week or None,
             max_files=_bounded(
@@ -2712,7 +2798,9 @@ def export_study_pack(
     If *week* matches no section at all, returns a structured error dict
     (``error``, ``error_code="week_not_found"``, ``available_sections``)
     instead of writing a fabricated pack. A section that matches but has
-    no materials is a valid empty state and produces a coherent pack.
+    no materials is a valid empty state and produces a coherent pack. A
+    file that ``download_material()`` would refuse as one that acts when
+    opened is left out of the pack, and a ``warnings`` entry says so.
     """
     downloads_root = default_downloads_dir()
     if output_dir:
@@ -2734,7 +2822,7 @@ def export_study_pack(
     if error is not None:
         return error
     try:
-        result = _build_study_pack(client, resolved, week)
+        result = _build_study_pack(_PolicedFetches(client), resolved, week)
     except CourseNotFoundError as exc:
         return _course_not_found(exc)
     except WeekNotFoundError as exc:

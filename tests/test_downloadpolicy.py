@@ -29,11 +29,22 @@ _PLANTED = [
     ("lecture\u202e\x1b[0m.exe", "application/octet-stream", _PROGRAM),
     ("starter-code.zip", "application/zip", b"PK\x03\x04"),
     ("reading-list.txt", "text/plain", b"Chapter 3, sections 1 and 2.\n"),
+    # Named like text, which every reader of course files reads; declared
+    # a program. The words are what would show if it were read.
+    ("safe.txt", "application/x-msdownload",
+     b"Demand curves slope downwards when the price is allowed to rise.\n"),
 ]
+
+#: What safe.txt says, for checking that nothing read it.
+_SAFE_WORDS = "Demand curves slope downwards"
 
 
 class RiskyDemoClient(DemoMoodleClient):
     """The demo site with one of each kind of file in week 3."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fetched = []
 
     def get_course_contents(self, course_id):
         sections = super().get_course_contents(course_id)
@@ -53,9 +64,13 @@ class RiskyDemoClient(DemoMoodleClient):
         return sections
 
     def download_file(self, fileurl, **kwargs):
+        self.fetched.append(fileurl)
         if "/pluginfile.php/r" in fileurl:
             return _PLANTED[int(fileurl.rsplit("/r", 1)[1])][2]
         return super().download_file(fileurl, **kwargs)
+
+    def url_of(self, name):
+        return f"{self.base_url}/pluginfile.php/r{_number(name)}"
 
 
 def _number(name):
@@ -117,6 +132,38 @@ class TestWhatIsRefused:
     )
     def test_a_file_is_judged_by_its_declared_type(self, declared, kind):
         assert downloadpolicy.risk_kind("file.bin", declared_type=declared) == kind
+
+    @pytest.mark.parametrize("name", ["notes.txt", "download", ""])
+    @pytest.mark.parametrize(
+        ("declared", "kind"),
+        [
+            # The types Python's own tables give the extensions already
+            # refused, where the type means nothing else.
+            ("application/x-ms-xbap", "program"),
+            ("text/scriptlet", "script"),
+            ("application/x-mswebsite", "shortcut"),
+            ("application/windows-library+xml", "shortcut"),
+            ("application/msaccess.exec", "macro"),
+            # IANA's registrations for a bootable disk image.
+            ("application/vnd.efi.iso", "disk_image"),
+            ("application/vnd.efi.img", "disk_image"),
+        ],
+    )
+    def test_a_declared_type_is_enough_whatever_the_name(self, name, declared, kind):
+        assert downloadpolicy.risk_kind(name, declared_type=declared) == kind
+
+    @pytest.mark.parametrize(
+        "declared",
+        [
+            # Each also names files nobody should refuse: an Access
+            # database, an ordinary spreadsheet, a zip, any text.
+            "application/msaccess", "application/vnd.ms-excel",
+            "application/x-zip-compressed", "text/plain",
+            "application/octet-stream",
+        ],
+    )
+    def test_a_type_shared_with_ordinary_files_is_not_enough(self, declared):
+        assert downloadpolicy.risk_kind("notes.txt", declared_type=declared) is None
 
     def test_either_the_name_or_the_type_is_enough(self):
         assert downloadpolicy.risk_kind(
@@ -254,6 +301,129 @@ class TestTheMcpServer:
         monkeypatch.delenv(downloadpolicy.RISKY_DOWNLOADS_ENV, raising=False)
         result = _extract("reading-list.txt")
         assert "Chapter 3" in result["pages"][0]["text"]
+
+    def test_extraction_is_judged_on_the_name_the_extractor_is_given(
+        self, monkeypatch,
+    ):
+        # No file name, so the module's name stands in, and the extractor
+        # is handed it as a file name: "read.txt." loses its trailing dot
+        # and is read as text. Judged on the name as shown, which has no
+        # extension, the file used to be fetched and read.
+        monkeypatch.delenv(downloadpolicy.RISKY_DOWNLOADS_ENV, raising=False)
+
+        class FallbackNameClient(RiskyDemoClient):
+            def get_course_contents(self, course_id):
+                sections = DemoMoodleClient.get_course_contents(self, course_id)
+                for section in sections:
+                    if "Week 3" in section.get("name", ""):
+                        section["modules"].append({
+                            "id": 992000, "name": "read.txt.",
+                            "modname": "resource",
+                            "contents": [{
+                                "type": "file", "filename": "",
+                                "fileurl": f"{self.base_url}/pluginfile.php/r{_number('safe.txt')}",
+                                "filesize": 10, "timemodified": 1000,
+                                "mimetype": "application/x-msdownload",
+                            }],
+                        })
+                return sections
+
+        client = FallbackNameClient()
+        with patch.object(mcp_server, "_get_client", return_value=client):
+            result = mcp_server.extract_material("ECON101", "3", match="read.txt")
+        assert result.get("error_code") == "download_refused", result
+        assert client.fetched == []
+
+    @pytest.mark.parametrize(
+        ("name", "declared", "action"),
+        [
+            ("handout", "application/x-ms-xbap", "download"),
+            ("safe.txt", "application/msaccess.exec", "extract"),
+        ],
+    )
+    def test_a_declared_type_alone_is_refused_by_both_tools(
+        self, tmp_path, monkeypatch, name, declared, action,
+    ):
+        import sys
+
+        monkeypatch.delenv(downloadpolicy.RISKY_DOWNLOADS_ENV, raising=False)
+        # The week's text file, renamed and retyped.
+        retyped = list(_PLANTED)
+        number = _number("safe.txt")
+        retyped[number] = (name, declared, _PLANTED[number][2])
+        monkeypatch.setattr(sys.modules[__name__], "_PLANTED", retyped)
+        client = RiskyDemoClient()
+        with patch.object(mcp_server, "_get_client", return_value=client), \
+             patch.object(mcp_server, "default_downloads_dir", return_value=tmp_path):
+            if action == "download":
+                result = mcp_server.download_material(
+                    "ECON101", "3", index=_index_of(name),
+                )
+            else:
+                result = mcp_server.extract_material(
+                    "ECON101", "3", index=_index_of(name),
+                )
+        assert result.get("error_code") == "download_refused", result
+        assert client.fetched == []
+        assert list(tmp_path.iterdir()) == []
+
+
+class TestTheAgentsOtherWaysToReadAFile:
+    """A summary, a study pack and the index fetch and read files too."""
+
+    def _call(self, tool, tmp_path, **arguments):
+        client = RiskyDemoClient()
+        with patch.object(mcp_server, "_get_client", return_value=client), \
+             patch.object(mcp_server, "default_downloads_dir", return_value=tmp_path):
+            result = getattr(mcp_server, tool)(**arguments)
+        return client, result
+
+    @pytest.mark.parametrize(
+        ("tool", "arguments"),
+        [
+            ("get_weekly_summary", {"course_id": "ECON101", "week": "3"}),
+            ("export_study_pack",
+             {"course_id": "ECON101", "week": "3", "include_markdown": True}),
+            ("build_search_index", {"course_id": "ECON101", "week": "3"}),
+        ],
+    )
+    def test_a_file_that_acts_when_opened_is_not_fetched(
+        self, tmp_path, monkeypatch, tool, arguments,
+    ):
+        monkeypatch.delenv(downloadpolicy.RISKY_DOWNLOADS_ENV, raising=False)
+        client, result = self._call(tool, tmp_path, **arguments)
+        assert "error" not in result, result
+        assert client.url_of("safe.txt") not in client.fetched
+        assert client.url_of("handout.pdf") not in client.fetched
+        # The ordinary files of the week are still read.
+        assert any(url.endswith("lecture-slides.pdf") for url in client.fetched)
+        text = str(result)
+        assert _SAFE_WORDS not in text
+        # And the result says why a file is missing. A summary reads the
+        # first six files, PDFs first, which the text files are not among.
+        assert "handout.pdf is a program or an installer" in text
+        if tool != "get_weekly_summary":
+            assert client.url_of("reading-list.txt") in client.fetched
+            assert "safe.txt is a program or an installer" in text
+
+    def test_the_person_running_the_server_can_allow_it(
+        self, tmp_path, monkeypatch,
+    ):
+        monkeypatch.setenv(downloadpolicy.RISKY_DOWNLOADS_ENV, "allow")
+        client, result = self._call(
+            "export_study_pack", tmp_path,
+            course_id="ECON101", week="3", include_markdown=True,
+        )
+        assert client.url_of("safe.txt") in client.fetched
+        assert _SAFE_WORDS in result["markdown"]
+
+    def test_the_command_line_reads_it_as_before(self, monkeypatch, capsys):
+        # The person's own request, as for `worsaga download`.
+        monkeypatch.delenv(downloadpolicy.RISKY_DOWNLOADS_ENV, raising=False)
+        with patch.object(cli, "DemoMoodleClient", RiskyDemoClient):
+            main(["--demo", "study-pack", "ECON101", "--week", "3",
+                  "--stdout", "-q"])
+        assert _SAFE_WORDS in capsys.readouterr().out
 
 
 # ── Through the command line ─────────────────────────────────────

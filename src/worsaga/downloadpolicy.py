@@ -120,6 +120,15 @@ _KIND_BY_EXTENSION = {
     for extension in extensions.split()
 }
 
+#: Declared types that say "one of the kinds above" and nothing else. A
+#: type is listed when it names only formats refused by extension: the
+#: spellings in common use, the ones Python's own type tables give those
+#: extensions (``mimetypes``, which on Windows reads the registry), and
+#: IANA's registrations. One that also covers ordinary files is not
+#: listed, however often it comes with a refused one - Python gives
+#: ``.xla`` the type of every Excel sheet, ``.ade`` that of any Access
+#: database, ``.bat`` plain text and ``.pyz`` a zip - because refusing it
+#: would refuse those too, and the name is judged as well.
 _KIND_BY_TYPE = {
     "application/x-msdownload": "program",
     "application/x-msdos-program": "program",
@@ -143,6 +152,7 @@ _KIND_BY_TYPE = {
     "application/x-java-archive": "program",
     "application/x-jar": "program",
     "application/x-java-jnlp-file": "program",
+    "application/x-ms-xbap": "program",
     "application/x-bat": "script",
     "application/x-msdos-batch": "script",
     "application/x-powershell": "script",
@@ -157,14 +167,20 @@ _KIND_BY_TYPE = {
     "text/x-script.python": "script",
     "application/x-python-code": "script",
     "application/x-applescript": "script",
+    "text/scriptlet": "script",
     "application/x-ms-shortcut": "shortcut",
     "application/x-mswinurl": "shortcut",
     "application/internet-shortcut": "shortcut",
     "application/x-desktop": "shortcut",
+    "application/x-mswebsite": "shortcut",
+    "application/windows-library+xml": "shortcut",
+    "application/msaccess.exec": "macro",
     "application/x-iso9660-image": "disk_image",
     "application/x-cd-image": "disk_image",
     "application/x-apple-diskimage": "disk_image",
     "application/x-raw-disk-image": "disk_image",
+    "application/vnd.efi.iso": "disk_image",
+    "application/vnd.efi.img": "disk_image",
 }
 
 
