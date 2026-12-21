@@ -30,8 +30,9 @@ Correctness rules:
   so concurrent syncs serialize instead of recording duplicate events.
 - Every run reports an ``outcome``: ``success`` (every *selected*
   category synced), ``partial`` (some did), ``failed`` (none did —
-  including the run that is refused before it starts because the cache
-  belongs to another account), or ``skipped`` (another process held the
+  including a run the cache took nothing from: one a newer Worsaga
+  wrote, which is refused before a request is made, or one that could
+  not be opened or written), or ``skipped`` (another process held the
   sync lock, so this run made no requests at all). Callers branch on that
   rather than inferring health from an empty change list: a sync that
   fetched nothing used to look exactly like a sync that found nothing new.

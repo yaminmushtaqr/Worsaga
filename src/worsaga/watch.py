@@ -16,11 +16,11 @@ safety invariant and always propagates. Timing is injectable
 
 A cycle is judged by the sync's own ``outcome``, not by whether it raised.
 A run that reached Moodle and could not fetch a single category — or one
-refused before it started because the cache belongs to another account —
-returns normally today, and used to be reported as a successful cycle with
-no changes. It is a failed cycle. ``skipped`` (another process held the
-sync lock, or the lock could not be had at all) is neither: nothing was
-attempted, so nothing is claimed.
+the cache took nothing from, because a newer Worsaga wrote it or it could
+not be opened or written — returns normally today, and used to be
+reported as a successful cycle with no changes. It is a failed cycle.
+``skipped`` (another process held the sync lock, or the lock could not
+be had at all) is neither: nothing was attempted, so nothing is claimed.
 
 Consecutive failed cycles **back off**: the interval doubles per failure,
 capped at eight intervals or an hour, whichever is smaller, with +/-10%
