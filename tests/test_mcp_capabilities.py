@@ -22,6 +22,7 @@ pytest.importorskip("mcp")
 
 from worsaga import mcp_server  # noqa: E402
 from worsaga.client import OTHERS_PERSONAL_FUNCTIONS  # noqa: E402
+from worsaga.extraction import MAX_TEXT_PER_FILE  # noqa: E402
 from worsaga.sync import SYNC_CATEGORIES  # noqa: E402
 
 #: The signed-off default profile. Written out rather than derived, so a
@@ -905,6 +906,53 @@ class TestInputCaps:
                 patch.object(mcp_server, "_get_client", return_value=_Client()):
             mcp_server.get_changes(since_days=since_days, limit=limit)
         assert (seen["since_days"], seen["limit"]) == expected
+
+    @pytest.mark.parametrize(
+        "value,expected",
+        [
+            (-5, MAX_TEXT_PER_FILE),
+            (0, MAX_TEXT_PER_FILE),
+            (5000, 5000),
+            (10**9, MAX_TEXT_PER_FILE),
+            # Not a number at all: the default cap, not a failed call.
+            ("everything", MAX_TEXT_PER_FILE),
+            (None, MAX_TEXT_PER_FILE),
+        ],
+    )
+    def test_extract_text_budget_is_clamped(self, value, expected):
+        seen = {}
+
+        def _capture(client, material, *, max_chars, clean):
+            seen["max_chars"] = max_chars
+            return {"pages": []}
+
+        class _Client:
+            base_url = "https://moodle.example.edu"
+
+        with patch.object(mcp_server, "_extract_material_content", _capture), \
+                patch.object(mcp_server, "_get_client", return_value=_Client()), \
+                patch.object(
+                    mcp_server, "_resolve_course_arg", lambda *a: (1, None)), \
+                patch.object(
+                    mcp_server, "_select_week_material",
+                    lambda *a: {"file_name": "notes.pdf"}):
+            mcp_server.extract_material(1, "3", max_chars=value)
+        assert seen["max_chars"] == expected
+
+    @pytest.mark.parametrize("tool", ["download_material", "extract_material"])
+    def test_an_index_past_the_end_selects_nothing(self, tool, tmp_path):
+        """The selector is checked against what is there, never followed."""
+        from worsaga.demo import DemoMoodleClient
+
+        with patch.object(
+            mcp_server, "_get_client", return_value=DemoMoodleClient(),
+        ), patch.object(
+            mcp_server, "default_downloads_dir", return_value=tmp_path,
+        ):
+            result = getattr(mcp_server, tool)("ECON101", "3", index=10**9)
+        assert "out of range" in result["error"]
+        assert result["candidates"]
+        assert list(tmp_path.iterdir()) == []
 
     def test_a_non_numeric_argument_falls_back_to_the_default(self):
         assert mcp_server._bounded(

@@ -1459,11 +1459,14 @@ def extract_material(
     if "error" in chosen:
         return chosen
 
-    requested = max_chars if max_chars > 0 else MAX_TEXT_PER_FILE
     # The MCP response is bounded, so never extract more text than the
-    # per-file cap regardless of the requested value. When markdown is
-    # also returned it roughly doubles the size, so halve the text budget.
-    budget = min(requested, MAX_TEXT_PER_FILE)
+    # per-file cap regardless of the requested value; zero, a negative
+    # number, and anything that is not a number all mean that cap. When
+    # markdown is also returned it roughly doubles the size, so halve the
+    # text budget.
+    budget = _bounded(
+        max_chars, default=0, minimum=0, maximum=MAX_TEXT_PER_FILE,
+    ) or MAX_TEXT_PER_FILE
     if include_markdown:
         budget = min(budget, MAX_EXTRACT_RESPONSE_CHARS // 2)
 
