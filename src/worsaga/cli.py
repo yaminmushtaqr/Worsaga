@@ -49,6 +49,7 @@ import re
 import sys
 import threading
 import traceback
+import warnings
 import urllib.error
 from pathlib import Path
 from typing import Callable
@@ -1110,21 +1111,45 @@ def _token_typed_at_a_terminal() -> bool:
     return sys.platform != "win32" or _reads_a_console()
 
 
+def _read_hidden(prompt: str) -> str:
+    """Read a line typed at a terminal with echo off, or raise.
+
+    :func:`getpass.getpass` reads with echo on, after a
+    :class:`getpass.GetPassWarning`, when it cannot turn echo off: stdin
+    is not the console it hides input on, or the terminal will not take
+    its settings. That warning is raised here instead, before anything is
+    read, so nothing typed is ever shown.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        return getpass.getpass(prompt)
+
+
 def _read_token_from_stdin() -> str:
     """Return the first line of stdin as the API token.
 
     Works piped (``pass show moodle | worsaga setup --url ... --token-stdin``)
     and typed at a terminal. Nothing is ever echoed, printed, or placed in
-    the process command line: typed at a terminal it is read with
-    :func:`getpass.getpass`, which turns the terminal's echo off. A line
-    read from a terminal was shown on the screen as it was typed.
+    the process command line: typed at a terminal it is read with echo
+    off (:func:`_read_hidden`), and where echo cannot be turned off it is
+    not read at all. A line read from a terminal was shown on the screen
+    as it was typed.
     """
     try:
         if _token_typed_at_a_terminal():
             try:
-                line = getpass.getpass("Moodle API token (not shown): ")
+                line = _read_hidden("Moodle API token (not shown): ")
             except EOFError:
                 line = ""
+            except getpass.GetPassWarning:
+                print(
+                    "Error: --token-stdin could not hide what is typed at "
+                    "this terminal, so nothing was read. Pipe the token in "
+                    "instead, for example from a password manager: "
+                    "'<command that prints it> | worsaga ... --token-stdin'.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
         else:
             line = sys.stdin.readline()
     except (OSError, ValueError) as exc:

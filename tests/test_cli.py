@@ -2128,6 +2128,58 @@ class TestTokenSource:
         main(["--token-stdin", "doctor"])
         assert mock_conn.call_args[0][0].token == self.TOKEN
 
+    def _a_terminal_that_echoes(self, monkeypatch):
+        """A terminal whose echo cannot be turned off.
+
+        The standard library's own way out, taken on any platform: it
+        warns, then reads the line with echo on. What getpass does when
+        stdin is not the console it would hide input on, or the terminal
+        will not take its settings.
+        """
+        import getpass
+        import io
+
+        from worsaga import cli
+
+        class _Terminal(io.StringIO):
+            def isatty(self):
+                return True
+
+        typed = _Terminal("typed-where-it-shows\n")
+        monkeypatch.setattr(sys, "stdin", typed)
+        monkeypatch.setattr(cli, "_reads_a_console", lambda: True, raising=False)
+        monkeypatch.setattr("getpass.getpass", getpass.fallback_getpass)
+        return typed
+
+    def test_a_terminal_that_would_echo_is_not_read(self, monkeypatch, capsys):
+        from worsaga import cli
+
+        typed = self._a_terminal_that_echoes(monkeypatch)
+
+        with pytest.raises(SystemExit) as exc:
+            cli._read_token_from_stdin()
+
+        assert exc.value.code == 1
+        # Nothing was read: the line is still there, and nothing echoed it.
+        assert typed.read() == "typed-where-it-shows\n"
+        captured = capsys.readouterr()
+        assert "typed-where-it-shows" not in captured.out + captured.err
+        assert "could not hide" in captured.err
+
+    @patch("worsaga.cli.test_connection")
+    def test_and_the_command_does_not_run(self, mock_conn, monkeypatch, capsys):
+        import warnings
+
+        self._a_terminal_that_echoes(monkeypatch)
+        filters = list(warnings.filters)
+
+        with pytest.raises(SystemExit) as exc:
+            main(["--token-stdin", "doctor"])
+
+        assert exc.value.code == 1
+        mock_conn.assert_not_called()
+        assert warnings.filters == filters
+
     def test_piped_it_is_read_as_a_line_as_before(self, monkeypatch):
         from worsaga import cli
 
