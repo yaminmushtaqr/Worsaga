@@ -2126,6 +2126,76 @@ class TestLocksAndLiveFiles:
         assert theirs.read_text() == "chapter three\n"
         assert theirs.name not in json.dumps(result)
 
+    def test_a_lock_the_purge_took_and_could_not_let_go_is_a_failure(
+        self, monkeypatch, capsys,
+    ):
+        """The lock file was not there to list; it is there afterwards."""
+        _fill_cache(SITE, MINE, 1)
+        real = Path.unlink
+
+        def unlink(self, *args, **kwargs):
+            if self.name.endswith(".lock"):
+                raise PermissionError(errno.EACCES, "Access is denied")
+            return real(self, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "unlink", unlink)
+            code, result = _run_json(["purge", "--cache", "--yes"], capsys)
+
+        target = _target(result, "cache")
+        assert code == 1
+        assert target["status"] == "failed"
+        assert ".sync-" in target["error"]
+        assert not default_cache_path().exists()
+
+    def test_the_state_locks_the_purge_took_are_checked_too(
+        self, monkeypatch, capsys,
+    ):
+        state = default_state_dir()
+        state.mkdir(parents=True)
+        (state / "syncstate.json").write_text("{}")
+        real = Path.unlink
+
+        def unlink(self, *args, **kwargs):
+            if self.name == "notices.lock":
+                raise PermissionError(errno.EACCES, "Access is denied")
+            return real(self, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "unlink", unlink)
+            code, result = _run_json(["purge", "--state", "--yes"], capsys)
+
+        assert code == 1
+        assert _target(result, "state")["status"] == "failed"
+        assert "notices.lock" in _target(result, "state")["error"]
+
+    def test_an_unfinished_write_whose_age_cannot_be_told_is_left(
+        self, monkeypatch,
+    ):
+        state = default_state_dir()
+        state.mkdir(parents=True)
+        leftover = state / "syncstate.json.0123456789ab.tmp"
+        leftover.write_text("{}")
+        hour_ago = time.time() - 3600
+        os.utime(leftover, (hour_ago, hour_ago))
+        preview = purge.preview_purge(["state"])
+        planned = _target(preview, "state")["status"]
+        real = os.lstat
+
+        def lstat(path, *args, **kwargs):
+            if Path(path) == leftover:
+                raise PermissionError(errno.EACCES, "Access is denied")
+            return real(path, *args, **kwargs)
+
+        monkeypatch.setattr(purge.os, "lstat", lstat)
+
+        result = purge.run_purge(preview)
+
+        assert planned == "planned"
+        assert result["ok"] is False
+        assert "could not be looked at" in _target(result, "state")["error"]
+        assert leftover.exists()
+
 
 # ── Failures are reported as failures ─────────────────────────────
 

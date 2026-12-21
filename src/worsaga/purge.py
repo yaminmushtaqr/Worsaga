@@ -1947,18 +1947,23 @@ def _state_target() -> dict[str, Any]:
         return target
     writing = _write_in_progress(target["actions"])
     if writing is not None:
-        target.update(status="busy", error=writing, actions=[])
+        status, why = writing
+        target.update(status=status, error=why, actions=[])
     return target
 
 
-def _write_in_progress(actions: list[dict[str, Any]]) -> str | None:
+def _write_in_progress(
+    actions: list[dict[str, Any]],
+) -> tuple[str, str] | None:
     """Say which unfinished write may belong to a writer still at it, or None.
 
     A state write is a temporary file renamed into place, so one that is
     still there is either abandoned or in the middle of being written.
     Only its age tells them apart, and a young one is left for its
     writer: deleting it from under a live process would make that
-    process's rename fail.
+    process's rename fail. One whose age could not be read has not been
+    shown to be abandoned, and is left too. ``(status, why)`` when one
+    is, for the target to take.
     """
     now = time.time()
     for action in actions:
@@ -1966,10 +1971,14 @@ def _write_in_progress(actions: list[dict[str, Any]]) -> str | None:
             continue
         try:
             info = _lstat(Path(action["delete"]))
-        except OSError:
-            info = None
+        except OSError as exc:
+            return "refused", (
+                f"{action['delete']} could not be looked at ({_reason(exc)}), "
+                "so whether a Worsaga process is still writing it is not "
+                "known. Nothing was touched"
+            )
         if info is not None and now - info.st_mtime < _WRITE_IN_PROGRESS_SECONDS:
-            return (
+            return "busy", (
                 f"{action['delete']} is being written by another Worsaga "
                 "process right now. Nothing was touched; run the purge again "
                 "in a minute"
@@ -2858,6 +2867,7 @@ def _purge_state(target: dict[str, Any]) -> None:
     lock_files = {os.path.normcase(str(lock.path)) for lock in locks}
     files = [action for action in target["actions"] if "delete" in action]
     held: list[SyncLock] = []
+    stuck: list[str] = []
     try:
         for lock in locks:
             if lock.acquire():
@@ -2881,7 +2891,8 @@ def _purge_state(target: dict[str, Any]) -> None:
             return
         writing = _write_in_progress(files)
         if writing is not None:
-            target.update(status="busy", error=writing + ".")
+            status, why = writing
+            target.update(status=status, error=why + ".")
             _not_attempted(target)
             return
         failures = 0
@@ -2894,8 +2905,9 @@ def _purge_state(target: dict[str, Any]) -> None:
                 action["error"] = why
                 failures += 1
     finally:
-        for lock in held:
-            lock.release()
+        stuck = _let_go(held)
+        if stuck and target["status"] in ("busy", "refused"):
+            target["error"] += f" Also, {_stuck_text(stuck)}."
     for action in files:
         if os.path.normcase(str(Path(action["delete"]))) not in lock_files:
             continue
@@ -2905,13 +2917,20 @@ def _purge_state(target: dict[str, Any]) -> None:
             failures += 1
         else:
             action["result"] = "deleted"
+    problems = []
     if failures:
         first = next(a for a in files if a.get("result") == "failed")
-        target["status"] = "failed"
-        target["error"] = (
+        problems.append(
             f"{failures} of {len(files)} file(s) could not be deleted; "
             f"first: {first['delete']}: {first['error']}."
         )
+    if stuck:
+        # A lock the purge took and could not let go of, whether or not
+        # the preview listed its file: it holds off every writer of the
+        # state until it is judged abandoned.
+        problems.append(f"{_stuck_text(stuck)}.")
+    if problems:
+        target.update(status="failed", error=" ".join(problems))
         return
     target["status"] = "deleted"
 
@@ -3082,9 +3101,38 @@ def _purge_token(
             target["note"] = result["note"]
 
 
+def _let_go(locks: Iterable[SyncLock]) -> list[str]:
+    """Release *locks*; return the lock files this process left behind.
+
+    Letting go is what removes a lock file, and a release that cannot
+    remove it only logs that. So each is looked at afterwards: still
+    there with this process's own mark in it, or with no mark that can
+    be read, it was not let go. One carrying another process's mark is
+    that process's, which took the lock since.
+    """
+    stuck = []
+    for lock in locks:
+        lock.release()
+        holder = lock._read_holder()
+        if holder and (
+            holder.get("unreadable") or holder.get("token") == lock._token
+        ):
+            stuck.append(str(lock.path))
+    return stuck
+
+
+def _stuck_text(stuck: list[str]) -> str:
+    return (
+        f"{stuck[0]} is still there after the purge let go of it"
+        + (f", and {len(stuck) - 1} more lock file(s)" if len(stuck) > 1 else "")
+        + ". Nothing else is holding it; delete it once no Worsaga command is "
+        "running"
+    )
+
+
 @contextlib.contextmanager
 def _sync_locks(
-    store: Path, account: dict[str, Any] | None,
+    store: Path, account: dict[str, Any] | None, stuck: list[str],
 ) -> Iterator[tuple[str, str] | None]:
     """Hold every sync lock beside the cache at *store* while it is purged.
 
@@ -3096,7 +3144,7 @@ def _sync_locks(
     site it is for: a purge may remove the whole file, and no sync of any
     site should be writing into it meanwhile. Releasing removes the lock
     files, which is also how a lock a crashed sync left behind gets
-    cleared.
+    cleared; one that a release left behind is added to *stuck*.
     """
     try:
         paths = set(_sync_lock_files(store))
@@ -3137,14 +3185,12 @@ def _sync_locks(
             ))
         break
     if problem is not None:
-        for lock in held:
-            lock.release()
+        stuck.extend(_let_go(held))
         held = []
     try:
         yield problem
     finally:
-        for lock in held:
-            lock.release()
+        stuck.extend(_let_go(held))
 
 
 def _in_use(path: Path) -> str | None:
@@ -3248,14 +3294,25 @@ def _purge_store(target: dict[str, Any], options: dict[str, Any]) -> None:
     if not spec["locks"]:
         _purge_store_checked(target, options, path)
         return
-    with _sync_locks(path, options["account"]) as problem:
+    stuck: list[str] = []
+    with _sync_locks(path, options["account"], stuck) as problem:
         if problem is not None:
             status, why = problem
             target.update(status=status, error=f"{why}. Nothing of it was removed.")
             _mark_owners(target, "not removed")
             _not_attempted(target)
-            return
-        _purge_store_checked(target, options, path)
+        else:
+            _purge_store_checked(target, options, path)
+    if stuck:
+        # Not in the preview, most of them: the purge made them by taking
+        # the locks. A lock left behind holds off every sync until it is
+        # judged abandoned, so it is not a success.
+        if target["status"] in ("deleted", "purged"):
+            target.update(status="failed", error=_stuck_text(stuck) + ".")
+        else:
+            target["error"] = f"{target.get('error', '')} Also, {_stuck_text(stuck)}.".strip()
+    if problem is not None:
+        return
     # The lock files the preview listed went when the locks were let go.
     for action in target["actions"]:
         if "delete" not in action or "sync lock" not in action.get("what", ""):
