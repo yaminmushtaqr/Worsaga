@@ -2118,8 +2118,12 @@ def _warn_if_ambiguous(cache: CacheStore, site: str) -> None:
         logger.warning(
             "The local cache holds changes for more than one Moodle account "
             "on %s and this read verified none of them, so it reported "
-            "nothing rather than guess whose history to show. Run 'worsaga "
-            "sync' (which authenticates) to see this account's.", site,
+            "nothing rather than guess whose history to show. A read from "
+            "the command line never verifies one, so keep each account's "
+            "cache in a file of its own (WORSAGA_CACHE_PATH), or remove "
+            "every account's rows with 'worsaga purge --cache --all-accounts' "
+            "and sync again. Through the MCP server, a sync earlier in the "
+            "same session verifies the account.", site,
         )
 
 

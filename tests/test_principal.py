@@ -626,10 +626,13 @@ class TestSyncGuard:
                 DEMO_SITE, cache_path=cache_path, since_days=3650,
             )
         assert changes == []
-        assert any(
-            "more than one Moodle account" in record.getMessage()
-            for record in caplog.records
-        )
+        (said,) = [
+            record.getMessage() for record in caplog.records
+            if "more than one Moodle account" in record.getMessage()
+        ]
+        # Not a command that cannot help: a fresh read would be as unsure.
+        assert "Run 'worsaga sync'" not in said
+        assert "WORSAGA_CACHE_PATH" in said and "--all-accounts" in said
 
     def test_an_empty_cache_is_not_reported_as_ambiguous(
         self, tmp_path, caplog,
@@ -754,10 +757,12 @@ class TestIndexGuard:
                 DEMO_SITE, "the", index_path=index_path,
             )
         assert result["hits"] == []
-        assert any(
-            "more than one Moodle account" in record.getMessage()
-            for record in caplog.records
-        )
+        (said,) = [
+            record.getMessage() for record in caplog.records
+            if "more than one Moodle account" in record.getMessage()
+        ]
+        assert "Run 'worsaga index'" not in said
+        assert "WORSAGA_INDEX_PATH" in said and "--all-accounts" in said
 
     def test_unverified_build_writes_nothing_into_a_bound_index(
         self, tmp_path, caplog,
