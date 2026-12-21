@@ -885,6 +885,65 @@ class TestASecretIsRedactedBeforeItIsCut:
         assert _longest_piece(json.dumps(result, default=str)) < 6
 
 
+# ── What leaves after the streams are restored ───────────────────
+
+
+class TestEndings:
+    """An exit, an interrupt or a failed drain is printed by the interpreter.
+
+    By then the original streams are back, so the text each carries has
+    to be cleaned before it leaves, not on its way through a wrapper.
+    """
+
+    def test_an_exit_message_is_cleaned(self, monkeypatch):
+        def _exit(argv):
+            raise SystemExit(f"failed{ESC}[2J{ESC}]0;owned{BEL}\u202e token=abc")
+
+        monkeypatch.setattr(cli, "_main", _exit)
+        with pytest.raises(SystemExit) as excinfo:
+            main(["courses"])
+        message = str(excinfo.value.code)
+        assert message.startswith("failed")
+        assert "abc" not in message
+        assert _obeyed(message) == [], repr(message)
+
+    def test_an_interrupt_message_is_cleaned(self, monkeypatch):
+        def _interrupt():
+            raise KeyboardInterrupt(f"stopped{ESC}[2J\u202e here")
+
+        monkeypatch.setattr(cli, "_build_parser", _interrupt)
+        with pytest.raises(KeyboardInterrupt) as excinfo:
+            main(["courses"])
+        assert str(excinfo.value) == "stopped here"
+
+    def test_a_drain_failure_is_described_cleanly(self):
+        message = cli._redacted_drain_message(
+            OSError(f"write failed{ESC}]0;owned{BEL}\u202e token=abc"),
+        )
+        assert "write failed" in message and "abc" not in message
+        assert _obeyed(message) == [], repr(message)
+
+
+def test_the_binary_facade_redacts_and_otherwise_passes_bytes_as_written():
+    # Documented, not overlooked: what is written through .buffer need not
+    # be text at all, and nothing Worsaga prints goes that way, so it is
+    # redacted and otherwise left exactly as written.
+    remember_secret(TOKEN_LIKE)
+    raw = io.BytesIO()
+
+    class _Text:
+        buffer = raw
+
+        def flush(self):
+            pass
+
+    stream = RedactingStream(_Text())
+    stream.buffer.write(f"a{ESC}[".encode())
+    stream.buffer.write(f"31m {TOKEN_LIKE}\n".encode())
+    stream.buffer.flush()
+    assert raw.getvalue() == f"a{ESC}[31m {REDACTED}\n".encode()
+
+
 # ── Log records, through handlers bound before the boundary was ──
 
 

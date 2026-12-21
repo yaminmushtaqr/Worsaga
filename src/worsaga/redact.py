@@ -840,6 +840,13 @@ class RedactingStream:
     stream and invalidates its wrapper in the same move, nothing in
     Worsaga calls it, and neither does anything Worsaga depends on.
 
+    The binary wrapper redacts and does nothing else: control sequences
+    are removed from what is written as *text*, through this class, and
+    bytes written to ``buffer`` or ``raw`` go out otherwise as written.
+    Bytes need not be text at all, so there is no reading of them in
+    which a control sequence could be told from data, and nothing
+    Worsaga prints is written as bytes.
+
     What this is not: a sandbox. Code that reaches for ``sys.__stdout__``,
     calls ``os.write`` on a file descriptor obtained through ``fileno``,
     or reads the private ``_stream`` attribute writes past this wrapper,
@@ -993,7 +1000,8 @@ class RedactingBytesStream:
     the same way, so anything that is not a match round-trips unchanged
     even when it is not valid UTF-8 at all. Holding works exactly as it
     does for text, so a secret split across two ``write`` calls is caught
-    here too.
+    here too. Control sequences are not removed here; see
+    :class:`RedactingStream` for why.
 
     Answers ``buffer``/``raw``/``detach`` exactly as the text wrapper
     does, which is what makes ``sys.stdout.buffer.raw`` a wrapper rather

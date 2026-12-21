@@ -5094,7 +5094,7 @@ def _disarm_interrupt(exc: BaseException) -> bool:
     """
     try:
         if exc.args:
-            exc.args = (redact_text(str(exc)),)
+            exc.args = (fit_to_leave(str(exc)),)
         # Assigning ``__cause__`` sets ``__suppress_context__`` as a side
         # effect; ``__context__`` is cleared as well so the chain is gone
         # from the object, not merely unprinted.
@@ -5118,7 +5118,7 @@ def _redacted_drain_message(exc: BaseException) -> str:
     whatever the command produced.
     """
     try:
-        detail = redact_text(f"{type(exc).__name__}: {exc}")
+        detail = fit_to_leave(f"{type(exc).__name__}: {exc}")
     except BaseException:  # pragma: no cover - needs a broken __str__
         detail = "(the failure could not be described)"
     return f"could not drain the redacting output stream: {detail}"
@@ -5126,6 +5126,11 @@ def _redacted_drain_message(exc: BaseException) -> str:
 
 def _redacted_exit_message(code: object) -> str:
     """Render a non-integer ``SystemExit`` code as redacted text.
+
+    Stripped of control sequences as well (:func:`worsaga.redact.fit_to_leave`),
+    like an interrupt's message and a drain failure's: all three are
+    printed by the interpreter after the original streams are back, past
+    every wrapper.
 
     Substituting this for the code preserves the exit semantics exactly:
     the interpreter prints a code that is neither ``None`` nor an integer
@@ -5136,7 +5141,7 @@ def _redacted_exit_message(code: object) -> str:
     escaped would be printed by the interpreter, unwrapped.
     """
     try:
-        return redact_text(str(code))
+        return fit_to_leave(str(code))
     except BaseException:  # pragma: no cover - needs a broken __str__
         return "(exit message withheld: it could not be redacted)"
 
