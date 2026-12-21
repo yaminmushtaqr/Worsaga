@@ -2470,6 +2470,40 @@ class TestExtractMaterialBounding:
         assert len(json.dumps(result)) <= mcp_server.MAX_EXTRACT_RESPONSE_CHARS
         assert any("truncated" in w.lower() for w in result["warnings"])
 
+    def test_the_bound_holds_for_the_result_as_it_is_sent(self):
+        # Each empty "token=" gains a three-character marker when the
+        # result is redacted on its way out. Measured before that, a
+        # result well inside the bound left the server far outside it.
+        sections = _section_with_txt_material()
+        sections[0]["modules"][0]["name"] = "token= " * 9_000
+        client = _FakeClient(
+            contents=sections,
+            file_bytes=("study note " * 5_500).encode(),
+        )
+        with patch.object(mcp_server, "_get_client", return_value=client):
+            result = mcp_server.extract_material(42, "1", index=0)
+        assert len(json.dumps(result)) <= mcp_server.MAX_EXTRACT_RESPONSE_CHARS
+        assert any("truncated" in w.lower() for w in result["warnings"])
+
+    def test_the_warning_that_says_so_fits_inside_the_bound(self):
+        # Shedding the last page's Markdown brings the result just under
+        # the bound - not far enough under for the warning added after.
+        cap = mcp_server.MAX_EXTRACT_RESPONSE_CHARS
+        result = {
+            "filename": "notes.txt", "warnings": [],
+            "pages": [
+                {"page": 1, "text": "a", "markdown": ""},
+                {"page": 2, "text": "b", "markdown": "m" * 100},
+            ],
+        }
+        result["pages"][0]["text"] = "a" * (
+            cap + 10 - len(json.dumps(result)) + 1
+        )
+        assert len(json.dumps(result)) == cap + 10
+        bounded = mcp_server._bound_extract_response(result, include_markdown=True)
+        assert len(json.dumps(bounded)) <= cap
+        assert any("truncated" in w.lower() for w in bounded["warnings"])
+
 
 # ── Course-argument resolution: int|str short-codes (MCP) ─────────────
 

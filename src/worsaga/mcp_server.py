@@ -2128,7 +2128,15 @@ def _bound_extract_response(
     truncated, and an explicit truncation warning is appended. The result
     is deterministic — the same input always yields the same bounded
     output.
+
+    The bound is on the result as it is sent. So the result is made fit to
+    leave first, as the tool wrapper would make it afterwards - which can
+    lengthen it: every empty credential parameter gains the redaction
+    marker - and that pass then changes nothing. And the warning is part
+    of what is sent, so a result that has to be cut is cut until it fits
+    with the warning in it.
     """
+    result = redact_payload(result, redact_keys=True)
     pages = result.get("pages", [])
     if not include_markdown:
         for page in pages:
@@ -2140,37 +2148,34 @@ def _bound_extract_response(
     if _size() <= MAX_EXTRACT_RESPONSE_CHARS:
         return result
 
-    truncated = False
+    warnings = result.get("warnings")
+    if not isinstance(warnings, list):
+        warnings = result["warnings"] = []
+    warnings.append(
+        "Response truncated to stay within the "
+        f"~{MAX_EXTRACT_RESPONSE_CHARS}-character MCP limit; re-extract a "
+        "specific page, or narrow with match/index, for the full text."
+    )
     # Markdown duplicates text; shed it from the tail first.
     for page in reversed(pages):
         if _size() <= MAX_EXTRACT_RESPONSE_CHARS:
             break
         if page.get("markdown"):
             page["markdown"] = ""
-            truncated = True
     # Still over budget: truncate trailing page text.
     idx = len(pages) - 1
     while idx >= 0 and _size() > MAX_EXTRACT_RESPONSE_CHARS:
         page = pages[idx]
         text = page.get("text", "")
         if len(text) > 200:
-            # Redacted before it is cut, and never cut inside a flag or
-            # the redaction marker (see cut_to_leave).
+            # Never cut inside a flag or the redaction marker (see
+            # cut_to_leave).
             page["text"] = cut_to_leave(text, len(text) // 2)
-            truncated = True
         else:
             page["text"] = ""
             if "markdown" in page:
                 page["markdown"] = ""
             idx -= 1
-            truncated = True
-
-    if truncated:
-        result.setdefault("warnings", []).append(
-            "Response truncated to stay within the "
-            f"~{MAX_EXTRACT_RESPONSE_CHARS}-character MCP limit; re-extract a "
-            "specific page, or narrow with match/index, for the full text."
-        )
     return result
 
 
