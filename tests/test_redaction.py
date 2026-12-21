@@ -2374,6 +2374,107 @@ def test_a_token_given_as_one_stays_struck_after_the_parse(
     assert REDACTED in json.loads(captured.out)["local_path"]
 
 
+def test_a_token_pasted_as_the_address_stays_struck_after_the_parse(
+    capsys, monkeypatch,
+):
+    """A token where the site's address goes parses, and is reported back.
+
+    Only a value given to an option that names a file or folder is given
+    back once the line has parsed. An address is not one: purge reports
+    the one it was given, and so does every error about it.
+    """
+    from worsaga import cli
+
+    redact.forget_secrets()
+    for name in ("WORSAGA_URL", "WORSAGA_TOKEN", "WORSAGA_USERID"):
+        monkeypatch.delenv(name, raising=False)
+    cli.main(["--json", "--url", HEX_SENTINEL, "purge", "--config"])
+    captured = capsys.readouterr()
+    result = json.loads(captured.out)
+    assert HEX_SENTINEL not in captured.out + captured.err
+    assert result["targets"]
+    assert known_secrets() == ()
+
+
+def test_a_token_pasted_as_the_course_stays_struck_after_the_parse(capsys):
+    """Any course name parses; the error saying there is no such course
+    quotes it."""
+    from worsaga import cli
+
+    redact.forget_secrets()
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--demo", "contents", HEX_SENTINEL])
+    assert excinfo.value.code != 0
+    captured = capsys.readouterr()
+    assert HEX_SENTINEL not in captured.out + captured.err
+    assert REDACTED in captured.out + captured.err
+
+
+def test_a_folder_shaped_like_a_token_is_struck_when_it_is_also_the_address(
+    capsys, monkeypatch, tmp_path,
+):
+    """Given back only when a path is the one place it was given."""
+    from worsaga import cli
+
+    redact.forget_secrets()
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit):
+        cli.main([
+            "--url", HEX_SENTINEL, "--json", "download", "ECON101", "--week",
+            "1", "--index", "0", "--output", HEX_SENTINEL,
+        ])
+    captured = capsys.readouterr()
+    assert HEX_SENTINEL not in captured.out + captured.err
+
+
+def test_every_option_naming_a_file_or_folder_is_one_given_back():
+    """The list of path options is the parser's, and nothing more.
+
+    An option missing from it keeps a hash-named folder struck out; an
+    option on it that is not a path would hand a pasted token back.
+    """
+    import argparse
+
+    from worsaga import cli
+
+    named: dict[str, set[str]] = {}
+    pending = [cli._build_parser()]
+    while pending:
+        parser = pending.pop()
+        for action in parser._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                pending.extend(action.choices.values())
+            elif action.option_strings and action.nargs != 0:
+                named.setdefault(action.dest, set()).add(str(action.metavar))
+    paths = {
+        dest for dest, metavars in named.items()
+        if metavars & {"PATH", "DIR", "FILE"}
+    }
+    assert paths == set(cli._PATH_DESTS)
+    assert all(named[dest] <= {"PATH", "DIR", "FILE"} for dest in paths)
+
+
+def test_a_credentials_file_shaped_like_a_token_comes_back_whole(
+    capsys, monkeypatch, tmp_path,
+):
+    """--creds-path names a file, so it is given back like --output."""
+    from worsaga import cli
+
+    redact.forget_secrets()
+    for name in ("WORSAGA_URL", "WORSAGA_TOKEN", "WORSAGA_USERID"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / HEX_SENTINEL).write_text(json.dumps({
+        "url": "https://moodle.example.edu", "userid": 7,
+    }), encoding="utf-8")
+    cli.main(["--json", "--creds-path", HEX_SENTINEL, "config"])
+    captured = capsys.readouterr()
+    found = json.loads(captured.out)["config_path"]
+    assert Path(found) == (tmp_path / HEX_SENTINEL).resolve()
+    assert REDACTED not in captured.out
+    assert known_secrets() == ()
+
+
 def test_a_stdin_run_redacts_the_token_and_nothing_else(capsys, monkeypatch):
     """The other half of that trade, end to end through a real command."""
     from worsaga import cli

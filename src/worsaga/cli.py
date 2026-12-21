@@ -5204,7 +5204,7 @@ _TOKEN_FLAG_RE = re.compile(r"--[A-Za-z0-9-]*token", re.IGNORECASE)
 _MOODLE_TOKEN_RE = re.compile(r"[a-f0-9]{32}")
 
 #: What the running command's line registered by its shape alone, for
-#: :func:`_main` to give back once the line has parsed. Set by
+#: :func:`_main` to settle once the line has parsed. Set by
 #: :func:`main` around the command; a context variable so that commands a
 #: host runs side by side each give back their own.
 _ARGV_GUESSES: contextvars.ContextVar[SecretOwner | None] = (
@@ -5243,6 +5243,62 @@ def _token_shaped_parts(item: str) -> list[str]:
     return [
         part.strip() for part in parts if _MOODLE_TOKEN_RE.fullmatch(part.strip())
     ]
+
+
+def _argv_shapes(argv: list[str] | None) -> list[str]:
+    """Every part of the command line shaped like a Moodle token."""
+    items = list(sys.argv[1:] if argv is None else argv)
+    return [
+        part
+        for item in items if isinstance(item, str)
+        for part in _token_shaped_parts(item)
+    ]
+
+
+#: The options whose value names a file or a folder, by where the parser
+#: puts it. A value given to one of these, and nowhere else, is the one
+#: thing shaped like a token that is given back once the command line
+#: has parsed (:func:`_settle_argv_guesses`). A test holds every option
+#: the parser describes as a path or a folder to this list.
+_PATH_DESTS = frozenset({"creds_path", "output"})
+
+
+def _texts(value: object) -> list[str]:
+    """The text in one parsed value: a string, a path, or a list of them."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, os.PathLike):
+        return [str(value)]
+    if isinstance(value, (list, tuple)):
+        return [text for member in value for text in _texts(member)]
+    return []
+
+
+def _settle_argv_guesses(
+    argv: list[str] | None, args: argparse.Namespace, guesses: SecretOwner,
+) -> None:
+    """Keep what the line registered by its shape, unless a path was all it was.
+
+    Called once the command line has parsed. A token pasted where an
+    address, a course or any other text goes parses as well as the real
+    thing would, and the command goes on to report it back: in the
+    address it shows, in the error saying there is no such course. So
+    each part registered by its shape alone stays registered for the
+    whole command, now as the command's own, unless it was given to an
+    option that names a file or a folder (:data:`_PATH_DESTS`) and to
+    nothing else. That one is a folder named by a hash, far more often
+    than not, and struck out of the output it would come back as a path
+    nobody can open.
+    """
+    paths: list[str] = []
+    others: list[str] = []
+    for dest, value in vars(args).items():
+        (paths if dest in _PATH_DESTS else others).extend(_texts(value))
+    for guess in _argv_shapes(argv):
+        a_path = any(guess in text for text in paths)
+        if not a_path or any(guess in text for text in others):
+            remember_secret(guess)
+    guesses.release()
 
 
 def _remember_argv_tokens(argv: list[str] | None) -> SecretOwner:
@@ -5312,21 +5368,17 @@ def _remember_argv_tokens(argv: list[str] | None) -> SecretOwner:
     guesses, though, and an ordinary value can have the same shape: a
     folder named by a hash or by a UUID without its hyphens, given to
     ``--output``. So they are held apart (:func:`~worsaga.redact.hold_apart`)
-    and returned, for the caller to release once the command line has
-    parsed: a parse error, and the report of it, is what they guard.
-    Struck out of a successful run's output, the folder a download went to
-    would come back as a path nobody can open. What the rules above register
+    and returned, for the caller to settle once the command line has
+    parsed (:func:`_settle_argv_guesses`): one given only to an option
+    that names a file or a folder is given back then, and every other
+    stays for the whole command. What the rules above register
     beside a token-named option stays for the whole command, as do the
     token sources themselves - ``--token``, ``--token-stdin``,
     ``WORSAGA_TOKEN`` and the stored configuration - which register on
     their own as they are read.
     """
     items = list(sys.argv[1:] if argv is None else argv)
-    guesses = hold_apart(
-        part
-        for item in items if isinstance(item, str)
-        for part in _token_shaped_parts(item)
-    )
+    guesses = hold_apart(_argv_shapes(items))
     for index, item in enumerate(items):
         if not isinstance(item, str) or not item.startswith("--"):
             continue
@@ -5364,8 +5416,8 @@ def _redact_streams(
     whatever they are still holding (see
     :class:`worsaga.redact._HoldingRedactor`), the handle that takes the
     logging hooks off again, and the owner of what *argv* registered only
-    by its shape, to release once parsing has succeeded
-    (:func:`_remember_argv_tokens`). Installed for the
+    by its shape, to settle once parsing has succeeded
+    (:func:`_settle_argv_guesses`). Installed for the
     whole command rather than at each print site, because "the boundary
     redacts" is a property that survives the next feature and "every
     print remembered to" is not.
@@ -5722,12 +5774,13 @@ def _main(argv: list[str] | None = None) -> None:
         parser.error("--json and --yaml cannot be used together")
 
     _apply_token_source(args, parser)
-    # Every check that ends in a usage error has passed: nothing from here
-    # on quotes the command line back as invalid, so what it registered by
-    # its shape alone is given back (see :func:`_remember_argv_tokens`).
+    # Every check that ends in a usage error has passed. What the line
+    # registered by its shape alone is settled now: a folder named like a
+    # token is given back, and anything else stays (see
+    # :func:`_settle_argv_guesses`).
     guesses = _ARGV_GUESSES.get()
     if guesses is not None:
-        guesses.release()
+        _settle_argv_guesses(argv, args, guesses)
 
     if args.command is None:
         if should_show_banner(json_mode=args.json, quiet=args.quiet):
