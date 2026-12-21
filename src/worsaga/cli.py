@@ -3199,10 +3199,11 @@ def cmd_watch(args: argparse.Namespace) -> None:
     site = client.base_url
     # A token given on the command line or in the environment is fixed
     # for the life of this process: nothing the user corrects can reach
-    # it. A credentials file is read again each time.
-    token_is_fixed = args.token is not None or bool(
-        os.environ.get("WORSAGA_TOKEN")
-    )
+    # it. A credentials file is read again each time. Decided exactly as
+    # the configuration decides where the token comes from: an empty
+    # --token (an unset shell variable in a wrapper) is no token, and the
+    # file is where it comes from then.
+    token_is_fixed = bool(args.token or os.environ.get("WORSAGA_TOKEN"))
     # Whether a cycle of this watch has worked with the token it holds.
     token_has_worked = False
     in_use = client

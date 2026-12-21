@@ -936,14 +936,17 @@ class TestCredentialsAreReadAgainAfterARejection:
 
     # ── through the command ──
 
-    def _cli(self, clients, *argv, sleep=None):
-        """Run ``watch`` with ``_client`` handing out *clients* in turn."""
+    def _cli(self, clients, *argv, sleep=None, before=()):
+        """Run ``watch`` with ``_client`` handing out *clients* in turn.
+
+        *before* goes ahead of the command, where the global options are.
+        """
         handed = iter(clients)
         status = 0
         with patch.object(cli_module, "_client", lambda args: next(handed)), \
              patch("time.sleep", sleep or (lambda s: None)):
             try:
-                main(["watch", "--no-notify", "-q", *argv])
+                main([*before, "watch", "--no-notify", "-q", *argv])
             except SystemExit as exc:
                 status = exc.code
         return status
@@ -960,6 +963,23 @@ class TestCredentialsAreReadAgainAfterARejection:
         assert status == 0
         assert (old.course_fetches, new.course_fetches) == (1, 1)
         assert syncstate.circuit_state(SITE) is None
+
+    def test_an_empty_token_option_still_reads_the_credentials_file_again(
+        self, capsys, monkeypatch,
+    ):
+        # A wrapper passing --token "$UNSET" gives an empty token, which
+        # the configuration skips for the credentials file. That file is
+        # where the token comes from, and correcting it must reach the
+        # watch as it does without the option.
+        monkeypatch.delenv("WORSAGA_TOKEN", raising=False)
+        old, new = self._rejected_client(), _OfflineClient()
+        status = self._cli(
+            [old, new], "--cycles", "2", before=("--token", ""),
+            sleep=lambda s: syncstate.record_outcome(SITE, "success"),
+        )
+        assert status == 0
+        assert (old.course_fetches, new.course_fetches) == (1, 1)
+        assert "Stop this watch" not in capsys.readouterr().err
 
     def test_a_token_from_the_environment_is_not_presented_twice(
         self, capsys, monkeypatch,
