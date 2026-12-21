@@ -2385,6 +2385,11 @@ class CacheStore:
             rewritten += 1
         return rewritten, deleted
 
+    def _feedback_scrubbed(self) -> bool:
+        """Whether the stored-feedback scrub is recorded as having landed."""
+        scrubbed = self._meta_version(FEEDBACK_SCRUB_META_KEY)
+        return scrubbed is not None and scrubbed >= FEEDBACK_SCRUB_VERSION
+
     def _key_stored_digests(self) -> None:
         """Key the feedback digests an earlier Worsaga stored plain, once.
 
@@ -2425,10 +2430,21 @@ class CacheStore:
         and confirm nothing new, and a sync in the meantime treats an
         unkeyed row as an older shape, judged on the fields that did not
         change meaning. Nothing here may stop a cache from opening.
+
+        The stored-feedback scrub comes first, whoever asks for this pass,
+        and it is put off too until that has landed: the scrub writes the
+        plain digest of each text it takes out, and a pass recorded done
+        before then would leave those plain for good.
         """
         try:
             done = self._meta_version(FEEDBACK_KEYED_META_KEY)
             if done is not None and done >= FEEDBACK_KEYED_VERSION:
+                return
+            if not self._feedback_scrubbed():
+                logger.debug(
+                    "deferred keying the stored feedback digests in %s until "
+                    "the stored-feedback scrub lands", self.path,
+                )
                 return
             pending = self._unkeyed_digests()
         except Exception as exc:
@@ -2451,7 +2467,9 @@ class CacheStore:
                 key_for(site)
             self._conn.execute("BEGIN IMMEDIATE")
             done = self._meta_version(FEEDBACK_KEYED_META_KEY)
-            if done is not None and done >= FEEDBACK_KEYED_VERSION:
+            if (
+                done is not None and done >= FEEDBACK_KEYED_VERSION
+            ) or not self._feedback_scrubbed():
                 self._conn.execute("COMMIT")
                 return
             # Looked at again under the lock: another process may have

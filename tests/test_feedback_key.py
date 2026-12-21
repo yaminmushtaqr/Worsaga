@@ -717,6 +717,57 @@ class TestACacheFromBeforeTheKey:
         ) == []
 
 
+class TestTheKeyingWaitsForTheScrub:
+    def test_a_write_does_not_key_ahead_of_a_scrub_that_was_put_off(
+        self, cache_path,
+    ):
+        """Whichever way the keying pass is reached, the scrub comes first.
+
+        Opening put the pass off while the scrub could not run; the retry
+        a write makes did not ask, keyed what it found and recorded the
+        pass done. The scrub then wrote plain digests of the text it took
+        out, which nothing would ever key.
+        """
+        from worsaga.cache import FEEDBACK_SCRUB_META_KEY
+
+        config.load_feedback_key()
+        with CacheStore(cache_path) as cache:
+            cache.commit()
+        view = {"grade_display": "62.00", "status": "graded"}
+        conn = sqlite3.connect(cache_path, isolation_level=None)
+        try:
+            conn.execute(
+                "DELETE FROM meta WHERE key IN (?, ?)",
+                (FEEDBACK_SCRUB_META_KEY, FEEDBACK_KEYED_META_KEY),
+            )
+            conn.execute(
+                "INSERT INTO changes (site, category, item_key, kind, detail,"
+                " detected_at) VALUES (?, 'grades', '101:9', 'grade_updated',"
+                " ?, ?)",
+                (SCOPE, json.dumps({
+                    "kind": "grade_updated", "title": "Problem Set 9",
+                    "before": {**view, "feedback": "Provisional."},
+                    "after": {**view, "feedback": FIRST},
+                }), NOW),
+            )
+        finally:
+            conn.close()
+
+        with pytest.MonkeyPatch.context() as busy:
+            busy.setattr(CacheStore, "_run_feedback_scrub", lambda self: False)
+            with CacheStore(cache_path) as cache:
+                cache.begin_immediate()
+                cache.commit()
+
+        assert _raw(
+            cache_path, "SELECT value FROM meta WHERE key = ?", FEEDBACK_KEYED_META_KEY,
+        ) == []
+        with CacheStore(cache_path):
+            pass
+        assert _plain_digests(cache_path) == []
+        assert FIRST not in json.dumps(_raw(cache_path, "SELECT detail FROM changes"))
+
+
 class TestTheScrubAndTheKeyingMarkersApart:
     """Each one-time pass is recorded on its own, and either record can be
     lost; neither pass run again may undo what the other did."""
