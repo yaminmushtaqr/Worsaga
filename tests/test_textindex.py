@@ -1065,6 +1065,52 @@ class TestAFailedExtractionIsRemembered:
         assert build_text_index(client, index_path=index_path)["files_indexed"] == 1
         assert client.downloads == 2
 
+    def test_a_download_cut_short_is_fetched_again(self, index_path):
+        """A body that ends before its announced length is not the file.
+
+        Through the real client and ``http.client``: a bounded read hands
+        back what arrived, the bytes were taken for the file, could not be
+        extracted, and the file was remembered as unreadable and never
+        fetched again.
+        """
+        import http.client
+        import io
+        from unittest.mock import patch
+
+        from worsaga.client import MoodleClient
+        from worsaga.config import MoodleConfig
+
+        deck = _pptx(_slide("Opportunity cost"))
+        client = self._client(deck_pptx=deck)
+        client.download_file = MoodleClient(config=MoodleConfig(
+            url=SITE, token="fake", userid=USERID,
+        )).download_file
+        head = f"HTTP/1.1 200 OK\r\nContent-Length: {len(deck)}\r\n\r\n"
+        replies = [head.encode() + deck[:24], head.encode() + deck]
+
+        class _Socket:
+            def __init__(self, raw):
+                self.raw = raw
+
+            def makefile(self, mode, *args, **kwargs):
+                return io.BytesIO(self.raw)
+
+        def _reply(request, timeout=30):
+            response = http.client.HTTPResponse(_Socket(replies.pop(0)))
+            response.begin()
+            return response
+
+        with patch("worsaga.client._open_url", side_effect=_reply):
+            first = build_text_index(client, index_path=index_path)
+            assert first["files_failed"] == 1
+            assert _failures_on_record(index_path) == []
+            assert [w for w in first["warnings"] if "cut short" in w]
+            second = build_text_index(client, index_path=index_path)
+
+        assert replies == []
+        assert (second["files_indexed"], second["files_failed"]) == (1, 0)
+        assert search_text_index(SITE, "opportunity", index_path=index_path)["hits"]
+
 
 class TestAFileThatFailedPageByPage:
     """Pages that are each empty *and* each say why are not a document.

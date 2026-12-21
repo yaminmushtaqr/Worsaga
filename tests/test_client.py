@@ -25,6 +25,7 @@ from worsaga.client import (
     BLOCKED_PATTERNS,
     DOWNLOAD_ERROR_CODES,
     IDENTITY_PARAMS,
+    MAX_DOWNLOAD_BYTES,
     MAX_REDIRECTS,
     SELF_SCOPED_PARAMS,
     SERVICE_DISABLED_MESSAGE,
@@ -1357,6 +1358,72 @@ class TestDownloadFile:
                     "https://moodle.example.com/pluginfile.php/123/file.txt",
                 )
         assert exc_info.value.code == "empty"
+
+    @pytest.mark.parametrize("max_bytes", [MAX_DOWNLOAD_BYTES, None])
+    def test_a_body_that_ends_before_its_announced_length_is_not_the_file(
+        self, client, max_bytes,
+    ):
+        """A connection that closed early, read by ``http.client`` itself.
+
+        A bounded read hands back whatever arrived, and it was returned as
+        the file: unreadable to the extractor, and remembered by the
+        index as a file that cannot be read.
+        """
+        raw = _http_reply(b"x" * 24, headers={"Content-Length": "346"})
+        with patch("worsaga.client._open_url", return_value=_parsed(raw)):
+            with pytest.raises(DownloadError) as exc_info:
+                client.download_file(
+                    "https://moodle.example.com/pluginfile.php/123/deck.pptx",
+                    max_bytes=max_bytes,
+                )
+        assert exc_info.value.code == "network"
+
+    def test_the_failure_says_how_much_arrived(self, client):
+        raw = _http_reply(b"x" * 24, headers={"Content-Length": "346"})
+        with patch("worsaga.client._open_url", return_value=_parsed(raw)):
+            with pytest.raises(DownloadError, match="24 of the 346 bytes"):
+                client.download_file(
+                    "https://moodle.example.com/pluginfile.php/123/deck.pptx",
+                )
+
+    @pytest.mark.parametrize("headers,body,expected", [
+        ({"Content-Length": "24"}, b"x" * 24, b"x" * 24),
+        # Ended by the connection closing, as HTTP allows: nothing promised.
+        ({}, b"x" * 24, b"x" * 24),
+        # With a transfer coding the length is not the one to go by, and
+        # http.client does not go by it either.
+        (
+            {"Transfer-Encoding": "chunked", "Content-Length": "999"},
+            b"5\r\nhello\r\n0\r\n\r\n", b"hello",
+        ),
+    ], ids=["as announced", "no length", "chunked"])
+    def test_a_body_that_kept_its_word_is_returned(
+        self, client, headers, body, expected,
+    ):
+        raw = _http_reply(body, headers=headers)
+        with patch("worsaga.client._open_url", return_value=_parsed(raw)):
+            data = client.download_file(
+                "https://moodle.example.com/pluginfile.php/123/deck.pptx",
+            )
+        assert data == expected
+
+
+def _http_reply(body: bytes, *, headers: dict) -> bytes:
+    """Return an HTTP/1.1 200 reply as it would arrive on the wire."""
+    head = "".join(f"{name}: {value}\r\n" for name, value in headers.items())
+    return f"HTTP/1.1 200 OK\r\n{head}\r\n".encode() + body
+
+
+def _parsed(raw: bytes) -> http.client.HTTPResponse:
+    """Return *raw* read by ``http.client``, as a socket would hand it over."""
+
+    class _Socket:
+        def makefile(self, mode, *args, **kwargs):
+            return io.BytesIO(raw)
+
+    response = http.client.HTTPResponse(_Socket())
+    response.begin()
+    return response
 
 
 def _exception_response(*, errorcode: str, message: str) -> "_FakeResponse":

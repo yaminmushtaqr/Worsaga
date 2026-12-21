@@ -792,7 +792,8 @@ class DownloadError(RuntimeError):
 
     - ``"auth"`` — Moodle rejected the credentials (HTTP 401/403).
     - ``"not_found"`` — the file does not exist (HTTP 404).
-    - ``"network"`` — connection, timeout, or other HTTP failure.
+    - ``"network"`` — connection, timeout, a body that ended before the
+      length the server announced, or other HTTP failure.
     - ``"oversize"`` — the file exceeds the download size limit.
     - ``"invalid_url"`` — the URL failed Moodle-origin validation.
     - ``"empty"`` — the server returned no data.
@@ -851,6 +852,21 @@ def _header_value(response: Any, name: str) -> str | None:
     except (AttributeError, TypeError):
         return None
     return None if value is None else str(value)
+
+
+def _announced_length(response: Any) -> int | None:
+    """Return the body length a response announced, where it is binding.
+
+    ``Content-Length`` spelled in ASCII digits, and only when no
+    ``Transfer-Encoding`` is declared: with one, the coding decides where
+    the body ends and the length is not to be relied on. None otherwise.
+    """
+    if _header_value(response, "Transfer-Encoding") is not None:
+        return None
+    declared = (_header_value(response, "Content-Length") or "").strip()
+    if not (declared.isascii() and declared.isdigit()):
+        return None
+    return int(declared)
 
 
 def _close_quietly(response: Any) -> None:
@@ -2522,9 +2538,25 @@ class MoodleClient:
 
         req = urllib.request.Request(url, headers={"User-Agent": _user_agent()})
 
+        def _whole(response, body: bytes) -> bytes:
+            # A bounded read returns what arrived when the connection ends
+            # early, and http.client does not compare it with the length
+            # the server announced. A file cut short in transit is not a
+            # file that cannot be read, and the index remembers the
+            # second kind and stops fetching it, so this is a failed
+            # download: the next attempt may well get all of it.
+            announced = _announced_length(response)
+            if announced is not None and len(body) < announced:
+                raise DownloadError(
+                    "network",
+                    f"download of '{name}' was cut short: {len(body)} of "
+                    f"the {announced} bytes the server announced arrived.",
+                )
+            return body
+
         def _read(response) -> bytes:
             if max_bytes is None:
-                return response.read()
+                return _whole(response, response.read())
             declared = _header_value(response, "Content-Length") or ""
             if declared.isdigit() and int(declared) > max_bytes:
                 raise DownloadError(
@@ -2539,7 +2571,7 @@ class MoodleClient:
                     f"'{name}' exceeds the {max_bytes} byte limit; "
                     "skipped (no partial file was written).",
                 )
-            return chunk
+            return _whole(response, chunk)
 
         # Every failure below is *recorded* inside its handler and raised
         # after it, never from within. ``raise ... from None`` — which is
