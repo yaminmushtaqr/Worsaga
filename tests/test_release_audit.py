@@ -782,6 +782,74 @@ class TestFindingsDoNotRepeatWhatTheyFound:
         assert CREDENTIAL not in _printed(result)
 
 
+class TestBytesBesideACredential:
+    """What sits next to a token must not decide whether it is found.
+
+    The scans are over bytes. Under a UTF-8 locale grep would not match
+    beside a byte that is not valid UTF-8, and a word boundary next to a
+    byte above 0x7f meant different things to different grep builds, so
+    a token in curly quotes or straight after an accented letter went
+    unseen on some machines and not others.
+    """
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            pytest.param(
+                ("see \u201c" + CREDENTIAL + "\u201d here\n").encode(),
+                id="curly-quotes",
+            ),
+            pytest.param(
+                ("caf\u00e9" + CREDENTIAL + "\u00e9\n").encode(),
+                id="accented-letters",
+            ),
+            pytest.param(
+                b"\xff" + CREDENTIAL.encode() + b"\xfe\n", id="invalid-utf-8",
+            ),
+            pytest.param(
+                ("caf\u00e9" + CREDENTIAL + "\u00e9\n").encode("latin-1"),
+                id="latin-1",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("locale", [None, "C.UTF-8", "en_US.UTF-8"])
+    def test_a_token_touching_other_bytes_is_still_caught(
+        self, tmp_path, payload, locale,
+    ):
+        worktree = _worktree(tmp_path)
+        _track(worktree, "notes.md", payload)
+
+        result = _run(
+            worktree, "--no-build",
+            env={"LC_ALL": locale, "LANG": locale} if locale else None,
+        )
+
+        assert result.returncode == 1
+        assert "credential-shaped string in tracked files" in result.stderr
+        assert "     notes.md:1" in result.stderr.splitlines()
+
+    @pytest.mark.parametrize("neighbour", ["Z", "_", "9g"])
+    def test_a_hex_run_inside_a_longer_word_is_still_not_a_token(
+        self, tmp_path, neighbour,
+    ):
+        """The ends are ASCII word boundaries, exactly as they were.
+
+        Thirty-two hex characters in the middle of a longer identifier or
+        an encoded blob are not a token, and flagging them would stop a
+        release over nothing.
+        """
+        worktree = _worktree(tmp_path)
+        _track(
+            worktree, "notes.md",
+            f"{neighbour}{CREDENTIAL}{neighbour[::-1]}\n".encode(),
+        )
+
+        result = _run(worktree, "--no-build")
+
+        assert result.returncode == 0, result.stderr
+        assert PASSED in result.stdout
+
+
 def _plant_alternate_archive(dist: Path) -> None:
     with zipfile.ZipFile(dist / "demo-1.0-extra.zip", "w") as archive:
         archive.writestr("leak.txt", CREDENTIAL_LINE)

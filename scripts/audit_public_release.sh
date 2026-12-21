@@ -51,6 +51,15 @@
 
 set -u
 
+# Every scan below is over bytes, so the locale is pinned to the one in
+# which a byte is a character. Under a UTF-8 locale the text tools treat a
+# byte that is not valid UTF-8 as no character at all: GNU grep lets
+# neither a bracket expression nor a word boundary match beside one, so a
+# credential touching such a byte is not found, and the BSD tools on macOS
+# stop with "illegal byte sequence". What the audit finds must not depend
+# on the terminal it happens to be run from.
+export LC_ALL=C
+
 USAGE="usage: $0 [--no-build | --dist-only] [--manifest PATH]"
 
 # build      build fresh artifacts and scan those (the default)
@@ -171,7 +180,13 @@ ALLOW_EXAMPLE_HOST='moodle[.]example[.]'
 PAT_LOCAL_PATH='[A-Z]:\\+Users\\+[A-Za-z]|/home/[a-z]+/|/Users/[a-z]+/'
 ALLOW_PLACEHOLDER_PATH='/home/user/|/Users/user/'
 # Obvious credential shapes: long hex tokens, key markers, inline secrets.
-PAT_CREDENTIALS='\b[a-f0-9]{32,}\b|BEGIN (RSA|OPENSSH|EC|DSA) PRIVATE KEY|(api|access|auth)[_-]?token["'"'"']?[[:space:]]*[:=][[:space:]]*["'"'"']?[A-Za-z0-9]{8,}|password[[:space:]]*=[[:space:]]*[A-Za-z0-9]{6,}'
+# The two ends of the hex run are spelled out rather than written as a word
+# boundary. What a word boundary makes of a byte above 0x7f differs between
+# grep builds even in the C locale -- one of them reads such a byte as a
+# letter, so a token followed by a curly quote was not a match at all --
+# while "not an ASCII letter, digit or underscore" means the same thing to
+# every one of them.
+PAT_CREDENTIALS='(^|[^A-Za-z0-9_])[a-f0-9]{32,}($|[^A-Za-z0-9_])|BEGIN (RSA|OPENSSH|EC|DSA) PRIVATE KEY|(api|access|auth)[_-]?token["'"'"']?[[:space:]]*[:=][[:space:]]*["'"'"']?[A-Za-z0-9]{8,}|password[[:space:]]*=[[:space:]]*[A-Za-z0-9]{6,}'
 # Files where long hashes are expected and not credentials, plus GitHub
 # Actions pinned by full commit SHA ("uses: owner/repo@<40-hex>").
 HASH_FILE_ALLOW='(^|/)(uv[.]lock|poetry[.]lock|package-lock[.]json|.*[.]dist-info/RECORD)([:,]|$)|uses:[[:space:]]+[^[:space:]]+@[a-f0-9]{40}'

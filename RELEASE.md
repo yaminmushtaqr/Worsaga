@@ -115,6 +115,13 @@ is line 17 of `git ls-files`, so `git ls-files | sed -n '17p'` shows it in
 a local checkout, and a member of an artifact is reported as being inside
 the sdist or the wheel.
 
+The scans are over bytes, in the `C` locale whatever the terminal is set
+to, and the two ends of a long hex run are "not an ASCII letter, digit or
+underscore". A token inside curly quotes, straight after an accented
+letter, or beside bytes that are not valid UTF-8 is found like any other;
+under a UTF-8 locale it was not, and which of those cases were missed
+depended on the machine.
+
 ## Repository hygiene
 
 If a private repository previously contained personal planning or private
