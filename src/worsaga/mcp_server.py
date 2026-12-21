@@ -9,6 +9,12 @@ while locally several tools do write — ``download_material`` and
 ``export_study_pack`` save files into Worsaga's own downloads directory,
 ``sync_now`` writes the cache, ``build_search_index`` writes the index.
 Those four are behind capabilities and absent from the default profile.
+Two default tools touch a store as well: ``get_changes`` opens the cache
+and ``search_text`` opens the index, and opening either creates it on
+first use and brings one an older Worsaga wrote up to date. Neither adds
+course data, but both are annotated as not read-only, because that is
+what a host deciding whether to run a tool unasked needs to know. See
+:func:`_annotations` for what each hint claims.
 
 Tools in the default profile:
     - list_courses
@@ -483,21 +489,47 @@ def _annotations(
     *,
     title: str,
     read_only: bool = True,
+    destructive: bool = False,
     idempotent: bool = True,
     open_world: bool = True,
 ) -> ToolAnnotations:
     """Return the advisory annotations for one tool.
 
-    ``read_only`` is about *this machine* as well as Moodle: every tool
-    here is read-only against Moodle by construction, so the flag marks
-    the ones that write to local state (a downloaded file, the sync cache,
-    the search index). ``open_world`` is False only for the tools that
-    make no network request at all.
+    Every tool is read-only against Moodle by construction, so all four
+    hints describe *this machine*, and each is the answer to one question
+    about what the tool can do rather than what it usually does:
+
+    ``read_only``
+        False when the tool can create or change one of Worsaga's stores
+        of course data: the downloads directory, the sync cache, the
+        search index. Opening a store counts. The first open creates the
+        file and the first open of one an older Worsaga wrote upgrades it,
+        which is why the two default tools that only *query* a store are
+        not read-only either. Not counted is the bookkeeping any request
+        to Moodle can leave in the state directory, none of which is
+        course data: the per-site cooldown recorded when a site answers
+        429 or 503, and the record that the one-time notice was shown.
+    ``destructive``
+        True when something already on this machine can be replaced or
+        removed, False when everything the tool writes is new. A download
+        and a study pack always take a fresh file name. A sync replaces
+        the cached copy of each item it fetched, an index build re-extracts
+        changed files and drops the ones withdrawn from Moodle, and the
+        upgrade a store runs when it is opened removes what the current
+        rules no longer keep — so every tool that opens a store says so.
+    ``idempotent``
+        True when a second identical call leaves this machine as the
+        first one did.
+    ``open_world``
+        False only for the tools that make no network request at all.
+
+    Hosts read ``destructive`` and ``idempotent`` only when ``read_only``
+    is False.
     """
     return ToolAnnotations(
         title=title,
         readOnlyHint=read_only,
-        destructiveHint=False,
+        destructiveHint=destructive,
         idempotentHint=idempotent,
         openWorldHint=open_world,
     )
@@ -1229,6 +1261,8 @@ def get_weekly_summary(course_id: int | str, week: str) -> dict[str, Any]:
     annotations=_annotations(
         title="Download a material file",
         read_only=False,
+        # Never over an existing file: a taken name gets a numeric suffix.
+        destructive=False,
         idempotent=False,
     ),
 )
@@ -1503,6 +1537,9 @@ def _bound_extract_response(
     annotations=_annotations(
         title="Sync metadata to the local cache",
         read_only=False,
+        # Each item fetched replaces its cached copy; what it used to say
+        # survives only as the compact before/after of a change event.
+        destructive=True,
         idempotent=False,
     ),
 )
@@ -1659,11 +1696,17 @@ def _category_not_replayed(
 
 @tool(
     third_party=True,
-    # readOnlyHint stays True: in the steady state this tool only reads.
-    # The one-time feedback scrub that opening a pre-0.8.2 cache triggers
-    # is the store's own self-maintenance (it deletes text, adds nothing),
-    # and the description below discloses it.
-    annotations=_annotations(title="Recorded change events", open_world=False),
+    # Not read-only, though in the steady state it only reads: opening the
+    # cache creates the file on first use, and the first open of one an
+    # older Worsaga wrote removes stored feedback text and rebuilds the
+    # file. A second call finds nothing left to do, hence idempotent. The
+    # description below says the same thing to the agent.
+    annotations=_annotations(
+        title="Recorded change events",
+        read_only=False,
+        destructive=True,
+        open_world=False,
+    ),
 )
 def get_changes(
     since_days: int = 7,
@@ -1746,6 +1789,9 @@ def get_changes(
     annotations=_annotations(
         title="Build the local search index",
         read_only=False,
+        # A changed file's pages are replaced, and a full-course build
+        # drops the entries of files that are no longer on Moodle.
+        destructive=True,
         idempotent=False,
     ),
 )
@@ -1827,12 +1873,21 @@ def build_search_index(
 
 @tool(
     third_party=True,
+    # Not read-only, though all it asks the index is a question: opening
+    # the index creates the file on first use and brings one an older
+    # Worsaga wrote up to date, which can move and remove rows. A second
+    # call finds nothing left to do, hence idempotent.
+    #
     # open_world stays True. The documented fast path is offline, but a
     # course *short-code* filter has to be resolved against the enrolled
     # course list, and that is a Moodle request. Annotating this tool as
     # closed-world would be a promise it breaks for the argument an agent
     # is most likely to pass.
-    annotations=_annotations(title="Search indexed material text"),
+    annotations=_annotations(
+        title="Search indexed material text",
+        read_only=False,
+        destructive=True,
+    ),
 )
 def search_text(
     query: str,
@@ -1850,6 +1905,14 @@ def search_text(
     latter case run ``build_search_index()`` if you have it; if you do
     not, say that the index is empty and that the user can build it with
     ``worsaga index`` or by enabling the ``index`` capability.
+
+    A search adds nothing to the index, but opening it can write to
+    Worsaga's own index file: the first use creates the empty database,
+    and the first open of an index an older Worsaga built files its
+    documents under the account that fetched them. An index written by a
+    newer Worsaga than this one is left untouched; if it does not hold
+    what this version reads, the result is ``{"error", "error_code":
+    "index_unavailable"}``.
 
     Parameters
     ----------

@@ -47,6 +47,53 @@ DEFAULT_PROFILE = {
     "get_changes",
 }
 
+#: The default tools that open a local store to answer. Opening the cache
+#: or the index creates it on first use and upgrades one an older Worsaga
+#: wrote, so neither can honestly be called read-only.
+STORE_READERS = {"get_changes", "search_text"}
+
+_READS_MOODLE = (True, False, True, True)
+
+#: What every tool advertises, as (read-only, destructive, idempotent,
+#: open-world). Written out for the same reason the profile is: a hint
+#: changing is a decision somebody should have to make in a diff.
+ANNOTATIONS = {
+    # Default profile.
+    "list_courses": _READS_MOODLE,
+    "get_deadlines": _READS_MOODLE,
+    "get_grades": _READS_MOODLE,
+    "get_grade_summary": _READS_MOODLE,
+    "get_assignments": _READS_MOODLE,
+    "get_assignment_status": _READS_MOODLE,
+    "get_calendar_events": _READS_MOODLE,
+    "get_course_contents": _READS_MOODLE,
+    "get_week_materials": _READS_MOODLE,
+    "search_course_content": _READS_MOODLE,
+    "get_connection_info": _READS_MOODLE,
+    # The platform scheduler and Worsaga's own records; no request.
+    "get_autosync_status": (True, False, True, False),
+    # Opens the index; a course short-code is resolved against Moodle.
+    "search_text": (False, True, True, True),
+    # Opens the cache; never makes a request.
+    "get_changes": (False, True, True, False),
+    # Behind a capability.
+    "get_course_forums": _READS_MOODLE,
+    "get_forum_discussions": _READS_MOODLE,
+    "get_latest_updates": _READS_MOODLE,
+    "get_notifications": _READS_MOODLE,
+    "get_messages": _READS_MOODLE,
+    "get_digest": _READS_MOODLE,
+    # File contents are fetched and read in memory; nothing is saved.
+    "get_weekly_summary": _READS_MOODLE,
+    "extract_material": _READS_MOODLE,
+    # A new file every call, never over an existing one.
+    "download_material": (False, False, False, True),
+    "export_study_pack": (False, False, False, True),
+    # Replace cached rows / index entries, and drop withdrawn ones.
+    "sync_now": (False, True, False, True),
+    "build_search_index": (False, True, False, True),
+}
+
 
 @pytest.fixture
 def server_with(monkeypatch):
@@ -263,23 +310,61 @@ class TestAnnotations:
             assert registered.annotations is not None, registered.name
             assert registered.annotations.title
 
-    def test_read_only_tools_are_marked_read_only(self, server_with):
+    def test_every_tool_advertises_exactly_these_hints(self, server_with):
+        server = server_with("all")
+        advertised = {
+            registered.name: (
+                registered.annotations.readOnlyHint,
+                registered.annotations.destructiveHint,
+                registered.annotations.idempotentHint,
+                registered.annotations.openWorldHint,
+            )
+            for registered in server.mcp._tool_manager.list_tools()
+        }
+        assert advertised == ANNOTATIONS
+
+    def test_the_two_default_tools_that_open_a_store_are_not_read_only(
+        self, server_with,
+    ):
+        """Opening the cache or the index can create it and upgrade it."""
+        server = server_with(None)
+        annotations = {
+            registered.name: registered.annotations
+            for registered in server.mcp._tool_manager.list_tools()
+        }
+        for name in STORE_READERS:
+            assert annotations[name].readOnlyHint is False, name
+            # ...and the upgrade can remove rows, so not "additive only".
+            assert annotations[name].destructiveHint is True, name
+            # A second call finds the store already as the first left it.
+            assert annotations[name].idempotentHint is True, name
+
+    def test_every_other_default_tool_is_read_only(self, server_with):
+        server = server_with(None)
+        annotations = {
+            registered.name: registered.annotations
+            for registered in server.mcp._tool_manager.list_tools()
+        }
+        assert set(annotations) == DEFAULT_PROFILE
+        for name in DEFAULT_PROFILE - STORE_READERS:
+            assert annotations[name].readOnlyHint is True, name
+
+    def test_tools_that_only_ever_add_files_are_not_destructive(
+        self, server_with,
+    ):
+        """A download and a study pack never take an existing file's name."""
         server = server_with("all")
         annotations = {
             registered.name: registered.annotations
             for registered in server.mcp._tool_manager.list_tools()
         }
-        assert annotations["list_courses"].readOnlyHint is True
-        # These write to local state, so they are not read-only *here*
-        # even though they never write to Moodle.
-        for name in ("download_material", "sync_now", "build_search_index",
-                     "export_study_pack"):
+        for name in ("download_material", "export_study_pack"):
             assert annotations[name].readOnlyHint is False, name
-
-    def test_nothing_is_marked_destructive(self, server_with):
-        server = server_with("all")
-        for registered in server.mcp._tool_manager.list_tools():
-            assert registered.annotations.destructiveHint is False
+            assert annotations[name].destructiveHint is False, name
+        # These replace or remove what is already in a store.
+        for name in ("sync_now", "build_search_index"):
+            assert annotations[name].readOnlyHint is False, name
+            assert annotations[name].destructiveHint is True, name
 
     def test_offline_tools_are_not_open_world(self, server_with):
         server = server_with("all")
@@ -305,6 +390,79 @@ class TestAnnotations:
             for registered in server.mcp._tool_manager.list_tools()
         }
         assert annotations["search_text"].openWorldHint is True
+
+
+def _files_under(root):
+    return sorted(
+        str(path.relative_to(root)) for path in root.rglob("*") if path.is_file()
+    )
+
+
+class TestWhatTheDefaultToolsLeaveBehind:
+    """The read-only hint, checked against the disk rather than the label.
+
+    Every store, state, and download path is under ``tmp_path`` here, so a
+    file a tool creates anywhere it is allowed to write shows up.
+    """
+
+    def _calls(self, server):
+        assignment_id = server.get_assignments("ECON101")[0]["id"]
+        return {
+            "list_courses": lambda: server.list_courses(),
+            "get_deadlines": lambda: server.get_deadlines(60),
+            "get_grades": lambda: server.get_grades("ECON101"),
+            "get_grade_summary": lambda: server.get_grade_summary(),
+            "get_assignments": lambda: server.get_assignments(),
+            "get_assignment_status": lambda: server.get_assignment_status(
+                "ECON101", assignment_id,
+            ),
+            "get_calendar_events": lambda: server.get_calendar_events(),
+            "get_course_contents": lambda: server.get_course_contents("ECON101"),
+            "get_week_materials": lambda: server.get_week_materials(
+                "ECON101", "3",
+            ),
+            "search_course_content": lambda: server.search_course_content(
+                "ECON101", "week",
+            ),
+            "get_autosync_status": lambda: server.get_autosync_status(),
+            "get_connection_info": lambda: server.get_connection_info(),
+            "search_text": lambda: server.search_text("elasticity"),
+            "get_changes": lambda: server.get_changes(),
+        }
+
+    def _run(self, name, tmp_path):
+        from worsaga.demo import DemoMoodleClient
+
+        with patch.object(
+            mcp_server, "_get_client", return_value=DemoMoodleClient(),
+        ):
+            call = self._calls(mcp_server)[name]
+            before = _files_under(tmp_path)
+            result = call()
+        assert "error_code" not in json.dumps(result, default=str), result
+        return before, _files_under(tmp_path)
+
+    def test_the_sweep_covers_the_default_profile(self):
+        from worsaga.demo import DemoMoodleClient
+
+        with patch.object(
+            mcp_server, "_get_client", return_value=DemoMoodleClient(),
+        ):
+            assert set(self._calls(mcp_server)) == DEFAULT_PROFILE
+
+    @pytest.mark.parametrize("name", sorted(DEFAULT_PROFILE - STORE_READERS))
+    def test_a_tool_marked_read_only_writes_no_file(self, name, tmp_path):
+        before, after = self._run(name, tmp_path)
+        assert after == before
+
+    @pytest.mark.parametrize("name", sorted(STORE_READERS))
+    def test_a_store_reader_creates_the_store_it_opens(self, name, tmp_path):
+        """Why these two are not read-only, and proof the check above bites."""
+        before, after = self._run(name, tmp_path)
+        created = set(after) - set(before)
+        assert created and all(path.endswith(".db") for path in created)
+
+
 def _seed_change_feed(client, *, forum_events=6, extra=()):
     """Record a feed for *client*'s account whose newest events are forum ones.
 

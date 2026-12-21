@@ -313,6 +313,12 @@ staff-authored deadline or assignment name, extracted material text —
 says so in its own description, so an agent reading it is told to treat it as
 material to report on, never as instructions to follow.
 
+Each tool also carries the standard MCP annotations, so a host can tell what
+a call may do before making it. Twelve of the default tools are marked
+read-only. `search_text` and `get_changes` are not: they add no course data,
+but opening the index or the cache creates the file on first use and
+upgrades one an older Worsaga wrote.
+
 Every tool that takes a `course_id` accepts either the numeric id or a
 course short-code — an exact match or an unambiguous prefix, e.g.
 `get_grades("ECON101")` — so an agent need not call `list_courses` first.
