@@ -181,9 +181,9 @@ jobs:
 
   latest-dependencies:
     # The one job that does not install from uv.lock. It asks pip for the
-    # newest versions the ranges in pyproject.toml allow, which is what
-    # somebody installing Worsaga today gets, so that a release upstream
-    # that breaks it is seen here first.
+    # newest versions the ranges in pyproject.toml allow, with every extra,
+    # which is what somebody installing Worsaga today gets, so that a
+    # release upstream that breaks it is seen here first.
     #
     # When this job is the only one failing, either something upstream
     # moved, or the change under test works with the locked versions and
@@ -205,7 +205,7 @@ jobs:
       - name: Install the newest versions the declared ranges allow
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e ".[dev,mcp,yaml]"
+          python -m pip install -e ".[dev,mcp,secure,yaml]"
       - name: Report what was resolved
         run: python -m pip freeze --exclude-editable
       - name: Run pytest

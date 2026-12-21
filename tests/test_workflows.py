@@ -1606,6 +1606,20 @@ class TestWhatTheJobsInstall:
         named = dict(_around_the_steps("ci.yml", "latest-dependencies"))[("name",)]
         assert "Latest" in named and "not from uv.lock" in named
 
+    def test_the_newest_versions_are_tried_with_every_extra(self):
+        """An extra left out of that install is one whose newest releases
+        are never tried: a keyring release that breaks Worsaga would reach
+        everyone with [secure] and turn nothing here red. So the job asks
+        for every extra pyproject.toml declares, and then runs the tests."""
+        commands = _commands("ci.yml", "latest-dependencies")
+        (install,) = [line for line in commands if re.search(r"pip install\b.*-e ", line)]
+        (asked,) = re.findall(r'-e "\.\[([^\]]*)\]"$', install)
+        declared = set(re.findall(r"^([\w-]+) = ", _optional_dependencies(), re.M))
+
+        assert {"mcp", "secure", "yaml", "dev"} <= declared
+        assert set(asked.split(",")) == declared
+        assert commands.index(install) < commands.index("python -m pytest -q")
+
     def test_uv_is_one_version_everywhere_and_checked_when_it_is_fetched(self):
         setups = [
             step
