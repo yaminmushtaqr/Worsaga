@@ -1885,7 +1885,8 @@ def extract_material(
         bounded.
     clean : bool
         Strip boilerplate lines (page numbers, copyright footers,
-        repeated headers). Set False for the raw extractor output.
+        repeated headers). Set False to skip that cleaning; terminal
+        control sequences are removed from the text either way.
     include_markdown : bool
         Also return the per-page ``markdown`` rendering (default False).
     """

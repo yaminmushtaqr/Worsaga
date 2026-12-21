@@ -567,7 +567,8 @@ relative one is reported and ignored rather than guessed at.
 
 `extract` fetches the file into memory and returns structured per-page text
 (per-slide for PPTX) with light Markdown rendering — captions, learning
-objectives, and references are preserved by default (`--raw` skips cleaning).
+objectives, and references are preserved by default (`--raw` skips that
+cleaning; terminal control sequences are removed from the text either way).
 Pages dominated by images are flagged rather than silently empty. Nothing is
 written to disk.
 
@@ -633,6 +634,12 @@ Those rows are re-fingerprinted to the new shape at the same time, so the
 first sync afterwards is an ordinary comparison: nothing is reported for a
 gradebook that did not change, and an edit made across the upgrade is
 reported once.
+There is one exception from the version that began removing terminal
+control sequences and invisible direction-override characters from Moodle's
+text. A grade or forum item whose stored name, title or feedback held one
+of those characters is compared against the cleaned text, so it is reported
+once as updated on the first sync after upgrading although Moodle did not
+change it. Ordinary text is unaffected.
 A row the scrub did not reach — a cache shared with an older Worsaga, which
 rewrites fingerprints on its way past — is still recognised as an older
 shape and counted as `re-fingerprinted (storage format changed, not
@@ -838,6 +845,16 @@ line saying it is personal study material whose sources keep their original
 rights and should not be redistributed. A pack reproduces a week's teaching
 material verbatim and is exactly the kind of file that gets copied between
 machines and forwarded to a friend, so what it is travels with it.
+
+A pack is passive Markdown. Nothing a course site or a file wrote is emitted
+as markup: names, titles and notes are escaped so they display as the
+characters they are, and page text sits in code fences it cannot close, so
+opening a pack fetches no image, runs no script and offers no link that
+names a different destination than it shows. One thing is left alone in
+names and notes: an address written out in the text. Viewers that follow
+GitHub's flavour of Markdown turn a bare `http(s)://` address, anything
+beginning `www.`, and an e-mail address into a link without any markup to
+escape; such a link goes where it says and only when clicked.
 
 Like every other surface, both features keep tokens and authenticated URLs
 out of storage and output, and both work in demo mode. The MCP equivalents

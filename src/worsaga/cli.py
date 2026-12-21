@@ -410,7 +410,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     ex.add_argument(
         "--raw", action="store_true",
-        help="Skip boilerplate cleaning; return extractor output unchanged",
+        help=(
+            "Skip boilerplate cleaning. Terminal control sequences are "
+            "removed from the text either way"
+        ),
     )
     ex.add_argument(
         "--max-chars", type=_non_negative_int, default=None, metavar="N",
