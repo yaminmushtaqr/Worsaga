@@ -953,10 +953,36 @@ class TestWhatARecordCarries:
         assert not _gives_up(sanitize_key(f"{COURSE_ID}:{key}"), self.STRAY)
 
     @pytest.mark.parametrize("name", [None, 7, 3.5, ["a"], {"a": 1}])
-    def test_a_name_that_is_not_text_is_listed_without_complaint(self, name):
-        (record,) = extract_materials(_course_with(_file(name)), COURSE_ID)
-        assert record["file_name"] == name
-        assert record["dedupe_key"] == f"7001:{name}:/pluginfile.php/0/f.pdf"
+    def test_a_name_that_is_not_text_is_passed_over_by_the_scrub(self, name):
+        from worsaga.materials import FileRecordError, listed_file_name
+
+        # The raw listings show it as it came; nothing is struck from it.
+        assert listed_file_name(name) == name
+        # A file record is not read with one: Moodle requires a name of
+        # every file it lists, so this one did not arrive intact.
+        with pytest.raises(FileRecordError):
+            extract_materials(_course_with(_file(name)), COURSE_ID)
+
+    @pytest.mark.parametrize("kind", [None, 7, ["file"]], ids=repr)
+    def test_a_record_with_no_type_is_not_passed_over(self, kind):
+        from worsaga.materials import FileRecordError
+
+        untyped = _file("notes.pdf")
+        if kind is None:
+            del untyped["type"]
+        else:
+            untyped["type"] = kind
+        # Among well-formed files, it is still not left out quietly.
+        course = _course_with(_file("a.pdf"), untyped, _file("b.pdf"))
+        with pytest.raises(FileRecordError, match="no type"):
+            extract_materials(course, COURSE_ID)
+
+    def test_a_record_of_a_type_not_read_here_is_still_passed_over(self):
+        body = {**_file("page.html"), "type": "content"}
+        (record,) = extract_materials(
+            _course_with(_file("a.pdf"), body), COURSE_ID,
+        )
+        assert record["file_name"] == "a.pdf"
 
     def test_a_very_long_name_is_not_read_and_not_listed(self):
         """Past the bound the scrub stops reading, so nothing vouches for it."""

@@ -745,6 +745,22 @@ def _as_course_id(value: object) -> int:
         return 0
 
 
+def _listed_course_id(value: object) -> int | None:
+    """Return *value* as the id a course list gives a course, or None.
+
+    A positive whole number, as JSON carries it or as digits in a string,
+    read as every other Moodle object's id is. Zero, a negative, a
+    fraction, a bool and a missing id name no course.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str) and value.isascii() and value.isdigit():
+        return int(value) or None
+    return None
+
+
 def _course_id_set(courses: list[dict]) -> frozenset[int]:
     """Return the non-zero course ids from a raw Moodle course list."""
     return frozenset(
@@ -2330,6 +2346,20 @@ class MoodleClient:
             raise MoodleResponseError(
                 "Moodle's reply to 'core_enrol_get_users_courses' was not a "
                 "list of courses, so it was not read as an enrolment in none."
+            )
+        # Every reader keys a course by its id and passes over one without
+        # it, so a member with none was the same as no course at all: a
+        # list of nothing but such members synced every category empty.
+        unnamed = sum(
+            1 for course in result
+            if not isinstance(course, dict)
+            or _listed_course_id(course.get("id")) is None
+        )
+        if unnamed:
+            raise MoodleResponseError(
+                "Moodle's reply to 'core_enrol_get_users_courses' listed "
+                f"{unnamed} of its {len(result)} courses with no id that "
+                "names a course, so the list was not read as complete."
             )
         return result
 

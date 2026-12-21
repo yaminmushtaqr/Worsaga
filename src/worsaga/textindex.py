@@ -103,7 +103,11 @@ from worsaga.extraction import (
     extract_file_structured,
 )
 from worsaga.courses import resolve_course_id, shown_course_code
-from worsaga.materials import extract_materials, get_section_materials
+from worsaga.materials import (
+    FileRecordError,
+    extract_materials,
+    get_section_materials,
+)
 from worsaga.principal import (
     assert_principal,
     canonical_origin,
@@ -2192,6 +2196,7 @@ def build_text_index(
             # that. A real empty course is still an empty course; see
             # :func:`worsaga.sync.course_sections`.
             materials = None
+            unreadable = "the reply was not a list of course sections"
             try:
                 course_sections(sections)
             except CourseContentsError as exc:
@@ -2206,14 +2211,15 @@ def build_text_index(
                         materials = get_section_materials(
                             sections, cid, week, base_url=client.base_url,
                         )
+                except FileRecordError as exc:
+                    unreadable = str(exc)
                 except (AttributeError, KeyError, TypeError, ValueError) as exc:
                     logger.debug(
                         "course %s: contents could not be read: %s", cid, exc,
                     )
             if materials is None:
                 warnings.append(
-                    f"{shortname or cid}: contents fetch failed: the reply "
-                    "was not a list of course sections"
+                    f"{shortname or cid}: contents fetch failed: {unreadable}"
                 )
                 failures.append("other")
                 courses_failed += 1

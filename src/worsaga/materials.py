@@ -62,6 +62,10 @@ class MaterialSelectionError(ValueError):
         self.candidates = candidates or []
 
 
+class FileRecordError(ValueError):
+    """A course's contents listed a file record Moodle did not send intact."""
+
+
 # ── Week / section matching ──────────────────────────────────────
 
 _WEEK_PATTERNS = [
@@ -478,6 +482,16 @@ def extract_materials(
     -------
     list[dict]
         Material records in section order.
+
+    Raises
+    ------
+    FileRecordError
+        When a file record has no ``type`` or ``filename``, both of which
+        Moodle's own reply definition requires of every one. Such a record
+        was left out as though it were a kind of entry not read here, and
+        a file left out of a course's listing reads as a file withdrawn:
+        the search index deleted its copy and a sync recorded it removed.
+        The whole course is refused instead, so nothing is decided from it.
     """
     materials: list[dict] = []
     seen: set[str] = set()
@@ -488,9 +502,18 @@ def extract_materials(
 
             if contents:
                 for file_info in contents:
+                    if not (
+                        isinstance(file_info, dict)
+                        and isinstance(file_info.get("type"), str)
+                        and isinstance(file_info.get("filename"), str)
+                    ):
+                        raise FileRecordError(
+                            "the reply listed a file with no type or no file "
+                            "name, so the course's contents were not read"
+                        )
                     # Moodle contents can be type "file", "url", or "content".
                     # We want files and URL entries, not raw HTML bodies.
-                    if file_info.get("type", "") not in ("file", "url"):
+                    if file_info["type"] not in ("file", "url"):
                         continue
 
                     record = _build_material(

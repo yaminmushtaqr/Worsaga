@@ -344,6 +344,37 @@ class TestAContentsReplyThatIsNotACourse:
         assert after["categories"]["files"]["synced"] is True
         assert after["changes"] == []
 
+    @pytest.mark.parametrize(
+        "field, value",
+        [("type", None), ("type", 7), ("filename", None), ("filename", 7)],
+        ids=["no type", "a numeric type", "no name", "a numeric name"],
+    )
+    def test_a_file_record_without_its_type_or_name_removes_nothing(
+        self, cache_path, field, value,
+    ):
+        # The same file, listed without what says what it is: not a file
+        # that was withdrawn.
+        client = _FakeClient()
+        run_sync(client, cache_path=cache_path)
+        entry = client.contents[0]["modules"][0]["contents"][0]
+        kept = entry[field]
+        if value is None:
+            del entry[field]
+        else:
+            entry[field] = value
+
+        during = run_sync(client, cache_path=cache_path)
+        assert during["categories"]["files"]["synced"] is False
+        assert during["changes"] == []
+        assert [w for w in during["warnings"] if "no type or no file name" in w]
+        with CacheStore(cache_path) as cache:
+            assert len(cache.get_items(SCOPE, "files")) == 1
+
+        entry[field] = kept
+        after = run_sync(client, cache_path=cache_path)
+        assert after["categories"]["files"]["synced"] is True
+        assert after["changes"] == []
+
     @pytest.mark.parametrize("reply, files", WELL_FORMED, ids=repr)
     def test_a_course_with_little_in_it_still_syncs(
         self, cache_path, reply, files,
@@ -562,7 +593,41 @@ class TestACourseListThatIsNotOne:
         with answered:
             assert client.get_courses() == []
 
-    @pytest.mark.parametrize("reply", [{}, {"warnings": []}], ids=repr)
+    #: Lists whose members do not all name a course: a course with no id,
+    #: or one no course has, among others or on its own.
+    UNNAMED = [
+        [{}], [None], ["ECON101"], [7],
+        [{"id": 0}], [{"id": -3}], [{"id": True}], [{"id": 1.5}],
+        [{"id": None}], [{"id": "x"}], [{"id": ""}],
+        [{"id": 7, "shortname": "ECON101"}, {"shortname": "CS210"}],
+        [{"id": 7, "shortname": "ECON101"}, {"id": 0, "shortname": "CS210"}],
+    ]
+
+    @pytest.mark.parametrize("reply", UNNAMED, ids=repr)
+    def test_a_member_without_an_id_is_refused(self, reply):
+        from worsaga.client import MoodleResponseError
+
+        client, answered = self._client(reply)
+        with answered, pytest.raises(MoodleResponseError, match="no id"):
+            client.get_courses()
+
+    @pytest.mark.parametrize(
+        "reply",
+        [[{"id": 7, "shortname": "ECON101"}],
+         [{"id": "7", "shortname": "ECON101"}],
+         [{"id": 7}, {"id": 12}]],
+        ids=repr,
+    )
+    def test_courses_that_are_all_named_are_read(self, reply):
+        client, answered = self._client(reply)
+        with answered:
+            assert client.get_courses() == reply
+
+    @pytest.mark.parametrize(
+        "reply", [{}, {"warnings": []}, [{}],
+                  [{"id": 7, "shortname": "ECON101"}, {"shortname": "CS210"}]],
+        ids=repr,
+    )
     def test_no_category_is_synced_from_it(self, cache_path, reply):
         client, answered = self._client(reply)
         with answered:

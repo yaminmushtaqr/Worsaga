@@ -1405,6 +1405,41 @@ class TestAReplyThatIsNotACourseIsNotAnEmptyCourse:
         assert "without a link" in warning
         assert search_text_index(SITE, "gradient", index_path=index_path)["hits"]
 
+    @pytest.mark.parametrize(
+        "field, value",
+        [("type", None), ("type", 7), ("filename", None), ("filename", 7)],
+        ids=["no type", "a numeric type", "no name", "a numeric name"],
+    )
+    def test_a_file_record_without_its_type_or_name_keeps_what_is_indexed(
+        self, index_path, field, value,
+    ):
+        # The same file with its link, listed without what says what it
+        # is: Moodle's own definition requires both of every file record.
+        client = _MutableClient()
+        build_text_index(client, index_path=index_path)
+        listing = client.get_course_contents
+
+        def malformed(course_id):
+            sections = listing(course_id)
+            entry = sections[0]["modules"][0]["contents"][0]
+            if value is None:
+                del entry[field]
+            else:
+                entry[field] = value
+            return sections
+
+        client.get_course_contents = malformed
+        result = build_text_index(client, index_path=index_path)
+
+        assert result["files_removed"] == 0
+        assert result["index"]["documents"] == 2
+        assert result["courses_failed"] == 1
+        assert result["outcome"] == "failed"
+        (warning,) = [w for w in result["warnings"] if "fetch failed" in w]
+        assert warning.startswith("T101: contents fetch failed")
+        assert "no type or no file name" in warning
+        assert search_text_index(SITE, "gradient", index_path=index_path)["hits"]
+
     def test_one_such_course_among_several_is_a_partial_build(self, index_path):
         client = _ThreeCourseClient()
         real = client.get_course_contents
