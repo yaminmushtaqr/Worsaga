@@ -2718,6 +2718,9 @@ class TestExtractMaterialBounding:
             result = mcp_server.extract_material(
                 42, "1", index=0, include_markdown=True,
             )
+        assert len(json.dumps(result, indent=2)) <= (
+            mcp_server.MAX_EXTRACT_RESPONSE_CHARS
+        )
         (advice,) = [w for w in result["warnings"] if "MCP limit" in w]
         assert "page" not in advice.replace("pages", "")
         assert "download_material" in advice
@@ -2760,7 +2763,13 @@ class TestExtractMaterialBounding:
         client = _FakeClient(contents=self._one_folder_of(1_000))
         with patch.object(mcp_server, "_get_client", return_value=client):
             result = getattr(mcp_server, tool)(42, "1")
-        assert len(json.dumps(result)) <= mcp_server.MAX_EXTRACT_RESPONSE_CHARS
+        # As a host receives it: indented, which for a list of short
+        # records is a fifth longer than written compactly.
+        sent = json.dumps(result, indent=2)
+        assert len(sent) <= mcp_server.MAX_EXTRACT_RESPONSE_CHARS
+        # In this tool's own terms: it has no --index or --match.
+        assert "--" not in result["error"]
+        assert "Pass index" in result["error"]
         listed = result["candidates"]
         assert 0 < len(listed) < 1_000
         assert result["candidates_omitted"] == 1_000 - len(listed)

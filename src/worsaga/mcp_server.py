@@ -2056,10 +2056,28 @@ def _select_week_material(
             candidate_summary(c, i)
             for i, c in enumerate(exc.candidates)
         ]
-        return _bounded_candidates({
-            "error": str(exc),
-            "candidates": candidates,
-        })
+        said = str(exc)
+        if index < 0 and len(candidates) > 1:
+            # The selector's own words name the command line's flags; a
+            # host can only pass this tool's arguments.
+            said = (
+                f"{len(candidates)} materials match. Pass index to select "
+                "one, or match to narrow them."
+            )
+        return _bounded_candidates({"error": said, "candidates": candidates})
+
+
+def _size_as_sent(value: Any) -> int:
+    """Return how many characters *value* takes as a host receives it.
+
+    FastMCP sends a tool's answer as text indented by two spaces (and as
+    structured content beside it), and the indentation is not small: a
+    list of a few hundred short records grows by a fifth. Measured
+    without it, an answer inside the bound arrived well outside it.
+    ``json`` escapes every character beyond ASCII where the transport
+    writes it as it is, so this never measures short.
+    """
+    return len(json.dumps(value, default=str, indent=2))
 
 
 def _bounded_candidates(answer: dict[str, Any]) -> dict[str, Any]:
@@ -2076,7 +2094,7 @@ def _bounded_candidates(answer: dict[str, Any]) -> dict[str, Any]:
     every = list(answer.get("candidates") or [])
 
     def _size() -> int:
-        return len(json.dumps(answer, default=str))
+        return _size_as_sent(answer)
 
     if _size() <= MAX_EXTRACT_RESPONSE_CHARS:
         return answer
@@ -2321,7 +2339,7 @@ def _bound_extract_response(
             page.pop("markdown", None)
 
     def _size() -> int:
-        return len(json.dumps(result, default=str))
+        return _size_as_sent(result)
 
     if _size() <= MAX_EXTRACT_RESPONSE_CHARS:
         return result
