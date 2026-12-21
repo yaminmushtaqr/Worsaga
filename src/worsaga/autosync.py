@@ -711,7 +711,10 @@ def _systemd_exec_start(command: list[str]) -> str:
     in that first item, which is the one place a ``$`` can turn up here
     (the interpreter's path). The documented way to have no substitution
     at all is the ``:`` prefix on the executable, so a command with a
-    ``$`` anywhere gets that and its text is left exactly as it is.
+    ``$`` anywhere gets that and its text is left exactly as it is. A
+    program that has to be quoted carries the prefix inside the quotes:
+    config_parse_exec() unquotes the first word and only then reads the
+    prefixes off what it got (systemd 261).
 
     An interpreter path systemd will not take as the program (see
     :data:`_SYSTEMD_UNSAFE_PROGRAM`; an apostrophe in a home directory is

@@ -648,6 +648,7 @@ class TestSystemdQuoting:
         "/home/user/My Study/bin/python",
         "/home/user/50% done/bin/python",
         "/home/user/dir$1/.venv/bin/python",
+        "/home/user/my $HOME/bin/python",
         "/home/o'brien/.venv/bin/python",
         "/home/user/[Fall]/bin/python",
     ])
@@ -689,6 +690,8 @@ class TestSystemdQuoting:
         assert "$$" not in line
 
     def test_the_prefix_goes_inside_the_quotes(self):
+        # config_parse_exec() unquotes the first word, then reads the
+        # prefixes off the result, as the reader above does.
         line = self._exec_start("/home/user/my $HOME/bin/python")
         assert line == f'":/home/user/my $HOME/bin/python" {self.TAIL}'
 
