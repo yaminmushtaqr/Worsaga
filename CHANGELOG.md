@@ -69,6 +69,12 @@ changes what a script or an MCP host sees.
   profile that enabled `digest` alone now gets fewer sections. Course files
   that act when opened are refused to an agent unless the server's
   environment sets `WORSAGA_MCP_RISKY_DOWNLOADS=allow` (see Added).
+- **MCP annotations.** `get_changes` and `search_text` are no longer
+  marked read-only and are marked possibly destructive (opening a store
+  can create it, or upgrade one an older version wrote), and `sync_now`
+  and `build_search_index` are now marked possibly destructive. A host
+  that approves read-only tools without asking may now ask before these
+  four.
 - **MCP result shapes.** `get_notifications` now returns
   `{"notifications": [...]}`, with `"withheld": {"count", "reason"}` when
   forum notifications are left out by the capability profile. `sync_now`,
@@ -165,9 +171,8 @@ changes what a script or an MCP host sees.
   that removes it, where the token is kept (and a warning about two copies),
   and the retention settings; one broken location no longer costs the rest
   of the answer.
-- **MCP tool annotations.** The server reports Worsaga's version at
-  initialize; every tool is annotated read-only / destructive / idempotent,
-  and each one that returns Moodle content says so.
+- **The MCP server reports Worsaga's version** at initialize, and four
+  more tools are labelled as returning other people's writing (25 of 26).
 - **`WORSAGA_MCP_RISKY_DOWNLOADS=allow`.** Without it, the MCP server
   refuses, for an agent, course files that act when opened: programs,
   installers, scripts (including `.py` and `.js`), shortcuts, macro-enabled
