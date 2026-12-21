@@ -6,6 +6,9 @@ touches the real Task Scheduler, launchd, or systemd.
 
 import json
 import os
+import re
+import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -749,6 +752,20 @@ class TestInstallLinux:
             result = install_autosync(30)
         assert result["installed"] is False
         assert "cron" in result["error"]
+
+    def test_the_cron_advice_reads_back_as_the_command(
+        self, linux, python_version, monkeypatch,
+    ):
+        # cron gives the command to /bin/sh, which splits the 3.10
+        # program at its semicolons unless it is quoted, and before that
+        # turns a bare % into a new line.
+        monkeypatch.setattr(sys, "executable", "/home/user/50% done/bin/python")
+        with patch.object(autosync.shutil, "which", return_value=None):
+            result = install_autosync(30)
+        assert "/bin/sh" in result["error"]
+        line = result["error"].split("): ", 1)[1]
+        assert re.search(r"(?<!\\)%", line) is None
+        assert shlex.split(line.replace("\\%", "%")) == sync_command()
 
     def test_dry_run_unit_content(self, linux):
         with patch.object(autosync.shutil, "which",
@@ -1624,6 +1641,172 @@ class TestLastSyncReporting:
         assert not cache.parent.exists()
 
 
+def _lines_after(out, prefix):
+    """Return what follows *prefix* on each line of *out* that starts so."""
+    return [
+        line[len(prefix):] for line in out.splitlines()
+        if line.startswith(prefix)
+    ]
+
+
+def _crt_split(text):
+    """Split a Windows command line's arguments as the C runtime does.
+
+    The rules every program built on the Microsoft C runtime (schtasks,
+    python) applies to its command line: blanks separate arguments
+    outside double quotes; 2n backslashes before a quote are n
+    backslashes and the quote opens or closes; 2n+1 are n and a literal
+    quote; other backslashes are themselves.
+    """
+    args, i, n = [], 0, len(text)
+    while i < n:
+        while i < n and text[i] in " \t":
+            i += 1
+        if i >= n:
+            break
+        arg, quoted = [], False
+        while i < n and (quoted or text[i] not in " \t"):
+            if text[i] == "\\":
+                j = i
+                while j < n and text[j] == "\\":
+                    j += 1
+                if j < n and text[j] == '"':
+                    arg.append("\\" * ((j - i) // 2))
+                    if (j - i) % 2:
+                        arg.append('"')
+                        j += 1
+                    i = j
+                else:
+                    arg.append(text[i:j])
+                    i = j
+            elif text[i] == '"':
+                quoted = not quoted
+                i += 1
+            else:
+                arg.append(text[i])
+                i += 1
+        args.append("".join(arg))
+    return args
+
+
+_PS_QUOTES = "'\u2018\u2019\u201a\u201b"
+
+
+def _ps_literal(text, i):
+    """Read the single-quoted PowerShell string at *text[i]*: (value, end)."""
+    assert text[i] in _PS_QUOTES, text[i:]
+    value, i = [], i + 1
+    while True:
+        ch = text[i]
+        if ch in _PS_QUOTES:
+            if i + 1 < len(text) and text[i + 1] == ch:
+                value.append(ch)
+                i += 2
+                continue
+            return "".join(value), i + 1
+        value.append(ch)
+        i += 1
+
+
+def _powershell_argv(line):
+    """Read a preview line back into argv, as PowerShell would run it.
+
+    Only the forms Worsaga writes are accepted: plain words, with the
+    program either a plain word too or single-quoted after the call
+    operator; or Start-Process with the program and the whole argument
+    string single-quoted, which the program then splits by the C
+    runtime's rules. A plain word is held to what both 5.1 and 7 pass on
+    untouched.
+    """
+    def plain(word):
+        assert re.fullmatch(r"[A-Za-z0-9_/=+.-]+", word), word
+        assert not (word.startswith("-") and "." in word), word
+        return word
+
+    prefix = "Start-Process -NoNewWindow -Wait -FilePath "
+    if line.startswith("& "):
+        program, end = _ps_literal(line, 2)
+        return [program, *(plain(word) for word in line[end:].split())]
+    if not line.startswith(prefix):
+        return [plain(word) for word in line.split()]
+    program, end = _ps_literal(line, len(prefix))
+    assert line[end:].startswith(" -ArgumentList "), line
+    arguments, end = _ps_literal(line, end + len(" -ArgumentList "))
+    assert end == len(line), line
+    return [program, *_crt_split(arguments)]
+
+
+#: Odd arguments a Windows preview has to carry, beside the real ones.
+_AWKWARD = [
+    "it's", "a\u2019b", "$HOME", "`x", "a;b", "@x", "#y", "(z)", "a&b", "",
+    "tr\\ail\\", 'q"uote', "-a.b", "%PATH%",
+]
+
+
+class TestWindowsPreviewsReadBackInPowerShell:
+    """Each Windows preview, read back into the arguments it stands for."""
+
+    def _cases(self):
+        program = autosync._SAFE_PATH_PROGRAM
+        cases = [_AWKWARD]
+        for interpreter in ("C:\\Python313\\python.exe",
+                            "C:\\My Tools\\python.exe",
+                            "C:\\100%PATH%\\python.exe"):
+            for launcher in (["-P", "-m", "worsaga.cli"], ["-c", program]):
+                scheduled = [interpreter, *launcher, "sync", "--quiet",
+                             "--unattended"]
+                cases.append(scheduled[1:])
+                cases.append([
+                    "/Create", "/F", "/SC", "MINUTE", "/MO", "30",
+                    "/TN", WINDOWS_TASK_NAME,
+                    "/TR", autosync._windows_task_command(scheduled),
+                ])
+        return cases
+
+    def test_each_reads_back_by_the_rules_it_is_written_to(self, windows):
+        for rest in self._cases():
+            argv = ["C:\\My Tools\\prog.exe", *rest]
+            assert _powershell_argv(autosync.render_command(argv)) == argv
+
+    @pytest.mark.skipif(
+        sys.platform != "win32", reason="runs Windows PowerShell"
+    )
+    @pytest.mark.parametrize("shell", ["powershell", "pwsh"])
+    def test_each_reaches_the_program_as_those_arguments(
+        self, tmp_path, shell,
+    ):
+        # Not the parser above: PowerShell itself runs every line, and a
+        # small program writes down the arguments it was given.
+        executable = shutil.which(shell)
+        if executable is None:
+            pytest.skip(f"{shell} is not installed")
+        (tmp_path / "argv_dump.py").write_text(
+            "import json, sys\n"
+            "with open(sys.argv[1], 'w', encoding='utf-8') as out:\n"
+            "    json.dump(sys.argv[2:], out)\n",
+            encoding="utf-8",
+        )
+        cases = self._cases()
+        script = tmp_path / "previews.ps1"
+        script.write_text("".join(
+            autosync.render_command(
+                [sys.executable, "argv_dump.py", f"case{index}.json", *rest]
+            ) + "\n"
+            for index, rest in enumerate(cases)
+        ), encoding="utf-8-sig")
+        proc = subprocess.run(
+            [executable, "-NoProfile", "-NonInteractive",
+             "-ExecutionPolicy", "Bypass", "-File", str(script)],
+            capture_output=True, text=True, timeout=120, cwd=tmp_path,
+        )
+        assert proc.returncode == 0, proc.stderr
+        for index, rest in enumerate(cases):
+            got = json.loads(
+                (tmp_path / f"case{index}.json").read_text(encoding="utf-8")
+            )
+            assert got == rest, (index, autosync.render_command(rest))
+
+
 class TestCliSurface:
     def test_status_json(self, capsys):
         fake = {"platform": "windows", "method": "schtasks",
@@ -1656,8 +1839,10 @@ class TestCliSurface:
         captured = capsys.readouterr()
         assert "Auto-sync: installed, needs reinstall (schtasks)" in captured.out
         # Both commands, so the difference can be seen and not only told.
-        assert "command:  C:\\bin\\worsaga.exe sync" in captured.out
-        assert f"current:  {sys.executable}" in captured.out
+        (shown,) = _lines_after(captured.out, "  command:  ")
+        assert _powershell_argv(shown) == old
+        (current,) = _lines_after(captured.out, "  current:  ")
+        assert _powershell_argv(current) == sync_command()
         assert "not the one this installation would register" in captured.err
         assert "worsaga auto-sync install" in captured.err
 
@@ -1691,16 +1876,58 @@ class TestCliSurface:
         monkeypatch.setattr(sys, "executable", "C:\\My Tools\\python.exe")
         main(["auto-sync", "install", "--dry-run"])
         out = capsys.readouterr().out
-        shown = subprocess.list2cmdline(
-            ["C:\\My Tools\\python.exe", *_launcher(python_version)]
-        )
-        assert shown.startswith('"C:\\My Tools\\python.exe" -')
-        assert f"  runs:   {shown}" in out
+        assert "  (commands are written for PowerShell)" in out
+        (runs,) = _lines_after(out, "  runs:   ")
+        assert _powershell_argv(runs) == sync_command()
         # /TR takes the whole command as one argument, and shown without
         # its quotes it would read as eight.
-        task = autosync._windows_task_command(sync_command())
-        assert f"/TR {subprocess.list2cmdline([task])}" in out
-        assert f"/TR {task}" not in out
+        (create,) = _lines_after(out, "  run:    ")
+        argv = _powershell_argv(create)
+        assert argv[:2] == ["schtasks", "/Create"]
+        assert argv[argv.index("/TR") + 1] == autosync._windows_task_command(
+            sync_command()
+        )
+
+    @pytest.mark.parametrize("platform_name", ["linux", "macos"])
+    def test_elsewhere_the_shell_named_is_a_posix_one(
+        self, request, capsys, platform_name, python_version,
+    ):
+        request.getfixturevalue(platform_name)
+        with patch.object(autosync.shutil, "which",
+                          return_value="/usr/bin/systemctl"):
+            main(["auto-sync", "install", "--dry-run"])
+        out = capsys.readouterr().out
+        assert "  (commands are written for a POSIX shell (sh, bash, zsh))" in out
+        (runs,) = _lines_after(out, "  runs:   ")
+        assert shlex.split(runs) == sync_command()
+        for run in _lines_after(out, "  run:    "):
+            assert shlex.split(run)[0] in ("launchctl", "systemctl")
+
+    def test_status_names_the_shell_of_the_commands_it_shows(
+        self, windows, capsys,
+    ):
+        old = ["C:\\My Tools\\worsaga.exe", "sync", "--quiet", "--unattended"]
+        autosync._write_record({
+            "interval_minutes": 30, "method": "schtasks", "command": old,
+        })
+        with patch.object(autosync, "_run", return_value=_ok(_TASK_ROW)):
+            main(["auto-sync", "status"])
+        out = capsys.readouterr().out
+        assert "  (commands are written for PowerShell)" in out
+        (shown,) = _lines_after(out, "  command:  ")
+        assert _powershell_argv(shown) == old
+        (current,) = _lines_after(out, "  current:  ")
+        assert _powershell_argv(current) == sync_command()
+
+    def test_removal_names_the_shell_of_what_it_runs(self, windows, capsys):
+        with patch.object(autosync, "_run", return_value=_ok(_TASK_ROW)):
+            main(["auto-sync", "remove", "--dry-run"])
+        out = capsys.readouterr().out
+        assert "  (commands are written for PowerShell)" in out
+        (delete,) = _lines_after(out, "  run:    ")
+        assert _powershell_argv(delete) == [
+            "schtasks", "/Delete", "/F", "/TN", WINDOWS_TASK_NAME,
+        ]
 
     def test_status_of_a_current_entry_reads_as_before(self, windows, capsys):
         with patch.object(autosync, "_run", return_value=_ok(_TASK_ROW)):
@@ -1758,7 +1985,9 @@ class TestCliSurface:
         scheduled = autosync.render_command(sync_command())
         assert f"  runs:   {scheduled}" in out
         task = autosync._windows_task_command(sync_command())
-        assert autosync.render_command(["/TR", task]) in out
+        (create,) = _lines_after(out, "  run:    ")
+        argv = _powershell_argv(create)
+        assert argv[argv.index("/TR") + 1] == task
 
     def test_status_hides_quarantined_record_detail(
         self, windows, capsys,

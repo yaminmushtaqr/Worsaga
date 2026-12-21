@@ -111,6 +111,7 @@ from worsaga.autosync import (
     MIN_INTERVAL_MINUTES,
     autosync_status,
     install_autosync,
+    preview_shell,
     remove_autosync,
     render_command,
 )
@@ -3144,9 +3145,17 @@ def _command_text(command) -> str:
     A record is read from disk and may hold anything; whatever is not a
     list of strings is shown for what it is rather than raising.
     """
-    if isinstance(command, list) and all(isinstance(p, str) for p in command):
+    if (
+        isinstance(command, list) and command
+        and all(isinstance(p, str) for p in command)
+    ):
         return render_command(command)
     return "(not recorded)" if not command else str(command)
+
+
+def _print_shell_note() -> None:
+    """Say which shell the commands printed next are written for."""
+    print(f"  (commands are written for {preview_shell()})")
 
 
 def cmd_autosync(args: argparse.Namespace) -> None:
@@ -3178,6 +3187,7 @@ def cmd_autosync(args: argparse.Namespace) -> None:
                     f"  jitter:   up to {result['jitter_seconds']} s random "
                     "delay before each run"
                 )
+            _print_shell_note()
             print(f"  command:  {_command_text(record.get('command'))}")
             if result.get("expected_command"):
                 print(
@@ -3312,9 +3322,12 @@ def cmd_autosync(args: argparse.Namespace) -> None:
         )
         # What the scheduler will run, on every platform. Where the
         # entry is a file, the command is otherwise only inside it.
+        _print_shell_note()
         print(f"  runs:   {_command_text(result.get('command'))}")
     else:
         print(f"Auto-sync {label}: {result['method']}{suffix}")
+        if any("run" in action for action in result.get("actions", [])):
+            _print_shell_note()
     for action in result.get("actions", []):
         if "run" in action:
             print(f"  run:    {render_command(action['run'])}")

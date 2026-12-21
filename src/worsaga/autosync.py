@@ -53,6 +53,7 @@ from __future__ import annotations
 import json
 import ntpath
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -531,17 +532,82 @@ def _clamp_interval(interval_minutes: int) -> int:
     )
 
 
-def render_command(argv: list[str]) -> str:
-    """Render *argv* as one line this platform's shell would take.
+def preview_shell() -> str:
+    """Name the shell :func:`render_command` writes for on this platform."""
+    if sys.platform == "win32":
+        return "PowerShell"
+    return "a POSIX shell (sh, bash, zsh)"
 
-    For showing a person what will be run. Joined with bare spaces, an
-    argument that holds a space of its own reads as several: the whole
-    scheduled command is one argument to ``schtasks /TR``, and pasted
-    back without its quotes it is not the command that was shown.
+
+def render_command(argv: list[str]) -> str:
+    """Render *argv* as one line for the shell :func:`preview_shell` names.
+
+    For showing a person what will be run, in a form they can paste.
+    Joined with bare spaces, an argument that holds a space of its own
+    reads as several: the whole scheduled command is one argument to
+    ``schtasks /TR``, and pasted back without its quotes it is not the
+    command that was shown. Quoting for one shell is not quoting for
+    another either, which is why the shell is named wherever a command
+    is shown: the C runtime's rules that ``schtasks`` itself reads are
+    not PowerShell's, which ends a word at a semicolon.
     """
     if sys.platform == "win32":
-        return subprocess.list2cmdline(argv)
+        return _powershell_command(argv)
     return shlex.join(argv)
+
+
+#: An argument both Windows PowerShell 5.1 and PowerShell 7 hand to a
+#: program exactly as written, unquoted. No dot after a leading dash:
+#: 5.1 splits ``-a.b`` in two.
+_POWERSHELL_WORD = re.compile(r"[A-Za-z0-9_/=+-]+|[A-Za-z0-9_][A-Za-z0-9_./=+-]*")
+
+#: Every character PowerShell takes for a single quote. Inside a
+#: single-quoted string each is written twice.
+_POWERSHELL_QUOTES = "'\u2018\u2019\u201a\u201b"
+
+
+def _powershell_literal(text: str) -> str:
+    """Return *text* as a single-quoted PowerShell string, read literally."""
+    doubled = "".join(
+        ch * 2 if ch in _POWERSHELL_QUOTES else ch for ch in text
+    )
+    return f"'{doubled}'"
+
+
+def _powershell_command(argv: list[str]) -> str:
+    """Render *argv* as one PowerShell line, the same in 5.1 and in 7.
+
+    A command whose arguments are all plain words is written as it is,
+    with the call operator in front of a program that is not a plain
+    word itself (a path, which may hold a space). Anything else is handed to
+    ``Start-Process`` as one literal string, written by the C runtime's
+    rules that the program splits its command line by. There is no
+    shorter form both editions agree on: they pass an argument holding a
+    double quote differently (7.3 escapes it, 5.1 does not), the
+    stop-parsing token ``--%`` sidesteps that in 5.1 and not in 7, and it
+    expands ``%NAME%`` in either.
+    """
+    first, *rest = argv
+    if all(_POWERSHELL_WORD.fullmatch(part) for part in rest):
+        if _POWERSHELL_WORD.fullmatch(first):
+            return " ".join([first, *rest])
+        return " ".join(["&", _powershell_literal(first), *rest])
+    return (
+        "Start-Process -NoNewWindow -Wait -FilePath "
+        f"{_powershell_literal(first)} -ArgumentList "
+        f"{_powershell_literal(subprocess.list2cmdline(rest))}"
+    )
+
+
+def render_crontab_command(argv: list[str]) -> str:
+    """Render *argv* as the command of a crontab entry.
+
+    cron hands the command to ``/bin/sh``, so it is quoted for that
+    shell, and before that turns every ``%`` in it into a new line unless
+    it is written ``\\%``. The 3.10 program has semicolons in it, which
+    the shell would otherwise take for the ends of commands.
+    """
+    return shlex.join(argv).replace("%", "\\%")
 
 
 def _windows_task_command(command: list[str]) -> str:
@@ -782,8 +848,10 @@ def install_autosync(
         if not shutil.which("systemctl"):
             result["method"] = "none"
             result["error"] = (
-                "no user systemd found; schedule "
-                f"'{' '.join(command)}' with cron instead"
+                "no user systemd found; schedule it with cron instead. As "
+                "the command of a crontab entry (cron runs it with /bin/sh, "
+                "and a % there is written \\%): "
+                f"{render_crontab_command(command)}"
             )
             return result
         unit_dir = _linux_unit_dir()
@@ -1332,7 +1400,9 @@ __all__ = [
     "autosync_status",
     "install_autosync",
     "jitter_seconds",
+    "preview_shell",
     "render_command",
+    "render_crontab_command",
     "remove_autosync",
     "sync_command",
 ]
