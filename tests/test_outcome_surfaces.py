@@ -274,7 +274,7 @@ class TestAutoSyncStatusSurfacesOutcomes:
         from worsaga import autosync
 
         syncstate.record_outcome(SITE, "failed", failure_class="auth", now=10)
-        syncstate.record_outcome(SITE, "failed", failure_class="auth", now=20)
+        syncstate.record_outcome(SITE, "failed", failure_class="network", now=20)
         status = {
             "platform": "linux", "installed": True, "state": "installed",
             "method": "systemd-user", "record": None, "record_stale": False,
@@ -285,8 +285,28 @@ class TestAutoSyncStatusSurfacesOutcomes:
                 main(["auto-sync", "status"])
         captured = capsys.readouterr()
         assert "last outcome: failed" in captured.out
-        assert "consecutive failures: 2 (auth)" in captured.out
+        # One rejection and one evening offline: two failed syncs, and a
+        # circuit the rejection opened. Not two rejections.
+        assert (
+            "consecutive failures: 2 (circuit opened by auth)" in captured.out
+        )
         assert "Scheduled syncs are paused" in captured.err
+
+    def test_a_streak_with_no_open_circuit_names_its_class_bare(self, capsys):
+        from worsaga import autosync
+
+        syncstate.record_outcome(SITE, "failed", failure_class="network", now=10)
+        status = {
+            "platform": "linux", "installed": True, "state": "installed",
+            "method": "systemd-user", "record": None, "record_stale": False,
+            "sync_state": syncstate.read_site_state(SITE),
+        }
+        with patch.object(autosync, "autosync_status", return_value=status):
+            with patch.object(cli_module, "autosync_status", return_value=status):
+                main(["auto-sync", "status"])
+        out = capsys.readouterr().out
+        assert "consecutive failures: 1 (network)" in out
+        assert "circuit opened" not in out
 
     def test_status_attaches_state_from_the_record_reader(self, tmp_path):
         from worsaga.autosync import _attach_last_sync

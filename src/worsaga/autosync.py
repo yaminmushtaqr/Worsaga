@@ -51,7 +51,9 @@ runs with the API token stripped from its environment (see
 from __future__ import annotations
 
 import json
+import ntpath
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -168,6 +170,11 @@ def sync_command() -> list[str]:
     without it a ``worsaga`` package in the scheduler's working directory
     would be imported in place of the installed one.
 
+    Python 3.10 has no ``-P``, so there the same interpreter is given a
+    one-line program instead (:data:`_SAFE_PATH_PROGRAM`) that drops the
+    working directory from the import path and then starts the CLI the
+    way its launcher script does.
+
     The launcher on ``PATH`` is still used in one case: an interpreter
     that cannot name its own executable (``sys.executable`` is empty in
     some embedded Pythons), where there is no module form to write.
@@ -181,10 +188,53 @@ def sync_command() -> list[str]:
     """
     arguments = ["sync", "--quiet", "--unattended"]
     interpreter = sys.executable
-    if interpreter:
-        safe_path = ["-P"] if sys.version_info >= (3, 11) else []
-        return [interpreter, *safe_path, "-m", "worsaga.cli", *arguments]
-    return [shutil.which("worsaga") or "worsaga", *arguments]
+    if not interpreter:
+        return [shutil.which("worsaga") or "worsaga", *arguments]
+    if sys.version_info >= (3, 11):
+        return [interpreter, "-P", "-m", "worsaga.cli", *arguments]
+    return [interpreter, "-c", _SAFE_PATH_PROGRAM, *arguments]
+
+
+#: What a Python without ``-P`` is given in place of ``-m worsaga.cli``.
+#: Under ``-c`` the import path begins with an empty entry, which means
+#: whatever directory the process was started in; this removes it before
+#: anything of Worsaga's is imported. A launcher script would do as well,
+#: but there is no telling which interpreter a script found on disk
+#: belongs to: script directories are shared between Python versions.
+#: The text has no double quote, ``%`` or ``$`` in it because it has to
+#: survive three schedulers' quoting.
+_SAFE_PATH_PROGRAM = (
+    "import sys; sys.path[:1] = [p for p in sys.path[:1] if p]; "
+    "from worsaga.cli import main; main()"
+)
+
+
+def _same_command(recorded: Any, expected: list[str]) -> bool:
+    """Whether *recorded* is the command *expected*, argument for argument.
+
+    Every argument is compared exactly. The executable is too, except on
+    Windows, where one file has many spellings — drive letter and name
+    in either case, either slash — and which one ``sys.executable``
+    reports depends on the shell that started Python. Comparing those as
+    text called an entry installed a minute ago out of date.
+
+    The paths are normalised, never resolved: two virtualenvs whose
+    interpreters are links to one base Python are two installations, and
+    resolving the links would call them the same.
+    """
+    if not isinstance(recorded, list) or len(recorded) != len(expected):
+        return False
+    if not recorded or not all(isinstance(part, str) for part in recorded):
+        return False
+    if recorded[1:] != expected[1:]:
+        return False
+    if sys.platform == "win32":
+        return _windows_path_key(recorded[0]) == _windows_path_key(expected[0])
+    return recorded[0] == expected[0]
+
+
+def _windows_path_key(path: str) -> str:
+    return ntpath.normcase(ntpath.normpath(path))
 
 
 def jitter_seconds(method: str) -> int:
@@ -204,7 +254,9 @@ def _recorded_jitter(record: dict[str, Any]) -> int:
     """
     try:
         return max(0, int(record.get("jitter_seconds") or 0))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError: a JSON number too large for a float reads back
+        # as infinity, which int() refuses in a way of its own.
         return 0
 
 
@@ -223,7 +275,7 @@ def _reinstall_reasons(record: dict[str, Any], method: str) -> list[str]:
     user's choice and is never a reason.
     """
     reasons: list[str] = []
-    if record.get("command") != sync_command():
+    if not _same_command(record.get("command"), sync_command()):
         reasons.append(
             "the scheduled command is not the one this installation would "
             "register, so the job may be running a different copy of "
@@ -239,6 +291,24 @@ def _reinstall_reasons(record: dict[str, Any], method: str) -> list[str]:
             "new one would not have"
         )
     return reasons
+
+
+def _reinstall_command(record: dict[str, Any]) -> list[str]:
+    """Return the command that replaces the entry and keeps its interval.
+
+    A bare ``auto-sync install`` registers the default interval. Told to
+    run that, somebody who had chosen twelve hours would be syncing every
+    thirty minutes without having asked to. A recorded interval that
+    cannot be read or is out of range is left for them to choose.
+    """
+    command = ["worsaga", "auto-sync", "install"]
+    try:
+        minutes = int(record.get("interval_minutes"))
+    except (TypeError, ValueError, OverflowError):
+        return command
+    if MIN_INTERVAL_MINUTES <= minutes <= MAX_INTERVAL_MINUTES:
+        command += ["--interval", f"{minutes}m"]
+    return command
 
 
 def autosync_record_path() -> Path:
@@ -460,6 +530,19 @@ def _clamp_interval(interval_minutes: int) -> int:
     )
 
 
+def render_command(argv: list[str]) -> str:
+    """Render *argv* as one line this platform's shell would take.
+
+    For showing a person what will be run. Joined with bare spaces, an
+    argument that holds a space of its own reads as several: the whole
+    scheduled command is one argument to ``schtasks /TR``, and pasted
+    back without its quotes it is not the command that was shown.
+    """
+    if sys.platform == "win32":
+        return subprocess.list2cmdline(argv)
+    return shlex.join(argv)
+
+
 def _windows_task_command(command: list[str]) -> str:
     """Render the /TR command string, quoting arguments with spaces."""
     return " ".join(
@@ -484,11 +567,39 @@ def _xml_escape(text: str) -> str:
 
 
 def _systemd_quote(part: str) -> str:
-    """Quote one ExecStart argument for a systemd unit file."""
-    if any(ch in part for ch in ' \t"\\'):
-        escaped = part.replace("\\", "\\\\").replace('"', '\\"')
+    """Quote one ExecStart argument for a systemd unit file.
+
+    By the rules in systemd.syntax(7) and systemd.unit(5): a ``%`` begins
+    a specifier wherever it stands, quoted or not, and is written ``%%``;
+    an item holding whitespace or a quote of either kind is wrapped in
+    double quotes, which may only open at the start of an item, with
+    ``\\`` and ``"`` escaped inside. A single quote is literal there.
+
+    ``$`` is not handled here, because it cannot be handled one item at a
+    time: see :func:`_systemd_exec_start`.
+    """
+    text = part.replace("%", "%%")
+    if any(ch in text for ch in " \t\"'\\"):
+        escaped = text.replace("\\", "\\\\").replace('"', '\\"')
         return f'"{escaped}"'
-    return part
+    return text
+
+
+def _systemd_exec_start(command: list[str]) -> str:
+    """Render *command* as the value of ``ExecStart=``.
+
+    systemd substitutes ``$NAME`` and ``${NAME}`` in a command line. The
+    documented escape is ``$$``, but the manual also says the program to
+    execute "may not be a variable", and does not say what ``$$`` means
+    in that first item, which is the one place a ``$`` can turn up here
+    (the interpreter's path). The documented way to have no substitution
+    at all is the ``:`` prefix on the executable, so a command with a
+    ``$`` anywhere gets that and its text is left exactly as it is.
+    """
+    if not any("$" in part for part in command):
+        return " ".join(_systemd_quote(part) for part in command)
+    first, *rest = command
+    return " ".join(_systemd_quote(part) for part in [":" + first, *rest])
 
 
 # ── Install ──────────────────────────────────────────────────────
@@ -601,6 +712,12 @@ def install_autosync(
         )
         result["method"] = "launchd"
         result["actions"].append({"write": str(plist_path), "content": plist})
+        # Listed because it is run: an agent already loaded under this
+        # label is unloaded first. Its failure is expected on a first
+        # install and is not an error.
+        result["actions"].append(
+            {"run": ["launchctl", "unload", str(plist_path)]}
+        )
         result["actions"].append(
             {"run": ["launchctl", "load", "-w", str(plist_path)]}
         )
@@ -633,7 +750,7 @@ def install_autosync(
         service_path = unit_dir / f"{LINUX_UNIT}.service"
         timer_path = unit_dir / f"{LINUX_UNIT}.timer"
         service = _LINUX_SERVICE_TEMPLATE.format(
-            exec_start=" ".join(_systemd_quote(part) for part in command)
+            exec_start=_systemd_exec_start(command)
         )
         result["method"] = "systemd-user"
         result["jitter_seconds"] = jitter_seconds(result["method"])
@@ -821,9 +938,13 @@ def autosync_status() -> dict[str, Any]:
 
     ``needs_reinstall`` is present when the job is installed and its
     record could be read. True means the entry is not what an install
-    from this process would register (``reinstall_reasons`` lists how,
-    ``expected_command`` is what it would run): registered is not the
-    same as current, and the scheduler never updates an entry by itself.
+    from this process would register: registered is not the same as
+    current, and the scheduler never updates an entry by itself.
+    ``reinstall_reasons`` lists how, ``reinstall_command`` is the command
+    that replaces the entry at the interval it has now, and
+    ``expected_command`` (when the command is what differs) is what a new
+    entry would run. ``jitter_seconds`` is the recorded start delay, read
+    the way it was compared.
     """
     platform = autosync_platform()
     record, record_error = _read_record_with_error()
@@ -880,10 +1001,16 @@ def autosync_status() -> dict[str, Any]:
         # record of: with either missing there is nothing to compare, and
         # the record errors above already say so.
         reasons = _reinstall_reasons(record, result["method"])
+        # Read once, here, so what is shown is what was compared: a
+        # corrupt field is not printed above a warning that contradicts it.
+        result["jitter_seconds"] = _recorded_jitter(record)
         result["needs_reinstall"] = bool(reasons)
         if reasons:
             result["reinstall_reasons"] = reasons
-            result["expected_command"] = sync_command()
+            result["reinstall_command"] = _reinstall_command(record)
+            expected = sync_command()
+            if not _same_command(record.get("command"), expected):
+                result["expected_command"] = expected
     _attach_last_sync(result)
     return result
 
@@ -1157,6 +1284,7 @@ __all__ = [
     "autosync_status",
     "install_autosync",
     "jitter_seconds",
+    "render_command",
     "remove_autosync",
     "sync_command",
 ]

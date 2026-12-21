@@ -103,6 +103,7 @@ from worsaga.autosync import (
     autosync_status,
     install_autosync,
     remove_autosync,
+    render_command,
 )
 from worsaga.notices import announce_third_party_collection
 from worsaga.output import render_structured, truncate_cell, wants_structured
@@ -2818,6 +2819,17 @@ def cmd_watch(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def _command_text(command) -> str:
+    """Render a recorded or planned command for display, quoting intact.
+
+    A record is read from disk and may hold anything; whatever is not a
+    list of strings is shown for what it is rather than raising.
+    """
+    if isinstance(command, list) and all(isinstance(p, str) for p in command):
+        return render_command(command)
+    return "(not recorded)" if not command else str(command)
+
+
 def cmd_autosync(args: argparse.Namespace) -> None:
     if args.force_local and args.action != "remove":
         raise ValueError("--force-local only applies to the 'remove' action")
@@ -2839,15 +2851,20 @@ def cmd_autosync(args: argparse.Namespace) -> None:
         record = result.get("record")
         if record:
             print(f"  interval: {record.get('interval_minutes', '?')} min")
-            if record.get("jitter_seconds"):
+            # The delay as status read and compared it, not the raw
+            # field: a corrupt one would be printed here, right above a
+            # warning saying the entry has none.
+            if result.get("jitter_seconds"):
                 print(
-                    f"  jitter:   up to {record['jitter_seconds']} s random "
+                    f"  jitter:   up to {result['jitter_seconds']} s random "
                     "delay before each run"
                 )
-            print(f"  command:  {' '.join(record.get('command', []))}")
-            expected = result.get("expected_command")
-            if expected and expected != record.get("command"):
-                print(f"  current:  {' '.join(expected)}")
+            print(f"  command:  {_command_text(record.get('command'))}")
+            if result.get("expected_command"):
+                print(
+                    "  current:  "
+                    f"{_command_text(result['expected_command'])}"
+                )
         if result.get("last_sync_at"):
             print(
                 "  last sync (manual or scheduled): "
@@ -2879,6 +2896,13 @@ def cmd_autosync(args: argparse.Namespace) -> None:
         streak = int(sync_state.get("consecutive_failures") or 0)
         if streak:
             klass = sync_state.get("failure_class") or "other"
+            # While the circuit is open the class is the one that opened
+            # it, and the count is every failed sync since the last one
+            # that worked, whatever each failed for. Shown bare, a
+            # rejected token and a night without a network read as two
+            # rejections.
+            if sync_state.get("circuit_open"):
+                klass = f"circuit opened by {klass}"
             print(f"  consecutive failures: {streak} ({klass})")
         if sync_state.get("circuit_open"):
             if sync_state.get("failure_class") == "service_disabled":
@@ -2898,9 +2922,16 @@ def cmd_autosync(args: argparse.Namespace) -> None:
         if result.get("reinstall_reasons"):
             for reason in result["reinstall_reasons"]:
                 print(f"Warning: {reason}.", file=sys.stderr)
+            # With the interval the entry has now. The bare command
+            # registers the default, and would quietly turn a twelve-hour
+            # schedule into a thirty-minute one.
+            replace = " ".join(
+                result.get("reinstall_command")
+                or ["worsaga", "auto-sync", "install"]
+            )
             print(
-                "  Run 'worsaga auto-sync install' to replace the entry "
-                "(add --dry-run to see what it would register first).",
+                f"  Run '{replace}' to replace the entry (add --dry-run to "
+                "see what it would register first).",
                 file=sys.stderr,
             )
         if result.get("error"):
@@ -2960,11 +2991,14 @@ def cmd_autosync(args: argparse.Namespace) -> None:
             f"Auto-sync {label}: {result['method']}, "
             f"every {result['interval_minutes']} min{jitter_note}{suffix}"
         )
+        # What the scheduler will run, on every platform. Where the
+        # entry is a file, the command is otherwise only inside it.
+        print(f"  runs:   {_command_text(result.get('command'))}")
     else:
         print(f"Auto-sync {label}: {result['method']}{suffix}")
     for action in result.get("actions", []):
         if "run" in action:
-            print(f"  run:    {' '.join(action['run'])}")
+            print(f"  run:    {render_command(action['run'])}")
         elif "write" in action:
             print(f"  write:  {action['write']}")
         elif "delete" in action:

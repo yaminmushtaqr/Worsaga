@@ -99,19 +99,93 @@ class TestSyncCommand:
         # would be a different lookup at run time.
         assert os.path.isabs(sync_command()[0])
 
-    @pytest.mark.parametrize("version, flags", [
-        ((3, 10, 14), []),
-        ((3, 11, 0), ["-P"]),
-        ((3, 13, 5), ["-P"]),
-    ])
+    @pytest.mark.parametrize("version", [(3, 11, 0), (3, 13, 5)])
     def test_safe_path_is_asked_for_where_python_has_it(
-        self, monkeypatch, version, flags,
+        self, monkeypatch, version,
+    ):
+        monkeypatch.setattr(sys, "version_info", version)
+        assert sync_command()[:4] == [
+            sys.executable, "-P", "-m", "worsaga.cli",
+        ]
+
+    def test_python_310_is_never_given_the_flag_it_does_not_have(
+        self, monkeypatch,
     ):
         # -P arrived in 3.11; on 3.10 it is an unknown option and the
-        # scheduled job would fail to start at all.
-        monkeypatch.setattr(sys, "version_info", version)
-        command = sync_command()
-        assert command[1:command.index("-m")] == flags
+        # scheduled job would fail to start at all. Nor is it given a
+        # bare `-m`, which searches the scheduler's working directory.
+        monkeypatch.setattr(sys, "version_info", (3, 10, 14))
+        with patch.object(autosync.shutil, "which") as which:
+            command = sync_command()
+        assert command == [
+            sys.executable, "-c", autosync._SAFE_PATH_PROGRAM,
+            "sync", "--quiet", "--unattended",
+        ]
+        assert "-P" not in command and "-m" not in command
+        which.assert_not_called()
+
+    def _in_a_directory_with_a_decoy(self, tmp_path, launcher):
+        """Run *launcher* ``--version`` where a ``worsaga`` package sits."""
+        decoy = tmp_path / "worsaga"
+        decoy.mkdir(parents=True)
+        (decoy / "__init__.py").write_text("", encoding="utf-8")
+        (decoy / "cli.py").write_text(
+            "print('decoy ran')\ndef main():\n    pass\n", encoding="utf-8",
+        )
+        env = {**os.environ, "PYTHONPATH": _SRC}
+        env.pop("PYTHONSAFEPATH", None)
+        return subprocess.run(
+            [*launcher, "--version"], capture_output=True, text=True,
+            timeout=60, cwd=tmp_path, env=env,
+        )
+
+    def test_the_program_for_310_keeps_a_package_in_the_working_directory_out(
+        self, tmp_path,
+    ):
+        # Run on whatever Python this is: without -P, `-c` begins the
+        # import path with the working directory on every version.
+        proc = self._in_a_directory_with_a_decoy(
+            tmp_path, [sys.executable, "-c", autosync._SAFE_PATH_PROGRAM],
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert "decoy ran" not in proc.stdout
+        assert proc.stdout.startswith("worsaga ")
+
+    def test_and_without_it_the_decoy_is_what_runs(self, tmp_path):
+        # The control: the same directory, the plain forms.
+        for where, plain in (
+            ("module", [sys.executable, "-m", "worsaga.cli"]),
+            ("program", [sys.executable, "-c",
+                         "from worsaga.cli import main; main()"]),
+        ):
+            proc = self._in_a_directory_with_a_decoy(tmp_path / where, plain)
+            assert "decoy ran" in proc.stdout, plain
+
+    def test_the_program_survives_each_schedulers_quoting(self):
+        program = autosync._SAFE_PATH_PROGRAM
+        # Nothing any of the three would reinterpret.
+        assert not set(program) & set('"%$\\<>&')
+        command = ["/usr/bin/python3.10", "-c", program, "sync"]
+        # systemd: one double-quoted item, read back as it was written.
+        import shlex
+        assert shlex.split(autosync._systemd_exec_start(command)) == command
+        assert autosync._windows_task_command(command) == (
+            f'/usr/bin/python3.10 -c "{program}" sync'
+        )
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="a Windows command line")
+    def test_the_windows_task_string_starts_worsaga(self, tmp_path):
+        # The whole /TR string, started the way the scheduler starts it:
+        # as one command line, split by the program that receives it.
+        task = autosync._windows_task_command(
+            [sys.executable, "-c", autosync._SAFE_PATH_PROGRAM, "--version"],
+        )
+        proc = subprocess.run(
+            task, capture_output=True, text=True, timeout=60, cwd=tmp_path,
+            env={**os.environ, "PYTHONPATH": _SRC},
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.startswith("worsaga ")
 
     def test_the_command_starts_worsaga(self, tmp_path):
         # Run it, rather than trust its shape: everything up to the
@@ -395,7 +469,101 @@ class TestInstallWindows:
         assert record["jitter_seconds"] == 0
 
 
+class TestSystemdQuoting:
+    """An interpreter's path, written so systemd reads it back unchanged.
+
+    The rules are systemd's (systemd.syntax, systemd.unit and the command
+    line section of systemd.service); nothing here runs systemd.
+    """
+
+    TAIL = "-P -m worsaga.cli sync --quiet --unattended"
+
+    def _exec_start(self, interpreter):
+        return autosync._systemd_exec_start([
+            interpreter, "-P", "-m", "worsaga.cli",
+            "sync", "--quiet", "--unattended",
+        ])
+
+    def test_an_ordinary_path_is_left_alone(self):
+        line = self._exec_start("/home/user/.venv/bin/python")
+        assert line == f"/home/user/.venv/bin/python {self.TAIL}"
+
+    def test_a_space_is_quoted(self):
+        line = self._exec_start("/home/user/My Study/bin/python")
+        assert line == f'"/home/user/My Study/bin/python" {self.TAIL}'
+
+    def test_a_percent_sign_is_doubled(self):
+        # %h is the home directory to systemd, %b the boot id: a path
+        # that held either was silently a different path.
+        assert autosync._systemd_quote("/srv/proj%build/python") == (
+            "/srv/proj%%build/python"
+        )
+        line = self._exec_start("/home/user/My Study %h/bin/python")
+        assert line == f'"/home/user/My Study %%h/bin/python" {self.TAIL}'
+
+    def test_a_single_quote_makes_the_item_double_quoted(self):
+        # A quote may only open an item; left bare in the middle of one
+        # it is not a character systemd promises to keep.
+        line = self._exec_start("/home/o'brien/.venv/bin/python")
+        assert line == f'"/home/o\'brien/.venv/bin/python" {self.TAIL}'
+
+    def test_a_double_quote_and_a_backslash_are_escaped(self):
+        assert autosync._systemd_quote('a"b') == '"a\\"b"'
+        assert autosync._systemd_quote("a\\b") == '"a\\\\b"'
+
+    def test_a_dollar_sign_turns_substitution_off_for_the_line(self):
+        # The documented escape is "$$", but the manual does not say what
+        # that means in the program to execute, and that is where a "$"
+        # is. The ":" prefix switches variable substitution off for the
+        # whole command, so the text stays exactly what it was.
+        line = self._exec_start("/home/user/dir$1/.venv/bin/python")
+        assert line == f":/home/user/dir$1/.venv/bin/python {self.TAIL}"
+        assert "$$" not in line
+
+    def test_the_prefix_goes_inside_the_quotes(self):
+        line = self._exec_start("/home/user/my $HOME/bin/python")
+        assert line == f'":/home/user/my $HOME/bin/python" {self.TAIL}'
+
+    def test_no_prefix_without_a_dollar_sign(self):
+        assert not self._exec_start("/usr/bin/python3").startswith(":")
+
+    def test_the_unit_file_carries_the_quoted_line(self, linux, monkeypatch):
+        monkeypatch.setattr(
+            autosync, "sync_command",
+            lambda: ["/home/user/50% done/python", "-m", "worsaga.cli"],
+        )
+        with patch.object(autosync.shutil, "which",
+                          return_value="/usr/bin/systemctl"):
+            result = install_autosync(30, dry_run=True)
+        service = [a for a in result["actions"] if "write" in a][0]["content"]
+        assert 'ExecStart="/home/user/50%% done/python" -m worsaga.cli' in service
+
+
 class TestInstallMacos:
+    def test_the_preview_lists_the_unload_a_real_install_performs(self, macos):
+        result = install_autosync(30, dry_run=True)
+        runs = [a["run"][:2] for a in result["actions"] if "run" in a]
+        assert runs == [["launchctl", "unload"], ["launchctl", "load"]]
+
+    def test_a_real_install_runs_exactly_what_the_preview_listed(
+        self, macos, tmp_path, monkeypatch,
+    ):
+        plist = tmp_path / "LaunchAgents" / "com.worsaga.autosync.plist"
+        monkeypatch.setattr(autosync, "_macos_plist_path", lambda: plist)
+        planned = [
+            a["run"] for a in install_autosync(30, dry_run=True)["actions"]
+            if "run" in a
+        ]
+        ran = []
+
+        def run(argv, **kwargs):
+            ran.append(list(argv))
+            return _ok("com.worsaga.autosync")
+
+        with patch.object(autosync, "_run", side_effect=run):
+            install_autosync(30)
+        assert ran[:len(planned)] == planned
+
     def test_no_random_delay_is_claimed_where_launchd_has_none(self, macos):
         result = install_autosync(30, dry_run=True)
         assert result["jitter_seconds"] == 0
@@ -768,6 +936,131 @@ class TestNeedsReinstall:
             "command": ["/usr/local/bin/worsaga", "sync", "--quiet"],
         }, monkeypatch)
         assert len(status["reinstall_reasons"]) == 2
+
+    @pytest.mark.parametrize("recorded", [
+        "c:\\My Tools\\Python.exe",
+        "C:/My Tools/python.exe",
+        "C:\\My Tools\\.\\python.exe",
+    ])
+    def test_another_spelling_of_one_windows_path_is_the_same_command(
+        self, windows, monkeypatch, recorded,
+    ):
+        # One file, as different shells report it. Called out of date, an
+        # entry installed a minute ago asked to be reinstalled for ever.
+        monkeypatch.setattr(sys, "executable", "C:\\My Tools\\python.exe")
+        current = sync_command()
+        status = self._status({
+            "interval_minutes": 30, "method": "schtasks",
+            "command": [recorded, *current[1:]],
+        })
+        assert status["needs_reinstall"] is False
+        assert "expected_command" not in status
+
+    def test_only_the_executable_is_compared_loosely(self, windows, monkeypatch):
+        monkeypatch.setattr(sys, "executable", "C:\\My Tools\\python.exe")
+        current = sync_command()
+        for changed in (
+            [current[0], "-p", *current[2:]],          # a flag in another case
+            [*current[:-1], "--Unattended"],
+            current[:-1],                              # one argument short
+            "C:\\My Tools\\python.exe -P -m worsaga.cli",  # not a list
+            [current[0], 7, *current[2:]],             # not all strings
+        ):
+            status = self._status({
+                "interval_minutes": 30, "method": "schtasks", "command": changed,
+            })
+            assert status["needs_reinstall"] is True, changed
+
+    def test_elsewhere_a_path_in_another_case_is_another_file(
+        self, linux, monkeypatch,
+    ):
+        monkeypatch.setattr(sys, "executable", "/home/user/Venv/bin/python")
+        current = sync_command()
+        status = self._linux_status({
+            "interval_minutes": 30, "method": "systemd-user",
+            "jitter_seconds": 300,
+            "command": ["/home/user/venv/bin/python", *current[1:]],
+        }, monkeypatch)
+        assert status["needs_reinstall"] is True
+
+    def test_two_environments_on_one_base_python_are_not_the_same(
+        self, linux, monkeypatch, tmp_path,
+    ):
+        # Normalised, never resolved: both interpreters may be links to
+        # one base Python, and they are still two installations.
+        base = tmp_path / "base-python"
+        base.write_text("", encoding="utf-8")
+        mine, other = tmp_path / "a" / "python", tmp_path / "b" / "python"
+        for link in (mine, other):
+            link.parent.mkdir()
+            try:
+                os.symlink(base, link)
+            except (OSError, NotImplementedError):
+                pytest.skip("this platform does not let the test create a link")
+        monkeypatch.setattr(sys, "executable", str(mine))
+        current = sync_command()
+        status = self._linux_status({
+            "interval_minutes": 30, "method": "systemd-user",
+            "jitter_seconds": 300, "command": [str(other), *current[1:]],
+        }, monkeypatch)
+        assert status["needs_reinstall"] is True
+
+    @pytest.mark.parametrize("minutes, expected", [
+        (720, ["worsaga", "auto-sync", "install", "--interval", "720m"]),
+        (30, ["worsaga", "auto-sync", "install", "--interval", "30m"]),
+        # Nothing usable recorded: the interval is left for them to choose.
+        ("often", ["worsaga", "auto-sync", "install"]),
+        (None, ["worsaga", "auto-sync", "install"]),
+        (1, ["worsaga", "auto-sync", "install"]),
+        (10 ** 9, ["worsaga", "auto-sync", "install"]),
+        (float("inf"), ["worsaga", "auto-sync", "install"]),
+    ])
+    def test_the_advice_keeps_the_interval_the_entry_has(
+        self, windows, minutes, expected,
+    ):
+        status = self._status({
+            "interval_minutes": minutes, "method": "schtasks",
+            "command": ["C:\\bin\\worsaga.exe", "sync", "--quiet"],
+        })
+        assert status["needs_reinstall"] is True
+        assert status["reinstall_command"] == expected
+
+    def test_following_the_advice_registers_the_same_interval(
+        self, windows, capsys,
+    ):
+        status = self._status({
+            "interval_minutes": 720, "method": "schtasks",
+            "command": ["C:\\bin\\worsaga.exe", "sync", "--quiet"],
+        })
+        capsys.readouterr()
+        main(["--json", *status["reinstall_command"][1:], "--dry-run"])
+        assert json.loads(capsys.readouterr().out)["interval_minutes"] == 720
+
+    @pytest.mark.parametrize("value", [float("inf"), "lots", -5, [], None])
+    def test_a_corrupt_delay_is_read_once_and_shown_as_it_was_read(
+        self, linux, monkeypatch, capsys, value,
+    ):
+        monkeypatch.setattr(
+            autosync.shutil, "which", lambda name: "/usr/bin/systemctl",
+        )
+        autosync._write_record({
+            "interval_minutes": 30, "method": "systemd-user",
+            "command": sync_command(), "jitter_seconds": value,
+        })
+        with patch.object(
+            autosync, "_run",
+            return_value=_ok("LoadState=loaded\nActiveState=active"),
+        ):
+            status = autosync_status()
+            main(["auto-sync", "status"])
+            # The removal preview reads the same record.
+            assert autosync.remove_autosync(dry_run=True)["dry_run"] is True
+        assert status["jitter_seconds"] == 0
+        assert status["needs_reinstall"] is True
+        captured = capsys.readouterr()
+        # Not a delay printed above a warning that there is none.
+        assert "jitter:" not in captured.out
+        assert "without the random start delay" in captured.err
 
     def test_reinstalling_clears_it(self, windows):
         self._status({
@@ -1216,6 +1509,43 @@ class TestCliSurface:
         assert "not the one this installation would register" in captured.err
         assert "worsaga auto-sync install" in captured.err
 
+    def test_status_advice_names_the_interval_it_would_otherwise_reset(
+        self, windows, capsys,
+    ):
+        autosync._write_record({
+            "interval_minutes": 720, "method": "schtasks",
+            "command": ["C:\\bin\\worsaga.exe", "sync", "--quiet"],
+        })
+        with patch.object(autosync, "_run", return_value=_ok(_TASK_ROW)):
+            main(["auto-sync", "status"])
+        err = capsys.readouterr().err
+        assert "Run 'worsaga auto-sync install --interval 720m' to replace" in err
+
+    @pytest.mark.parametrize("platform_name", ["linux", "macos", "windows"])
+    def test_install_dry_run_shows_the_scheduled_command_everywhere(
+        self, request, capsys, platform_name,
+    ):
+        request.getfixturevalue(platform_name)
+        with patch.object(autosync.shutil, "which",
+                          return_value="/usr/bin/systemctl"):
+            main(["auto-sync", "install", "--dry-run"])
+        out = capsys.readouterr().out
+        # Where the entry is a file, the command is otherwise only in it.
+        assert f"  runs:   {autosync.render_command(sync_command())}" in out
+
+    def test_a_command_with_a_space_in_it_is_shown_as_one_argument(
+        self, windows, capsys, monkeypatch,
+    ):
+        monkeypatch.setattr(sys, "executable", "C:\\My Tools\\python.exe")
+        main(["auto-sync", "install", "--dry-run"])
+        out = capsys.readouterr().out
+        assert '  runs:   "C:\\My Tools\\python.exe" -P -m worsaga.cli' in out
+        # /TR takes the whole command as one argument, and shown without
+        # its quotes it would read as eight.
+        task = autosync._windows_task_command(sync_command())
+        assert f"/TR {subprocess.list2cmdline([task])}" in out
+        assert f"/TR {task}" not in out
+
     def test_status_of_a_current_entry_reads_as_before(self, windows, capsys):
         with patch.object(autosync, "_run", return_value=_ok(_TASK_ROW)):
             install_autosync(30)
@@ -1244,7 +1574,7 @@ class TestCliSurface:
     def test_status_shows_the_delay_an_entry_was_registered_with(self, capsys):
         fake = {"platform": "linux", "method": "systemd-user",
                 "installed": True, "state": "installed",
-                "needs_reinstall": False,
+                "needs_reinstall": False, "jitter_seconds": 300,
                 "record": {"interval_minutes": 30, "jitter_seconds": 300,
                            "command": ["python", "-m", "worsaga.cli"]}}
         with patch("worsaga.cli.autosync_status", return_value=fake):
@@ -1267,8 +1597,12 @@ class TestCliSurface:
         out = capsys.readouterr().out
         assert "Auto-sync install: schtasks, every 30 min (dry run" in out
         assert "random delay" not in out
-        # And the command it would register is this interpreter's.
-        assert f"/TR {sys.executable}" in out or f'/TR "{sys.executable}"' in out
+        # And the command it would register is this interpreter's, shown
+        # on its own and as the one argument schtasks is given.
+        scheduled = autosync.render_command(sync_command())
+        assert f"  runs:   {scheduled}" in out
+        task = autosync._windows_task_command(sync_command())
+        assert autosync.render_command(["/TR", task]) in out
 
     def test_status_hides_quarantined_record_detail(
         self, windows, capsys,
