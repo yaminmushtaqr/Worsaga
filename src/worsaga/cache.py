@@ -169,6 +169,11 @@ _CACHE_REBUILD = "worsaga sync"
 #: is deleted, so it cannot be carried by a value JSON can produce.
 _UNREADABLE = object()
 
+#: What ``PRAGMA encoding`` answers, against the codec that decodes it.
+_SQLITE_TEXT_CODECS = {
+    "UTF-8": "utf-8", "UTF-16le": "utf-16-le", "UTF-16be": "utf-16-be",
+}
+
 #: What to tell a user whose cache row stamp disagrees with the scope
 #: holding it — a hand-edited or restored file, since nothing Worsaga
 #: writes can produce it.
@@ -807,6 +812,37 @@ def _decoded(stored: Any) -> Any:
         return None
 
 
+def _stored_coverage(stored: Any) -> list[Any] | None:
+    """Return a category's stored coverage: a list of course ids, or None.
+
+    ``None`` is **full** coverage, and only the two things that have ever
+    meant it read as it: the SQL ``NULL`` the store writes for a category
+    with no per-course coverage, and a JSON ``null``. Everything else has
+    to be a list whose members are ids — integers or strings, which is
+    all a course id is — or it is an empty list.
+
+    The empty string used to fall in with ``NULL``, so a damaged value
+    was read as "every course was covered" and whatever the next sync
+    found was announced as new. And only the outer list was checked, so
+    ``[{}]`` reached the sync, which builds a set from the members and
+    raised from inside its write transaction.
+    """
+    if stored is None:
+        return None
+    try:
+        coverage = json.loads(stored)
+    except (TypeError, ValueError, RecursionError):
+        return []
+    if coverage is None:
+        return None
+    if isinstance(coverage, list) and all(
+        isinstance(member, (int, str)) and not isinstance(member, bool)
+        for member in coverage
+    ):
+        return coverage
+    return []
+
+
 def read_last_sync_at(
     site: str,
     path: str | Path | None = None,
@@ -1325,7 +1361,22 @@ class CacheStore:
         except sqlite3.Error:  # pragma: no cover - nothing left to do
             pass
 
-    def _decode_row(self, stored: Any) -> Any:
+    def _stored_text_codec(self) -> str:
+        """Return the Python codec for the encoding this file stores text in.
+
+        A column read as bytes comes back in the database's own encoding,
+        which is UTF-8 for every file Worsaga creates and is still asked
+        rather than assumed: a file something else created as UTF-16
+        would otherwise have every one of its rows fail to decode, and a
+        row that fails to decode is a row the scrub deletes.
+        """
+        try:
+            row = self._conn.execute("PRAGMA encoding").fetchone()
+        except sqlite3.Error:
+            row = None
+        return _SQLITE_TEXT_CODECS.get(str(row[0]) if row else "", "utf-8")
+
+    def _decode_row(self, stored: Any, codec: str = "utf-8") -> Any:
         """Return one stored JSON column, or :data:`_UNREADABLE`.
 
         ``RecursionError`` is caught alongside the parse errors because
@@ -1336,8 +1387,23 @@ class CacheStore:
         whether a row is destroyed, and ``None`` is a value JSON can
         legitimately produce: a column holding ``null`` parses perfectly
         and must not be mistaken for one that does not parse at all.
+
+        *stored* arrives as bytes in the file's own text encoding
+        (*codec*, from :meth:`_stored_text_codec`): both scrub queries
+        read their JSON column as a BLOB. SQLite hands a TEXT column to
+        Python already decoded, and one that is not valid text — a
+        damaged file, or a row something else wrote — raises from the
+        fetch itself, before any row can be judged on its own. That
+        rolled the whole scrub back on every open for the sake of one row
+        it would have deleted. Decoded here instead, such a row is simply
+        unreadable.
         """
         try:
+            if isinstance(stored, bytes):
+                # Strictly: bytes that are not text in the file's own
+                # encoding are a column that will not parse, like any
+                # other.
+                stored = stored.decode(codec)
             return json.loads(stored)
         except (TypeError, ValueError, RecursionError) as exc:
             logger.debug(
@@ -1402,12 +1468,13 @@ class CacheStore:
         mistook honest feedback containing ``***`` for an edited row.
         """
         rows = self._conn.execute(
-            "SELECT site, item_key, fingerprint, payload FROM items"
-            " WHERE category = 'grades'"
+            "SELECT site, item_key, fingerprint, CAST(payload AS BLOB)"
+            " FROM items WHERE category = 'grades'"
         ).fetchall()
+        codec = self._stored_text_codec()
         rewritten = deleted = 0
         for site, item_key, fingerprint, stored in rows:
-            payload = self._decode_row(stored)
+            payload = self._decode_row(stored, codec)
             if payload is _UNREADABLE:
                 self._delete_item(site, item_key)
                 deleted += 1
@@ -1497,12 +1564,13 @@ class CacheStore:
         has no business making.
         """
         rows = self._conn.execute(
-            "SELECT id, detail FROM changes"
+            "SELECT id, CAST(detail AS BLOB) FROM changes"
             " WHERE category = 'grades' OR kind = 'grade_updated'"
         ).fetchall()
+        codec = self._stored_text_codec()
         rewritten = deleted = 0
         for row_id, stored in rows:
-            detail = self._decode_row(stored)
+            detail = self._decode_row(stored, codec)
             if detail is _UNREADABLE:
                 self._conn.execute(
                     "DELETE FROM changes WHERE id = ?", (row_id,),
@@ -1994,11 +2062,12 @@ class CacheStore:
         are unrelated: one is which courses were reachable, the other is
         whose cache this is.
 
-        A stored coverage that will not decode, or is not a list, is
-        reported as an empty one: no course is known to have been covered.
-        The sync then adopts what it finds quietly instead of announcing
-        it, which is the direction every other "cannot tell" in the diff
-        already takes, and the run rewrites the value on its way out.
+        A stored coverage that will not decode, or is not a list of
+        course ids, is reported as an empty one: no course is known to
+        have been covered. The sync then adopts what it finds quietly
+        instead of announcing it, which is the direction every other
+        "cannot tell" in the diff already takes, and the run rewrites the
+        value on its way out. See :func:`_stored_coverage`.
         """
         row = self._conn.execute(
             "SELECT last_synced_at, scope FROM category_syncs"
@@ -2008,15 +2077,10 @@ class CacheStore:
         if row is None:
             return None
         last_synced_at, coverage_text = row
-        coverage = None
-        if coverage_text:
-            try:
-                coverage = json.loads(coverage_text)
-            except (TypeError, ValueError, RecursionError):
-                coverage = []
-            if coverage is not None and not isinstance(coverage, list):
-                coverage = []
-        return {"last_synced_at": int(last_synced_at), "coverage": coverage}
+        return {
+            "last_synced_at": int(last_synced_at),
+            "coverage": _stored_coverage(coverage_text),
+        }
 
     @_mutates
     def set_category_state(

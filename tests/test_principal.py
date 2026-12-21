@@ -1563,7 +1563,7 @@ class TestScrubThenNamespaceOrdering:
     def test_a_malformed_legacy_row_is_deleted_rather_than_quarantined(
         self, tmp_path,
     ):
-        """The two items 11f and 11c meet here.
+        """Two rules meet here.
 
         An unreadable grade row belonging to a stamped account must be
         *deleted* by the scrub, not carried into that account's namespace
@@ -1599,6 +1599,90 @@ class TestScrubThenNamespaceOrdering:
             conn.close()
         assert keys == {"101:9"}
         assert LEGACY_FEEDBACK.encode() not in path.read_bytes()
+
+
+class TestTheScrubJudgesEachRowOnItsOwn:
+    """One row that is not text must cost that row, not the whole scrub.
+
+    SQLite hands a TEXT column to Python already decoded, so a value that
+    is not valid text raised from the fetch, before any row had been
+    looked at. The scrub rolled back, deferred itself, and did the same
+    on the next open: the feedback text it exists to remove stayed in the
+    file, and the keying pass behind it never ran.
+    """
+
+    NOT_TEXT = b'{"feedback": "\xff\xfe", "course_id": 101}'
+
+    def _add_rows_that_are_not_text(self, path):
+        conn = sqlite3.connect(path, isolation_level=None)
+        try:
+            conn.execute(
+                "INSERT INTO items (site, category, item_key, fingerprint,"
+                " payload, first_seen_at, last_seen_at, updated_at)"
+                " VALUES (?, 'grades', '101:broken', ?, CAST(? AS TEXT),"
+                " 100, 100, 100)",
+                (SITE, "b" * 64, self.NOT_TEXT),
+            )
+            conn.execute(
+                "INSERT INTO changes (site, category, item_key, kind, detail,"
+                " detected_at) VALUES (?, 'grades', '101:broken',"
+                " 'grade_updated', CAST(? AS TEXT), 100)",
+                (SITE, self.NOT_TEXT),
+            )
+        finally:
+            conn.close()
+
+    def _stored(self, path, sql):
+        conn = sqlite3.connect(path)
+        try:
+            return conn.execute(sql).fetchall()
+        finally:
+            conn.close()
+
+    def test_it_is_deleted_and_the_rest_is_scrubbed(self, tmp_path):
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, principal=41)
+        self._add_rows_that_are_not_text(path)
+        assert LEGACY_FEEDBACK.encode() in path.read_bytes()
+
+        with CacheStore(path) as cache:
+            assert cache.read_scope(SITE) == scope_key(SITE, 41)
+
+        assert LEGACY_FEEDBACK.encode() not in path.read_bytes()
+        assert b"\xff\xfe" not in path.read_bytes()
+        # The row that could be read is still there, under its account.
+        assert self._stored(path, "SELECT site, item_key FROM items") == [
+            (scope_key(SITE, 41), "101:9"),
+        ]
+        assert self._stored(path, "SELECT item_key FROM changes") == [
+            ("101:9",),
+        ]
+
+    def test_a_file_in_another_text_encoding_loses_nothing(self, tmp_path):
+        """Read as bytes, text arrives in the file's own encoding.
+
+        Worsaga only ever creates UTF-8 files. One that something else
+        created as UTF-16 must not have every row mistaken for damage.
+        """
+        path = tmp_path / "cache.db"
+        conn = sqlite3.connect(path, isolation_level=None)
+        try:
+            conn.execute("PRAGMA encoding = 'UTF-16le'")
+            conn.execute("CREATE TABLE made_first (x)")
+            conn.execute("DROP TABLE made_first")
+        finally:
+            conn.close()
+        seed_legacy_cache(path, principal=41)
+        assert self._stored(path, "PRAGMA encoding") == [("UTF-16le",)]
+
+        with CacheStore(path):
+            pass
+
+        rows = self._stored(path, "SELECT item_key, payload FROM items")
+        assert [key for key, _ in rows] == ["101:9"]
+        payload = json.loads(rows[0][1])
+        assert payload["item_id"] == 9 and "feedback" not in payload
+        assert self._stored(path, "SELECT COUNT(*) FROM changes") == [(1,)]
 
 
 class TestIndexNamespaceMigration:

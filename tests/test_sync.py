@@ -375,6 +375,42 @@ class _TwoCourseClient(_FakeClient):
 
 
 class TestGradesScope:
+    @pytest.mark.parametrize("stored", ["[{}]", "[[]]", "", "[true]"])
+    def test_a_coverage_nothing_wrote_is_no_coverage(self, cache_path, stored):
+        """Not a crash, and not "every course was covered" either.
+
+        ``[{}]`` used to raise from inside the run's write transaction,
+        on every sync from then on, and the empty string read as full
+        coverage: a grade the cache had never held was announced as an
+        update nobody made.
+        """
+        client = _FakeClient()
+        run_sync(client, cache_path=cache_path)
+        conn = sqlite3.connect(cache_path, isolation_level=None)
+        try:
+            conn.execute(
+                "UPDATE category_syncs SET scope = ? WHERE category = 'grades'",
+                (stored,),
+            )
+        finally:
+            conn.close()
+        client.grades["usergrades"][0]["gradeitems"].append(
+            {"id": 7, "itemname": "Problem Set 3", "gradeformatted": "55.00",
+             "grademin": 0, "grademax": 100},
+        )
+
+        second = run_sync(client, cache_path=cache_path)
+
+        assert second["outcome"] == "success"
+        assert second["changes"] == []
+        assert second["categories"]["grades"]["adopted"] == 1
+        # The run wrote a real coverage back on its way out.
+        with CacheStore(cache_path) as cache:
+            assert cache.get_category_state(SCOPE, "grades")["coverage"] == [201]
+        client.grades["usergrades"][0]["gradeitems"][-1]["gradeformatted"] = "60.00"
+        third = run_sync(client, cache_path=cache_path)
+        assert [c["kind"] for c in third["changes"]] == ["grade_updated"]
+
     def test_recovered_course_is_adopted_without_spurious_changes(self, cache_path):
         client = _TwoCourseClient()
         first = run_sync(client, cache_path=cache_path)

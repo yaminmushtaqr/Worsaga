@@ -1556,7 +1556,14 @@ class TestReadersSurviveRowsTheyCannotUse:
             items = store.get_items(self.SCOPE, "files")
         assert items == {"odd": {"fingerprint": "fp", "payload": expected}}
 
-    @pytest.mark.parametrize("coverage", ["{not json", "7", '{"a": 1}', '"x"'])
+    @pytest.mark.parametrize("coverage", [
+        "{not json", "7", '{"a": 1}', '"x"',
+        # A list, but not of course ids: the sync builds a set from the
+        # members, and these either cannot go in one or are not ids.
+        "[{}]", "[[]]", "[1, {}]", "[null]", "[true]", "[1.5]",
+        # Not SQL NULL and not JSON null, so not "everything was covered".
+        "", " ",
+    ])
     def test_a_coverage_that_is_not_a_list_covers_nothing(
         self, tmp_path, coverage,
     ):
@@ -1573,6 +1580,7 @@ class TestReadersSurviveRowsTheyCannotUse:
 
     @pytest.mark.parametrize("coverage, expected", [
         ("[2, 1]", [2, 1]), ("[]", []), ("null", None), (None, None),
+        ('["201", 202]', ["201", 202]),
     ])
     def test_a_coverage_that_is_one_reads_as_it_always_did(
         self, tmp_path, coverage, expected,
