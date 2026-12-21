@@ -5052,7 +5052,12 @@ def cmd_setup(args: argparse.Namespace) -> None:
     if setup_url and setup_token:
         # Fully non-interactive path. Where the token will go is settled
         # first: a store that cannot be used stops setup before a request
-        # is made, rather than after.
+        # is made, rather than after. So is a user id it could not save.
+        if setup_userid is not None:
+            try:
+                setup_userid = whole_userid(setup_userid)
+            except ValueError as exc:
+                _setup_fail(str(exc))
         _check_url_and_token(setup_url, setup_token)
         storage, status, why_file = _setup_storage(args, interactive=False)
         print("worsaga setup (non-interactive)")
@@ -5176,9 +5181,13 @@ def cmd_setup(args: argparse.Namespace) -> None:
     userid_override: int | None = None
     if userid_raw:
         try:
-            userid_override = int(userid_raw)
+            userid_override = whole_userid(userid_raw)
         except ValueError:
-            print("Error: User ID must be a number.", file=sys.stderr)
+            print(
+                "Error: User ID must be a number of 0 or more, written in "
+                "the digits 0-9.",
+                file=sys.stderr,
+            )
             sys.exit(1)
 
     _check_url_and_token(url, token)

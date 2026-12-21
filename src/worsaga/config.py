@@ -274,18 +274,23 @@ def whole_userid(value: object) -> int:
     ``"42"`` and ``42`` are one account, and a site's answer may give
     either, so every user id is made a number before it is written,
     compared, or made part of a credential-store entry's name. Raises
-    ``ValueError``, without repeating the value, for anything else.
+    ``ValueError``, without repeating the value, for anything else: a
+    negative number, which no Moodle account has and no entry name may
+    hold, and digits other than 0-9, which Python reads as a number and
+    nothing else in Worsaga does.
     """
     if value is None or value == "":
         return 0
     if isinstance(value, bool):
         raise ValueError(_BAD_USERID)
-    if isinstance(value, int):
+    if isinstance(value, int) and value >= 0:
         return value
-    if isinstance(value, float) and value.is_integer():
+    if isinstance(value, float) and value.is_integer() and value >= 0:
         return int(value)
-    if isinstance(value, str) and value.strip().isdigit():
-        return int(value.strip())
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isascii() and text.isdigit():
+            return int(text)
     raise ValueError(_BAD_USERID)
 
 

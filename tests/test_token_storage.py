@@ -2360,6 +2360,70 @@ class TestTheGuardKnowsTheTestsOwnStores:
         assert "keyring.backends.null.Keyring" in said, said
 
 
+class TestAUserIdNoAccountHas:
+    """A negative user id, or one in digits other than 0-9, names no
+    account and no entry Worsaga writes. Setup refuses it before asking
+    the site anything, rather than after, inside the credential store."""
+
+    def test_setup_refuses_it_before_any_request(
+        self, memory_store, site_answers, config_path, capsys,
+    ):
+        code, _, err = _run(
+            ["setup", "--url", SITE, "--token", STORE_TOKEN, "--userid", "-5"],
+            capsys,
+        )
+
+        assert code == 1
+        assert "must be a whole number" in err
+        assert "-5" not in err
+        site_answers.assert_not_called()
+        assert memory_store.entries == {}
+        assert not config_path.exists()
+
+    @pytest.mark.parametrize("typed", ["-5", "\u0664\u0662", "\u00b2"])
+    def test_typed_at_the_prompt_it_is_refused_too(
+        self, memory_store, site_answers, config_path, monkeypatch, capsys,
+        typed,
+    ):
+        monkeypatch.setattr("worsaga.cli._stdin_is_interactive", lambda: True)
+        replies = iter([SITE, typed])
+        monkeypatch.setattr("builtins.input", lambda prompt="": next(replies))
+        monkeypatch.setattr("getpass.getpass", lambda prompt="": FILE_TOKEN)
+
+        code, _, err = _run(["setup"], capsys)
+
+        assert code == 1
+        assert "User ID must be a number of 0 or more" in err
+        site_answers.assert_not_called()
+        assert memory_store.entries == {}
+
+    def test_moving_a_token_says_what_is_wrong_with_the_file(
+        self, memory_store, config_path, capsys,
+    ):
+        _write(config_path, url=SITE, userid=-5, token=FILE_TOKEN)
+        before = config_path.read_bytes()
+
+        code, _, err = _run(["setup", "--move-to-keyring"], capsys)
+
+        assert code == 1
+        assert "'userid' in the credentials file must be a whole number" in err
+        assert "entry name" not in err
+        assert memory_store.entries == {}
+        assert config_path.read_bytes() == before
+
+    @pytest.mark.parametrize("value", [-5, -5.0, "-5", "\u0664\u0662", "\u00b2", "4 2"])
+    def test_whole_userid_takes_none_of_these(self, value):
+        with pytest.raises(ValueError) as exc:
+            config.whole_userid(value)
+        assert "not repeated" in str(exc.value)
+
+    @pytest.mark.parametrize("value, number", [
+        (0, 0), (42, 42), (42.0, 42), ("42", 42), (" 42 ", 42), ("", 0), (None, 0),
+    ])
+    def test_whole_userid_still_takes_these(self, value, number):
+        assert config.whole_userid(value) == number
+
+
 def test_no_test_here_touched_the_real_store():
     """The guard itself: the seam is replaced for every test, and no test
     run before this one asked a store the tests did not make."""
