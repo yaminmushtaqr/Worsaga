@@ -418,9 +418,16 @@ class TextIndexStore:
             # in SQLite 3.42 — rather than by swallowing the error,
             # because on a build that has it a failure here (a locked
             # database, say) must surface instead of quietly downgrading
-            # deletes to the lazy behaviour. Persistent, but set on every
-            # open so an index created by an older Worsaga is covered too.
-            if sqlite3.sqlite_version_info >= (3, 42, 0):
+            # deletes to the lazy behaviour. Persistent, and checked on
+            # every open so an index created by an older Worsaga is
+            # covered too — but only *set* where it is not already on.
+            # Setting it again is a write however often it has been set:
+            # it used to make every open of a current index, and so
+            # every search, rewrite the index's configuration.
+            if (
+                sqlite3.sqlite_version_info >= (3, 42, 0)
+                and not self._secure_delete_is_on()
+            ):
                 self._conn.execute(
                     "INSERT INTO pages(pages, rank)"
                     " VALUES ('secure-delete', 1)"
@@ -434,6 +441,24 @@ class TextIndexStore:
             _abandon(self._conn)
             raise
         self._namespace_legacy_documents()
+
+    def _secure_delete_is_on(self) -> bool:
+        """Whether this index already has FTS5's secure-delete option set.
+
+        Read from the table's own stored configuration, which is where a
+        persistent option lives; reading it changes nothing. Anything
+        other than a clear yes — no such row, a value that is not 1, a
+        read that fails — answers no, and the caller sets the option:
+        the guarantee is that deleted text is removed, so the doubt goes
+        to setting it once too often, never to leaving it off.
+        """
+        try:
+            row = self._conn.execute(
+                "SELECT v FROM pages_config WHERE k = 'secure-delete'"
+            ).fetchone()
+            return row is not None and int(row[0]) == 1
+        except (sqlite3.Error, TypeError, ValueError):
+            return False
 
     def __enter__(self) -> TextIndexStore:
         return self

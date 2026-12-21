@@ -1073,6 +1073,63 @@ class _CountingIndexClient(_MutableClient):
         return object.__getattribute__(self, name)
 
 
+class TestOpeningACurrentIndexWritesNothing:
+    """A search opens the index; a search should not be a write.
+
+    The FTS5 secure-delete option is persistent, and it was set again on
+    every open. Setting it rewrites the index's configuration however
+    many times it has been set, so every open changed the file.
+    """
+
+    def test_a_second_open_changes_nothing_on_disk(self, index_path):
+        build_text_index(_MutableClient(), index_path=index_path)
+        digest = _file_digest(index_path)
+        for _ in range(3):
+            with TextIndexStore(index_path) as store:
+                assert store.search(SCOPE, "gradient")
+            assert _file_digest(index_path) == digest
+        assert search_text_index(SITE, "gradient", index_path=index_path)["hits"]
+        assert _file_digest(index_path) == digest
+
+    @pytest.mark.skipif(
+        sqlite3.sqlite_version_info < (3, 42, 0),
+        reason="this SQLite has no FTS5 secure-delete option",
+    )
+    def test_an_index_without_the_option_is_still_given_it(self, index_path):
+        """One an older Worsaga created, or one where it was turned off."""
+        def _option():
+            conn = sqlite3.connect(index_path)
+            try:
+                return conn.execute(
+                    "SELECT v FROM pages_config WHERE k = 'secure-delete'"
+                ).fetchone()
+            finally:
+                conn.close()
+
+        build_text_index(_MutableClient(), index_path=index_path)
+        assert _option() == (1,)
+        conn = sqlite3.connect(index_path, isolation_level=None)
+        try:
+            conn.execute(
+                "INSERT INTO pages(pages, rank) VALUES ('secure-delete', 0)"
+            )
+        finally:
+            conn.close()
+        assert _option() == (0,)
+
+        with TextIndexStore(index_path):
+            pass
+        assert _option() == (1,)
+
+    @pytest.mark.skipif(
+        sqlite3.sqlite_version_info < (3, 42, 0),
+        reason="this SQLite has no FTS5 secure-delete option",
+    )
+    def test_a_new_index_has_it_from_the_first_open(self, index_path):
+        with TextIndexStore(index_path) as store:
+            assert store._secure_delete_is_on()
+
+
 class TestAnIndexThatCouldNotBeReadIsNotWritten:
     """The index's half of the same rule the cache follows."""
 

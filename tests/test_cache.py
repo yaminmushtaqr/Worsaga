@@ -1045,6 +1045,22 @@ class TestANewerCacheIsNotTouchedBeforeItIsRead:
             assert _mode(path) == 0o600
 
 
+class TestOpeningACurrentCacheWritesNothing:
+    def test_a_second_open_changes_nothing_on_disk(self, tmp_path):
+        """Pinned: a status read opens the cache, and must not be a write."""
+        path = tmp_path / "cache.db"
+        scope = scope_key("https://moodle.example.com", 41)
+        with CacheStore(path) as store:
+            store.bind_principal(scope, 41)
+            store.upsert_item(scope, "files", "k", "fp", {"n": 1}, now=5)
+            store.record_sync_run(scope, 1, 2, {})
+        digest = _digest(path)
+        for _ in range(3):
+            with CacheStore(path) as store:
+                assert store.last_sync_at(scope) == 2
+            assert _digest(path) == digest
+
+
 class TestTheReadOnlyLookFindsTheFile:
     @pytest.mark.parametrize("path, uri", [
         (PureWindowsPath(r"\\server\share\dir\cache.db"),
