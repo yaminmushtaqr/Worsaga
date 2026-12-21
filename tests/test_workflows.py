@@ -40,6 +40,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -1915,14 +1916,18 @@ class TestTheSecretScan:
 
 class TestThePackageSmoke:
     @pytest.mark.parametrize("artifact", ["dist/*.whl", "dist/*.tar.gz"])
-    def test_the_mcp_server_is_run_out_of_the_built_artifact(self, artifact):
-        """With every extra a user can ask for, installed from the artifact.
+    def test_the_artifact_is_tried_as_it_is_and_then_with_every_extra(
+        self, artifact,
+    ):
+        """Plain first, the way most people install it, then with extras.
 
-        Without [mcp] the server module is never imported at all, and a
-        smoke test that passes has said nothing about it. The script that
-        runs it refuses a module that did not come from the environment's
-        own site-packages; PYTHONPATH is cleared so that it has no reason
-        to.
+        The command line has to start with nothing optional installed, so
+        it is run before any extra is. The MCP server is run after every
+        extra a user can ask for is added: without [mcp] the server module
+        is never imported at all, and a smoke test that passes has said
+        nothing about it. The script that runs it refuses a module that
+        did not come from the environment's own site-packages; PYTHONPATH
+        is cleared so that it has no reason to.
         """
         (script,) = [
             step[("run",)]
@@ -1930,18 +1935,129 @@ class TestThePackageSmoke:
             if artifact in step.get(("run",), "")
         ]
         lines = script.splitlines()
-        (install,) = [line for line in lines if "pip install" in line]
-        (smoke,) = [line for line in lines if "scripts/mcp_smoke.py" in line]
+        installs = [line for line in lines if "pip install" in line]
         extras = set(re.findall(r"^([\w-]+) = ", _optional_dependencies(), re.M))
-        environment = install.split("/python ")[0]
-
-        assert lines[0] == "unset PYTHONPATH"
-        assert {"mcp", "yaml", "dev"} <= extras
         shipped = ",".join(sorted(extras - {"dev"}))
-        assert f'"$(ls {artifact})[{shipped}]"' in install
-        assert '--constraint "$RUNNER_TEMP/constraints.txt"' in install
-        assert smoke == f"WORSAGA_DEMO=1 {environment}/python scripts/mcp_smoke.py"
-        assert lines.index(install) < lines.index(smoke)
+        environment = installs[0].split("/python ")[0]
+
+        assert lines[:2] == ["unset PYTHONPATH", f"python -m venv {environment.split('/')[0]}"]
+        assert {"mcp", "yaml", "dev"} <= extras
+        assert [line.removeprefix(f"{environment}/python -m pip install ") for line in installs] == [
+            f'--constraint "$RUNNER_TEMP/constraints.txt" "$(ls {artifact})"',
+            f'--constraint "$RUNNER_TEMP/constraints.txt" "$(ls {artifact})[{shipped}]"',
+        ]
+        plain, everything = (lines.index(line) for line in installs)
+        assert plain == 2
+        assert lines[plain + 1:everything] == [
+            f"{environment}/worsaga --help",
+            f"{environment}/python -m worsaga.cli --help",
+            f"{environment}/worsaga config --json",
+        ]
+        assert lines[everything + 1:] == [
+            f'{environment}/python -c "import yaml"',
+            f"WORSAGA_DEMO=1 {environment}/python scripts/mcp_smoke.py",
+        ]
+
+    def _declared_check(self) -> str:
+        """The Python the metadata check runs, indented as the file has it."""
+        lines = _read("ci.yml").splitlines()
+        start = lines.index("""            python - "$site" <<'EOF'""") + 1
+        end = next(
+            number for number in range(start, len(lines))
+            if lines[number].strip() == "EOF"
+        )
+        return textwrap.dedent("\n".join(lines[start:end])) + "\n"
+
+    def test_each_installed_package_is_held_to_what_pyproject_declares(self):
+        """After both smokes, for both environments, and on its own word."""
+        steps = _jobs("ci.yml")["package-smoke"]
+        smokes = [
+            index for index, step in enumerate(steps)
+            if "scripts/mcp_smoke.py" in step.get(("run",), "")
+        ]
+        (check,) = [
+            index for index, step in enumerate(steps)
+            if "<<'EOF'" in step.get(("run",), "") and "site" in step[("run",)]
+        ]
+        script = _script(steps[check])
+
+        assert len(smokes) == 2 and max(smokes) < check
+        assert script[0] == "for environment in test-wheel test-sdist; do"
+        assert {
+            _script(steps[index])[1] for index in smokes
+        } == {"python -m venv test-wheel", "python -m venv test-sdist"}
+        assert "Provides-Extra" in self._declared_check()
+
+    @pytest.mark.parametrize(
+        ("change", "passes"),
+        [
+            pytest.param(None, True, id="as-declared"),
+            pytest.param("mcp-bound-lost", False, id="mcp-bound-lost"),
+            pytest.param("mcp-extra-lost", False, id="mcp-extra-lost"),
+            pytest.param("yaml-under-mcp", False, id="yaml-under-another-extra"),
+            pytest.param("one-more", False, id="a-requirement-never-declared"),
+            pytest.param("secure-not-provided", False, id="an-extra-not-provided"),
+        ],
+    )
+    def test_an_artifact_that_declares_something_else_is_caught(
+        self, tmp_path, change, passes,
+    ):
+        """The comparison is run, against installed metadata made to differ.
+
+        Each one of these installs the right versions under the lock's
+        constraints and passes every smoke above.
+        """
+        tomllib = pytest.importorskip("tomllib")
+        requirements = pytest.importorskip("packaging.requirements")
+        specifiers = pytest.importorskip("packaging.specifiers")
+        project = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["project"]
+        provided = list(project["optional-dependencies"])
+        # Written the way the build writes them: bounds reordered, each
+        # optional requirement marked with the extra it comes with.
+        requires = [str(requirements.Requirement(text)) for text in project["dependencies"]]
+        for extra, texts in project["optional-dependencies"].items():
+            for text in texts:
+                requirement = requirements.Requirement(text)
+                if change == "mcp-bound-lost" and requirement.name == "mcp":
+                    requirement.specifier = specifiers.SpecifierSet(
+                        ",".join(
+                            str(spec) for spec in requirement.specifier
+                            if spec.operator == ">="
+                        )
+                    )
+                if change == "mcp-extra-lost" and requirement.name == "mcp":
+                    requires.append(str(requirement))
+                    continue
+                if change == "yaml-under-mcp" and extra == "yaml":
+                    extra = "mcp"
+                requires.append(f'{requirement}; extra == "{extra}"')
+        if change == "one-more":
+            requires.append("requests>=2")
+        if change == "secure-not-provided":
+            provided.remove("secure")
+        site = tmp_path / "site"
+        info = site / f"{project['name']}-{project['version']}.dist-info"
+        info.mkdir(parents=True)
+        (info / "METADATA").write_text(
+            "\n".join([
+                "Metadata-Version: 2.4",
+                f"Name: {project['name']}",
+                f"Version: {project['version']}",
+                *(f"Provides-Extra: {extra}" for extra in provided),
+                *(f"Requires-Dist: {text}" for text in requires),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+
+        result = subprocess.run(
+            [sys.executable, "-", str(site)],
+            input=self._declared_check(), capture_output=True, text=True,
+            cwd=PYPROJECT.parent,
+        )
+
+        assert (result.returncode == 0) is passes, result.stderr
+        if not passes:
+            assert "does not declare what pyproject.toml does" in result.stderr
 
     def test_the_constraints_are_the_whole_lock_and_nothing_else(self):
         (export,) = [

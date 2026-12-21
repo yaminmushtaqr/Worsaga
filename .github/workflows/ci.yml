@@ -244,11 +244,14 @@ jobs:
       - name: Write the locked versions out as pip constraints
         shell: bash
         run: uv export --locked --all-extras --no-emit-project --no-hashes --output-file "$RUNNER_TEMP/constraints.txt"
-      # Both smokes install the artifact with its extras and then run the
-      # MCP server out of it. The extras are the point: a dependency that
-      # is right in pyproject.toml and wrong in the built metadata only
-      # shows when the artifact is what gets installed, and without [mcp]
-      # the server module is never imported at all.
+      # Each smoke installs the artifact twice. First as it is, with no
+      # extras, which is how most people install it: the command line has
+      # to start with nothing optional present, so an import of mcp or
+      # yaml that crept into its start-up fails here. Then with every
+      # extra a user can ask for, and the MCP server is run out of it: a
+      # dependency that is right in pyproject.toml and wrong in the built
+      # metadata only shows when the artifact is what gets installed, and
+      # without [mcp] the server module is never imported at all.
       #
       # scripts/mcp_smoke.py fails unless the module it imported sits in
       # the virtual environment's own site-packages, and PYTHONPATH is
@@ -259,10 +262,11 @@ jobs:
         run: |
           unset PYTHONPATH
           python -m venv test-wheel
-          test-wheel/${{ matrix.venv-bin }}/python -m pip install --constraint "$RUNNER_TEMP/constraints.txt" "$(ls dist/*.whl)[mcp,secure,yaml]"
+          test-wheel/${{ matrix.venv-bin }}/python -m pip install --constraint "$RUNNER_TEMP/constraints.txt" "$(ls dist/*.whl)"
           test-wheel/${{ matrix.venv-bin }}/worsaga --help
           test-wheel/${{ matrix.venv-bin }}/python -m worsaga.cli --help
           test-wheel/${{ matrix.venv-bin }}/worsaga config --json
+          test-wheel/${{ matrix.venv-bin }}/python -m pip install --constraint "$RUNNER_TEMP/constraints.txt" "$(ls dist/*.whl)[mcp,secure,yaml]"
           test-wheel/${{ matrix.venv-bin }}/python -c "import yaml"
           WORSAGA_DEMO=1 test-wheel/${{ matrix.venv-bin }}/python scripts/mcp_smoke.py
       - name: Smoke-test sdist install
@@ -270,9 +274,73 @@ jobs:
         run: |
           unset PYTHONPATH
           python -m venv test-sdist
-          test-sdist/${{ matrix.venv-bin }}/python -m pip install --constraint "$RUNNER_TEMP/constraints.txt" "$(ls dist/*.tar.gz)[mcp,secure,yaml]"
+          test-sdist/${{ matrix.venv-bin }}/python -m pip install --constraint "$RUNNER_TEMP/constraints.txt" "$(ls dist/*.tar.gz)"
           test-sdist/${{ matrix.venv-bin }}/worsaga --help
           test-sdist/${{ matrix.venv-bin }}/python -m worsaga.cli --help
           test-sdist/${{ matrix.venv-bin }}/worsaga config --json
+          test-sdist/${{ matrix.venv-bin }}/python -m pip install --constraint "$RUNNER_TEMP/constraints.txt" "$(ls dist/*.tar.gz)[mcp,secure,yaml]"
           test-sdist/${{ matrix.venv-bin }}/python -c "import yaml"
           WORSAGA_DEMO=1 test-sdist/${{ matrix.venv-bin }}/python scripts/mcp_smoke.py
+      # The installs above are held to the lock, and a constraint pins a
+      # version whatever the package being installed asks for. An artifact
+      # whose metadata had lost a bound, or the extra a requirement belongs
+      # to, would install the locked versions here all the same and pass,
+      # while an ordinary install of it resolved something else. So what
+      # each installed package declares -- every requirement, its bounds,
+      # and the extra it comes with -- is compared with pyproject.toml.
+      # The comparison runs on the interpreter that built the artifacts,
+      # which has `packaging` because build needs it; the environments
+      # under test hold only what they installed.
+      - name: Check each installed package declares what pyproject.toml does
+        shell: bash
+        run: |
+          for environment in test-wheel test-sdist; do
+            site="$("$environment/${{ matrix.venv-bin }}/python" -c "import sys, sysconfig; sys.stdout.write(sysconfig.get_path('purelib'))")"
+            python - "$site" <<'EOF'
+          import sys
+          import tomllib
+          from importlib.metadata import distributions
+
+          from packaging.requirements import Requirement
+          from packaging.utils import canonicalize_name
+
+          site = sys.argv[1]
+          with open("pyproject.toml", "rb") as file:
+              project = tomllib.load(file)["project"]
+          optional = project["optional-dependencies"]
+          (installed,) = [
+              found for found in distributions(path=[site])
+              if canonicalize_name(found.metadata["Name"]) == canonicalize_name(project["name"])
+          ]
+
+
+          def asked_for(requirements, extra):
+              """What *requirements* ask for when *extra* is asked for, one form each."""
+              held = set()
+              for text in requirements:
+                  requirement = Requirement(text)
+                  if requirement.marker is None or requirement.marker.evaluate({"extra": extra}):
+                      held.add((
+                          canonicalize_name(requirement.name),
+                          ",".join(sorted(requirement.extras)),
+                          str(requirement.specifier),
+                      ))
+              return held
+
+
+          differences = []
+          provided = {canonicalize_name(name) for name in installed.metadata.get_all("Provides-Extra") or []}
+          if provided != {canonicalize_name(name) for name in optional}:
+              differences.append(f"extras: installed {sorted(provided)}, declared {sorted(optional)}")
+          for extra in ["", *optional]:
+              built = asked_for(installed.requires or [], extra)
+              declared = asked_for(project["dependencies"] + optional.get(extra, []), extra)
+              for item in sorted(built ^ declared):
+                  where = "installed package" if item in built else "pyproject.toml"
+                  differences.append(f"[{extra}] {item} only in the {where}")
+          if differences:
+              differences.append(f"{installed.metadata['Name']} in {site} does not declare what pyproject.toml does")
+              sys.exit("\n".join(differences))
+          print(f"{installed.metadata['Name']} {installed.version} in {site} declares what pyproject.toml does")
+          EOF
+          done
