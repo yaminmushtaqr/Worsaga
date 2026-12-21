@@ -244,3 +244,83 @@ def test_the_server_started_is_the_one_this_environment_installed(
 
     (scripts / name).write_text("")
     assert smoke.installed_server() == scripts / name
+
+
+@pytest.fixture
+def as_installed(smoke, expected, tmp_path, monkeypatch):
+    """Make this process look like the environment the smoke is run in.
+
+    The source tree stands in for site-packages, and a scripts directory of
+    the test's own holds the launcher; the stdio check is replaced by a
+    recorder, so what reaches it is seen here. Stores and demo mode are set
+    as the smoke's own entry point sets them.
+    """
+    import importlib.metadata
+
+    from worsaga import mcp_server
+
+    stores = tmp_path / "stores"
+    stores.mkdir()
+    for name, value in smoke.server_environment(stores).items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("WORSAGA_MCP_CAPABILITIES", raising=False)
+    monkeypatch.setattr(mcp_server, "_client", None)
+
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    launcher = scripts / ("worsaga-mcp.exe" if os.name == "nt" else "worsaga-mcp")
+    launcher.write_text("")
+    real_path, real_paths = smoke.sysconfig.get_path, smoke.sysconfig.get_paths
+    monkeypatch.setattr(
+        smoke.sysconfig, "get_path",
+        lambda key, *a, **k: str(scripts) if key == "scripts" else real_path(key, *a, **k),
+    )
+    monkeypatch.setattr(
+        smoke.sysconfig, "get_paths",
+        lambda *a, **k: {**real_paths(*a, **k), "purelib": str(SRC), "platlib": str(SRC)},
+    )
+    real_version = importlib.metadata.version
+    monkeypatch.setattr(
+        importlib.metadata, "version",
+        lambda name: expected["version"] if name == "worsaga" else real_version(name),
+    )
+
+    calls = []
+
+    def _recorded(command, root, **named):
+        calls.append({"command": command, "root": root, **named})
+        if getattr(_recorded, "refuse", False):
+            smoke.fail(f"{' '.join(command)} did not serve over stdio")
+
+    monkeypatch.setattr(smoke, "check_over_stdio", _recorded)
+    return {"stores": stores, "launcher": launcher, "calls": calls, "check": _recorded}
+
+
+def test_the_smoke_puts_the_installed_launcher_through_the_stdio_check(
+    smoke, expected, as_installed, capsys,
+):
+    """The helpers are tested above; this is the wiring between them."""
+    assert smoke.smoke(as_installed["stores"]) == 0
+
+    (call,) = as_installed["calls"]
+    assert call["command"] == [str(as_installed["launcher"])]
+    assert call["root"] == as_installed["stores"]
+    assert call["version"] == expected["version"]
+    assert call["tools"] == expected["tools"]
+    assert json.loads(json.dumps(call["courses"])) == expected["courses"]
+    assert "MCP smoke passed." in capsys.readouterr().out
+
+
+def test_a_launcher_that_does_not_serve_fails_the_smoke(
+    smoke, as_installed, capsys,
+):
+    as_installed["check"].refuse = True
+
+    with pytest.raises(SystemExit) as stopped:
+        smoke.smoke(as_installed["stores"])
+
+    assert stopped.value.code == 1
+    assert len(as_installed["calls"]) == 1
+    said = capsys.readouterr()
+    assert "did not serve over stdio" in said.err
+    assert "MCP smoke passed." not in said.out

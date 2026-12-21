@@ -362,8 +362,13 @@ jobs:
 
 
           def pythons(text):
-              """The Python versions a package accepts, however they were spelt."""
-              return None if text is None else str(SpecifierSet(text))
+              """The Python versions a package accepts, however they were spelt.
+
+              Compared as parsed sets, which read >=3.10 and >=3.10.0 as the one
+              bound they are; their text differs. None when nothing is said, which
+              no set equals.
+              """
+              return None if text is None else SpecifierSet(text)
 
 
           differences = []

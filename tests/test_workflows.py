@@ -2675,6 +2675,7 @@ class TestThePackageSmoke:
         [
             pytest.param(None, True, id="as-declared"),
             pytest.param("written-otherwise", True, id="the-same-written-otherwise"),
+            pytest.param("pythons-with-trailing-zeros", True, id="the-same-pythons-to-more-places"),
             pytest.param("mcp-bound-lost", False, id="mcp-bound-lost"),
             pytest.param("mcp-extra-lost", False, id="mcp-extra-lost"),
             pytest.param("yaml-under-mcp", False, id="yaml-under-another-extra"),
@@ -2766,6 +2767,15 @@ class TestThePackageSmoke:
         if change == "written-otherwise":
             # Spaced out, as a hand-written range might be.
             pythons = [f"Requires-Python: {project['requires-python'].replace('>=', '>= ')}"]
+        elif change == "pythons-with-trailing-zeros":
+            # Each bound to one more place, as a build backend may write
+            # it: >=3.10 as >=3.10.0, the same Pythons in other words.
+            longer = ",".join(
+                f"{spec.operator}{spec.version}.0"
+                for spec in specifiers.SpecifierSet(project["requires-python"])
+            )
+            assert longer != str(specifiers.SpecifierSet(project["requires-python"]))
+            pythons = [f"Requires-Python: {longer}"]
         elif change == "python-3.12-and-later":
             pythons = ["Requires-Python: >=3.12"]
         elif change == "any-python":
