@@ -1141,7 +1141,9 @@ def _no_run_result(
     }
     if extra:
         result.update(extra)
-    return sanitize_payload(result)
+    cleaned = sanitize_payload(result)
+    _sendable_warnings(cleaned)
+    return cleaned
 
 
 def run_sync(
@@ -1347,6 +1349,7 @@ def _run_sync_locked(
         # the replay hands back.
         cleaned = sanitize_payload(result)
         _leave_out_unsendable_changes(cleaned)
+        _sendable_warnings(cleaned)
         return cleaned
 
     def _nothing_written(path: str, *, refused: bool) -> dict[str, Any]:
@@ -1912,6 +1915,23 @@ def _leave_out_unsendable_changes(result: dict[str, Any]) -> None:
         f"cache keeps {'it' if one else 'them'}, and the change history "
         f"leaves {'it' if one else 'them'} out too"
     )
+
+
+def _sendable_warnings(result: dict[str, Any]) -> None:
+    """Escape what no UTF-8 encoder will take in *result*'s warnings.
+
+    A warning quotes what it is about: a course's short name, the reason
+    a gradebook was refused, the text of an exception, a lock file's
+    record. Any of those can hold a lone surrogate, which JSON decodes
+    without complaint, and one of them in one warning made the whole
+    result unsendable, so a host was handed an encoding error in place
+    of the run's outcome. Escaped as a course name in a warning already
+    is (:func:`worsaga.cache.storable_text`): the warning still says
+    which character was there.
+    """
+    warnings = result.get("warnings")
+    if isinstance(warnings, list):
+        result["warnings"] = [storable_text(str(w)) for w in warnings]
 
 
 #: What the cache phase of a sync can fail with that is the store's

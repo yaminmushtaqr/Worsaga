@@ -386,6 +386,62 @@ class TestAContentsReplyThatIsNotACourse:
             assert course_sections(fine) is fine
 
 
+def _sendable(result):
+    """Encode *result* as an MCP host's transport would; raise if it cannot."""
+    return json.dumps(result, ensure_ascii=False).encode("utf-8")
+
+
+class TestEveryWarningCanBeSent:
+    """A lone surrogate, which JSON decodes as it is, in any warning.
+
+    One in a single warning made the whole result text no UTF-8 encoder
+    accepts, and an MCP host was handed an encoding error in place of the
+    run's outcome. Each is escaped, and still says which character it was.
+    """
+
+    def test_a_course_whose_gradebook_was_refused(self, cache_path):
+        client = _FakeClient()
+        client.courses[0]["shortname"] = "X\ud800Y"
+
+        def _refused(course_id):
+            raise RuntimeError("no permission")
+
+        client.get_user_grade_items = _refused
+        result = run_sync(client, cache_path=cache_path)
+
+        _sendable(result)
+        assert result["categories"]["grades"]["synced"] is False
+        assert [w for w in result["warnings"] if w.startswith("grades: X\\ud800Y:")]
+
+    def test_a_failure_that_quotes_the_site(self, cache_path):
+        client = _FakeClient()
+
+        def _refused(course_ids):
+            raise RuntimeError("the site said \udcff")
+
+        client.get_forums_by_courses = _refused
+        result = run_sync(client, cache_path=cache_path)
+
+        _sendable(result)
+        assert "forums: the site said \\udcff" in result["warnings"]
+
+    def test_a_run_skipped_for_a_lock_whose_record_is_odd(self, cache_path):
+        from worsaga.principal import canonical_origin
+        from worsaga.synclock import lock_path
+
+        held = lock_path(canonical_origin(SITE), str(cache_path))
+        held.parent.mkdir(parents=True, exist_ok=True)
+        held.write_text(json.dumps({
+            "pid": "7\ud800", "started_at": int(time.time()), "token": "t",
+        }), encoding="utf-8")
+
+        result = run_sync(_FakeClient(), cache_path=cache_path)
+
+        _sendable(result)
+        assert result["outcome"] == "skipped"
+        assert "pid 7\\ud800" in result["warnings"][0]
+
+
 class TestGetRecentChanges:
     def test_returns_recorded_changes_with_filters(self, cache_path):
         client = _FakeClient()
