@@ -3146,8 +3146,12 @@ def main() -> None:
       reach it.
 
     All three strip *registered* secrets, so :func:`_arm_redaction` runs
-    first: a redactor that has not been told the token yet is a redactor
-    that prints it.
+    before anything is served: a redactor that has not been told the
+    token yet is a redactor that prints it. The logging filter goes on
+    just before it, because arming reads the credential store, and what
+    a store's backend logs while it is being read is then filtered as it
+    is emitted: whatever is registered by that moment — the token from
+    the environment and from the config file — is struck out of it.
 
     ``sys.stderr`` is wrapped as well, for anything that writes to it
     directly and for handlers installed later.
@@ -3161,8 +3165,10 @@ def main() -> None:
     whoever catches it, and it has to find the boundary still up.
     """
     secrets = own_secrets()
-    _arm_redaction()
+    # Logging is filtered before the credential store is read, so a
+    # backend that logs while it is asked cannot print what it returns.
     log_redaction = install_log_redaction()
+    _arm_redaction()
     original_stderr = sys.stderr
     wrapper = RedactingStream(original_stderr)
     sys.stderr = wrapper

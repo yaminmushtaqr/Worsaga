@@ -217,6 +217,50 @@ class TestLoadingFromTheStore:
 
         assert STORE_TOKEN in known_secrets()
 
+    def test_what_a_backend_logs_at_server_startup_is_filtered(
+        self, memory_store, no_env_token, config_path, monkeypatch,
+    ):
+        """The log filter is in place before the store is read."""
+        pytest.importorskip("mcp")
+        import logging
+        import sys
+
+        from worsaga import mcp_server
+        from worsaga.redact import remove_log_redaction
+
+        _write(
+            config_path, url=SITE, userid=42, token=FILE_TOKEN,
+            token_store="keyring",
+        )
+        memory_store.entries[(SERVICE, USER)] = STORE_TOKEN
+        real_get = memory_store.get_password
+
+        def chatty(service, username):
+            logging.getLogger("keyring.backends.chatty").warning(
+                "looking beside %s", FILE_TOKEN,
+            )
+            return real_get(service, username)
+
+        monkeypatch.setattr(memory_store, "get_password", chatty)
+        logged = []
+
+        class Keep(logging.Handler):
+            def emit(self, record):
+                logged.append(record.getMessage())
+
+        keep = Keep()
+        logging.getLogger().addHandler(keep)
+        monkeypatch.setattr(mcp_server.mcp, "run", lambda *args, **kwargs: None)
+        monkeypatch.setattr(sys, "stderr", sys.stderr)
+        try:
+            mcp_server.main()
+        finally:
+            logging.getLogger().removeHandler(keep)
+            remove_log_redaction()
+
+        assert logged
+        assert not any(FILE_TOKEN in line for line in logged), logged
+
 
 # ── Writing, moving, removing ─────────────────────────────────────
 
