@@ -2760,7 +2760,13 @@ def _reconfigure_streams() -> None:
 #: ``--token``, and any other option whose name ends in ``token``
 #: (``--setup-token``). Matched in full, so ``--token-stdin`` — which
 #: takes no value — is not one of them.
-_TOKEN_FLAG_RE = re.compile(r"--[A-Za-z0-9-]*token")
+#:
+#: In any letter case, because the test in front of it is: the scan asks
+#: whether the name contains "token" with the name lower-cased, and a
+#: pattern that then insisted on lower case let ``--TOKEN SECRET`` through
+#: both. Argparse matches option names exactly, so that spelling is always
+#: an error — and the error quotes the value back.
+_TOKEN_FLAG_RE = re.compile(r"--[A-Za-z0-9-]*token", re.IGNORECASE)
 
 #: The shape of a Moodle web-service token: thirty-two lowercase
 #: hexadecimal characters, which is what ``managetoken.php`` issues. No

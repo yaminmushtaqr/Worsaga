@@ -1764,10 +1764,14 @@ def test_one_failed_drain_does_not_cost_the_other_stream_its_output(capsys):
         [f"--token-stdin={SENTINEL}", "sync"],
         [f"--setup-token={SENTINEL}", "sync"],
         ["--wstoken", SENTINEL, "sync"],
+        ["--TOKEN", SENTINEL, "sync"],
+        ["sync", "--Setup-Token", SENTINEL],
+        [f"--TOKEN={SENTINEL}", "sync"],
     ],
     ids=["unrecognized-argument", "invalid-int", "joined-form",
          "value-less-flag-given-a-value", "unknown-joined-flag",
-         "invented-token-flag"],
+         "invented-token-flag", "upper-case-flag", "mixed-case-flag",
+         "upper-case-joined-flag"],
 )
 def test_a_token_in_a_failing_command_line_is_not_echoed(
     capsys, monkeypatch, argv,
@@ -1808,6 +1812,39 @@ def test_the_argv_scan_ignores_flags_that_take_no_value(monkeypatch):
 
     redact.forget_secrets()
     cli._remember_argv_tokens(["--token-stdin", "notifications"])
+    assert known_secrets() == ()
+
+
+@pytest.mark.parametrize(
+    "flag",
+    ["--token", "--TOKEN", "--Token", "--setup-token", "--SETUP-TOKEN",
+     "--WsToken"],
+)
+def test_the_argv_scan_reads_a_flag_name_in_any_letter_case(flag):
+    """One question, asked the same way twice.
+
+    The scan first asks whether the name mentions a token at all, with
+    the name lower-cased, and then whether it is shaped like a flag that
+    takes one. The second test was case-sensitive, so ``--TOKEN SECRET``
+    passed the first, failed the second, and — not being token-shaped —
+    was never registered. Argparse matches option names exactly, which
+    makes that spelling an error every time, and the error quotes the
+    value.
+    """
+    from worsaga import cli
+
+    redact.forget_secrets()
+    cli._remember_argv_tokens([flag, SENTINEL, "sync"])
+    assert known_secrets() == (SENTINEL,)
+
+
+@pytest.mark.parametrize("flag", ["--token-stdin", "--TOKEN-STDIN"])
+def test_a_value_less_flag_stays_value_less_in_any_letter_case(flag):
+    """The other half: the widening must not reach the subcommand."""
+    from worsaga import cli
+
+    redact.forget_secrets()
+    cli._remember_argv_tokens([flag, "notifications"])
     assert known_secrets() == ()
 
 
