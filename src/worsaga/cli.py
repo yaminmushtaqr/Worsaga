@@ -5026,8 +5026,11 @@ def _setup_userid(args: argparse.Namespace) -> int | None:
 
     Either ``--userid``, before ``setup`` or after it, as each was typed
     (:class:`_UserIdOption`): one that is not a whole number in the
-    digits 0-9 ends setup here, before anything is asked or sent. The
-    one before ``setup`` is taken first, unless it is 0, as ever.
+    digits 0-9 ends setup here, before anything is asked or sent. Given
+    in both places, the one before ``setup`` is taken first, unless it is
+    0, as ever; given in one, it is the answer, 0 included, wherever it
+    was typed - guided setup asks nothing once an id is given, and
+    would otherwise save the site's instead.
     """
     given = []
     for dest in ("userid", "setup_userid"):
@@ -5039,7 +5042,36 @@ def _setup_userid(args: argparse.Namespace) -> int | None:
             given.append(whole_userid(typed))
         except ValueError as exc:
             _setup_fail(str(exc))
-    return given[0] or given[1]
+    before, after = given
+    if before is None or after is None:
+        return after if before is None else before
+    return before or after
+
+
+def _refuse_move_with_other_options(args: argparse.Namespace) -> None:
+    """End setup when ``--move-to-keyring`` is given with an option it takes none of.
+
+    Before the token is read from standard input (:func:`_main`): a token
+    piped in beside it was read, and then thrown away with the refusal.
+    """
+    if not getattr(args, "setup_move_to_keyring", False):
+        return
+    if (
+        getattr(args, "url", None) or getattr(args, "setup_url", None)
+        or getattr(args, "token", None) or getattr(args, "setup_token", None)
+        or getattr(args, "token_stdin", False)
+        or getattr(args, "setup_token_stdin", False)
+        or any(
+            getattr(args, dest, None) is not None
+            for dest in ("userid", "setup_userid")
+        )
+        or getattr(args, "setup_save_to", "auto") != "auto"
+    ):
+        _setup_fail(
+            "--move-to-keyring moves the token already in the config file, "
+            "so it takes no --url, --token, --token-stdin, --userid or "
+            "--save-to.",
+        )
 
 
 def cmd_setup(args: argparse.Namespace) -> None:
@@ -5062,14 +5094,7 @@ def cmd_setup(args: argparse.Namespace) -> None:
         )
 
     if getattr(args, "setup_move_to_keyring", False):
-        if setup_url or setup_token or userid_given or (
-            getattr(args, "setup_save_to", "auto") != "auto"
-        ):
-            _setup_fail(
-                "--move-to-keyring moves the token already in the config file, "
-                "so it takes no --url, --token, --token-stdin, --userid or "
-                "--save-to.",
-            )
+        _refuse_move_with_other_options(args)
         _move_token(args)
         return
 
@@ -5878,8 +5903,10 @@ def _main(argv: list[str] | None = None) -> None:
 
     if args.command == "setup":
         # Checked as typed before the token is read from standard input or
-        # anything is asked: a user id no account has ends setup first.
+        # anything is asked: a user id no account has ends setup first, and
+        # so does an option --move-to-keyring takes none of.
         _setup_userid(args)
+        _refuse_move_with_other_options(args)
     _apply_token_source(args, parser)
     # Every check that ends in a usage error has passed. What the line
     # registered by its shape alone is settled now: a folder named like a

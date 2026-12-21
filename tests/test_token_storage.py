@@ -2495,11 +2495,53 @@ class TestAUserIdNoAccountHas:
         assert moved == []
         assert json.loads(config_path.read_text())["token"] == FILE_TOKEN
 
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["setup", "--move-to-keyring", "--token-stdin"],
+            ["--token-stdin", "setup", "--move-to-keyring"],
+            ["setup", "--move-to-keyring", "--userid", "0", "--token-stdin"],
+            ["--userid", "0", "setup", "--move-to-keyring", "--token-stdin"],
+            ["setup", "--move-to-keyring", "--url", SITE, "--token-stdin"],
+            ["--url", SITE, "setup", "--move-to-keyring", "--token-stdin"],
+            ["setup", "--move-to-keyring", "--save-to", "file", "--token-stdin"],
+        ],
+        ids=[
+            "token-stdin", "top-level-token-stdin", "userid-zero",
+            "top-level-userid-zero", "url", "top-level-url", "save-to",
+        ],
+    )
+    def test_moving_the_token_is_refused_before_standard_input_is_read(
+        self, memory_store, config_path, monkeypatch, capsys, argv,
+    ):
+        """An option the move takes none of is refused first: a token piped
+        in beside it was read, and then thrown away with the refusal."""
+        read, moved = [], []
+        monkeypatch.setattr(
+            "worsaga.cli._read_token_from_stdin",
+            lambda: read.append(True) or STORE_TOKEN,
+        )
+        monkeypatch.setattr(
+            "worsaga.cli.move_token_to_store", lambda: moved.append(True) or {},
+        )
+        _write(config_path, url=SITE, userid=42, token=FILE_TOKEN)
+
+        code, _, err = _run(argv, capsys)
+
+        assert code == 1
+        assert "--move-to-keyring moves the token already in the config file" in err
+        assert read == []
+        assert moved == []
+        assert json.loads(config_path.read_text())["token"] == FILE_TOKEN
+
     @pytest.mark.parametrize("before_setup", [False, True], ids=["setup-flag", "top-level-flag"])
+    @pytest.mark.parametrize("given", ["7", "0"])
     def test_guided_setup_takes_the_flag_and_does_not_ask_again(
         self, memory_store, config_path, monkeypatch, capsys, before_setup,
+        given,
     ):
-        """The site reports another id; the one given is the one saved."""
+        """The site reports another id; the one given is the one saved,
+        0 included, before setup or after it."""
         monkeypatch.setattr("worsaga.cli._stdin_is_interactive", lambda: True)
         monkeypatch.setattr(
             "worsaga.cli.test_connection", lambda cfg: {"userid": 999},
@@ -2513,20 +2555,23 @@ class TestAUserIdNoAccountHas:
 
         monkeypatch.setattr("builtins.input", answer)
         monkeypatch.setattr("getpass.getpass", lambda prompt="": STORE_TOKEN)
-        flag = ["--userid", "7"]
+        flag = ["--userid", given]
         argv = [*flag, "setup"] if before_setup else ["setup", *flag]
 
         code, _, err = _run(argv, capsys)
 
         assert code == 0, err
         assert not any("User ID" in prompt for prompt in asked), asked
-        assert json.loads(config_path.read_text())["userid"] == 7
+        assert json.loads(config_path.read_text())["userid"] == int(given)
 
     @pytest.mark.parametrize("before_setup", [False, True], ids=["setup-flag", "top-level-flag"])
+    @pytest.mark.parametrize("given", ["7", "0"])
     def test_a_whole_number_given_as_a_flag_is_saved(
         self, memory_store, site_answers, config_path, capsys, before_setup,
+        given,
     ):
-        flag = ["--userid", "7"]
+        """The site reports 42; the one given is the one saved, 0 included."""
+        flag = ["--userid", given]
         rest = ["--url", SITE, "--token", STORE_TOKEN]
         argv = [*flag, "setup", *rest] if before_setup else ["setup", *rest, *flag]
 
@@ -2534,8 +2579,29 @@ class TestAUserIdNoAccountHas:
 
         assert code == 0, err
         saved = json.loads(config_path.read_text())
-        assert saved["userid"] == 7
+        assert saved["userid"] == int(given)
         assert type(saved["userid"]) is int
+
+    @pytest.mark.parametrize(
+        "first, second, saved",
+        [("0", "7", 7), ("7", "0", 7), ("5", "7", 5)],
+        ids=["zero-then-seven", "seven-then-zero", "both-given"],
+    )
+    def test_given_in_both_places_the_one_before_setup_is_taken_unless_zero(
+        self, memory_store, site_answers, config_path, capsys, first, second,
+        saved,
+    ):
+        """Guards the guard: as before, of two, the one before ``setup``
+        is taken unless it is 0."""
+        argv = [
+            "--userid", first, "setup", "--url", SITE, "--token", STORE_TOKEN,
+            "--userid", second,
+        ]
+
+        code, _, err = _run(argv, capsys)
+
+        assert code == 0, err
+        assert json.loads(config_path.read_text())["userid"] == saved
 
     def test_the_top_level_flag_still_reaches_other_commands_as_a_number(
         self, monkeypatch, capsys,
