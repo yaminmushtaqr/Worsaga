@@ -12,6 +12,7 @@ import pytest
 from worsaga import secureio
 from worsaga.client import DownloadError
 from worsaga.config import MoodleConfig
+from worsaga.demo import DEMO_BASE_URL, DemoMoodleClient
 from worsaga.materials import (
     MaterialSelectionError,
     _reserve_path,
@@ -858,6 +859,200 @@ class TestWhatAProgressLineMayCallAMaterial:
     ])
     def test_an_ordinary_name_is_shown_as_it_is(self, material, shown):
         assert material_display_name(material) == shown
+
+
+def _moodle_file_url(name: str, module_id: int = 13) -> str:
+    """A file's link as Moodle builds it: its name, percent-encoded once more."""
+    return (
+        f"https://moodle.example.com/webservice/pluginfile.php/{module_id}"
+        f"/mod_resource/content/1/{urllib.parse.quote(name)}"
+    )
+
+
+class TestAFileIsStillFoundByTheNameTheSiteGaveIt:
+    """A listing withholds a name that hides a credential; asking by it works.
+
+    That name is what somebody saw on the course page and typed into
+    ``--match``. Once listings replaced it, asking for it found nothing,
+    and the complaint quoted it back whole.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _configured(self):
+        MoodleConfig(url="https://moodle.example.com", token=NAME_TOKEN)
+
+    @staticmethod
+    def _materials(name: str, address: str) -> list[dict]:
+        sections = [{
+            "id": 1, "name": "Week 1", "section": 1,
+            "modules": [
+                {
+                    "id": 13, "name": "Handout", "modname": "resource",
+                    "contents": [{
+                        **_make_file("x.txt", mimetype="text/plain"),
+                        "filename": name, "fileurl": address,
+                    }],
+                },
+                {
+                    "id": 14, "name": "Slides", "modname": "resource",
+                    "contents": [_make_file("week1_slides.pdf")],
+                },
+            ],
+        }]
+        return extract_materials(sections, COURSE_ID)
+
+    @pytest.mark.parametrize("linked", ["as Moodle links it", "unescaped"])
+    @pytest.mark.parametrize("depth", [1, 2, 4])
+    def test_the_name_or_part_of_it_still_picks_the_file(self, depth, linked):
+        name = f"answers-{_escaped(NAME_TOKEN, depth)}.txt"
+        address = (
+            _moodle_file_url(name) if linked == "as Moodle links it"
+            else f"https://moodle.example.com/pluginfile.php/0/{name}"
+        )
+        materials = self._materials(name, address)
+        assert materials[0]["file_name"] == "download.txt"        # the premise
+        for asked in (name, name.upper(), "answers-"):
+            chosen = select_material(materials, match=asked)
+            assert chosen["module_id"] == 13, asked
+            assert chosen["file_name"] == "download.txt"
+        assert select_material(materials, match="slides")["module_id"] == 14
+
+    def test_an_ordinary_file_is_not_picked_by_its_link(self):
+        """Guards the guard: only a name the listing withheld is read there."""
+        materials = self._materials(
+            "handout.txt", "https://moodle.example.com/pluginfile.php/0/elsewhere.txt",
+        )
+        with pytest.raises(MaterialSelectionError):
+            select_material(materials, match="elsewhere")
+
+    @pytest.mark.parametrize("depth", [1, 2, 5])
+    def test_a_name_that_matches_nothing_is_not_quoted_back(self, depth):
+        materials = self._materials("handout.txt", _moodle_file_url("handout.txt"))
+        with pytest.raises(MaterialSelectionError) as exc_info:
+            select_material(
+                materials, match=f"missing-{_escaped(NAME_TOKEN, depth)}.txt",
+            )
+        assert str(exc_info.value) == "No materials matching '***'."
+        for surface in (str(exc_info.value), repr(exc_info.value)):
+            assert not _gives_up(surface, NAME_TOKEN), surface
+
+    @pytest.mark.parametrize("asked,quoted", [
+        (f"missing-{NAME_TOKEN}.txt", "missing-***.txt"),
+        ("100%25 done", "100%25 done"),
+        ("nothing like this", "nothing like this"),
+    ])
+    def test_otherwise_what_was_asked_for_is_quoted_as_it_was(self, asked, quoted):
+        materials = self._materials("handout.txt", _moodle_file_url("handout.txt"))
+        with pytest.raises(MaterialSelectionError) as exc_info:
+            select_material(materials, match=asked)
+        assert str(exc_info.value) == f"No materials matching '{quoted}'."
+
+
+class _HiddenNameDemoClient(DemoMoodleClient):
+    """The demo site with one more file in ECON101's week 3.
+
+    Its name hides the configured token behind two layers of
+    percent-escapes, and its link is built from the name as Moodle
+    builds one.
+    """
+
+    NAME = f"answers-{_escaped(NAME_TOKEN, 2)}.txt"
+    ADDRESS = (
+        f"{DEMO_BASE_URL}/webservice/pluginfile.php/990013/mod_resource/"
+        f"content/1/{urllib.parse.quote(NAME)}"
+    )
+    BODY = b"Problem Set 3 answers: elasticity is the ratio of two changes."
+
+    def get_course_contents(self, course_id):
+        sections = super().get_course_contents(course_id)
+        for section in sections:
+            if section.get("name", "").startswith("Week 3"):
+                section["modules"].append({
+                    "id": 990013, "name": "Problem Set 3 key", "modname": "resource",
+                    "contents": [{
+                        "type": "file", "filename": self.NAME, "filepath": "/",
+                        "fileurl": self.ADDRESS, "filesize": len(self.BODY),
+                        "mimetype": "text/plain", "timemodified": 1000,
+                    }],
+                })
+        return sections
+
+    def download_file(self, fileurl, **kwargs):
+        if fileurl == self.ADDRESS:
+            return self.BODY
+        return super().download_file(fileurl, **kwargs)
+
+
+class TestAskingByTheWithheldNameOnEverySurface:
+    """The same request through the command line and both MCP tools."""
+
+    @pytest.fixture(autouse=True)
+    def _configured(self):
+        MoodleConfig(url="https://moodle.example.com", token=NAME_TOKEN)
+
+    MISSING = f"missing-{_escaped(NAME_TOKEN, 2)}.txt"
+
+    @pytest.mark.parametrize("flags", [(), ("--json",)], ids=["text", "json"])
+    @pytest.mark.parametrize("command", ["download", "extract"])
+    def test_the_command_line_finds_it(
+        self, tmp_path, capsys, monkeypatch, command, flags,
+    ):
+        from worsaga import cli
+
+        monkeypatch.setattr(cli, "DemoMoodleClient", _HiddenNameDemoClient)
+        argv = [
+            "--demo", *flags, command, "ECON101", "--week", "3",
+            "--match", _HiddenNameDemoClient.NAME,
+        ]
+        if command == "download":
+            argv += ["--output", str(tmp_path)]
+        cli.main(argv)
+        captured = capsys.readouterr()
+        assert not _gives_up(captured.out + captured.err, NAME_TOKEN)
+        if command == "download":
+            saved = tmp_path / "download.txt"
+            assert saved.read_bytes() == _HiddenNameDemoClient.BODY
+        else:
+            assert "ratio of two changes" in captured.out
+
+    @pytest.mark.parametrize("flags", [(), ("--json",)], ids=["text", "json"])
+    @pytest.mark.parametrize("command", ["download", "extract"])
+    def test_the_command_line_does_not_quote_what_it_could_not_find(
+        self, tmp_path, capsys, monkeypatch, command, flags,
+    ):
+        from worsaga import cli
+
+        monkeypatch.setattr(cli, "DemoMoodleClient", _HiddenNameDemoClient)
+        argv = [
+            "--demo", *flags, command, "ECON101", "--week", "3",
+            "--match", self.MISSING,
+        ]
+        if command == "download":
+            argv += ["--output", str(tmp_path)]
+        with pytest.raises(SystemExit) as exc_info:
+            cli.main(argv)
+        assert exc_info.value.code == 1
+        captured = capsys.readouterr()
+        assert "No materials matching '***'." in captured.out + captured.err
+        assert not _gives_up(captured.out + captured.err, NAME_TOKEN)
+
+    @pytest.mark.parametrize("tool", ["download_material", "extract_material"])
+    def test_the_mcp_tools_find_it(self, tmp_path, tool):
+        from worsaga import mcp_server
+
+        client = _HiddenNameDemoClient()
+        with patch.object(mcp_server, "_get_client", return_value=client), \
+             patch.object(mcp_server, "default_downloads_dir", return_value=tmp_path):
+            found = getattr(mcp_server, tool)(
+                "ECON101", "3", match=_HiddenNameDemoClient.NAME,
+            )
+            missing = getattr(mcp_server, tool)("ECON101", "3", match=self.MISSING)
+        assert "error" not in found, found
+        assert found.get("file_name", found.get("filename")) == "download.txt"
+        assert missing["error"] == "No materials matching '***'."
+        assert missing["candidates"] == []
+        for result in (found, missing):
+            assert not _gives_up(json.dumps(result), NAME_TOKEN)
 
 
 # ── _sanitize_filename ──────────────────────────────────────────

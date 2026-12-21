@@ -794,6 +794,36 @@ def _reserve_path(path: Path) -> Path:
         return candidate
 
 
+def _withheld_names(material: dict) -> tuple[str, ...]:
+    """Return the name a file goes by on the site, if its listing withheld it.
+
+    A name that hides a credential is replaced in every listing
+    (:func:`listed_file_name`), and with it went the way a person picks
+    that file out: by the name they saw on the course page. The record
+    still holds that name in one place, the link the file is downloaded
+    from, because Moodle builds a file's link from its name: the last
+    segment of the path, percent-encoded once more. That segment is read
+    here for :func:`select_material` to compare against and for nothing
+    else; it is never returned, quoted or kept. Decoded once, and also as
+    written, because not everything that builds such a link encodes it.
+
+    Only a name that hides a credential is offered, which is exactly a
+    name the listing replaced, so every other file is matched by its
+    listed names alone, as it always was.
+    """
+    url = material.get("file_url")
+    if not isinstance(url, str) or not url:
+        return ()
+    try:
+        segment = urllib.parse.urlsplit(url).path.rpartition("/")[2]
+    except ValueError:
+        return ()
+    return tuple(
+        name for name in (segment, urllib.parse.unquote(segment))
+        if _hides_a_credential(name)
+    )
+
+
 def select_material(
     materials: list[dict],
     *,
@@ -809,7 +839,9 @@ def select_material(
         :func:`get_section_materials`.
     match : str, optional
         Case-insensitive substring filter applied to ``file_name`` and
-        ``module_name``.  Narrows the candidates before selection.
+        ``module_name``, and to the name a file has on the site when
+        its listing had to withhold it (:func:`_withheld_names`).
+        Narrows the candidates before selection.
     index : int, optional
         Zero-based index into the (possibly filtered) list.  When
         provided, selects exactly that entry.
@@ -836,11 +868,15 @@ def select_material(
             m for m in candidates
             if needle in m.get("file_name", "").lower()
             or needle in m.get("module_name", "").lower()
+            or any(needle in name.lower() for name in _withheld_names(m))
         ]
 
     if not candidates:
+        # What was asked for is quoted back, and it can be the very name
+        # a listing withheld: someone who saw it on the course page and
+        # typed it in.
         raise MaterialSelectionError(
-            f"No materials matching '{match}'.",
+            f"No materials matching '{redact_server_text(match)}'.",
             [],
         )
 
