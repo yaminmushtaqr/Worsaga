@@ -47,7 +47,8 @@ changes what a script or an MCP host sees.
   sync that collects grades creates the key (`feedback.key` in the config
   directory, or an entry beside the token in the credential store) and the
   older digests are converted in place, so nothing is reported as changed.
-  Two items with identical feedback still have equal digests.
+  Two items with identical feedback still have equal digests. Feedback
+  text you chose to keep with `--store-feedback` in 0.8.2 is kept.
 - **One-time "updated" reports.** Worsaga now removes terminal control
   sequences and invisible direction-override characters from Moodle's text,
   and reads HTML entities and tags in the right order. A grade or forum
@@ -82,10 +83,12 @@ changes what a script or an MCP host sees.
   `index_path`, and no MCP error carries a local path or another account's
   id (`download_material` and `export_study_pack` still return the path of
   the file they saved, which is what they are for); a destination that
-  cannot be used answers `error_code: "destination_unavailable"`.
+  cannot be used answers `error_code: "destination_unavailable"`, and an
+  absolute `output_dir` is refused even inside the downloads directory.
   `extract_material`'s material and course candidate lists are bounded
-  and say how many were left out (`candidates_omitted`). A JSON `true` or
-  `false` is refused as a course id. A failed MCP session ends with a
+  and say how many were left out (`candidates_omitted`), and a course that
+  matches nothing gets a short answer pointing at `list_courses`. A JSON
+  `true` or `false` is refused as a course id. A failed MCP session ends with a
   redacted `RuntimeError` ("the MCP server stopped: ...").
 - **Exit codes.** `worsaga index` exits 1 when no course's contents could
   be fetched, or the index refused the write (files that fail to extract
@@ -100,8 +103,10 @@ changes what a script or an MCP host sees.
 - **Demo mode has stores of its own.** `--demo sync` writes `cache-demo.db`
   beside the real cache (and the index likewise), so demo data never mixes
   with yours. `--demo config` names only the demo's own places, and
-  `--demo config` / `--demo doctor` read nothing of your configuration;
-  `--demo setup` is refused.
+  `--demo config` / `--demo doctor` read nothing of your configuration,
+  `--demo auto-sync status` (and MCP `get_autosync_status` in demo mode)
+  reads nothing of your real scheduled sync, and `--demo setup` is
+  refused.
 - **`worsaga update --json`** gains `install_method`, `installer`,
   `environment`, `python`, `upgrade_options` (a list of `{label, command}`)
   and `upgrade_advice`; `upgrade_command` is `null` when the install method
@@ -112,9 +117,13 @@ changes what a script or an MCP host sees.
 - **Unattended syncs pause on a sync state file they cannot use.** While
   `syncstate.json` cannot be read or is not Worsaga's record, `watch`, a
   scheduled sync and MCP `sync_now` make no request and say how to fix it
-  (or `worsaga purge --state --yes`); a sync you start yourself warns and
-  runs. A file sitting where a lock goes that is not a Worsaga lock is
-  never deleted: unattended syncs skip until it is moved.
+  (or `worsaga purge --state --yes`); MCP `sync_now` answers
+  `error_code: "sync_paused"`. A sync you start yourself warns and runs.
+  The same goes for a `WORSAGA_STATE_DIR` that is a file. A file sitting
+  where a lock goes that is not a Worsaga lock is never deleted:
+  unattended syncs skip until it is moved.
+- `setup` refuses a negative user id, or one written in digits other than
+  0-9, before it contacts the site.
 - **Typed tokens are never echoed.** `--token-stdin` and interactive
   `setup` read a token typed at a terminal with echo off, and where echo
   cannot be turned off they read nothing and say to pipe the token in.
@@ -132,11 +141,12 @@ changes what a script or an MCP host sees.
   auto-sync are never touched. It refuses, exiting 1, anything it cannot
   show is what the listing named: a downloads directory in a place it should
   not be (home, the working directory, a git repository, a root or mount
-  point), a database without the cache's or the index's own record table,
-  overrides that point two stores at one file, a symbolic link or Windows
-  junction, a lock it cannot take, a write in progress. Each target is
-  looked at again as it is about to change, and one that is no longer what
-  the preview listed is left alone and reported.
+  point), a database without the cache's or the index's own record table
+  (and, when a variable named the file, a damaged one whose tables could not
+  be read), overrides that point two stores at one file, a symbolic link or
+  Windows junction, a lock it cannot take, a write in progress. Each target
+  is looked at again as it is about to change, and one that is no longer
+  what the preview listed is left alone and reported.
 - **`worsaga logout`** (and `purge --config`) removes the stored token, from
   the credential store and/or the config file, and the feedback key kept
   with it; keeps the site address; and prints where to revoke the token on
@@ -220,7 +230,8 @@ changes what a script or an MCP host sees.
   name, and on macOS an install or removal is judged by what `launchctl
   list` shows: a new agent is loaded only once the old one is gone, a
   failed first install removes its agent file, a failed reinstall restores
-  the previous one, and a job that may still be running is said to be.
+  the previous one (and one whose new file cannot be written leaves the
+  running job alone), and a job that may still be running is said to be.
 - `notifications --unread-only` and the MCP messages tool say that their
   filters are applied locally over the newest 100 (Moodle has no
   server-side filter for these).
@@ -240,8 +251,10 @@ changes what a script or an MCP host sees.
   extractor crashed, counts as failed, keeps its previous copy, and is not
   downloaded again until the file or Worsaga changes; a file some of whose
   pages could not be read is indexed with a warning naming it. A malformed
-  contents reply, or a file entry without a link, a type or a name, is a
-  failed course whose existing documents are kept. Names with invalid Unicode no longer abort;
+  contents reply, or a file entry without a link, a type or a name (blank
+  counts as missing), is a failed course whose existing documents are
+  kept. `search-text --course` decides whether a code is ambiguous over
+  the courses it would show. Names with invalid Unicode no longer abort;
   searching an index already in the current format no longer writes to it
   (an older one is upgraded once, as any open does); a file refused before
   any request no longer uses up the download budget. `extract` no longer
@@ -249,7 +262,8 @@ changes what a script or an MCP host sees.
 - **Sync.** A malformed course list, forum listing or discussion reply fails
   its category instead of recording an empty one (and on a first sync,
   instead of setting an empty baseline), as does a course list with an
-  entry that has no id; an assignment listed under one
+  entry that has no id; a course whose id the site sends as digits in a
+  string is read as that number; an assignment listed under one
   course but naming another is left out; sync results stay encodable when
   a warning quotes text that cannot be encoded; a lock whose record could
   not be written is removed instead of blocking syncs for two hours; a
