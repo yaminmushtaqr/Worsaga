@@ -192,6 +192,9 @@ class SyncLock:
         self._held = False
         self._unlocked = False
         self._create_error: OSError | None = None
+        #: The lock is unavailable because an abandoned one is in the way
+        #: and could not be removed, rather than because none can be made.
+        self._abandoned_in_the_way = False
 
     @property
     def held(self) -> bool:
@@ -211,8 +214,15 @@ class SyncLock:
         stale file is removed (once, by whoever gets there first) and then
         every contender races to create; exactly one wins and the rest see
         ``FileExistsError`` and report a busy lock.
+
+        An abandoned lock that cannot be removed is not a busy lock. No
+        sync is running, and reporting one would have every run skipped
+        for as long as the file stays, each blaming a process that does
+        not exist. It is a lock that cannot be had, and is handled like
+        one that cannot be created.
         """
         self.skipped_reason = None
+        self._abandoned_in_the_way = False
         outcome = self._create()
         if outcome != "exists":
             return self._settle(outcome)
@@ -226,7 +236,10 @@ class SyncLock:
             "Recovering an abandoned sync lock at %s (%s).",
             self.path, self._describe(holder),
         )
-        if not self._remove_abandoned(holder):
+        removal = self._remove_abandoned(holder)
+        if removal == "unavailable":
+            return self._settle(removal)
+        if removal == "replaced":
             self.holder = self._read_holder() or holder
             return self._busy()
 
@@ -296,11 +309,16 @@ class SyncLock:
         if outcome == "created":
             self._held = True
             return True
-        # "unavailable": the lock file could not be created at all.
+        # "unavailable": the lock file could not be created at all, or an
+        # abandoned one could not be cleared out of its way.
+        what = (
+            "remove the abandoned sync lock" if self._abandoned_in_the_way
+            else "create the sync lock"
+        )
         if self.required:
             logger.warning(
-                "could not create the sync lock at %s: %s. Not running "
-                "without it.", self.path, self._error_text(),
+                "could not %s at %s: %s. Not running without it.",
+                what, self.path, self._error_text(),
             )
             self.skipped_reason = SKIPPED_UNAVAILABLE
             return False
@@ -308,8 +326,8 @@ class SyncLock:
         # to refuse a sync somebody asked for; log it and run unlocked,
         # exactly as Worsaga did before the lock existed.
         logger.warning(
-            "could not create the sync lock at %s: %s. Running without it.",
-            self.path, self._error_text(),
+            "could not %s at %s: %s. Running without it.",
+            what, self.path, self._error_text(),
         )
         self._unlocked = True
         return True
@@ -330,19 +348,40 @@ class SyncLock:
         )
 
     def unavailable_message(self) -> str:
-        """Return the one-line reason a required lock could not be created.
+        """Return the one-line reason a required lock could not be had.
 
         Names the directory and the error, because those are the two
         things the person reading it can do something about, and says what
-        still works in the meantime.
+        still works in the meantime — no more than that. The lock sits
+        beside the cache, so the trouble that stops the lock being made
+        may well stop the cache being written too; a sync started by hand
+        gets past the missing lock, not past that.
         """
+        if self._abandoned_in_the_way:
+            problem = (
+                f"a sync lock left in {self.path.parent} by a sync that is "
+                f"no longer running could not be removed "
+                f"({self._error_text()})"
+            )
+            remedy = (
+                f"Unattended syncs resume once {self.path.name} there can "
+                "be deleted"
+            )
+        else:
+            problem = (
+                f"the sync lock could not be created in {self.path.parent} "
+                f"({self._error_text()})"
+            )
+            remedy = (
+                "Unattended syncs resume once that directory exists and "
+                "can be written to"
+            )
         return (
-            f"the sync lock could not be created in {self.path.parent} "
-            f"({self._error_text()}), so this unattended run was skipped "
-            "rather than risk overlapping another sync. Unattended syncs "
-            "resume once that directory exists and can be written to. A "
-            "'worsaga sync' you start yourself is not stopped by this: it "
-            "warns and runs without the lock"
+            f"{problem}, so this unattended run was skipped rather than "
+            f"risk overlapping another sync. {remedy}. A 'worsaga sync' you "
+            "start yourself does not wait for the lock: it warns and runs "
+            "without it, provided the cache in that directory can still be "
+            "written"
         )
 
     def skip_message(self) -> str:
@@ -401,8 +440,14 @@ class SyncLock:
         self.holder = None
         return "unavailable"
 
-    def _remove_abandoned(self, holder: dict[str, Any]) -> bool:
-        """Delete the abandoned lock described by *holder*; False if not ours.
+    def _remove_abandoned(self, holder: dict[str, Any]) -> str:
+        """Delete the abandoned lock described by *holder*.
+
+        ``removed`` (or already gone), ``replaced`` when somebody else has
+        taken the lock since it was judged, ``unavailable`` when the file
+        is still the abandoned one and the filesystem will not let it go.
+        The last two used to be one answer, and every caller read it as a
+        sync in progress.
 
         Re-reads immediately before unlinking and only proceeds while the
         file is still the one that was judged abandoned. Without that,
@@ -412,17 +457,21 @@ class SyncLock:
         """
         current = self._read_holder()
         if not current:
-            return True  # somebody else already cleared it
-        if current.get("token") != holder.get("token"):
-            return False  # replaced since we judged it; not ours to remove
+            if not self.path.is_symlink():
+                return "removed"  # somebody else already cleared it
+            # A link whose target is missing reads as "no file", but where
+            # exclusive creation does not follow links it still holds the
+            # name. It is nobody's lock; remove the link itself.
+        elif current.get("token") != holder.get("token"):
+            return "replaced"  # not ours to remove
         try:
             self.path.unlink()
         except FileNotFoundError:
-            return True
+            return "removed"
         except OSError as exc:
-            logger.warning("could not remove the abandoned sync lock: %s", exc)
-            return False
-        return True
+            self._abandoned_in_the_way = True
+            return self._unavailable(exc)
+        return "removed"
 
     def _read_holder(self) -> dict[str, Any]:
         try:

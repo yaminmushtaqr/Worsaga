@@ -261,11 +261,101 @@ class TestOwnershipToken:
         # The loser now acts on the judgement it made a moment ago. A
         # plain unlink here would delete the winner's fresh lock and let
         # the loser create its own - two owners.
-        assert loser._remove_abandoned(holder) is False
+        assert loser._remove_abandoned(holder) == "replaced"
         assert lock_path(SITE, cache).exists()
         record = json.loads(lock_path(SITE, cache).read_text(encoding="utf-8"))
         assert record["token"] == winner._token
         winner.release()
+
+
+class TestAnAbandonedLockThatWillNotGo:
+    """A dead sync's lock that the filesystem will not let anyone delete.
+
+    Nothing is running. Reporting a running sync would have every run
+    skipped for as long as the file stays, each one blaming a process that
+    does not exist, so it is treated as a lock that cannot be had.
+    """
+
+    @pytest.fixture
+    def stuck(self, cache, monkeypatch):
+        """Plant an abandoned lock and make deleting it fail."""
+        from pathlib import Path
+
+        target = _plant_lock(
+            cache, pid=424242, age_seconds=LOCK_TTL_SECONDS + 60,
+            token="abandoned",
+        )
+        monkeypatch.setattr(synclock, "_process_is_gone", lambda pid: True)
+        real_unlink = Path.unlink
+
+        def unlink(self, *args, **kwargs):
+            if self == target:
+                raise PermissionError(13, "Permission denied")
+            return real_unlink(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", unlink)
+        return target
+
+    def test_a_run_somebody_started_goes_ahead_without_it(
+        self, cache, stuck, caplog,
+    ):
+        lock = SyncLock(SITE, cache)
+        with caplog.at_level("WARNING", logger="worsaga.synclock"):
+            assert lock.acquire() is True
+        assert lock.held is False
+        assert lock.skipped_reason is None
+        assert "could not remove the abandoned sync lock" in caplog.text
+        assert "Running without it" in caplog.text
+        lock.release()
+        # Still there, and still the dead sync's: it was not ours to claim.
+        assert json.loads(stuck.read_text(encoding="utf-8"))["token"] == "abandoned"
+
+    def test_an_unattended_run_is_told_the_lock_cannot_be_had(self, cache, stuck):
+        lock = SyncLock(SITE, cache, required=True)
+        assert lock.acquire() is False
+        assert lock.skipped_reason == SKIPPED_UNAVAILABLE
+        message = lock.skip_message()
+        assert "already running" not in message
+        assert "no longer running could not be removed" in message
+        assert "Permission denied" in message
+        assert stuck.name in message and str(stuck.parent) in message
+
+    def test_it_is_not_reported_as_a_sync_in_progress(self, cache, stuck):
+        for required in (False, True):
+            lock = SyncLock(SITE, cache, required=required)
+            lock.acquire()
+            assert lock.skipped_reason != SKIPPED_BUSY
+            assert lock.holder is None
+            lock.release()
+
+    def test_a_dangling_link_at_the_lock_path_is_cleared(self, cache, monkeypatch):
+        # A link whose target is missing reads as "no lock file", but where
+        # exclusive creation does not follow links it still holds the name.
+        # Every run then found a lock, found nobody in it, and reported a
+        # sync in progress with an unknown owner.
+        import errno
+
+        target = lock_path(SITE, cache)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.symlink(target.parent / "nowhere", target)
+        except (OSError, NotImplementedError):
+            pytest.skip("this platform does not let the test create a link")
+        real_open = synclock.open_new_private_file
+
+        def exclusive_create(path, **kwargs):
+            # What POSIX does, said out loud so the test means the same on
+            # a platform that would create the link's target instead.
+            if os.path.islink(path):
+                raise FileExistsError(errno.EEXIST, "File exists")
+            return real_open(path, **kwargs)
+
+        monkeypatch.setattr(synclock, "open_new_private_file", exclusive_create)
+        lock = SyncLock(SITE, cache, required=True)
+        assert lock.acquire() is True
+        assert lock.held is True
+        assert target.is_file() and not target.is_symlink()
+        lock.release()
 
 
 class TestCustomLockPlacement:
@@ -346,6 +436,12 @@ class TestDegradedFilesystem:
         lock.acquire()
         message = lock.skip_message()
         assert message == lock.unavailable_message()
+        # Only what is true of a sync started by hand: it does not wait
+        # for the lock. Whether it then succeeds depends on the cache,
+        # which lives in the same directory as the lock that failed.
+        assert "does not wait for the lock" in message
+        assert "provided the cache in that directory can still be written" in message
+        assert "not stopped by this" not in message
         # The directory and the system's own error: the two things the
         # person reading it can act on.
         assert str(tmp_path) in message

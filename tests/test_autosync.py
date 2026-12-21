@@ -1299,6 +1299,12 @@ class TestCliSurface:
         assert "last outcome: skipped" in captured.out
         assert "lock file could not be created" in captured.err
         assert "worsaga config" in captured.err
+        # A sync started by hand gets past the missing lock, not past a
+        # directory the cache cannot be written to either.
+        assert "not stopped by this" not in captured.err
+        assert "needs the same directory to write the cache" in captured.err
+        # And the limit of this report: it shows what could be recorded.
+        assert "a skipped run leaves no record" in captured.err
 
     def test_status_says_nothing_extra_for_an_ordinary_skip(self, capsys):
         fake = {"platform": "windows", "method": "schtasks",

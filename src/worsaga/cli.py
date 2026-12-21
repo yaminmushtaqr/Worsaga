@@ -2821,8 +2821,13 @@ def cmd_autosync(args: argparse.Namespace) -> None:
                 "file could not be created beside the local cache. "
                 "Unattended syncs stay skipped until that directory exists "
                 "and can be written to ('worsaga config' shows where the "
-                "cache is). A 'worsaga sync' you start yourself is not "
-                "stopped by this.",
+                "cache is). A 'worsaga sync' you start yourself does not "
+                "wait for the lock, but it needs the same directory to "
+                "write the cache.\n"
+                "  This reason is here because the sync state could be "
+                "written. When it cannot be, a skipped run leaves no "
+                "record and this command keeps showing the outcome before "
+                "it; the scheduler's own log has the message then.",
                 file=sys.stderr,
             )
         streak = int(sync_state.get("consecutive_failures") or 0)
