@@ -102,7 +102,11 @@ from worsaga.extraction import (
     SUPPORTED_EXTENSIONS,
     extract_file_structured,
 )
-from worsaga.courses import resolve_course_id, shown_course_code
+from worsaga.courses import (
+    CourseAmbiguousError,
+    resolve_course_id,
+    shown_course_code,
+)
 from worsaga.materials import (
     FileRecordError,
     extract_materials,
@@ -1538,6 +1542,32 @@ class TextIndexStore:
         )
         return int(rows[0][0]) if rows else 0
 
+    @_reads
+    def courses_listed_as(
+        self, scope: str | None, code: str,
+    ) -> list[dict[str, Any]]:
+        """Return each course of *scope* whose documents carry *code*.
+
+        Compared as the course listing shows a code, as a search compares
+        it. One entry per course id, in id order, with a code its
+        documents store. Nothing for a ``None`` *scope*.
+        """
+        if scope is None:
+            return []
+        rows = self._conn.execute(
+            "SELECT course_id, course_shortname FROM documents"
+            f" WHERE site = ? AND {_LISTED_CODE_SQL}(course_shortname) = ?"
+            " ORDER BY course_id, id",
+            (scope, _listed_code(code)),
+        ).fetchall()
+        courses: dict[int, str] = {}
+        for course_id, shortname in rows:
+            courses[int(course_id)] = str(shortname or "")
+        return [
+            {"id": course_id, "shortname": shortname}
+            for course_id, shortname in courses.items()
+        ]
+
     @staticmethod
     def _match_filter(
         match: str,
@@ -2448,6 +2478,27 @@ def search_text_index(
     with TextIndexStore(index_path) as store:
         scope = store.read_scope(site, principal)
         store.check_principal(scope, principal)
+        if course_shortname and course_id is None:
+            # A code is matched as listed, so two courses whose codes
+            # differ only in spacing share one. Searched as a code, both
+            # courses' pages came back as one course's; a code is now a
+            # course id first, and a numeric id is asked for when it is
+            # several. A code no indexed course carries still finds none.
+            listed = store.courses_listed_as(scope, course_shortname)
+            if len(listed) > 1:
+                shown = shown_course_code(course_shortname)
+                named = ", ".join(
+                    f"{shown_course_code(course['shortname'])} "
+                    f"(id {course['id']})"
+                    for course in listed
+                )
+                raise CourseAmbiguousError(
+                    course_shortname, listed,
+                    f"'{shown}' is the short code of more than one indexed "
+                    f"course: {named}. Use the numeric id.",
+                )
+            if listed:
+                course_id = listed[0]["id"]
         if scope is None and len(store.scopes_for(site)) > 1:
             logger.warning(
                 "The search index at %s holds documents for more than one "

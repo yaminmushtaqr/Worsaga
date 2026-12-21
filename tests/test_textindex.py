@@ -274,9 +274,9 @@ class TestTextIndexStore:
             connection.close()
 
     def _put(self, store, *, doc_key="1:doc", pages=None, meta=None,
-             fingerprint="fp1"):
+             fingerprint="fp1", scope=SITE):
         store.upsert_document(
-            SITE, doc_key, fingerprint,
+            scope, doc_key, fingerprint,
             {
                 "course_id": 1,
                 "course_shortname": "ECON101",
@@ -339,6 +339,55 @@ class TestTextIndexStore:
                 SITE, "supply", (1,), course_shortname="CS210 LAB",
             ) == 1
             assert store.search(SITE, "supply", course_shortname="CS210") == []
+
+    def test_a_code_two_courses_are_listed_under_asks_for_an_id(
+        self, index_path,
+    ):
+        # Two courses whose codes differ only in spacing are listed alike.
+        # Searched by that code, both courses' pages came back as one's.
+        from worsaga.courses import CourseAmbiguousError
+
+        with TextIndexStore(index_path) as store:
+            self._put(store, scope=SCOPE, meta={"course_shortname": "CS210 LAB"})
+            self._put(
+                store, scope=SCOPE, doc_key="2:doc",
+                meta={"course_id": 2, "course_shortname": "CS210  LAB"},
+            )
+        with pytest.raises(CourseAmbiguousError) as raised:
+            search_text_index(
+                SITE, "supply", course_shortname="CS210 LAB",
+                index_path=index_path, principal=USERID,
+            )
+        assert sorted(c["id"] for c in raised.value.candidates) == [1, 2]
+        assert "numeric id" in str(raised.value)
+        # Each id still finds its own course.
+        for course_id in (1, 2):
+            hits = search_text_index(
+                SITE, "supply", course_id=course_id, index_path=index_path,
+                principal=USERID,
+            )["hits"]
+            assert {hit["course_id"] for hit in hits} == {course_id}
+
+    def test_a_code_one_course_is_listed_under_finds_that_course(
+        self, index_path,
+    ):
+        # The same course stored under two spellings of its code is still
+        # one course, and a code no course carries still finds nothing.
+        with TextIndexStore(index_path) as store:
+            self._put(store, scope=SCOPE, meta={"course_shortname": "CS210 LAB"})
+            self._put(
+                store, scope=SCOPE, doc_key="1:other",
+                meta={"course_shortname": "CS210\tLAB", "file_name": "b.pdf"},
+            )
+        hits = search_text_index(
+            SITE, "supply", course_shortname="cs210  lab",
+            index_path=index_path, principal=USERID,
+        )["hits"]
+        assert {hit["file_name"] for hit in hits} == {"week3.pdf", "b.pdf"}
+        assert search_text_index(
+            SITE, "supply", course_shortname="AA101", index_path=index_path,
+            principal=USERID,
+        )["hits"] == []
 
     def test_reindex_replaces_pages(self, index_path):
         with TextIndexStore(index_path) as store:

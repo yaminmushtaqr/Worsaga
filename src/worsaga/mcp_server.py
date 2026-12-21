@@ -252,6 +252,11 @@ from worsaga.messages import (
     as _get_notifications_without_forum_posts,
 )
 
+
+#: Every tool argument that names a Moodle object by its id.
+_ID_ARGUMENTS = ("course_id", "assignment_id", "forum_id")
+
+
 class RedactingFastMCP(FastMCP):
     """A FastMCP whose tool-call failures cannot carry a credential.
 
@@ -270,9 +275,25 @@ class RedactingFastMCP(FastMCP):
     failures keep their exact wording. The replacement is a
     :class:`ToolError` because that is what this boundary already raises
     and what FastMCP turns into an ``isError`` response.
+
+    It is also the one place an argument is seen as the host sent it. The
+    validation that follows reads a JSON Boolean as an ``int`` for an
+    ``int | str`` argument, so ``course_id: false`` arrived as ``0``,
+    which a search reads as every course, and ``true`` as course ``1``.
+    The tools' own refusal of a Boolean never saw one. No id is a
+    Boolean, so one sent for an id is refused here, before that reading.
     """
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        for key in _ID_ARGUMENTS:
+            value = (arguments or {}).get(key)
+            if isinstance(value, bool):
+                sent = "true" if value else "false"
+                raise ToolError(
+                    f"{key} was {sent}, which names nothing: send a numeric "
+                    "id" + (" or a short code" if key == "course_id" else "")
+                    + "."
+                )
         try:
             return await super().call_tool(name, arguments)
         except Exception as exc:
@@ -422,6 +443,9 @@ ERROR_CODES = (
     # lists the categories on offer and never repeats what was sent.
     "invalid_categories",
     "invalid_output_dir",   # output_dir escaped the downloads directory
+    # download_material or export_study_pack could not create or write
+    # the folder or the file it saves into. The message names neither.
+    "destination_unavailable",
     # A local store this call needed could not be used: the search index
     # (index_unavailable) or the sync cache (cache_unavailable) was
     # written by a newer Worsaga and does not hold what this one reads,
@@ -1146,19 +1170,36 @@ def _course_ambiguous(exc: CourseAmbiguousError) -> dict[str, Any]:
     ``shortname`` without a separate ``list_courses`` round-trip. Each is
     spelt as :func:`list_courses` spells it (:func:`course_record`), so a
     code taken from here names the course it does there.
+
+    Bounded as a material candidate list is (:func:`_bounded_candidates`):
+    a prefix shared by hundreds of courses came back far past the bound,
+    the error itself naming every code. The error names none, since the
+    candidates carry them, and says what to send instead: an id always
+    names one course, where two courses can share a code.
     """
-    return {
-        "error": str(exc),
-        "error_code": "course_ambiguous",
-        "candidates": [
-            {
-                "id": as_int(course.get("id"), 0),
-                "shortname": shown_course_code(course.get("shortname")),
-                "fullname": plain_text(course.get("fullname")),
-            }
-            for course in exc.candidates
-        ],
-    }
+    candidates = [
+        {
+            "id": as_int(course.get("id"), 0),
+            "shortname": shown_course_code(course.get("shortname")),
+            "fullname": plain_text(course.get("fullname")),
+        }
+        for course in exc.candidates
+    ]
+    return _bounded_candidates(
+        {
+            "error": (
+                f"The course given is ambiguous: it matches {len(candidates)} "
+                "courses, so none was chosen. Pass the id of the one meant "
+                "as course_id."
+            ),
+            "error_code": "course_ambiguous",
+            "candidates": candidates,
+        },
+        narrow=(
+            "A longer short code matches fewer, and list_courses lists "
+            "every course with its id."
+        ),
+    )
 
 
 def _resolve_course_arg(
@@ -1951,10 +1992,11 @@ def download_material(
     candidate list so the caller can refine with *match* or *index*.
 
     The result's ``local_path`` is the saved file's absolute path on this
-    machine, because an agent working here has to be able to open it; a
-    refused *output_dir* names the downloads directory for the same
-    reason. These are real local paths, and they go wherever this result
-    goes.
+    machine, because an agent working here has to be able to open it. It
+    is a real local path, and it goes wherever this result goes. Nothing
+    else names a folder: a refused *output_dir* is
+    ``invalid_output_dir``, and a file that could not be written where
+    it was to go is ``destination_unavailable``.
 
     A file that acts when it is opened - a program or installer, a
     script, a shortcut, an Office file with macros, a disk image, judged
@@ -1984,20 +2026,9 @@ def download_material(
         downloads directory. Files are always saved under that
         directory — absolute paths and path traversal are rejected.
     """
-    downloads_root = default_downloads_dir()
-    if output_dir:
-        candidate = (downloads_root / output_dir).resolve()
-        if not candidate.is_relative_to(downloads_root.resolve()):
-            return {
-                "error": (
-                    "output_dir must be a relative path inside the Worsaga "
-                    f"downloads directory ({downloads_root})."
-                ),
-                "error_code": "invalid_output_dir",
-            }
-        dest_dir: Path = candidate
-    else:
-        dest_dir = downloads_root
+    dest_dir = _destination(output_dir)
+    if isinstance(dest_dir, dict):
+        return dest_dir
 
     client = _get_client()
     resolved, error = _resolve_course_arg(client, course_id)
@@ -2016,8 +2047,60 @@ def download_material(
         return {"error": str(exc), "error_code": exc.code}
     except RuntimeError as exc:
         return {"error": str(exc)}
+    except OSError:
+        # The fetch reports its own failures as DownloadError, so what is
+        # left is the folder or the file it was being saved as.
+        return _destination_unavailable("file")
 
     return result
+
+
+#: What a tool says about an *output_dir* it will not write into. No
+#: path: the downloads directory is under the user's home directory, and
+#: ``worsaga config`` shows it to the person who may know where it is.
+_INVALID_OUTPUT_DIR = (
+    "output_dir must be a relative path inside Worsaga's downloads "
+    "directory, with no '..' that leads out of it; leave it empty to save "
+    "there directly. 'worsaga config' shows where that directory is."
+)
+
+
+def _destination(output_dir: str) -> Path | dict[str, Any]:
+    """Return where a tool saves into, or the refusal of *output_dir*.
+
+    Inside Worsaga's own downloads directory always: an absolute path, a
+    path that climbs out, and one the system cannot make sense of are
+    refused alike, in words that name no folder.
+    """
+    downloads_root = default_downloads_dir()
+    if not output_dir:
+        return downloads_root
+    try:
+        candidate = (downloads_root / output_dir).resolve()
+        inside = candidate.is_relative_to(downloads_root.resolve())
+    except (OSError, ValueError):
+        inside = False
+    if not inside:
+        return {"error": _INVALID_OUTPUT_DIR, "error_code": "invalid_output_dir"}
+    return candidate
+
+
+def _destination_unavailable(what: str) -> dict[str, Any]:
+    """Return the error for a *what* that could not be saved where asked.
+
+    Whatever the system said is not passed on: it names the folder or the
+    file, which is under the user's home directory.
+    """
+    return {
+        "error": (
+            f"The {what} could not be saved: the downloads directory, or the "
+            "folder output_dir names inside it, could not be created or "
+            "written to (it may be read-only, full, or not a folder). "
+            "'worsaga config' shows where that directory is; "
+            "WORSAGA_DOWNLOADS_DIR in this server's environment moves it."
+        ),
+        "error_code": "destination_unavailable",
+    }
 
 
 def _select_week_material(
@@ -2083,15 +2166,22 @@ def _size_as_sent(value: Any) -> int:
     return len(json.dumps(value, default=str, indent=2))
 
 
-def _bounded_candidates(answer: dict[str, Any]) -> dict[str, Any]:
+#: How a host sees the rest of a bounded material candidate list.
+_NARROW_MATERIALS = "Narrow with match to see them."
+
+
+def _bounded_candidates(
+    answer: dict[str, Any], *, narrow: str = _NARROW_MATERIALS,
+) -> dict[str, Any]:
     """Return a selection error whose candidates fit the response bound.
 
     The bound :func:`_bound_extract_response` holds a result to: a folder
     of a thousand files otherwise came back as one answer far past it.
     The candidates kept are the first ones, so the ``index`` each shows is
     still the one to pass; ``candidates_omitted`` and the error say how
-    many more there are. Made fit to leave first, as the tool wrapper
-    would make it afterwards, so the size measured is the size sent.
+    many more there are, and *narrow* how to reach them. Made fit to
+    leave first, as the tool wrapper would make it afterwards, so the
+    size measured is the size sent.
     """
     answer = redact_payload(answer, redact_keys=True)
     every = list(answer.get("candidates") or [])
@@ -2105,25 +2195,25 @@ def _bounded_candidates(answer: dict[str, Any]) -> dict[str, Any]:
     fits, over = 0, len(every)
     while fits < over:
         middle = (fits + over + 1) // 2
-        _list_candidates(answer, said, every, middle)
+        _list_candidates(answer, said, every, middle, narrow)
         if _size() <= MAX_EXTRACT_RESPONSE_CHARS:
             fits = middle
         else:
             over = middle - 1
-    _list_candidates(answer, said, every, fits)
+    _list_candidates(answer, said, every, fits, narrow)
     return answer
 
 
 def _list_candidates(
     answer: dict[str, Any], said: str, every: list[Any], count: int,
+    narrow: str,
 ) -> None:
     """Put the first *count* of *every* in *answer*, saying what is left out."""
     left = len(every) - count
     answer["candidates"] = every[:count]
     answer["candidates_omitted"] = left
     answer["error"] = (
-        f"{said} The first {count} are listed; {left} more are not. Narrow "
-        "with match to see them."
+        f"{said} The first {count} are listed; {left} more are not. {narrow}"
     )
 
 
@@ -3014,10 +3104,11 @@ def export_study_pack(
     pack metadata; set ``include_markdown=True`` to also return the
     full Markdown inline. No tokens or authenticated URLs appear in
     the pack or the response. ``path`` is the pack's absolute path on
-    this machine, so that an agent working here can open it, and a
-    refused *output_dir* names the downloads directory for the same
-    reason. These are real local paths, and they go wherever this
-    result goes.
+    this machine, so that an agent working here can open it. It is a
+    real local path, and it goes wherever this result goes. Nothing else
+    names a folder: a refused *output_dir* is ``invalid_output_dir``,
+    and a pack that could not be written where it was to go is
+    ``destination_unavailable``.
 
     Parameters
     ----------
@@ -3042,20 +3133,9 @@ def export_study_pack(
     file that ``download_material()`` would refuse as one that acts when
     opened is left out of the pack, and a ``warnings`` entry says so.
     """
-    downloads_root = default_downloads_dir()
-    if output_dir:
-        candidate = (downloads_root / output_dir).resolve()
-        if not candidate.is_relative_to(downloads_root.resolve()):
-            return {
-                "error": (
-                    "output_dir must be a relative path inside the Worsaga "
-                    f"downloads directory ({downloads_root})."
-                ),
-                "error_code": "invalid_output_dir",
-            }
-        dest_dir: Path = candidate
-    else:
-        dest_dir = downloads_root
+    dest_dir = _destination(output_dir)
+    if isinstance(dest_dir, dict):
+        return dest_dir
 
     client = _get_client()
     resolved, error = _resolve_course_arg(client, course_id)
@@ -3076,9 +3156,12 @@ def export_study_pack(
     except RuntimeError as exc:
         return {"error": str(exc)}
 
-    path = _write_study_pack(
-        result["markdown"], dest_dir, result["suggested_filename"],
-    )
+    try:
+        path = _write_study_pack(
+            result["markdown"], dest_dir, result["suggested_filename"],
+        )
+    except OSError:
+        return _destination_unavailable("study pack")
     if not include_markdown:
         result = {
             key: value for key, value in result.items() if key != "markdown"

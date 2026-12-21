@@ -2374,3 +2374,171 @@ class TestSyncNowSelector:
 
     def test_store_feedback_is_passed_through(self):
         assert self._run_sync_now(store_feedback=True)["store_feedback"] is True
+
+
+class TestWhatAHostIsToldAboutWhereFilesGo:
+    """Through a real client session, as a host receives the answer.
+
+    A refused ``output_dir`` said where the downloads directory was, and a
+    folder that could not be written came back as the system's own
+    message, path and all. Only a file that was saved is named.
+    """
+
+    CALLS = {
+        "download_material": (
+            {"course_id": 101, "week": "3", "match": "lecture-slides"},
+            "local_path",
+        ),
+        "export_study_pack": ({"course_id": 101, "week": "3"}, "path"),
+    }
+
+    @staticmethod
+    def _call(server, tool, arguments, downloads):
+        from test_mcp_server import call_through_a_client
+        from worsaga.demo import DemoMoodleClient
+
+        with patch.object(
+            server, "_get_client", return_value=DemoMoodleClient(),
+        ), patch.object(server, "default_downloads_dir", return_value=downloads):
+            received = call_through_a_client(server, tool, arguments)
+        assert received.isError is False
+        shown = [received.structuredContent, [b.text for b in received.content]]
+        return received.structuredContent, shown
+
+    @pytest.mark.parametrize("tool", sorted(CALLS))
+    @pytest.mark.parametrize("output_dir", ["../other", "elsewhere-absolute"])
+    def test_a_refused_output_dir_names_no_folder(
+        self, server_with, tmp_path, tool, output_dir,
+    ):
+        from test_mcp_server import _names_no_local_path
+
+        server = server_with("materials")
+        downloads = tmp_path / "downloads"
+        if output_dir == "elsewhere-absolute":
+            output_dir = str(tmp_path / "elsewhere")
+        arguments, _ = self.CALLS[tool]
+        answer, shown = self._call(
+            server, tool, {**arguments, "output_dir": output_dir}, downloads,
+        )
+        assert answer["error_code"] == "invalid_output_dir"
+        assert _names_no_local_path(shown, downloads, tmp_path)
+        assert "'worsaga config'" in answer["error"]
+
+    @pytest.mark.parametrize("tool", sorted(CALLS))
+    def test_a_folder_that_cannot_be_written_names_none(
+        self, server_with, tmp_path, tool,
+    ):
+        from test_mcp_server import _names_no_local_path
+
+        server = server_with("materials")
+        # A file where the downloads directory should be.
+        downloads = tmp_path / "downloads"
+        downloads.write_text("not a folder", encoding="utf-8")
+        arguments, _ = self.CALLS[tool]
+        answer, shown = self._call(server, tool, arguments, downloads)
+        assert answer["error_code"] == "destination_unavailable"
+        assert answer["error_code"] in server.ERROR_CODES
+        assert _names_no_local_path(shown, downloads, tmp_path)
+
+    @pytest.mark.parametrize("tool", sorted(CALLS))
+    def test_a_saved_file_is_still_named(self, server_with, tmp_path, tool):
+        from pathlib import Path
+
+        server = server_with("materials")
+        downloads = tmp_path / "downloads"
+        arguments, field = self.CALLS[tool]
+        answer, _ = self._call(
+            server, tool, {**arguments, "output_dir": "week3"}, downloads,
+        )
+        assert "error" not in answer
+        saved = Path(answer[field])
+        assert saved.parent == (downloads / "week3").resolve()
+        assert saved.is_file()
+
+
+class TestACourseArgumentAsAHostSendsIt:
+    """Through a real client session, before and after the SDK reads it."""
+
+    @pytest.mark.parametrize("sent", [True, False])
+    def test_a_boolean_course_id_is_refused_before_it_is_read(
+        self, server_with, sent,
+    ):
+        # Read as an int, false was 0, which a search reads as every
+        # course, and true was course 1.
+        from test_mcp_server import call_through_a_client
+        from worsaga.demo import DemoMoodleClient
+
+        server = server_with(None)
+        reached = []
+
+        def _search(*args, **kwargs):
+            reached.append(kwargs)
+            raise AssertionError("the index was searched")
+
+        with patch.object(
+            server, "_get_client", return_value=DemoMoodleClient(),
+        ), patch.object(server, "_search_text_index", _search):
+            received = call_through_a_client(
+                server, "search_text", {"query": "supply", "course_id": sent},
+            )
+        assert reached == []
+        assert received.isError is True
+        assert "course_id" in received.content[0].text
+
+    def test_every_id_argument_is_checked(self):
+        import inspect
+
+        named = {
+            parameter
+            for name in mcp_server.ALL_TOOLS
+            for parameter in inspect.signature(
+                getattr(mcp_server, name),
+            ).parameters
+            if parameter.endswith("_id")
+        }
+        assert named == set(mcp_server._ID_ARGUMENTS)
+
+    def test_course_ambiguity_is_bounded_like_a_result(self, server_with):
+        from test_mcp_server import _FakeClient, call_through_a_client
+
+        server = server_with("materials")
+        courses = [
+            {"id": 1000 + n, "shortname": f"AA101_{n:04d}",
+             "fullname": "Readings in " + "economics " * 30}
+            for n in range(900)
+        ]
+        with patch.object(
+            server, "_get_client", return_value=_FakeClient(courses=courses),
+        ):
+            received = call_through_a_client(
+                server, "extract_material", {"course_id": "AA101", "week": "3"},
+            )
+        answer = received.structuredContent
+        assert answer["error_code"] == "course_ambiguous"
+        sent = sum(len(block.text) for block in received.content)
+        assert sent <= server.MAX_EXTRACT_RESPONSE_CHARS
+        listed = answer["candidates"]
+        assert 0 < len(listed) < 900
+        assert answer["candidates_omitted"] == 900 - len(listed)
+        assert [c["id"] for c in listed] == list(range(1000, 1000 + len(listed)))
+        # Course advice, not material advice, and no code in the error.
+        assert "course_id" in answer["error"]
+        assert "list_courses" in answer["error"]
+        assert "with match" not in answer["error"]
+        assert "AA101_" not in answer["error"]
+
+    def test_a_small_ambiguity_lists_every_course(self):
+        from test_mcp_server import _FakeClient
+
+        courses = [
+            {"id": 30, "shortname": "CS210_2526", "fullname": "AI 25/26"},
+            {"id": 31, "shortname": "CS210_2425", "fullname": "AI 24/25"},
+        ]
+        with patch.object(
+            mcp_server, "_get_client", return_value=_FakeClient(courses=courses),
+        ):
+            answer = mcp_server.get_grades("CS210")
+        assert answer["error_code"] == "course_ambiguous"
+        assert [c["id"] for c in answer["candidates"]] == [30, 31]
+        assert "candidates_omitted" not in answer
+        assert "2 courses" in answer["error"]
