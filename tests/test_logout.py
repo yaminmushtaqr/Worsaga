@@ -635,17 +635,25 @@ class TestTheTokenInTheCredentialStore:
     def test_a_token_only_the_store_holds_is_never_printed(
         self, memory_store, monkeypatch, capsys,
     ):
+        """Each command starts with nothing remembered, as it would in a
+        process of its own, and finds the token in the store itself."""
+        from worsaga.redact import forget_secrets
+
         url = f"{SITE}/{self.TOKEN}"
         self._pointing(monkeypatch, url=url)
         memory_store.entries[self._entry(url)] = self.TOKEN
 
         shown = []
         for argv in (["purge", "--cache"], ["--json", "purge"], ["logout"]):
+            forget_secrets()
             _, out, err = _run(argv, capsys)
             shown.append(out + err)
 
         assert "Current account:" in shown[0]
         assert all(self.TOKEN not in text for text in shown)
+        # The address the token is pasted into is printed, struck out.
+        assert f"{SITE}/{REDACTED}/user/managetoken.php" in shown[1]
+        assert f"{SITE}/{REDACTED}/user/managetoken.php" in shown[2]
 
 
 class TestDemoMode:

@@ -661,8 +661,10 @@ enough that editing feedback still shows up as a grade change — but not the
 words. The digest is made with a random key kept with your configuration,
 never in the cache: in `feedback.key` beside `config.json`, or in the
 credential store beside the token when the token is kept there. So someone
-who can read the cache cannot check a guess at what an instructor wrote, or
-see which grades share a comment. Losing the key (a deleted file, another
+who can read the cache cannot check a guess at what an instructor wrote.
+They can still see which grades share a comment: the same words under the
+same key give the same digest, which is what lets an edit show up at all.
+Losing the key (a deleted file, another
 machine) costs one round of "updated" reports for the grades that have
 feedback, on the next sync, and nothing else; demo mode uses a fixed key of
 its own and never touches yours.
@@ -682,8 +684,10 @@ Those rows are re-fingerprinted to the new shape at the same time, so the
 first sync afterwards is an ordinary comparison: nothing is reported for a
 gradebook that did not change, and an edit made across the upgrade is
 reported once. The unkeyed digests a version before the key stored are
-keyed the same way, in place, the first time the cache is opened — rows for
-courses you have left and the recorded change history included.
+keyed the same way, in place, once there is a key: the first time the cache
+is opened after a sync that collects grades has made one (a read such as
+`worsaga changes` makes none, and leaves them as they were until then) —
+rows for courses you have left and the recorded change history included.
 There is one exception from the version that began removing terminal
 control sequences and invisible direction-override characters from Moodle's
 text, and reading HTML entities and tags in the right order. A change is
@@ -935,7 +939,11 @@ from 3.42 the first deletion made that way (an updated or removed file)
 changes the format of its full-text tables. Opening such an
 index with an older Python (another installation, or another machine
 sharing the file) says so and changes nothing; delete it and build it again
-there with `worsaga purge --index --yes` and `worsaga index`.
+there with `worsaga purge --index --yes` and `worsaga index`. That SQLite
+cannot delete some of the index's documents and keep the rest either, so
+if the index also holds another account's documents, or older ones no
+account can read, the purge says to add `--all-accounts` or
+`--quarantined` and removes the file whole.
 
 `worsaga study-pack` exports a single Markdown document for a teaching week:
 deterministic study notes, a materials overview, and the full extracted
@@ -1329,7 +1337,9 @@ What that does and does not do:
   another site or account is left alone. If the config file says the
   token is in the credential store and the store cannot be reached, or
   has no such entry, logout says so and exits 1, and the file keeps saying
-  where the token is.
+  where the token is. The same goes for the feedback key's entry beside
+  it: one that cannot be read or removed is said, the logout exits 1,
+  and the file keeps the note that finds it.
   Neither contacts Moodle, so the token keeps working
   until you reset it on the site's *Security keys* page
   (`https://<your-moodle-site>/user/managetoken.php`), which `logout`

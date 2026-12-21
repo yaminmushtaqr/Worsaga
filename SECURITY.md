@@ -142,14 +142,17 @@ worthless.
   the configuration — `feedback.key` beside the config file, or the
   credential store beside the token when the token is kept there — and
   never in the cache, so reading the cache does not let anyone confirm a
-  guess at what an instructor wrote or see which grades share a comment.
+  guess at what an instructor wrote. It does still show which grades share
+  a comment: the same words under the same key give the same digest, which
+  is what lets an edit show up.
   The key is registered with the output redactor wherever it is read, and
   `worsaga config` says where it is without printing it. Someone who can
   read both the cache and the key file can still check a guess; on Windows
   the config file and the cache share a folder, which is one reason to keep
   the token, and with it the key, in the credential store. Digests an older
-  version stored without a key are keyed in place when the cache is first
-  opened.
+  version stored without a key are keyed in place once there is a key: the
+  first time the cache is opened after a sync that collects grades has made
+  one. Until then they stay as they were.
 - Prefer the guided `worsaga setup` flow.
 - Do not paste `worsaga --json` output publicly if it includes course, grade,
   message, material, or internal Moodle information.
