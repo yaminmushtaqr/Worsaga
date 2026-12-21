@@ -1576,13 +1576,14 @@ class TestRedirectsRefused:
     def test_the_refusal_never_reports_the_presigned_query(
         self, redirect_client, caplog,
     ):
-        """Item 7b: origin and path get reported, the query never does.
+        """The origin gets reported; the path and the query never do.
 
         A cross-host presigned URL's query *is* a temporary credential, and
         it is the kind the redactor deliberately cannot match — no
         token-ish parameter name, nothing token-shaped. So the check is
         that it was never built into any report in the first place: not the
-        message, not the repr, not anything at WARNING or above.
+        message, not the repr, not anything at WARNING or above. The path
+        goes the same way, for the same reason: it is server-chosen text.
         """
         target = (
             f"http://files.cdn-example.net/bucket/123/file.txt?{PRESIGNED_QUERY}"
@@ -1604,11 +1605,12 @@ class TestRedirectsRefused:
         assert logged.strip()
 
         for surface in (str(error), repr(error), logged):
-            assert "http://files.cdn-example.net/bucket/123/file.txt" in surface
+            assert " to http://files.cdn-example.net: " in surface
             for secret in (
                 "X-Amz-Signature", "9f8e7d6c5b4a39281706",
                 "X-Amz-Credential", "AKIAEXAMPLE",
                 "X-Amz-Algorithm", "X-Amz-Expires", "?",
+                "bucket", "/123",
             ):
                 assert secret not in surface, (secret, surface)
 
@@ -1639,11 +1641,11 @@ class TestWebServiceRedirectsRefused:
         message = str(error)
         assert "302" in message
         assert "core_webservice_get_site_info" in message
-        # Sanitized: origin (with its explicit port) and path, no query.
-        assert (
-            "https://relocated.example.net:8443/webservice/rest/server.php"
-            in message
-        )
+        # Sanitized: the origin (with its explicit port), and no more of
+        # the destination than that — no path, no query.
+        assert " to https://relocated.example.net:8443: " in message
+        assert error.target == "https://relocated.example.net:8443"
+        assert "server.php" not in message
         assert "wstoken" not in message
         assert REDIRECT_TOKEN not in message
         assert "?" not in message
@@ -2278,6 +2280,377 @@ def _refused_api_call(client, location, *, status=302):
     return exc_info.value
 
 
+def test_the_sweep_reaches_past_the_decoding_bound():
+    """Guards the sweeps themselves against a bound raised past them."""
+    from worsaga.redact import MAX_DECODE_PASSES
+
+    assert max(ENCODING_DEPTHS) > MAX_DECODE_PASSES + 1
+
+
+class TestAnEncodedTokenInTheDisplayName:
+    """The name is decoded once for display; the token can be deeper.
+
+    A name written ``%2561%2562…`` decodes once to ``%61%62…``, which
+    matches no spelling of the token and is one more decode away from it.
+    So the name is read at every depth, and one that holds the token at
+    any of them — or is still changing when the reader gives up — is not
+    reported at all.
+    """
+
+    @pytest.mark.parametrize("code", sorted(DOWNLOAD_ERROR_CODES))
+    @pytest.mark.parametrize("depth", ENCODING_DEPTHS)
+    def test_no_depth_of_encoding_reaches_a_download_failure(
+        self, hex_token_client, caplog, code, depth,
+    ):
+        fileurl, script, kwargs = _token_named_failure(
+            code, _escaped(HEX_TOKEN, depth),
+        )
+        forget_secrets()
+
+        transport = _HopTransport(script)
+        with caplog.at_level(logging.DEBUG):
+            with patch("worsaga.client._open_url", side_effect=transport):
+                with pytest.raises(DownloadError) as exc_info:
+                    hex_token_client.download_file(fileurl, **kwargs)
+
+        error = exc_info.value
+        assert error.code == code
+        assert not _holds_token(_readable_text(error, caplog))
+        _assert_nothing_chained(error)
+
+    @pytest.mark.parametrize("upper", [False, True])
+    def test_a_name_escaped_in_either_case_is_withheld(
+        self, hex_token_client, upper,
+    ):
+        fileurl, script, kwargs = _token_named_failure(
+            "not_found", _escaped(HEX_TOKEN, 3, upper=upper),
+        )
+        forget_secrets()
+        with patch("worsaga.client._open_url", side_effect=_HopTransport(script)):
+            with pytest.raises(DownloadError) as exc_info:
+                hex_token_client.download_file(fileurl, **kwargs)
+        message = str(exc_info.value)
+        assert not _holds_token(message)
+        assert "'(file)'" in message
+
+    def test_a_token_escaped_unevenly_is_still_found(self, hex_token_client):
+        """Half as written, half escaped three times: no one spelling."""
+        half = len(HEX_TOKEN) // 2
+        name = "notes-" + HEX_TOKEN[:half] + _escaped(HEX_TOKEN[half:], 3) + ".pdf"
+        fileurl, script, kwargs = _token_named_failure("not_found", name)
+        forget_secrets()
+        with patch("worsaga.client._open_url", side_effect=_HopTransport(script)):
+            with pytest.raises(DownloadError) as exc_info:
+                hex_token_client.download_file(fileurl, **kwargs)
+        message = str(exc_info.value)
+        assert not _holds_token(message)
+        assert "'(file)'" in message
+
+    @pytest.mark.parametrize("written,shown", [
+        ("100%25.pdf", "100%.pdf"),
+        ("100%2525.pdf", "100%25.pdf"),
+        ("lecture%20notes.pdf", "lecture notes.pdf"),
+        ("50%25%20off%20%26%20more.pdf", "50% off & more.pdf"),
+        ("q%26a%3Dweek%2B3.pdf", "q&a=week+3.pdf"),
+        ("r%C3%A9sum%C3%A9.pdf", "r\u00e9sum\u00e9.pdf"),
+        ("plain.pdf", "plain.pdf"),
+    ])
+    def test_an_ordinary_name_with_escapes_is_shown_decoded_once(
+        self, hex_token_client, written, shown,
+    ):
+        """Guards the guard: a percent sign is not a credential.
+
+        The name is still shown decoded exactly once, as it always was —
+        reading deeper is for *finding* a token, never for display.
+        """
+        fileurl, script, kwargs = _token_named_failure("not_found", written)
+        forget_secrets()
+        with patch("worsaga.client._open_url", side_effect=_HopTransport(script)):
+            with pytest.raises(DownloadError) as exc_info:
+                hex_token_client.download_file(fileurl, **kwargs)
+        message = str(exc_info.value)
+        assert f"'{shown}'" in message, message
+        assert REDACTED not in message
+        assert "(file)" not in message
+
+    def test_a_name_still_changing_at_the_bound_is_withheld(self):
+        """Nothing was found — and nothing can be promised either."""
+        from worsaga.client import _download_display_name
+
+        harmless = "week 3 notes.pdf"
+        deep = _escaped(harmless, max(ENCODING_DEPTHS))
+        url = f"https://moodle.example.com/pluginfile.php/123/{deep}"
+        assert _download_display_name(url) == "(file)"
+        # The same name, a few layers down, is ordinary and is shown.
+        shallow = _escaped(harmless, 3)
+        url = f"https://moodle.example.com/pluginfile.php/123/{shallow}"
+        assert _download_display_name(url) == _escaped(harmless, 2)
+
+
+#: Where in a redirect target a credential can sit. ``{t}`` is the token in
+#: whatever spelling the test is walking.
+_TOKEN_PLACEMENTS = {
+    "host label": "https://{t}.files.cdn-example.net/bucket/notes.pdf",
+    "whole host": "https://{t}/bucket/notes.pdf",
+    "user name": "https://{t}@files.cdn-example.net/bucket/notes.pdf",
+    "password": "https://reader:{t}@files.cdn-example.net/bucket/notes.pdf",
+    "port": "https://files.cdn-example.net:{t}/bucket/notes.pdf",
+    "path, cleartext": "http://files.cdn-example.net/{t}/notes.pdf",
+    "path, https": "https://files.cdn-example.net/{t}/notes.pdf",
+    "query": "http://files.cdn-example.net/bucket/notes.pdf?sig={t}",
+    "fragment": "http://files.cdn-example.net/bucket/notes.pdf#{t}",
+    "own host, user name": (
+        "https://{t}@moodle.example.com/pluginfile.php/1/notes.pdf"
+    ),
+}
+
+
+class TestARefusedRedirectNamesItsOriginAndNothingElse:
+    """What a refusal says about where the site tried to send the request.
+
+    The scheme, host and port — and those only once the authority has
+    been validated, because an authority that failed validation is one
+    whose spelling cannot be trusted either. Never the path, the query or
+    the fragment: a path is server-chosen text exactly as a query is, and
+    a token escaped into one reads back in a single decode.
+    """
+
+    @pytest.mark.parametrize("placement", sorted(_TOKEN_PLACEMENTS))
+    @pytest.mark.parametrize("depth", ENCODING_DEPTHS)
+    def test_a_refused_download_never_reports_a_token_in_its_target(
+        self, hex_token_client, caplog, placement, depth,
+    ):
+        location = _TOKEN_PLACEMENTS[placement].format(
+            t=_escaped(HEX_TOKEN, depth),
+        )
+        forget_secrets()
+        with caplog.at_level(logging.DEBUG):
+            error = _refused_download(hex_token_client, location)
+        text = _readable_text(error, caplog)
+        assert not _holds_token(text), text
+        assert "notes.pdf" not in text
+        assert "bucket" not in text
+        _assert_nothing_chained(error)
+
+    @pytest.mark.parametrize("placement", sorted(_TOKEN_PLACEMENTS))
+    @pytest.mark.parametrize("depth", ENCODING_DEPTHS)
+    def test_a_refused_web_service_call_never_reports_one_either(
+        self, hex_token_client, caplog, placement, depth,
+    ):
+        location = _TOKEN_PLACEMENTS[placement].format(
+            t=_escaped(HEX_TOKEN, depth),
+        )
+        forget_secrets()
+        with caplog.at_level(logging.DEBUG):
+            error = _refused_api_call(hex_token_client, location)
+        text = _readable_text(error, caplog)
+        assert not _holds_token(text), text
+        assert "notes.pdf" not in text
+        assert "bucket" not in text
+        _assert_nothing_chained(error)
+
+    @pytest.mark.parametrize("location,origin", [
+        ("http://files.cdn-example.net/bucket/objects/notes.pdf",
+         "http://files.cdn-example.net"),
+        ("http://files.cdn-example.net:8080/bucket/objects/notes.pdf?a=b#c",
+         "http://files.cdn-example.net:8080"),
+        ("https://[2001:db8::1]:8443/bucket/objects/notes.pdf",
+         "https://[2001:db8::1]:8443"),
+        ("https://10.0.0.1/bucket/objects/notes.pdf", "https://10.0.0.1"),
+        ("HTTP://Files.CDN-Example.NET/bucket/objects/notes.pdf",
+         "http://files.cdn-example.net"),
+    ])
+    def test_a_validated_target_is_reported_as_its_origin(
+        self, redirect_client, caplog, location, origin,
+    ):
+        with caplog.at_level(logging.WARNING):
+            error = _refused_download(redirect_client, location)
+        assert error.code == "redirect"
+        logged = "\n".join(record.getMessage() for record in caplog.records)
+        for surface in (str(error), logged):
+            assert f" to {origin}: " in surface, surface
+            for piece in ("bucket", "objects", "notes.pdf", "a=b", "?", "#"):
+                assert piece not in surface, (piece, surface)
+
+    def test_the_target_attribute_is_the_origin_too(self, redirect_client):
+        error = _refused_api_call(
+            redirect_client,
+            "https://login.example.net:8443/saml/start?SAMLRequest=abc#top",
+        )
+        assert error.target == "https://login.example.net:8443"
+        assert " to https://login.example.net:8443: " in str(error)
+
+    @pytest.mark.parametrize("location", [
+        "https://files%2Ecdn-example%2Enet/bucket/notes.pdf",
+        "https://reader:hunter2@files.cdn-example.net/bucket/notes.pdf",
+        "https://files.cdn-example.net:99999/bucket/notes.pdf",
+        "https://files.cdn-example.net:port/bucket/notes.pdf",
+        "https://files.cdn-example.net/bucket/no tes.pdf",
+        "gopher:files.cdn-example.net/bucket/notes.pdf",
+    ])
+    def test_a_target_that_failed_validation_is_not_named_at_all(
+        self, redirect_client, caplog, location,
+    ):
+        """An authority that cannot be trusted is not one to repeat."""
+        with caplog.at_level(logging.DEBUG):
+            download = _refused_download(redirect_client, location)
+            api = _refused_api_call(redirect_client, location)
+        assert api.target == ""
+        text = _readable_text(download, caplog) + _readable_text(api)
+        for piece in ("cdn-example", "reader", "hunter2", "bucket", "notes",
+                      "99999", "[::1", " to "):
+            assert piece not in text, (piece, text)
+        # Each is still a refusal somebody can act on.
+        assert "did not follow the HTTP 302 answer" in str(download)
+        assert "must not be redirected" in str(api)
+        _assert_nothing_chained(download)
+        _assert_nothing_chained(api)
+
+    def test_a_host_that_would_be_transcoded_is_not_named(self, redirect_client):
+        """Full-width digits fold to ASCII on the way to the resolver.
+
+        So a host spelled with them is not the host that would be asked
+        for, and no scrub that reads the spelling can vouch for it.
+        """
+        wide = "".join(chr(ord(c) + 0xFEE0) for c in HEX_TOKEN)
+        assert wide.encode("idna").decode() == HEX_TOKEN     # the premise
+        error = _refused_api_call(
+            redirect_client, f"https://{wide}.cdn-example.net/x",
+        )
+        assert error.target == ""
+        assert wide not in str(error)
+
+    def test_a_token_as_a_plain_host_label_is_struck_from_the_origin(
+        self, hex_token_client,
+    ):
+        forget_secrets()
+        error = _refused_api_call(
+            hex_token_client, f"https://{HEX_TOKEN}.cdn-example.net/x",
+        )
+        assert error.target == f"https://{REDACTED}.cdn-example.net"
+
+    def test_the_hop_cap_refusal_names_the_origin_only(
+        self, hex_token_client, caplog,
+    ):
+        """The one refusal a same-origin download can reach on its own."""
+        forget_secrets()
+        hidden = _escaped(HEX_TOKEN, 2)
+        chain = [
+            _redirect(
+                302, f"https://moodle.example.com/pluginfile.php/{n}/{hidden}",
+            )
+            for n in range(MAX_REDIRECTS + 1)
+        ]
+        transport = _HopTransport(chain)
+        with caplog.at_level(logging.DEBUG):
+            with patch("worsaga.client._open_url", side_effect=transport):
+                with pytest.raises(DownloadError) as exc_info:
+                    hex_token_client.download_file(MOODLE_FILE)
+        error = exc_info.value
+        assert error.code == "redirect"
+        assert " to https://moodle.example.com: " in str(error)
+        assert not _holds_token(_readable_text(error, caplog))
+        assert "pluginfile" not in str(error)
+
+    def test_a_reconciliation_refusal_names_no_encoded_authority(
+        self, hex_token_client, caplog,
+    ):
+        """The last refusal in the policy, with the validator out of the way.
+
+        Reaching it means the authority rule in front of it was wrong
+        about something — exactly when its verdict should not be what
+        decides whether the authority gets printed.
+        """
+        forget_secrets()
+        transport = _HopTransport([
+            _redirect(302, "https://files%2Ecdn-example%2Enet/bucket/notes.pdf"),
+        ])
+        with caplog.at_level(logging.DEBUG):
+            with patch("worsaga.client._unsafe_authority", return_value=None), \
+                 patch("worsaga.client._open_url", side_effect=transport):
+                with pytest.raises(DownloadError) as exc_info:
+                    hex_token_client.download_file(MOODLE_FILE)
+        error = exc_info.value
+        assert "not the one that was checked" in str(error)
+        text = _readable_text(error, caplog)
+        for piece in ("cdn-example", "%2", "bucket", "notes", " to "):
+            assert piece not in text, (piece, text)
+
+
+class TestTheRedirectDecisionReadsEveryDepth:
+    """The policy has to see what the report must not print.
+
+    Refusing to *name* an encoded token is half of it. A cross-host target
+    that carries one is refused outright, and that judgement used to stop
+    two decodes down — one layer short of a token whose every character
+    was escaped and then escaped twice more.
+    """
+
+    @pytest.mark.parametrize("upper", [False, True])
+    @pytest.mark.parametrize("depth", ENCODING_DEPTHS)
+    def test_a_cross_host_target_echoing_the_token_is_never_requested(
+        self, hex_token_client, depth, upper,
+    ):
+        spelled = _escaped(HEX_TOKEN, depth, upper=upper)
+        for location in (
+            f"https://files.cdn-example.net/bucket/file.txt?auth={spelled}",
+            f"https://files.cdn-example.net/bucket/{spelled}/file.txt",
+            f"https://files.cdn-example.net/bucket/file.txt#{spelled}",
+        ):
+            # ``_refused_download`` asserts the destination was not fetched.
+            error = _refused_download(hex_token_client, location)
+            assert error.code == "redirect"
+            assert not _holds_token(str(error))
+
+    @pytest.mark.parametrize("name", ["token", "wstoken"])
+    @pytest.mark.parametrize("depth", ENCODING_DEPTHS)
+    def test_an_escaped_credential_parameter_name_is_refused_at_any_depth(
+        self, hex_token_client, name, depth,
+    ):
+        location = (
+            "https://files.cdn-example.net/bucket/file.txt"
+            f"?{_escaped(name, depth)}=somebody-elses"
+        )
+        assert _refused_download(hex_token_client, location).code == "redirect"
+
+    def test_a_target_still_changing_at_the_bound_is_refused_as_unreadable(
+        self, hex_token_client,
+    ):
+        """No token in sight — and no way left to be sure of that."""
+        deep = _escaped("an ordinary value", max(ENCODING_DEPTHS))
+        error = _refused_download(
+            hex_token_client,
+            f"https://files.cdn-example.net/bucket/file.txt?note={deep}",
+        )
+        assert error.code == "redirect"
+        assert "too deeply" in str(error)
+
+    @pytest.mark.parametrize("query", [
+        PRESIGNED_QUERY,
+        # A download name inside the signed query, itself holding an
+        # escaped percent sign: three honest layers.
+        PRESIGNED_QUERY + "&response-content-disposition="
+        "attachment%3B%20filename%3D%22100%252525%20notes.pdf%22",
+        # A signed URL carrying another URL, which carries a third.
+        PRESIGNED_QUERY + "&next=" + urllib.parse.quote(
+            "https://files.cdn-example.net/a?b=" + urllib.parse.quote(
+                "https://files.cdn-example.net/c?d=e%20f", safe="",
+            ),
+            safe="",
+        ),
+    ])
+    def test_a_presigned_target_with_honest_nesting_is_followed_verbatim(
+        self, hex_token_client, query,
+    ):
+        """Guards the guard: reading deeper must not cost a real CDN."""
+        presigned = f"https://files.cdn-example.net/bucket/123/file.txt?{query}"
+        transport = _HopTransport([_redirect(302, presigned), _FakeResponse(b"pdf")])
+        with patch("worsaga.client._open_url", side_effect=transport):
+            assert hex_token_client.download_file(MOODLE_FILE) == b"pdf"
+        assert transport.urls[1] == presigned
+        assert transport.header_names(1) == ["user-agent"]
+
+
 def _through_urllibs_own_handlers(status: int, location: str):
     """An ``_open_url`` that hands a 3xx to the opener's real error chain.
 
@@ -2596,3 +2969,183 @@ class TestAReplyThatIsNotHttpNeverLeavesAsItsOwnText:
             with pytest.raises(ConnectionResetError) as exc_info:
                 hex_token_client.site_info()
         assert exc_info.value is boom
+
+
+class TestServerChosenTextIsReadAtEveryDepth:
+    """The other strings a server chooses and a message repeats.
+
+    The declared content type, Moodle's own ``errorcode`` and ``message``,
+    the transport's ``reason`` and an HTTP error's reason phrase all reach
+    an exception message, and were scrubbed for the token's literal
+    spellings only — or, the last of them, not at all.
+    """
+
+    @pytest.mark.parametrize("status", [400, 404, 500, 502])
+    @pytest.mark.parametrize("depth", ENCODING_DEPTHS)
+    def test_the_reason_phrase_of_an_http_error(
+        self, hex_token_client, depth, status,
+    ):
+        """The one piece of server text on an exception that leaves raw.
+
+        A web-service call does not convert an HTTP failure: callers
+        classify on ``urllib.error.HTTPError`` and its ``code``. So the
+        type and the code are left exactly as urllib raised them, and
+        only the phrase the server chose is scrubbed.
+        """
+        forget_secrets()
+        phrase = f"Refused {_escaped(HEX_TOKEN, depth)}"
+        boom = urllib.error.HTTPError(MOODLE_FILE, status, phrase, None, None)
+        with patch("worsaga.client._open_url", side_effect=boom):
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                hex_token_client.site_info()
+        error = exc_info.value
+        assert error is boom
+        assert error.code == status
+        for surface in (str(error), repr(error), str(error.reason)):
+            assert not _holds_token(surface), surface
+
+    def test_an_ordinary_reason_phrase_is_left_alone(self, hex_token_client):
+        boom = urllib.error.HTTPError(
+            MOODLE_FILE, 503, "Service Unavailable (50%25 capacity)", None, None,
+        )
+        with patch("worsaga.client._open_url", side_effect=boom):
+            with pytest.raises(MoodleRequestError):
+                hex_token_client.site_info()        # 503 is rate limiting
+        boom = urllib.error.HTTPError(
+            MOODLE_FILE, 500, "Internal Server Error (50%25 capacity)", None, None,
+        )
+        with patch("worsaga.client._open_url", side_effect=boom):
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                hex_token_client.site_info()
+        assert str(exc_info.value) == (
+            "HTTP Error 500: Internal Server Error (50%25 capacity)"
+        )
+
+    @pytest.mark.parametrize("depth", ENCODING_DEPTHS)
+    def test_a_declared_content_type(self, hex_token_client, depth):
+        forget_secrets()
+        declared = "text/html; boundary=" + _escaped(HEX_TOKEN, depth)
+        response = _FakeResponse(
+            b"<html>login</html>", headers={"Content-Type": declared},
+        )
+        with patch("worsaga.client._open_url", return_value=response):
+            with pytest.raises(MoodleResponseError) as exc_info:
+                hex_token_client.site_info()
+        assert not _holds_token(_readable_text(exc_info.value))
+        _assert_nothing_chained(exc_info.value)
+
+    @pytest.mark.parametrize("depth", ENCODING_DEPTHS)
+    def test_a_content_type_on_a_reply_that_is_not_json(
+        self, hex_token_client, depth,
+    ):
+        forget_secrets()
+        declared = "application/json; echo=" + _escaped(HEX_TOKEN, depth)
+        response = _FakeResponse(
+            b"not json at all", headers={"Content-Type": declared},
+        )
+        with patch("worsaga.client._open_url", return_value=response):
+            with pytest.raises(MoodleResponseError) as exc_info:
+                hex_token_client.site_info()
+        assert not _holds_token(_readable_text(exc_info.value))
+
+    @pytest.mark.parametrize("depth", ENCODING_DEPTHS)
+    def test_moodles_errorcode_and_message(self, hex_token_client, depth):
+        forget_secrets()
+        spelled = _escaped(HEX_TOKEN, depth)
+        payload = json.dumps({
+            "exception": "moodle_exception",
+            "errorcode": f"echo{spelled}",
+            "message": f"Invalid parameter value detected ({spelled})",
+        }).encode()
+        with patch("worsaga.client._open_url", return_value=_FakeResponse(payload)):
+            with pytest.raises(MoodleRequestError) as exc_info:
+                hex_token_client.site_info()
+        error = exc_info.value
+        assert not _holds_token(_readable_text(error))
+        assert str(error).startswith("Moodle API error: ")
+        _assert_nothing_chained(error)
+
+    @pytest.mark.parametrize("depth", ENCODING_DEPTHS)
+    def test_an_escaped_credential_parameter_in_a_message(
+        self, hex_token_client, depth,
+    ):
+        """Somebody else's credential, with the *name* escaped as well."""
+        forget_secrets()
+        spelled = _escaped("wstoken=not-this-clients-credential", depth)
+        payload = json.dumps({
+            "exception": "moodle_exception",
+            "errorcode": "invalidparameter",
+            "message": f"request was /server.php?{spelled}",
+        }).encode()
+        with patch("worsaga.client._open_url", return_value=_FakeResponse(payload)):
+            with pytest.raises(MoodleRequestError) as exc_info:
+                hex_token_client.site_info()
+        assert not _holds_token(
+            _readable_text(exc_info.value), "not-this-clients-credential",
+        )
+        assert exc_info.value.errorcode == "invalidparameter"
+
+    @pytest.mark.parametrize("depth", ENCODING_DEPTHS)
+    def test_a_transport_reason(self, hex_token_client, depth):
+        forget_secrets()
+        reason = f"tunnel to /pluginfile.php/{_escaped(HEX_TOKEN, depth)} failed"
+        with patch(
+            "worsaga.client._open_url",
+            side_effect=urllib.error.URLError(reason),
+        ):
+            with pytest.raises(DownloadError) as exc_info:
+                hex_token_client.download_file(MOODLE_FILE)
+        error = exc_info.value
+        assert error.code == "network"
+        assert not _holds_token(_readable_text(error))
+        _assert_nothing_chained(error)
+
+    @pytest.mark.parametrize("message", [
+        "Invalid token - token not found",
+        "Your quota is 100% used; 5%25 of it by one file",
+        "Course or activity not accessible. (Not enrolled)",
+        "see https://moodle.example.com/a%20b?next=%2Fmy%2F",
+    ])
+    def test_an_ordinary_message_is_repeated_as_written(
+        self, hex_token_client, message,
+    ):
+        """Guards the guard: reading deeper is for finding, not rewriting."""
+        forget_secrets()
+        payload = json.dumps({
+            "exception": "moodle_exception",
+            "errorcode": "invalidtoken",
+            "message": message,
+        }).encode()
+        with patch("worsaga.client._open_url", return_value=_FakeResponse(payload)):
+            with pytest.raises(MoodleRequestError) as exc_info:
+                hex_token_client.site_info()
+        assert str(exc_info.value) == "Moodle API error: " + message
+        assert exc_info.value.errorcode == "invalidtoken"
+
+
+class TestADownloadErrorScrubsWhatItIsHanded:
+    """The class makes the promise, so the class keeps it.
+
+    Every message built in this module is assembled from pieces that were
+    already scrubbed. A ``DownloadError`` raised from somewhere else is
+    not, and the type's own docstring is what a caller reads.
+    """
+
+    @pytest.mark.parametrize("depth", ENCODING_DEPTHS)
+    def test_a_token_in_the_message_at_any_depth(self, depth):
+        MoodleConfig(url="https://moodle.example.com", token=HEX_TOKEN)
+        error = DownloadError(
+            "empty", f"Download failed for '{_escaped(HEX_TOKEN, depth)}'.",
+        )
+        assert error.code == "empty"
+        assert not _holds_token(_readable_text(error))
+
+    def test_a_literal_token_is_struck_in_place(self):
+        MoodleConfig(url="https://moodle.example.com", token=HEX_TOKEN)
+        error = DownloadError("empty", f"Download failed for '{HEX_TOKEN}'.")
+        assert str(error) == f"Download failed for '{REDACTED}'."
+
+    def test_an_ordinary_message_is_kept_as_written(self):
+        MoodleConfig(url="https://moodle.example.com", token=HEX_TOKEN)
+        message = "'100%25 final (v2).pdf' was not found on Moodle (HTTP 404)."
+        assert str(DownloadError("not_found", message)) == message

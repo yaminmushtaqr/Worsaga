@@ -35,7 +35,8 @@ for a web-service call, and for a download allowed only under the graded
 policy in :meth:`MoodleClient._next_hop` — same-origin as written, and
 cross-host only when the target is https, has no user-info, is not a
 non-routable IP literal, and would not echo a credential. Nothing about a
-refused target is ever reported beyond its origin and path.
+refused target is ever reported beyond its origin — scheme, host and port
+— and not even that when its authority failed validation.
 
 Permitted: read-only data fetching only.
 Forbidden: submitting assignments, opening quizzes, posting, uploading, or any
@@ -57,7 +58,12 @@ import urllib.request
 from typing import Any, Callable, NoReturn
 
 from worsaga.config import MoodleConfig
-from worsaga.redact import redact_text, secret_forms
+from worsaga.redact import (
+    REDACTED,
+    decoded_readings,
+    redact_server_text,
+    secret_forms,
+)
 from worsaga.ratelimit import (
     BACKPRESSURE_STATUSES,
     MAX_ATTEMPTS,
@@ -445,11 +451,15 @@ class MoodleRedirectError(MoodleRequestError):
       target that would echo a credential, a missing ``Location``, or more
       hops than the cap allows.
 
-    ``target`` is the destination reduced to origin and path by
-    :func:`_redirect_target_label`, **never** its query. That is the whole
-    point of the type: a cross-host redirect target is routinely a
-    presigned URL whose query *is* a temporary credential, and this
-    exception is printed, logged, and pasted into bug reports.
+    ``target`` is the destination's origin — ``scheme://host[:port]``,
+    from :func:`_redirect_origin_label` — and **nothing else**: never its
+    path, its query, or its fragment. It is empty when there is no
+    destination to name, and also when the destination's authority failed
+    validation, because an authority that cannot be trusted is not one to
+    repeat. That is the whole point of the type: a cross-host redirect
+    target is routinely a presigned URL whose query *is* a temporary
+    credential, a path is server-chosen text exactly as a query is, and
+    this exception is printed, logged, and pasted into bug reports.
 
     ``download_code`` is the stable :class:`DownloadError` code this
     becomes on the download path: ``"redirect"`` for a destination that
@@ -726,6 +736,16 @@ DOWNLOAD_ERROR_CODES = (
 )
 
 
+#: What a :class:`DownloadError` says when its message cannot be repeated
+#: at all: a credential shows up in it only once it is percent-decoded, so
+#: there is no span of the message to cut out. ``code`` still classifies
+#: the failure; this stands in for the prose alone.
+_WITHHELD_DOWNLOAD_DETAIL = (
+    "The download failed. The detail is not reproduced here because it "
+    "carried an encoded credential."
+)
+
+
 class DownloadError(RuntimeError):
     """A categorized, token-free download failure.
 
@@ -743,21 +763,30 @@ class DownloadError(RuntimeError):
       will not follow: a scheme downgrade, user-info in the target, a
       non-routable IP literal, a target that would echo a credential, or
       more hops than the cap allows. The message names the destination's
-      origin and path only, never its query.
+      origin only — never its path or its query — and not even that when
+      the destination's authority failed validation.
 
     Messages never contain tokens or authenticated URLs — and that is
     made true where each untrusted piece becomes text, not at the CLI or
-    MCP boundary further out. Every message here is built around the
-    display name from :func:`_download_display_name`, which is a
-    *server*-chosen path tail and is scrubbed there; a redirect
-    destination is reduced to origin and path by
-    :func:`_redirect_target_label` before it is quoted. This class is
-    part of a public Python API, so a caller holding the raw exception
-    gets the same guarantee a CLI user does.
+    MCP boundary further out. Every message this module builds is
+    assembled around the display name from
+    :func:`_download_display_name`, which is a *server*-chosen path tail
+    and is scrubbed there; a redirect destination is reduced to its origin
+    by :func:`_redirect_origin_label` before it is quoted.
+
+    The constructor scrubs the finished message too, against every token
+    this process has registered. That is what makes the promise the
+    *class's* rather than this module's: the type is public and other
+    code raises it (:mod:`worsaga.materials` builds two around a file name
+    the server chose), so a guarantee that held only for messages
+    assembled in this file was not the one written here. A caller holding
+    the raw exception gets the same guarantee a CLI user does.
     """
 
     def __init__(self, code: str, message: str):
-        super().__init__(message)
+        super().__init__(
+            redact_server_text(message, withheld=_WITHHELD_DOWNLOAD_DETAIL)
+        )
         self.code = code
 
 
@@ -805,7 +834,7 @@ def _read_json_response(
     response: Any,
     wsfunction: str,
     *,
-    scrub: Callable[[str], str] = redact_text,
+    scrub: Callable[[str], str] = redact_server_text,
 ) -> dict | list:
     """Read a bounded web-service reply and return the parsed JSON.
 
@@ -865,7 +894,7 @@ def _read_json_response(
 
 
 def _download_display_name(
-    fileurl: str, *, scrub: Callable[[str], str] = redact_text,
+    fileurl: str, *, scrub: Callable[..., str] = redact_server_text,
 ) -> str:
     """Return a token-free display name (URL path tail) for error text.
 
@@ -893,6 +922,17 @@ def _download_display_name(
     :meth:`MoodleClient._redact_token`, which knows this client's token
     whether or not anything registered it.
 
+    The name is *shown* decoded once, which is what a person reading a
+    URL expects — ``lecture%20notes.pdf`` is "lecture notes.pdf" — but it
+    is *searched* at every depth. A tail written ``%2561%2562…`` decodes
+    once to ``%61%62…``, which matches no spelling of anything and is a
+    single decode away from the token. So *scrub* reads on down (see
+    :func:`worsaga.redact.redact_server_text`): a credential in the name
+    as shown is struck out in place, and one found only beneath it — or a
+    name still changing when the reader stops — costs the whole name,
+    which becomes ``(file)``. A name with nothing in it comes back
+    exactly as it always did, so ``100%25.pdf`` is still "100%.pdf".
+
     A file URL the standard library will not parse has no tail to show,
     and its complaint is not worth repeating (it can quote the authority
     it rejected); that is ``(file)`` as well.
@@ -902,7 +942,7 @@ def _download_display_name(
     except ValueError:
         return "(file)"
     tail = urllib.parse.unquote(path.rsplit("/", 1)[-1]) if path else ""
-    return (scrub(tail) or "(file)") if tail else "(file)"
+    return (scrub(tail, withheld="(file)") or "(file)") if tail else "(file)"
 
 
 def _effective_origin(parsed: urllib.parse.ParseResult) -> tuple[str, str, int]:
@@ -1009,33 +1049,59 @@ def _open_url(req: urllib.request.Request, timeout: int = 30) -> Any:
     return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
 
 
-def _redirect_target_label(url: str) -> str:
-    """Return ``scheme://host[:port]/path`` for a redirect target.
+def _redirect_origin_label(url: str) -> str:
+    """Return ``scheme://host[:port]`` for a redirect target, or ``""``.
 
-    The query and the fragment are dropped and user-info is never
-    reproduced. This is not tidiness. A cross-host redirect target is
-    routinely a presigned object-store or CDN URL whose *query is the
-    credential*: an ``X-Amz-Signature`` and its expiry grant whoever holds
-    them the same read the redirect was offering. Those carry no
-    ``token``-ish parameter name and look nothing like a Moodle token, so
-    :func:`worsaga.redact.redact_text` cannot recognise them and would
-    pass them straight through into a log line or a pasted bug report.
-    The only dependable defence is never to build them into the string,
-    which is what this does — reporting is reduced at construction, not
-    scrubbed afterwards.
+    The only thing ever said about where a redirect pointed, and it is
+    deliberately this little. The path, the query and the fragment are all
+    text the *server* chose:
+
+    - a cross-host target is routinely a presigned object-store or CDN
+      URL whose *query is the credential* — an ``X-Amz-Signature`` and its
+      expiry grant whoever holds them the read the redirect was offering,
+      and carry no ``token``-ish name a redactor could recognise;
+    - a path can carry Worsaga's own token percent-escaped to any depth,
+      where no comparison of spellings finds it and one decode gives it
+      back.
+
+    The dependable defence against both is never to build them into the
+    string, so reporting is reduced at construction rather than scrubbed
+    afterwards.
+
+    **Call this only for a target :func:`_unsafe_authority` has passed.**
+    An authority that failed validation is one whose spelling cannot be
+    trusted — a percent-encoded host is not the host that would be asked
+    for, and user-info is a credential by definition — so the caller
+    names no target at all in that case. This function still refuses the
+    shapes it can see for itself, answering ``""`` rather than a label:
+    an unparsable URL, a missing scheme or host, a ``%`` in the host, and
+    anything that is not plain ASCII. The last is the same rule from
+    another direction. A host spelled with, say, full-width digits is
+    transcoded on its way to the resolver, so what would be printed is
+    not what would be requested, and a scrub that reads spellings cannot
+    vouch for it.
+
+    The caller still passes the result through the token scrub, because a
+    host label can *be* a token, written out plainly.
     """
     try:
         parsed = urllib.parse.urlsplit(url)
         host = (parsed.hostname or "").lower()
         port = parsed.port
     except ValueError:
-        return "(unparsable redirect target)"
+        return ""
     scheme = (parsed.scheme or "").lower()
-    if not host:
-        return "(redirect target with no host)"
-    netloc = f"{host}:{port}" if port is not None else host
-    path = parsed.path or "/"
-    return f"{scheme}://{netloc}{path}" if scheme else f"//{netloc}{path}"
+    if not scheme or not host:
+        return ""
+    if "%" in host or not (scheme + host).isascii():
+        return ""
+    if ":" in host:
+        # urlsplit strips the brackets from an IPv6 literal; without them
+        # the port that follows cannot be told from the address.
+        host = f"[{host}]"
+    if port is not None:
+        return f"{scheme}://{host}:{port}"
+    return f"{scheme}://{host}"
 
 
 def _ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
@@ -1086,30 +1152,11 @@ def _is_globally_routable(
     )
 
 
-def _url_readings(url: str) -> tuple[str, ...]:
-    """Return *url* as written, once-unquoted, and twice-unquoted.
-
-    The mirror of :func:`worsaga.redact.secret_forms`, needed for the same
-    reason from the other side. ``secret_forms`` asks "how might this
-    secret be written?", and for a real Moodle token — thirty-two hex
-    characters — the answer is one spelling, because there is nothing in
-    it that ``quote`` escapes. But a *URL* may percent-encode characters
-    that never needed it: ``%61%61…`` is a valid spelling of a token that
-    matches no form at all, and it is exactly the shape a proxy or plugin
-    reflecting the request URL back with aggressive encoding produces.
-
-    So the URL is read every way the far end might read it, rather than
-    asking the redactor to invent spellings that are not its business.
-    Widening ``secret_forms`` would have been the wrong fix: its contract
-    is shared with the output redactor, where it is correct as it stands.
-    """
-    once = urllib.parse.unquote(url)
-    twice = urllib.parse.unquote(once)
-    return tuple(dict.fromkeys((url, once, twice)))
-
-
-def _echoes_a_credential(url: str, token: str) -> bool:
+def _echoes_a_credential(readings: tuple[str, ...], token: str) -> bool:
     """Whether a redirect target would hand a credential to another host.
+
+    *readings* is the target as :func:`worsaga.redact.decoded_readings`
+    returns it: as written, then under each further percent-decoding.
 
     Two independent rules, because they catch different mistakes:
 
@@ -1119,9 +1166,13 @@ def _echoes_a_credential(url: str, token: str) -> bool:
     - this client's own token appearing anywhere in the target, in any of
       the spellings :func:`worsaga.redact.secret_forms` knows.
 
-    Both rules run against every reading in :func:`_url_readings`, not
-    only the URL as written, because a percent-encoded spelling reaches
-    the far end decoded either way.
+    Both rules run against every reading, not only the URL as written,
+    because a percent-encoded spelling reaches the far end decoded either
+    way — and against *all* of them rather than the first two, because a
+    token escaped three times over is no further from the far end than
+    one escaped twice. Whether the readings ever settled is the caller's
+    question (:func:`_cross_host_refusal`); this judges what could be
+    read.
 
     Either rule refuses the redirect outright. Stripping the offending
     parameter and following anyway was the obvious alternative and is
@@ -1130,7 +1181,7 @@ def _echoes_a_credential(url: str, token: str) -> bool:
     was already caught trying to take a credential.
     """
     forms = secret_forms(token) if token else ()
-    for reading in _url_readings(url):
+    for reading in readings:
         if any(form and form in reading for form in forms):
             return True
         try:
@@ -1215,7 +1266,16 @@ def _cross_host_refusal(url: str, token: str) -> str | None:
     if address is not None and not _is_globally_routable(address):
         return "the target is a non-routable IP address"
 
-    if _echoes_a_credential(url, token):
+    readings, converged = decoded_readings(url)
+    if not converged:
+        # Still changing after every pass the reader makes, so there is a
+        # layer nobody has looked at — and "no credential was found" says
+        # nothing about that layer. No real object store nests this deep.
+        return (
+            "the target is percent-encoded too deeply to be checked for a "
+            "credential"
+        )
+    if _echoes_a_credential(readings, token):
         return "the target would echo an authentication credential"
     return None
 
@@ -1282,18 +1342,27 @@ class MoodleClient:
                 )
             return self._userid
 
-    def _redact_token(self, text: str) -> str:
+    def _redact_token(self, text: str, *, withheld: str = REDACTED) -> str:
         """Replace this client's token with ``***`` in server-supplied text.
 
-        Applied where a Moodle error payload becomes an exception
-        message. Delegates to :func:`worsaga.redact.redact_text`, which
-        is the same implementation the CLI and MCP output boundaries use,
-        so all three agree on what a secret looks like: this client's
-        token in any of its encoded spellings, *and* any ``token``-ish
-        query parameter regardless of whose credential it is — a proxy
-        quoting the request back can echo either.
+        Applied wherever a string the server chose becomes part of a
+        message: a Moodle error payload, a declared content type, a file
+        name, the reason a transport failure gives. Delegates to
+        :func:`worsaga.redact.redact_server_text`, which applies the two
+        rules the CLI and MCP output boundaries use, so all three agree on
+        what a secret looks like: this client's token in any of its
+        encoded spellings, *and* any ``token``-ish query parameter
+        regardless of whose credential it is — a proxy quoting the request
+        back can echo either.
+
+        Those rules are run on the text as written and on every
+        percent-decoded reading beneath it. A match as written is replaced
+        in place; one that only decoding reveals cannot be cut out of the
+        text as written, so the whole string becomes *withheld* instead.
         """
-        return redact_text(text, secrets=(self._config.token,))
+        return redact_server_text(
+            text, secrets=(self._config.token,), withheld=withheld,
+        )
 
     @property
     def verified_userid(self) -> int | None:
@@ -1440,6 +1509,12 @@ class MoodleClient:
                 # rather than letting a raw HTTPError out. _next_hop makes
                 # that split; this only decides what it gets to see.
                 if not 300 <= exc.code < 400:
+                    # The reason phrase is the first text a server gets
+                    # to choose, and it is the whole of what this
+                    # exception says when a caller prints it. Scrubbed in
+                    # place so the type every caller classifies on stays
+                    # exactly what urllib raised.
+                    exc.msg = self._redact_token(str(exc.msg or ""))
                     raise
                 status = exc.code
                 location = _header_value(exc, "Location")
@@ -1566,8 +1641,8 @@ class MoodleClient:
            follow, and the same broken-reply treatment.
         3. ``follow_redirects`` is False — the web-service path, where
            **every** 3xx is a misconfiguration, not only the five that
-           relocate. Refused with the status and the sanitized
-           destination, and nothing is fetched.
+           relocate. Refused with the status and the destination's
+           origin, and nothing is fetched.
         4. More than :data:`MAX_REDIRECTS` hops — refused.
         5. :func:`_unsafe_authority`, for **every** hop whatever its
            origin: these are rules about the request Worsaga would make,
@@ -1586,6 +1661,13 @@ class MoodleClient:
            offloads ``pluginfile.php`` to S3 or a CDN.
         8. Finally the built request is reconciled against what was
            judged, so the two can never be different hosts.
+
+        What a refusal may say about the destination is settled once,
+        ahead of every refusal from step 3 on: its origin, from
+        :func:`_redirect_origin_label`, when :func:`_unsafe_authority`
+        passed the target — and nothing at all when it did not. The
+        verdict of step 5 is therefore taken before steps 3 and 4 are
+        applied, though they still refuse first.
 
         The hop request is built fresh, carrying nothing but the
         User-Agent. Worsaga's token is never re-attached to a redirect
@@ -1633,9 +1715,23 @@ class MoodleClient:
                 download_code="network",
             )
 
-        # Reduced to origin and path here, once, and only this value is
-        # allowed into a message or a log line from now on.
-        target = self._redact_token(_redirect_target_label(target_url))
+        # Authority rules, for every hop. They are about the request
+        # Worsaga would make, not about where it would land, so the
+        # same-origin branch needs them just as much — see
+        # :func:`_unsafe_authority` for the hole that left. Judged here,
+        # ahead of the two refusals below that do not depend on it,
+        # because the verdict also decides what any refusal may print.
+        authority_problem = _unsafe_authority(target_url)
+
+        # The destination's origin, once, and only for an authority that
+        # passed: nothing else about the target is allowed into a message
+        # or a log line from now on. A target whose authority failed is
+        # not named at all — its spelling is the thing that was refused.
+        target = (
+            self._redact_token(_redirect_origin_label(target_url), withheld="")
+            if authority_problem is None
+            else ""
+        )
 
         if not follow_redirects:
             self._refuse_redirect(
@@ -1657,14 +1753,9 @@ class MoodleClient:
                 reason=f"more than {MAX_REDIRECTS} redirects were followed",
             )
 
-        # Authority rules first, and for every hop. They are about the
-        # request Worsaga would make, not about where it would land, so
-        # the same-origin branch needs them just as much — see
-        # :func:`_unsafe_authority` for the hole that left.
-        refusal = _unsafe_authority(target_url)
-        if refusal is not None:
+        if authority_problem is not None:
             self._refuse_redirect(
-                what, status=status, target=target, reason=refusal,
+                what, status=status, target="", reason=authority_problem,
             )
 
         try:
@@ -1719,10 +1810,11 @@ class MoodleClient:
 
         The single place a refusal becomes text, so the log line and the
         exception cannot drift apart and there is exactly one construction
-        site to audit for what it may contain. *target* has already been
-        reduced to origin and path by :func:`_redirect_target_label`, and
-        *reason* is a fixed phrase that quotes no part of the URL —
-        together they are the whole of what is ever said about a
+        site to audit for what it may contain. *target* is the
+        destination's origin from :func:`_redirect_origin_label` — or
+        empty, when there is no destination that may be named — and
+        *reason* is a fixed phrase that quotes no part of the URL.
+        Together they are the whole of what is ever said about a
         destination Worsaga would not visit.
 
         Warned rather than kept silent: a site whose downloads are being
@@ -2099,8 +2191,9 @@ class MoodleClient:
         authority checked whatever its origin, same-origin targets then
         taken as written, and cross-host targets only when https, not a
         non-routable IP literal, and carrying no credential echo. Anything
-        else is refused, and the refusal names the destination's origin and
-        path only.
+        else is refused, and the refusal names the destination's origin
+        only — not its path, and not even the origin when the target's
+        authority failed validation.
 
         Raises
         ------
@@ -2108,7 +2201,8 @@ class MoodleClient:
             With a stable ``code`` (``auth``, ``not_found``, ``network``,
             ``oversize``, ``invalid_url``, ``empty``, ``rate_limited``,
             ``redirect``). Error messages never contain tokens,
-            authenticated URLs, or a redirect target's query.
+            authenticated URLs, or anything of a redirect target beyond
+            its origin.
         """
         name = _download_display_name(fileurl, scrub=self._redact_token)
         invalid: str | None = None
@@ -2165,9 +2259,10 @@ class MoodleClient:
             # no new exception and no new context are created.
             raise
         except MoodleRedirectError as exc:
-            # Already sanitized at construction: origin and path, never a
-            # query. Passed through verbatim rather than rebuilt, so there
-            # is no second place where a destination becomes text.
+            # Already sanitized at construction: the origin at most, never
+            # a path or a query. Passed through verbatim rather than
+            # rebuilt, so there is no second place where a destination
+            # becomes text.
             failure = (exc.download_code, str(exc))
         except MoodleRateLimitedError:
             failure = (

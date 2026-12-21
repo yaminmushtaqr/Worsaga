@@ -3,18 +3,22 @@
 import json
 import os
 import stat
+import urllib.parse
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from worsaga import secureio
+from worsaga.client import DownloadError
+from worsaga.config import MoodleConfig
 from worsaga.materials import (
     MaterialSelectionError,
     _reserve_path,
     _sanitize_filename,
     candidate_summary,
     download_material,
+    extract_material_content,
     extract_materials,
     get_section_materials,
     sections_matching_week,
@@ -439,6 +443,96 @@ class TestNoTokenLeak:
         for m in mats:
             # file_url should be the raw URL, not containing token= param
             assert "token=" not in m.get("file_url", "")
+
+
+#: A Moodle-shaped token, assembled from pieces: the release audit fails
+#: on a literal run of thirty-two hex characters in a tracked file.
+NAME_TOKEN = "7a6b" + "5c4d3e2f" * 3 + "1009"
+
+
+def _escaped(text: str, depth: int) -> str:
+    """Return *text* percent-encoded *depth* times, every character escaped."""
+    if depth <= 0:
+        return text
+    spelled = "".join(f"%{byte:02x}" for byte in text.encode())
+    for _ in range(depth - 1):
+        spelled = spelled.replace("%", "%25")
+    return spelled
+
+
+def _gives_up(text: str, secret: str) -> bool:
+    """Whether *text* yields *secret* under any amount of percent-decoding."""
+    reading = str(text)
+    for _ in range(64):
+        if secret in reading:
+            return True
+        decoded = urllib.parse.unquote(reading)
+        if decoded == reading:
+            return False
+        reading = decoded
+    raise AssertionError("the text was still decoding after 64 passes")
+
+
+class TestAFailureNeverQuotesATokenFromTheFileName:
+    """The file name in a material record is the server's to choose.
+
+    Two failures here are built around it directly rather than around the
+    client's own scrubbed display name, so the client never had the
+    chance to clean it — and a stand-in client, which is the only thing
+    that reaches these branches, has no token-aware scrub at all. The
+    guarantee therefore has to come from ``DownloadError`` itself.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _configured(self):
+        # What building a real client does: the token becomes redactable.
+        MoodleConfig(url="https://moodle.example.com", token=NAME_TOKEN)
+
+    @staticmethod
+    def _material(file_name: str) -> dict:
+        return {
+            "file_name": file_name,
+            "file_url": "https://moodle.example.com/pluginfile.php/0/x.pdf",
+        }
+
+    @pytest.mark.parametrize("fetch", [download_material, extract_material_content])
+    @pytest.mark.parametrize("depth", range(12))
+    def test_at_any_depth_of_escaping(self, tmp_path, fetch, depth):
+        stand_in = MagicMock()
+        stand_in.download_file.return_value = None
+        material = self._material(f"notes-{_escaped(NAME_TOKEN, depth)}.pdf")
+        kwargs = {"output_dir": tmp_path} if fetch is download_material else {}
+
+        with pytest.raises(DownloadError) as exc_info:
+            fetch(stand_in, material, **kwargs)
+
+        error = exc_info.value
+        assert error.code == "empty"
+        for surface in (str(error), repr(error), *map(str, error.args)):
+            assert not _gives_up(surface, NAME_TOKEN), surface
+
+    def test_a_token_written_out_plainly_is_struck_in_place(self, tmp_path):
+        stand_in = MagicMock()
+        stand_in.download_file.return_value = None
+        with pytest.raises(DownloadError) as exc_info:
+            download_material(
+                stand_in, self._material(f"notes-{NAME_TOKEN}.pdf"),
+                output_dir=tmp_path,
+            )
+        assert str(exc_info.value) == "Download failed for 'notes-***.pdf'."
+
+    def test_an_ordinary_name_is_still_named(self, tmp_path):
+        """Guards the guard: a percent sign in a file name is not a token."""
+        stand_in = MagicMock()
+        stand_in.download_file.return_value = None
+        with pytest.raises(DownloadError) as exc_info:
+            download_material(
+                stand_in, self._material("100%25 revision (v2).pdf"),
+                output_dir=tmp_path,
+            )
+        assert str(exc_info.value) == (
+            "Download failed for '100%25 revision (v2).pdf'."
+        )
 
 
 # ── _sanitize_filename ──────────────────────────────────────────
