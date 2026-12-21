@@ -24,9 +24,10 @@ That is a narrow reading of YAML, and the check is only worth having if it
 knows where the reading stops. So whatever it cannot follow is reported
 rather than passed over: a key it has no rule for, an anchor or alias, a
 flow collection that could be hiding a key or an expression, a quoted
-scalar whose text is not what the file shows, an expression that does not
-close where it can be seen to. A workflow that grows such a construct has
-to be written plainly, or bring its rule with it.
+scalar whose text is not what the file shows, a folded block whose lines
+YAML joins into one, an expression that does not close where it can be
+seen to. A workflow that grows such a construct has to be written
+plainly, or bring its rule with it.
 """
 
 from __future__ import annotations
@@ -127,6 +128,10 @@ _HOLDS_MORE = (
     "or runs past its line"
 )
 _NOT_APART = "a flow sequence whose items cannot be told apart"
+# YAML joins the lines of a folded scalar into one; this reads every
+# block as a literal one, line by line, which in a script is one command
+# per line.
+_FOLDED = "a folded block scalar (> rather than |)"
 
 
 def _without_comment(value: str) -> str:
@@ -266,7 +271,7 @@ def _nodes(text: str):
     holds nothing, and is an event all the same.
     """
     stack: list[tuple[int, str]] = []
-    block: tuple[int, tuple[str, ...], int, list[str]] | None = None
+    block: tuple[int, tuple[str, ...], int, list[str], str] | None = None
     for number, raw in enumerate(text.splitlines(), 1):
         stripped = raw.strip()
         indent = len(raw) - len(raw.lstrip(" "))
@@ -274,7 +279,7 @@ def _nodes(text: str):
             if not stripped or indent > block[0]:
                 block[3].append(stripped)
                 continue
-            yield block[1], block[2], "\n".join(block[3]), ""
+            yield block[1], block[2], "\n".join(block[3]), block[4]
             block = None
         if not stripped or stripped.startswith("#"):
             continue
@@ -302,11 +307,11 @@ def _nodes(text: str):
             yield path, number, key, "a double-quoted key with an escape in it"
         value = stripped[match.end():].strip()
         if _BLOCK.match(value):
-            block = (indent, path, number, [])
+            block = (indent, path, number, [], _FOLDED if value[0] == ">" else "")
         elif value:
             yield (path, number, *_as_written(_without_comment(value)))
     if block is not None:
-        yield block[1], block[2], "\n".join(block[3]), ""
+        yield block[1], block[2], "\n".join(block[3]), block[4]
 
 
 def _rule(path: tuple[str, ...]) -> tuple[frozenset[str] | None, str]:
@@ -895,6 +900,26 @@ class TestWhatCannotBeRead:
                 "an if that is only partly inside ${{ }}",
                 id="if-partly-wrapped",
             ),
+            # YAML folds these into one command, which takes back --locked;
+            # read line by line, they were two commands, each one allowed.
+            pytest.param(
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: >-\n"
+                "          uv sync --locked --all-extras\n"
+                "          --no-locked\n",
+                "a folded block scalar",
+                id="folded-script-stripped",
+            ),
+            pytest.param(
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: > # one command\n"
+                "          python -m pytest -q\n"
+                "          || true\n",
+                "a folded block scalar",
+                id="folded-script",
+            ),
         ],
     )
     def test_it_is_reported_and_not_passed_over(self, body, expected):
@@ -1029,6 +1054,40 @@ _UV_OPTIONS = {
 }
 # The ones among those that take the next word as their value.
 _UV_VALUES = {"--extra", "--output-file", "--preview-features", "--ignore-until-fixed"}
+
+
+def _uv_misuse(line: str) -> tuple[str, str]:
+    """Return the uv command *line* runs, and what is wrong with how.
+
+    The command is empty for a line that runs none of those above, and
+    the second item is empty when nothing is wrong.
+    """
+    if not re.search(r"(?:^|\s)uv\s", line):
+        return "", ""
+    words = shlex.split(line)
+    at = words.index("uv")
+    if any(word.startswith("UV_") for word in words[:at]):
+        return "", "a UV_ variable set for the command"
+    command, rest = words[at + 1], words[at + 2:]
+    # uv takes its options before the command as well as after it, and one
+    # written there would be read by uv and by nothing below.
+    if command.startswith("-"):
+        return "", "an option before the command"
+    if command not in _UV_OPTIONS:
+        return "", ""
+    options, index = set(), 0
+    while index < len(rest) and rest[index].startswith("-"):
+        option = rest[index].split("=", 1)[0]
+        options.add(option)
+        takes = option in _UV_VALUES and "=" not in rest[index]
+        index += 2 if takes else 1
+    required, allowed = _UV_OPTIONS[command]
+    if not required <= options <= allowed:
+        return command, f"options {sorted(options)}"
+    # Nothing but options, except for the command uv runs.
+    if command != "run" and index != len(rest):
+        return command, "more than options after the command"
+    return command, ""
 
 
 def _read(name: str) -> str:
@@ -1362,37 +1421,51 @@ class TestWhatTheJobsInstall:
         uv lets a later option take back an earlier one -- --no-locked
         undoes --locked -- and reads the same switches from UV_LOCKED,
         UV_FROZEN and UV_NO_SYNC. So every option these commands are given
-        is one on a short list, the ones that matter are always there, and
-        no UV_ variable is set but the two that choose the interpreter.
+        is one on a short list, written after the command, the ones that
+        matter are always there, and no UV_ variable is set but the two
+        that choose the interpreter.
         """
         seen = set()
         for job in _jobs(name):
             for line in _commands(name, job):
-                if not re.search(r"(?:^|\s)uv\s", line):
-                    continue
-                words = shlex.split(line)
-                at = words.index("uv")
-                assert not any(word.startswith("UV_") for word in words[:at]), line
-                command, rest = words[at + 1], words[at + 2:]
-                if command not in _UV_OPTIONS:
-                    continue
-                options, index = set(), 0
-                while index < len(rest) and rest[index].startswith("-"):
-                    option = rest[index].split("=", 1)[0]
-                    options.add(option)
-                    takes = option in _UV_VALUES and "=" not in rest[index]
-                    index += 2 if takes else 1
-                required, allowed = _UV_OPTIONS[command]
-                assert required <= options <= allowed, line
-                # Nothing but options, except for the command uv runs.
-                assert command == "run" or index == len(rest), line
+                command, wrong = _uv_misuse(line)
+                assert not wrong, (wrong, line)
                 seen.add(command)
 
         assert set(re.findall(r"\bUV_[A-Z_]+", _read(name))) <= {
             "UV_PYTHON", "UV_PYTHON_DOWNLOADS",
         }
         if name in ("ci.yml", "dependency-audit.yml", "publish.yml"):
-            assert seen
+            assert seen - {""}
+
+    @pytest.mark.parametrize(
+        ("line", "wrong"),
+        [
+            ("uv --frozen sync --all-extras", "an option before the command"),
+            ("uv --no-locked sync --locked --all-extras", "an option before the command"),
+            ("uv -q run --no-sync python -m pytest -q", "an option before the command"),
+            ("uv sync --locked --all-extras --no-locked", "options"),
+            ("uv sync --all-extras", "options"),
+            ("uv run python -m pytest -q", "options"),
+            ("uv audit --locked --no-extra mcp", "options"),
+            ("UV_FROZEN=1 uv sync --locked", "a UV_ variable"),
+            ("uv sync --locked --extra dev ruff", "more than options"),
+        ],
+    )
+    def test_a_uv_command_that_could_leave_the_lock_is_refused(self, line, wrong):
+        assert wrong in _uv_misuse(line)[1]
+
+    @pytest.mark.parametrize(
+        ("line", "command"),
+        [
+            ("uv sync --locked --extra dev", "sync"),
+            ("uv run --no-sync python -m ruff check src tests", "run"),
+            ('uv pip install "${{ matrix.mcp-spec }}"', ""),
+            ("python -m pip install -e .", ""),
+        ],
+    )
+    def test_what_the_workflows_do_with_uv_is_not(self, line, command):
+        assert _uv_misuse(line) == (command, "")
 
     def test_one_job_and_only_one_resolves_afresh(self):
         """pip, pointed at the project or at what was built from it.
