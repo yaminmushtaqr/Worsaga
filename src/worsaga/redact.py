@@ -12,7 +12,8 @@ leave", applied at every boundary where data crosses out of the process:
 
 - the CLI's stdout/stderr (:class:`RedactingStream`),
 - the MCP tool result, and any exception a tool call raises,
-- the logging handlers both of those install (:class:`RedactingLogFilter`),
+- every log record made while either of those is running
+  (:func:`install_log_redaction`),
 - the local SQLite cache (:func:`worsaga.cache.sanitize_payload`),
 - the record factories that carry a Moodle-supplied URL through.
 
@@ -79,11 +80,32 @@ be subtly wrong, to protect a value no Moodle issues.
 
 The secret registry is process-local and holds nothing that is not
 already in memory in a :class:`~worsaga.config.MoodleConfig`.
+
+Who holds a secret, and for how long
+------------------------------------
+The registry and the logging hooks are process-wide, because every
+boundary has to reach them. A process is not always one command, though:
+the MCP server lives for a whole session, and a host can import Worsaga
+as a library beside logging of its own. So both are owned by whatever
+armed them, and given back when it ends.
+
+A secret registered while an owner is open (:func:`own_secrets`) is held
+by that owner and by every owner open around it, and it leaves the
+registry when the last of them releases it - never while any of them is
+still running. One registered where no owner can be seen is kept for the
+life of the process, as every secret was before owners existed: nothing
+can say when its user is done with it, and a secret kept too long only
+redacts more.
+
+:func:`install_log_redaction` returns a :class:`LogRedaction` handle,
+and removing it takes off exactly what that installation put on. A
+filter a host had in place before Worsaga ran is still in place after.
 """
 
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import logging
 import re
 import threading
@@ -191,6 +213,17 @@ _PCT_ESCAPE_RE = re.compile(r"%[0-9A-Fa-f]{2}")
 _lock = threading.Lock()
 #: secret -> every spelling of it that could appear in outgoing text.
 _secrets: dict[str, tuple[str, ...]] = {}
+#: secret -> the open owners holding it. A registered secret with no
+#: entry here is registered only because it is pinned.
+_holders: dict[str, set[SecretOwner]] = {}
+#: Secrets registered where no owner could be seen, kept for the life of
+#: the process.
+_pinned: set[str] = set()
+#: The innermost owner opened in this context, which a registration made
+#: here is credited to (with every open owner around it).
+_current_owner: contextvars.ContextVar[SecretOwner | None] = (
+    contextvars.ContextVar("worsaga_secret_owner", default=None)
+)
 
 
 def _lowercase_escapes(text: str) -> str:
@@ -271,6 +304,13 @@ def remember_secret(value: Any) -> bool:
     immediately (see :class:`_HoldingRedactor`). Checking after the strip
     gives exactly the invariant that shortcut needs — no registered secret
     contains a line break — while keeping the everyday case working.
+
+    The secret is held by the owner open in this context and by every
+    owner open around it (:func:`own_secrets`), so it stays registered
+    until the last of them is released. With no owner in sight it is kept
+    for the life of the process. That covers a caller outside any command
+    and a thread that did not inherit its starter's context, and it is
+    the safe way round: a secret kept too long only redacts more.
     """
     if not isinstance(value, str):
         return False
@@ -280,8 +320,14 @@ def remember_secret(value: Any) -> bool:
     if "\n" in secret or "\r" in secret:
         return False
     with _lock:
+        owners = _open_owners()
         if secret not in _secrets:
             _secrets[secret] = secret_forms(secret)
+        if not owners:
+            _pinned.add(secret)
+        for owner in owners:
+            owner._armed.add(secret)
+            _holders.setdefault(secret, set()).add(owner)
     return True
 
 
@@ -292,9 +338,101 @@ def known_secrets() -> tuple[str, ...]:
 
 
 def forget_secrets() -> None:
-    """Drop every registered secret. Used by tests and by resets."""
+    """Drop every registered secret, whoever holds it. Tests and resets.
+
+    An owner still open afterwards holds nothing until something is
+    registered again, and releasing it later cannot take away a secret
+    that somebody else has registered since.
+    """
     with _lock:
         _secrets.clear()
+        _holders.clear()
+        _pinned.clear()
+
+
+def _open_owners() -> list[SecretOwner]:
+    """Return every open owner a registration made here is credited to.
+
+    The innermost owner of this context and each open one around it.
+    Called with :data:`_lock` held, so an owner cannot be released between
+    being found open and being credited.
+    """
+    owners: list[SecretOwner] = []
+    owner = _current_owner.get()
+    while owner is not None:
+        if owner._open:
+            owners.append(owner)
+        owner = owner._parent
+    return owners
+
+
+class SecretOwner:
+    """Holds the secrets registered while it is open, then gives them back.
+
+    One per command, server session, or library call that should leave no
+    secret behind when it is done; opened by :func:`own_secrets`. It is
+    the owner for the context that opened it and for every context copied
+    from that one, which is how a coroutine, an ``asyncio`` task and a
+    thread started through ``anyio`` or ``asyncio.to_thread`` all see it.
+    A thread started any other way does not, and what it registers is
+    kept for the life of the process (see :func:`remember_secret`).
+
+    :meth:`release` gives back everything this owner holds. A secret
+    leaves the registry only when nothing else holds it: not another
+    owner that armed it too, not an owner open around this one, and not
+    a registration made outside every owner. Releasing twice is
+    harmless. Usable as a context manager.
+    """
+
+    def __init__(self) -> None:
+        self._parent = _current_owner.get()
+        self._armed: set[str] = set()
+        self._open = True
+        self._token = _current_owner.set(self)
+
+    def release(self) -> None:
+        """Give back every secret this owner holds; end it in this context."""
+        with _lock:
+            if not self._open:
+                return
+            self._open = False
+            for secret in self._armed:
+                holders = _holders.get(secret)
+                if holders is None:
+                    continue
+                holders.discard(self)
+                if not holders:
+                    del _holders[secret]
+                    if secret not in _pinned:
+                        _secrets.pop(secret, None)
+            self._armed.clear()
+        try:
+            _current_owner.reset(self._token)
+        except ValueError:
+            # Released from a context other than the one that opened it.
+            # That context still names this owner, which is harmless: a
+            # released owner is passed over, and what it would have been
+            # credited with goes to the owners around it, or is kept.
+            pass
+
+    def __enter__(self) -> SecretOwner:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.release()
+
+
+def own_secrets() -> SecretOwner:
+    """Open an owner for what is registered from here on, in this context.
+
+    For a command, a server session, or a library call that arms secrets
+    and should not leave them behind. Release it with
+    :meth:`SecretOwner.release`, or use it as a context manager. Owners
+    nest: what is registered inside an inner one is held by the outer
+    ones as well, so ending an inner one never takes a secret away from
+    something still running around it.
+    """
+    return SecretOwner()
 
 
 def _forms(secrets: Iterable[str] | None) -> tuple[str, ...]:
@@ -1222,61 +1360,254 @@ class RedactingLogFilter(logging.Filter):
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
-        try:
-            message = record.getMessage()
-        except Exception:  # pragma: no cover - a broken record formats later
-            return True
+        _clean_record(record)
+        return True
+
+
+def _clean_record(record: logging.LogRecord) -> None:
+    """Make *record* fit to leave, in place: what every log hook here does.
+
+    The message as interpolated, the formatted traceback and the stack;
+    then the exception itself comes off (see :class:`RedactingLogFilter`).
+    Running it on a record it has already cleaned changes nothing.
+    """
+    try:
+        message = record.getMessage()
+    except Exception:  # pragma: no cover - a broken record formats later
+        message = None
+    if message is not None:
         cleaned = fit_to_leave(message)
         if cleaned != message:
             record.msg = cleaned
             # The message is already interpolated; leaving the arguments
             # would interpolate it a second time.
             record.args = None
-        if record.exc_info and not record.exc_text:
-            record.exc_text = "".join(
-                traceback.format_exception(*record.exc_info)
-            )
-        if record.exc_text:
-            record.exc_text = fit_to_leave(record.exc_text)
-            record.exc_info = None
-        if getattr(record, "stack_info", None):
-            record.stack_info = fit_to_leave(record.stack_info)
-        return True
+    if record.exc_info and not record.exc_text:
+        record.exc_text = "".join(
+            traceback.format_exception(*record.exc_info)
+        )
+    if record.exc_text:
+        record.exc_text = fit_to_leave(record.exc_text)
+        record.exc_info = None
+    if getattr(record, "stack_info", None):
+        record.stack_info = fit_to_leave(record.stack_info)
 
 
-def install_log_redaction() -> RedactingLogFilter:
-    """Attach :class:`RedactingLogFilter` to every handler in this process.
+#: Stands in for a log message that could not be cleaned. Says nothing
+#: about what it replaced.
+_RECORD_WITHHELD = "(log message withheld: it could not be redacted)"
 
-    Covers the root logger's handlers (FastMCP installs one at import),
-    the root logger itself, and ``logging.lastResort`` — the handler that
-    prints a warning when nothing else is configured, which is the CLI's
-    normal case. Idempotent: a handler already carrying the filter is left
-    alone, so calling this twice does not double-redact.
+
+class _RecordFactory:
+    """Cleans every log record as it is made, while anything holds it.
+
+    The filters cover the handlers they are attached to, and a record that
+    never reaches one of those - a named logger with ``propagate`` off and
+    a handler of its own, configured by a host or a library - went out as
+    it was logged. The factory is where every logger makes its records,
+    whoever configured it and whenever its handler was added, so a record
+    made here is clean before any handler sees it. That is why it is used
+    rather than walking the handlers: a walk sees only the handlers that
+    exist when it runs, and would have to put filters on, and take them
+    off again, in loggers somebody else owns.
+
+    It wraps the factory that was installed before it, so a host's own
+    factory still makes the record. Once nothing holds it, it passes every
+    record through as made: it may still be in the chain, under a factory
+    installed after it, and taking it out from there is not this module's
+    to do.
+
+    A record whose cleaning fails is withheld rather than let through or
+    left to break the call that logged it.
     """
-    log_filter = RedactingLogFilter()
-    targets: list[Any] = [logging.getLogger()]
-    targets.extend(logging.getLogger().handlers)
-    if logging.lastResort is not None:
-        targets.append(logging.lastResort)
-    for target in targets:
-        if not any(
-            isinstance(existing, RedactingLogFilter)
-            for existing in getattr(target, "filters", [])
-        ):
-            target.addFilter(log_filter)
-    return log_filter
+
+    def __init__(self, previous: Any):
+        self.previous = previous
+        self.holders: set[LogRedaction] = set()
+
+    def __call__(self, *args: Any, **kwargs: Any) -> logging.LogRecord:
+        record = self.previous(*args, **kwargs)
+        if self.holders:
+            try:
+                _clean_record(record)
+            except Exception:
+                record.msg = _RECORD_WITHHELD
+                record.args = None
+                record.exc_info = None
+                record.exc_text = None
+                record.stack_info = None
+        return record
 
 
-def remove_log_redaction() -> None:
-    """Detach every :class:`RedactingLogFilter` again (tests and resets)."""
-    targets: list[Any] = [logging.getLogger()]
-    targets.extend(logging.getLogger().handlers)
+def _past_retired(factory: Any) -> Any:
+    """Return *factory*, or what it wraps if it is one of ours that nothing holds.
+
+    A factory of this module's that was left in the chain (see
+    :class:`_RecordFactory`) is stepped over when the chain is next
+    rebuilt, rather than kept there passing records through for good.
+    """
+    while isinstance(factory, _RecordFactory) and not factory.holders:
+        factory = factory.previous
+    return factory
+
+
+class _Attachment:
+    """A filter this module put on one target, and the handles relying on it."""
+
+    __slots__ = ("holders", "log_filter", "target")
+
+    def __init__(self, target: Any, log_filter: RedactingLogFilter):
+        self.target = target
+        self.log_filter = log_filter
+        self.holders: set[LogRedaction] = set()
+
+
+#: Guards the logging hooks below. The secret registry has its own lock.
+_hooks_lock = threading.Lock()
+#: Every filter this module has on a target, with who relies on it.
+_attachments: list[_Attachment] = []
+#: Every handle not yet removed.
+_open_handles: set[LogRedaction] = set()
+
+_log = logging.getLogger(__name__)
+
+
+class LogRedaction:
+    """What one :func:`install_log_redaction` put on, and the way to take it off.
+
+    :meth:`remove` (or leaving a ``with`` block) takes off what this
+    installation relies on and nothing else. A filter or a record factory
+    another installation still holds stays until that one is removed too,
+    and a filter somebody else put on was never this module's to take.
+    Removing twice is harmless.
+    """
+
+    def __init__(self) -> None:
+        self._attachments: list[_Attachment] = []
+        self._factory: _RecordFactory | None = None
+
+    def remove(self) -> None:
+        """Detach what this installation put on, as far as nothing else holds it."""
+        left_in_place = False
+        with _hooks_lock:
+            if self not in _open_handles:
+                return
+            _open_handles.discard(self)
+            for attachment in self._attachments:
+                attachment.holders.discard(self)
+                if not attachment.holders:
+                    attachment.target.removeFilter(attachment.log_filter)
+                    if attachment in _attachments:
+                        _attachments.remove(attachment)
+            self._attachments = []
+            factory, self._factory = self._factory, None
+            if factory is not None:
+                factory.holders.discard(self)
+                if not factory.holders:
+                    if logging.getLogRecordFactory() is factory:
+                        logging.setLogRecordFactory(
+                            _past_retired(factory.previous),
+                        )
+                    else:
+                        left_in_place = True
+        if left_in_place:
+            _log.debug(
+                "another log record factory was installed over the one "
+                "that redacts; it was left in place and now passes records "
+                "through unchanged",
+            )
+
+    def __enter__(self) -> LogRedaction:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.remove()
+
+
+def _attachment_for(target: Any) -> _Attachment | None:
+    """Return this module's live attachment on *target*, if it has one.
+
+    One whose filter somebody has taken off the target since is forgotten,
+    so the target is looked at afresh.
+    """
+    for attachment in _attachments:
+        if attachment.target is target:
+            if attachment.log_filter in getattr(target, "filters", []):
+                return attachment
+            _attachments.remove(attachment)
+            return None
+    return None
+
+
+def install_log_redaction() -> LogRedaction:
+    """Redact every log record made until the returned handle is removed.
+
+    Two hooks, and the handle holds both:
+
+    - a log record factory (:class:`_RecordFactory`), which cleans every
+      record any logger makes, whether or not it would reach a handler
+      filtered here - a named logger that does not propagate, with a
+      handler of its own, included;
+    - :class:`RedactingLogFilter` on the root logger's handlers (FastMCP
+      installs one at import), the root logger itself, and
+      ``logging.lastResort`` - the handler that prints a warning when
+      nothing else is configured, which is the CLI's normal case. These
+      also catch a record made before the factory was installed, or by
+      something that builds records without it.
+
+    What is already there is shared rather than doubled: installing again
+    while an earlier handle is held adds that handle as one more holder of
+    the same filters and factory, so nothing is redacted twice and nothing
+    comes off while either still needs it. A target that already carries a
+    :class:`RedactingLogFilter` somebody else attached is left alone. It
+    is covered, and it is not this module's to take off again.
+    """
+    handle = LogRedaction()
+    root = logging.getLogger()
+    targets: list[Any] = [root, *root.handlers]
     if logging.lastResort is not None:
         targets.append(logging.lastResort)
-    for target in targets:
-        for existing in list(getattr(target, "filters", [])):
-            if isinstance(existing, RedactingLogFilter):
-                target.removeFilter(existing)
+    with _hooks_lock:
+        for target in targets:
+            attachment = _attachment_for(target)
+            if attachment is None:
+                if any(
+                    isinstance(existing, RedactingLogFilter)
+                    for existing in getattr(target, "filters", [])
+                ):
+                    continue
+                attachment = _Attachment(target, RedactingLogFilter())
+                target.addFilter(attachment.log_filter)
+                _attachments.append(attachment)
+            attachment.holders.add(handle)
+            handle._attachments.append(attachment)
+        current = logging.getLogRecordFactory()
+        if isinstance(current, _RecordFactory) and current.holders:
+            factory = current
+        else:
+            factory = _RecordFactory(_past_retired(current))
+            logging.setLogRecordFactory(factory)
+        factory.holders.add(handle)
+        handle._factory = factory
+        _open_handles.add(handle)
+    return handle
+
+
+def remove_log_redaction(handle: LogRedaction | None = None) -> None:
+    """Take off what *handle* put on; with no handle, all this module's hooks.
+
+    With a handle this is :meth:`LogRedaction.remove`, and it is what the
+    CLI and the MCP server use. Without one it is a reset, for tests:
+    every handle not yet removed is removed. A filter somebody else
+    attached is still never touched.
+    """
+    if handle is not None:
+        handle.remove()
+        return
+    with _hooks_lock:
+        handles = list(_open_handles)
+    for each in handles:
+        each.remove()
 
 
 __all__ = [
@@ -1285,14 +1616,17 @@ __all__ = [
     "MIN_SECRET_LENGTH",
     "REDACTED",
     "STREAM_HOLD_CHARS",
+    "LogRedaction",
     "RedactingBytesStream",
     "RedactingLogFilter",
     "RedactingStream",
+    "SecretOwner",
     "decoded_readings",
     "fit_to_leave",
     "forget_secrets",
     "install_log_redaction",
     "known_secrets",
+    "own_secrets",
     "redact_payload",
     "redact_server_text",
     "redact_text",

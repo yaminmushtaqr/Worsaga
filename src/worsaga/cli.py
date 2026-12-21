@@ -135,13 +135,14 @@ from worsaga.purge import (
 )
 from worsaga.purge import logout as remove_stored_credentials
 from worsaga.redact import (
+    LogRedaction,
     RedactingStream,
     fit_to_leave,
     install_log_redaction,
+    own_secrets,
     redact_payload,
     redact_text,
     remember_secret,
-    remove_log_redaction,
 )
 from worsaga.sections import (
     WeekNotFoundError,
@@ -4961,29 +4962,32 @@ def _remember_argv_tokens(argv: list[str] | None) -> None:
             remember_secret(following)
 
 
-def _redact_streams(argv: list[str] | None = None) -> tuple[tuple, tuple]:
+def _redact_streams(
+    argv: list[str] | None = None,
+) -> tuple[tuple, tuple, LogRedaction]:
     """Wrap stdout/stderr so nothing leaves this process carrying a token.
 
-    Returns ``(originals, wrappers)`` — the originals for the caller to
-    restore, the wrappers so it can drain whatever they are still holding
-    (see :class:`worsaga.redact._HoldingRedactor`). Installed for the
+    Returns ``(originals, wrappers, log_redaction)`` — the originals for
+    the caller to restore, the wrappers so it can drain whatever they are
+    still holding (see :class:`worsaga.redact._HoldingRedactor`), and the
+    handle that takes the logging hooks off again. Installed for the
     whole command rather than at each print site, because "the boundary
     redacts" is a property that survives the next feature and "every
     print remembered to" is not.
 
     Also arms the redactor from ``WORSAGA_TOKEN`` and from *argv*, and
-    attaches the logging filter — so a warning logged by an orchestrator
+    installs the logging hooks — so a warning logged by an orchestrator
     (which reaches stderr through a handler, not through ``print``) and a
     parse failure quoting the command line back are covered by the same
     rule.
     """
     remember_secret(os.environ.get("WORSAGA_TOKEN", ""))
     _remember_argv_tokens(argv)
-    install_log_redaction()
+    log_redaction = install_log_redaction()
     original = (sys.stdout, sys.stderr)
     wrappers = (RedactingStream(sys.stdout), RedactingStream(sys.stderr))
     sys.stdout, sys.stderr = wrappers
-    return original, wrappers
+    return original, wrappers, log_redaction
 
 
 def _crash_report(exc: BaseException) -> str:
@@ -5181,7 +5185,12 @@ def main(argv: list[str] | None = None) -> None:
     and end the process on 1 rather than on its own status.
     """
     _reconfigure_streams()
-    original_streams, wrappers = _redact_streams(argv)
+    # Everything this command registers is held for it, and given back
+    # when it ends, so a host that runs many commands in one process does
+    # not keep every token it has seen. A host's own secrets, and any it
+    # registered around this call, are not this command's to give back.
+    secrets = own_secrets()
+    original_streams, wrappers, log_redaction = _redact_streams(argv)
     leaving: list[object] = []
     try:
         _main(argv)
@@ -5268,8 +5277,14 @@ def main(argv: list[str] | None = None) -> None:
             # wrapper must never outlive the command that installed it in
             # a host that calls main() more than once — the test suite is
             # one, and so is any embedding agent.
+            #
+            # The secrets go last, once nothing of this command's is left
+            # to print. Every text that still leaves after this point - the
+            # exit code, the interrupt, the drain failure - was redacted
+            # above, while they were registered.
             sys.stdout, sys.stderr = original_streams
-            remove_log_redaction()
+            log_redaction.remove()
+            secrets.release()
         if drain_failure is not None:
             # After the restore, never instead of it. ``from None`` keeps
             # the printer off the chain behind this: the exception in

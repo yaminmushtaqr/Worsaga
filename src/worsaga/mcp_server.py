@@ -216,6 +216,7 @@ from worsaga.redact import (
     RedactingStream,
     cut_to_leave,
     install_log_redaction,
+    own_secrets,
     redact_payload,
     redact_text,
     remember_secret,
@@ -3139,10 +3140,10 @@ def main() -> None:
       raise;
     - :class:`RedactingFastMCP` covers argument-validation failures,
       which never reach a tool body;
-    - the logging filter covers everything the orchestrators log. That
-      one is not optional: FastMCP configures logging at import and its
-      handler captured ``sys.stderr`` then, so wrapping the stream now
-      would not reach it.
+    - the logging hooks cover everything the orchestrators log. Those are
+      not optional: FastMCP configures logging at import and its handler
+      captured ``sys.stderr`` then, so wrapping the stream now would not
+      reach it.
 
     All three strip *registered* secrets, so :func:`_arm_redaction` runs
     first: a redactor that has not been told the token yet is a redactor
@@ -3150,12 +3151,33 @@ def main() -> None:
 
     ``sys.stderr`` is wrapped as well, for anything that writes to it
     directly and for handlers installed later.
+
+    All of it belongs to the session. When ``mcp.run()`` returns - the
+    client has gone - the stream is put back, the logging hooks come off,
+    and the secrets this session registered are given back, so a host
+    running the server inside its own process is left with what it had
+    and does not keep every token a session saw. An exception leaving
+    ``run()`` skips that on purpose: it is printed after this function by
+    whoever catches it, and it has to find the boundary still up.
     """
+    secrets = own_secrets()
     _arm_redaction()
-    install_log_redaction()
-    sys.stderr = RedactingStream(sys.stderr)
+    log_redaction = install_log_redaction()
+    original_stderr = sys.stderr
+    wrapper = RedactingStream(original_stderr)
+    sys.stderr = wrapper
     print(profile_summary(), file=sys.stderr, flush=True)
     mcp.run()
+    try:
+        wrapper.flush()
+    except (OSError, ValueError):
+        # A closed pipe: the client went away first, which is how a
+        # session usually ends.
+        pass
+    if sys.stderr is wrapper:
+        sys.stderr = original_stderr
+    log_redaction.remove()
+    secrets.release()
 
 
 if __name__ == "__main__":
