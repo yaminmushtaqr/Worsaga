@@ -653,6 +653,41 @@ class TestTrackedFileScan:
         assert "could not read" not in result.stderr
         assert CREDENTIAL not in _printed(result)
 
+    @pytest.mark.skipif(
+        os.name != "nt", reason="elsewhere such a name is a file like any other",
+    )
+    def test_a_name_that_cannot_be_a_file_here_fails_in_so_many_words(
+        self, tmp_path,
+    ):
+        """git can list a name this file system has no way to hold.
+
+        It is in the index, so it is in the repository that gets pushed,
+        and it cannot be opened here to be read. That is a finding. It
+        used to be a traceback, with the scans after it running over
+        whatever lists had been written by then.
+        """
+        worktree = _worktree(tmp_path)
+        _track(worktree, "plain.txt", CREDENTIAL_LINE.encode())
+        blob = subprocess.run(
+            ["git", "hash-object", "-w", "plain.txt"],
+            cwd=worktree, check=True, capture_output=True,
+        ).stdout.strip()
+        subprocess.run(
+            ["git", "update-index", "--index-info"],
+            cwd=worktree, check=True, capture_output=True,
+            input=b"100644 " + blob + b"\tcaf\xe9.txt\n",
+        )
+
+        result = _run(worktree, "--no-build")
+
+        assert result.returncode == 1
+        assert "Traceback" not in result.stderr
+        lines = result.stderr.splitlines()
+        failed = lines.index("AUDIT FAIL: could not read and list every tracked file")
+        assert lines[failed - 1] == "     entry 1 has a name that cannot be read here"
+        # The files that can be read still are.
+        assert "     plain.txt:1" in lines
+
     @POSIX_NAMES
     def test_a_line_break_in_a_name_does_not_shift_the_names_after_it(
         self, tmp_path,
@@ -1242,6 +1277,8 @@ class TestWhatAnArchiveMayHold:
             "fifo": (tarfile.FIFOTYPE, "", "a FIFO"),
             "character-device": (tarfile.CHRTYPE, "", "a character device"),
             "block-device": (tarfile.BLKTYPE, "", "a block device"),
+            # Its body is a map of where the bytes go, not the bytes.
+            "sparse": (tarfile.GNUTYPE_SPARSE, "", "a sparse file"),
         }
         _sdist_of(
             dist,
