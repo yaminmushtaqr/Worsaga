@@ -2221,19 +2221,18 @@ def cmd_watch(args: argparse.Namespace) -> None:
         )
 
     def _on_cycle_start(cycle: int) -> None:
-        # A full-account sync can take minutes; announce cycle start (with
-        # the course count) so watch never looks hung before its first
-        # output. Best-effort: a failed course count still yields a line.
+        # A full-account sync can take minutes; announce the cycle so
+        # watch never looks hung before its first output. Nothing is
+        # fetched to decorate the line. This runs before the sync has
+        # consulted the credential circuit or the sync lock, so a request
+        # made here is one the cycle may be about to refuse to make: a
+        # course count on this line used to cost a watch with a rejected
+        # token one authentication failure per cycle, which is the thing
+        # the circuit exists to stop. The count is on the first progress
+        # line instead, from the list the sync fetches anyway.
         if structured or args.quiet:
             return
-        try:
-            count = len(client.get_courses())
-            print(
-                f"Sync cycle started ({count} courses)...",
-                file=sys.stderr, flush=True,
-            )
-        except Exception:
-            print("Sync cycle started...", file=sys.stderr, flush=True)
+        print("Sync cycle started...", file=sys.stderr, flush=True)
 
     def _on_cycle(result: dict) -> None:
         if structured:

@@ -567,6 +567,7 @@ class TestCyclesThatCannotTakeTheLock:
              patch("time.sleep"):
             main(["watch", "--cycles", "2", "--no-notify"])
         captured = capsys.readouterr()
+        assert client.course_fetches == 0
         assert captured.out.count(
             "skipped (the sync lock could not be created)"
         ) == 2
@@ -598,6 +599,80 @@ class TestCyclesThatCannotTakeTheLock:
         assert doc["skipped_reason"] == "lock_unavailable"
         assert doc["ok"] is True
         assert "unattended run was skipped" in doc["warnings"][0]
+
+
+class TestTheAnnouncementAsksMoodleNothing:
+    """Human mode prints a line before each cycle. It must cost no request.
+
+    The line is printed before the sync decides whether the cycle may go
+    at all, so anything fetched to decorate it is fetched even when the
+    answer is no. These run the real command in its default, chatty mode
+    with a client that counts what it is asked.
+    """
+
+    def _watch(self, client, *argv):
+        with patch.object(cli_module, "_client", return_value=client), \
+             patch("time.sleep"):
+            try:
+                main(["watch", "--no-notify", *argv])
+            except SystemExit:
+                pass
+
+    def test_an_open_circuit_means_no_request_at_all(self, capsys):
+        syncstate.record_outcome(SITE, "failed", failure_class="auth", now=10)
+        client = _OfflineClient()
+        self._watch(client, "--cycles", "3")
+        captured = capsys.readouterr()
+        # A watch with a rejected token used to make one request per
+        # cycle just to print a course count.
+        assert client.course_fetches == 0
+        assert captured.err.count("Sync cycle started...") == 3
+        assert captured.err.count("circuit open") == 3
+
+    def test_a_busy_lock_means_no_request_at_all(self, capsys):
+        from worsaga.cache import default_cache_path
+
+        holder = synclock.SyncLock(SITE, default_cache_path())
+        assert holder.acquire()
+        client = _OfflineClient()
+        try:
+            self._watch(client, "--cycles", "2")
+        finally:
+            holder.release()
+        captured = capsys.readouterr()
+        assert client.course_fetches == 0
+        assert captured.out.count(
+            "skipped (another sync is already running)"
+        ) == 2
+
+    def test_a_lock_that_cannot_be_created_means_no_request_at_all(
+        self, capsys, no_lock_files,
+    ):
+        client = _OfflineClient()
+        self._watch(client, "--cycles", "2")
+        capsys.readouterr()
+        assert client.course_fetches == 0
+
+    def test_a_cycle_that_goes_asks_for_the_course_list_once(self, capsys):
+        client = _OfflineClient()
+        self._watch(client, "--cycles", "2")
+        captured = capsys.readouterr()
+        # Once per cycle, by the sync - not a second time for the line.
+        assert client.course_fetches == 2
+        assert captured.out.count("0 change(s)") == 2
+
+    def test_the_line_survives_a_site_that_cannot_be_reached(self, capsys):
+        class _Unreachable(_OfflineClient):
+            def get_courses(self):
+                self.course_fetches += 1
+                raise OSError("network down")
+
+        client = _Unreachable()
+        self._watch(client, "--cycles", "1")
+        captured = capsys.readouterr()
+        assert "Sync cycle started..." in captured.err
+        assert client.course_fetches == 1
+        assert "sync failed" in captured.err
 
 
 class TestCliSurface:
@@ -674,12 +749,14 @@ class TestCliSurface:
             f"using {MIN_WATCH_INTERVAL}s."
         ) in err
 
-    def test_announces_cycle_start_with_course_count(self, capsys):
-        # Issue 2: a full-account sync can take minutes; watch announces the
-        # cycle (with the course count) so it never looks hung.
+    def test_announces_cycle_start(self, capsys):
+        # A full-account sync can take minutes; watch announces the cycle
+        # so it never looks hung. The course count is on the progress
+        # lines that follow, from the list the sync itself fetched.
         main(["--demo", "watch", "--cycles", "1", "--no-notify"])
         err = capsys.readouterr().err
-        assert "Sync cycle started (4 courses)..." in err
+        assert "Sync cycle started..." in err
+        assert err.index("Sync cycle started...") < err.index("[1/4] ")
 
     def test_progress_on_stderr_not_stdout(self, capsys):
         main(["--demo", "watch", "--cycles", "1", "--no-notify"])

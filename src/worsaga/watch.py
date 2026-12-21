@@ -270,7 +270,10 @@ def run_watch(
     on_cycle_start : callable, optional
         Invoked with the 1-based cycle number just before that cycle's
         sync begins, so a caller can announce the cycle (a long sync
-        should never look hung before its first output).
+        should never look hung before its first output). It runs before
+        the sync has consulted the credential circuit or the sync lock,
+        so it must not make a request of its own: the cycle it announces
+        may be one that is about to be refused.
     on_progress : callable, optional
         Forwarded to :func:`worsaga.sync.run_sync` for per-course progress
         during each cycle's fetch phase.
