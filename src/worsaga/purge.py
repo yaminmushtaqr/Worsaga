@@ -853,8 +853,8 @@ def storage_locations(
         ("cache", "Sync cache", cache_store.default_cache_path,
          "WORSAGA_CACHE_PATH",
          "deadlines, file metadata, grades, forum discussion metadata, "
-         "recorded changes, the courses you have left; kept for the "
-         "retention windows below", "worsaga purge --cache", True),
+         "recorded changes, the courses you have left; pruned after each "
+         "sync by the retention windows", "worsaga purge --cache", True),
         ("cache_demo", "Demo sync cache", cache_store.demo_cache_path,
          "WORSAGA_CACHE_PATH",
          "fabricated demo-mode rows only", "worsaga purge --cache", False),
