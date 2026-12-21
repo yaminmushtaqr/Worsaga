@@ -624,9 +624,11 @@ class OriginCoordinator:
         inside the same read-modify-write as the prune, so it is against
         the bytes actually on disk.
 
-        A later deadline found there is this process's too. The fingerprint
-        taken after the write marks the record as read, so a deadline
-        that was in it and not adopted now would never be looked at again.
+        A later deadline found there is this process's too. The record is
+        marked as read once the write is done, so a deadline that was in
+        it and not adopted now would never be looked at again; see
+        :meth:`_note_record_after_write` for why that mark is only made
+        for the record this process wrote.
 
         Best effort in every direction: expired entries are dropped on the
         way through, and any failure to read or write is logged at debug
@@ -639,6 +641,7 @@ class OriginCoordinator:
 
     def _write_cooldown(self, until_ts: float, source: str) -> None:
         path = self._path()
+        written: bytes | None = None
         try:
             origins = dict(_read_state(path).get("origins", {}))
             now_ts = self._now()
@@ -661,30 +664,62 @@ class OriginCoordinator:
                 "source": source,
                 "recorded_at": round(float(now_ts), 3),
             }
-            write_private_file(
-                path,
-                json.dumps(
-                    {
-                        "version": BACKPRESSURE_STATE_VERSION,
-                        "origins": origins,
-                    },
-                    indent=2,
-                    sort_keys=True,
-                ) + "\n",
-            )
+            text = json.dumps(
+                {
+                    "version": BACKPRESSURE_STATE_VERSION,
+                    "origins": origins,
+                },
+                indent=2,
+                sort_keys=True,
+            ) + "\n"
+            write_private_file(path, text)
+            written = text.encode("utf-8")
         except (OSError, ValueError, TypeError) as exc:
             logger.debug("could not record backpressure state: %s", exc)
         finally:
-            # Our own write must not look like somebody else's change on
-            # the next refresh.
-            self._state_stamp = self._state_fingerprint()
+            self._note_record_after_write(path, written)
+
+    def _note_record_after_write(self, path: Path, written: bytes | None) -> None:
+        """Mark the record as read after a write, if it is the one written.
+
+        This process's own write must not look like somebody else's change
+        on the next look, or every write would cost a parse. But another
+        process can replace the file between the write and the look at
+        it, and a fingerprint of *that* file, marked as read, hides its
+        deadline from every later look while requests go out inside it.
+        So the fingerprint is taken first, as for any look, and then the
+        bytes are compared with what was written (*written*, None when
+        the write failed). The same bytes are this process's record, or
+        one that says exactly what it says; anything else is read and
+        adopted like any other change.
+        """
+        stamp = self._state_fingerprint()
+        try:
+            on_disk: bytes | None = path.read_bytes()
+        except OSError:
+            on_disk = None
+        if written is not None and on_disk == written:
+            self._state_stamp = stamp
+            return
+        self._adopt_persisted_cooldown(stamp)
 
 
 def _entry_until(entry: dict[str, Any]) -> float:
+    """Return a recorded deadline, or 0.0 (long past) when it is not one.
+
+    Only a finite number is a deadline. ``float()`` takes the strings
+    ``"NaN"`` and ``"inf"`` as readily as a number, and JSON reads a
+    number too large for a float as infinity; NaN compares false with
+    everything, so a cooldown holding it is never over and every request
+    waits for ever. A whole number past a float's range raises
+    ``OverflowError`` on the way. All of them are a corrupt record, and a
+    corrupt record is no record.
+    """
     try:
-        return float(entry.get("until", 0))
-    except (TypeError, ValueError):
+        until = float(entry.get("until", 0))
+    except (TypeError, ValueError, OverflowError):
         return 0.0
+    return until if math.isfinite(until) else 0.0
 
 
 # ── Process-wide registry ──────────────────────────────────────────

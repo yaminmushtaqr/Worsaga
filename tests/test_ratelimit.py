@@ -809,6 +809,56 @@ class TestAnotherProcessIsRefusedDuringTheWait:
             pass
         assert start == 1060.0
 
+    def test_a_longer_cooldown_written_just_after_ours_is_not_taken_as_read(
+        self, tmp_path, monkeypatch,
+    ):
+        # Refused for five seconds, this process writes that down, and
+        # before it looks at the file it wrote another process, refused
+        # for a minute, replaces it. That look is at the other record,
+        # and marking it read would hide the minute from every later look.
+        waiting, other, clock, waited = self._pair(
+            tmp_path, min_gap=0.25, refusal=60, during_wait=0,
+        )
+        real_write = ratelimit.write_private_file
+        replaced: list[bool] = []
+
+        def write_then_be_replaced(path, data):
+            written = real_write(path, data)
+            if not replaced:
+                replaced.append(True)
+                other.note_backpressure(retry_after="60")
+            return written
+
+        monkeypatch.setattr(
+            ratelimit, "write_private_file", write_then_be_replaced,
+        )
+        waiting.note_backpressure(retry_after="5")
+        assert replaced
+        with waiting.request_slot() as start:
+            pass
+        assert waited == [60.0]
+        assert start == 1060.0
+
+    def test_its_own_record_is_not_read_back_as_news(
+        self, tmp_path, monkeypatch,
+    ):
+        # The check above costs a comparison of what was written, not a
+        # parse: the next look finds the file it already knows.
+        waiting, _, _, waited = self._pair(
+            tmp_path, min_gap=0.25, refusal=60, during_wait=0,
+        )
+        waiting.note_backpressure(retry_after="1")
+        reads: list[int] = []
+        real_read = ratelimit._read_state
+        monkeypatch.setattr(
+            ratelimit, "_read_state",
+            lambda path: reads.append(1) or real_read(path),
+        )
+        with waiting.request_slot():
+            pass
+        assert waited == [1.0]
+        assert reads == []
+
 
 class TestRetryBudget:
     def test_budget_is_shared_and_bounded(self):
@@ -898,6 +948,59 @@ class TestPersistedCooldown:
         path.write_text(body, encoding="utf-8")
         reader = OriginCoordinator(ORIGIN, sleep_fn=lambda s: None)
         assert reader.cooldown_remaining() == 0.0
+
+    #: Deadlines that are no number, as they read back from the file. The
+    #: first is the record that made every request wait for ever.
+    NOT_A_DEADLINE = {
+        "the string NaN": '"NaN"',
+        "a NaN literal": "NaN",
+        "the string inf": '"inf"',
+        "a number past a float": "1e999",
+        "a whole number past a float": "1" + "0" * 400,
+        "minus infinity": '"-Infinity"',
+    }
+
+    @pytest.mark.parametrize(
+        "until", list(NOT_A_DEADLINE.values()), ids=list(NOT_A_DEADLINE),
+    )
+    def test_a_deadline_that_is_no_number_never_holds_a_request(self, until):
+        path = ratelimit.backpressure_state_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            '{"version": 1, "origins": {"%s": {"until": %s, '
+            '"source": "retry-after"}}}' % (ORIGIN, until),
+            encoding="utf-8",
+        )
+
+        class _Bounded(FakeClock):
+            """Fails the test where a request would wait for ever."""
+
+            def __init__(self):
+                super().__init__()
+                self.reads = 0
+
+            def monotonic(self):
+                self.reads += 1
+                if self.reads > 1000:
+                    raise AssertionError("the request was never granted")
+                return super().monotonic()
+
+        clock = _Bounded()
+        reader = OriginCoordinator(
+            ORIGIN, min_gap=0.25, now_fn=lambda: 1_700_000_000.0,
+            monotonic=clock.monotonic, sleep_fn=clock.sleep,
+        )
+        assert reader.cooldown_remaining() == 0.0
+        with reader.request_slot() as start:
+            pass
+        assert start == 1000.0
+        assert clock.sleeps == []
+        # Nor does it stop this process recording a refusal of its own,
+        # which replaces the corrupt deadline rather than keeping it.
+        reader.note_backpressure(retry_after="5")
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        assert stored["origins"][ORIGIN]["until"] == 1_700_000_005.0
+        assert reader.cooldown_remaining() == 5.0
 
     def test_missing_state_is_ignored(self):
         assert not ratelimit.backpressure_state_path().exists()
