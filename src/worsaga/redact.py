@@ -88,7 +88,7 @@ import re
 import threading
 import traceback
 import urllib.parse
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Iterator, Sequence
 
 #: What a redacted value is replaced with. Says nothing about the
 #: original — not its length, not a prefix — so a captured transcript
@@ -122,6 +122,16 @@ STREAM_HOLD_CHARS = 512
 #: hostile input: text still changing at the bound is treated by every
 #: caller as if it held a credential.
 MAX_DECODE_PASSES = 8
+
+#: The longest string :func:`redact_server_text` will read. It exists for
+#: the *short* strings a server picks — a name, a content type, an error
+#: message, a link — and reads each of them several times over, so its
+#: work has to be bounded by something other than the size of a reply,
+#: which may be megabytes. A real instance of any of those fields is a few
+#: hundred characters. Past this length the text is withheld whole rather
+#: than cut to fit: a cut can land in the middle of a credential and leave
+#: the half that no rule recognises.
+MAX_SERVER_TEXT_CHARS = 8192
 
 #: Longest identifier prefix allowed before ``token``/``sesskey``. Bounded
 #: on purpose, and not for tidiness: an unbounded ``[A-Za-z0-9_-]*`` makes
@@ -284,8 +294,13 @@ def redact_text(text: str, *, secrets: Iterable[str] | None = None) -> str:
     """
     if not isinstance(text, str) or not text:
         return text
+    return _strip(text, _forms(secrets))
+
+
+def _strip(text: str, forms: Sequence[str]) -> str:
+    """Apply both rules to *text*, given the spellings already worked out."""
     cleaned = text
-    for form in _forms(secrets):
+    for form in forms:
         if form and form in cleaned:
             cleaned = cleaned.replace(form, REDACTED)
     return _PARAM_RE.sub(rf"\1\2{REDACTED}", cleaned)
@@ -342,7 +357,32 @@ def redact_payload(
     return payload
 
 
-def decoded_readings(text: str) -> tuple[tuple[str, ...], bool]:
+def _decodings(text: str, *, plus: bool = False) -> Iterator[str | None]:
+    """Yield each further decoding of *text*, one at a time.
+
+    Not *text* itself: the first item is *text* decoded once. A final
+    ``None`` means the text was still changing after
+    :data:`MAX_DECODE_PASSES`. One reading is alive at a time, so a caller
+    that only tests each of them never holds nine copies of its input.
+
+    *plus* reads ``+`` as a space on every pass, the way a query string is
+    read (:func:`urllib.parse.unquote_plus`).
+    """
+    decode = urllib.parse.unquote_plus if plus else urllib.parse.unquote
+    current = text
+    for _ in range(MAX_DECODE_PASSES):
+        decoded = decode(current)
+        if decoded == current:
+            return
+        yield decoded
+        current = decoded
+    if decode(current) != current:
+        yield None
+
+
+def decoded_readings(
+    text: str, *, plus: bool = False,
+) -> tuple[tuple[str, ...], bool]:
     """Return *text* as written and under each further percent-decoding.
 
     ``(readings, converged)``. The first reading is *text* itself and each
@@ -351,6 +391,11 @@ def decoded_readings(text: str) -> tuple[tuple[str, ...], bool]:
     reached within :data:`MAX_DECODE_PASSES`; when it is False the last
     reading is still not the bottom, and a caller must treat the text as
     unread rather than as clean.
+
+    *plus* takes the readings a query-string parser would: ``+`` is a
+    space on every pass. It matters only for a secret that contains a
+    space, which then has spellings — ``a+b%20c`` — that plain unquoting
+    never turns back into it.
 
     The mirror of :func:`secret_forms`, needed for the same reason from
     the other side. ``secret_forms`` asks "how might this secret be
@@ -369,12 +414,11 @@ def decoded_readings(text: str) -> tuple[tuple[str, ...], bool]:
     its refusal message is forbidden to print.
     """
     readings = [text]
-    for _ in range(MAX_DECODE_PASSES):
-        decoded = urllib.parse.unquote(readings[-1])
-        if decoded == readings[-1]:
-            return tuple(readings), True
-        readings.append(decoded)
-    return tuple(readings), urllib.parse.unquote(readings[-1]) == readings[-1]
+    for reading in _decodings(text, plus=plus):
+        if reading is None:
+            return tuple(readings), False
+        readings.append(reading)
+    return tuple(readings), True
 
 
 def redact_server_text(
@@ -400,24 +444,38 @@ def redact_server_text(
       span of the text as written that corresponds to "the token" once it
       is three escapes deep and possibly escaped unevenly, and a string
       that will not settle is one nothing can be promised about.
+    - **Text longer than** :data:`MAX_SERVER_TEXT_CHARS` — *withheld*,
+      unread. This is for short strings, and the alternative to a bound is
+      work proportional to whatever a server cares to send.
 
     The deeper readings are taken of the text *after* the literal pass, so
     a value that pass already replaced is not found a second time and
     mistaken for something only decoding reveals.
 
+    When a secret in play contains a space, the readings a query-string
+    parser would take are checked as well — ``+`` for the space, alone or
+    mixed with ``%20`` — because those spell the secret too and plain
+    unquoting never reaches it. No Moodle token has a space in it; the
+    registry accepts values that do.
+
     *withheld* is the caller's, because what stands in for a missing piece
     depends on the piece: ``(file)`` for a name, an empty string for a
     link nobody should follow.
+
+    *secrets* may be any iterable, a one-shot one included: it is read
+    once, here, and the spellings worked out from it serve every pass.
     """
     if not isinstance(text, str) or not text:
         return text
-    cleaned = redact_text(text, secrets=secrets)
-    readings, converged = decoded_readings(cleaned)
-    if not converged:
+    if len(text) > MAX_SERVER_TEXT_CHARS:
         return withheld
-    for reading in readings[1:]:
-        if redact_text(reading, secrets=secrets) != reading:
-            return withheld
+    forms = _forms(secrets)
+    cleaned = _strip(text, forms)
+    spaced = any(" " in form for form in forms)
+    for plus in (False, True) if spaced else (False,):
+        for reading in _decodings(cleaned, plus=plus):
+            if reading is None or _strip(reading, forms) != reading:
+                return withheld
     return cleaned
 
 
@@ -820,6 +878,7 @@ def remove_log_redaction() -> None:
 
 __all__ = [
     "MAX_DECODE_PASSES",
+    "MAX_SERVER_TEXT_CHARS",
     "MIN_SECRET_LENGTH",
     "REDACTED",
     "STREAM_HOLD_CHARS",

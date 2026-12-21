@@ -36,6 +36,7 @@ import pytest
 from worsaga import redact
 from worsaga.redact import (
     MAX_DECODE_PASSES,
+    MAX_SERVER_TEXT_CHARS,
     REDACTED,
     RedactingStream,
     decoded_readings,
@@ -744,6 +745,25 @@ class TestDecodedReadings:
         assert len(readings) == MAX_DECODE_PASSES + 1
 
 
+class TestTheReadingsAQueryParserTakes:
+    """``decoded_readings(plus=True)``: ``+`` is a space on every pass."""
+
+    def test_each_pass_reads_a_plus_as_a_space(self):
+        readings, converged = decoded_readings("a%2Bb+c%2520d", plus=True)
+        assert converged is True
+        assert readings == ("a%2Bb+c%2520d", "a+b c%20d", "a b c d")
+
+    def test_the_default_leaves_a_plus_alone(self):
+        assert decoded_readings("a+b") == (("a+b",), True)
+        assert decoded_readings("a+b", plus=True) == (("a+b", "a b"), True)
+
+    def test_the_bound_is_the_same_one(self):
+        deep = _escaped("x y", MAX_DECODE_PASSES + 1)
+        assert decoded_readings(deep, plus=True)[1] is False
+        settled = _escaped("x y", MAX_DECODE_PASSES)
+        assert decoded_readings(settled, plus=True)[1] is True
+
+
 class TestRedactServerText:
     """Literal matches are cut out; decoded-only matches cost the string."""
 
@@ -762,17 +782,32 @@ class TestRedactServerText:
             f"x.php?wstoken={REDACTED}&a=1"
         )
 
-    @pytest.mark.parametrize("upper", [False, True])
     @pytest.mark.parametrize("depth", ENCODING_DEPTHS)
-    def test_no_depth_of_escaping_survives(self, depth, upper):
+    def test_no_depth_of_escaping_survives(self, depth):
         remember_secret(HEX_SENTINEL)
-        spelled = _escaped(HEX_SENTINEL, depth, upper=upper)
+        spelled = _escaped(HEX_SENTINEL, depth)
         cleaned = redact_server_text(f"notes-{spelled}.pdf")
         assert not _gives_up(cleaned, HEX_SENTINEL)
         if depth == 0:
             assert cleaned == f"notes-{REDACTED}.pdf"
         else:
             assert cleaned == REDACTED
+
+    @pytest.mark.parametrize("depth", [d for d in ENCODING_DEPTHS if d])
+    def test_the_letter_case_of_the_escapes_makes_no_difference(self, depth):
+        """``%4e`` and ``%4E`` are one byte, and both are read.
+
+        Not asked of a hex-only secret: every character of one escapes to
+        decimal digits alone, so its two spellings are the same string
+        and a sweep over them tests one input twice.
+        """
+        remember_secret(SENTINEL)
+        lower, upper = (
+            _escaped(SENTINEL, depth, upper=flag) for flag in (False, True)
+        )
+        assert lower != upper                               # the premise
+        for spelled in (lower, upper):
+            assert redact_server_text(f"notes-{spelled}.pdf") == REDACTED
 
     @pytest.mark.parametrize("depth", ENCODING_DEPTHS)
     def test_a_secret_with_characters_that_really_are_escaped(self, depth):
@@ -827,6 +862,97 @@ class TestRedactServerText:
     def test_non_strings_and_empty_text_pass_through(self):
         assert redact_server_text("") == ""
         assert redact_server_text(None) is None
+
+    @pytest.mark.parametrize("depth", ENCODING_DEPTHS)
+    @pytest.mark.parametrize(
+        "one_shot",
+        [iter, lambda items: (item for item in items)],
+        ids=["iterator", "generator"],
+    )
+    def test_secrets_handed_over_as_a_one_shot_iterable(self, one_shot, depth):
+        """Read once, and still in force on the last reading.
+
+        The signature takes any iterable. Reading it afresh for every
+        pass found an iterator already spent by the second one — so the
+        literal pass was armed and every deeper reading was not.
+        """
+        redact.forget_secrets()
+        spelled = _escaped(HEX_SENTINEL, depth)
+        cleaned = redact_server_text(
+            f"notes-{spelled}.pdf", secrets=one_shot([HEX_SENTINEL]),
+        )
+        assert not _gives_up(cleaned, HEX_SENTINEL)
+
+    def test_text_past_the_length_bound_is_withheld_unread(self, monkeypatch):
+        """Withheld whole, and without a single decoding pass over it."""
+        remember_secret(HEX_SENTINEL)
+
+        def _must_not_decode(*args, **kwargs):
+            raise AssertionError("text past the bound was decoded")
+
+        text = "%" * (MAX_SERVER_TEXT_CHARS + 1)
+        monkeypatch.setattr(urllib.parse, "unquote", _must_not_decode)
+        assert redact_server_text(text) == REDACTED
+        assert redact_server_text(text, withheld="(file)") == "(file)"
+        # A megabyte of it costs no more than a kilobyte did.
+        assert redact_server_text("%25" * 1_000_000, withheld="") == ""
+
+    def test_a_secret_past_the_length_bound_is_not_cut_in_half(self):
+        """The reason it is withheld rather than shortened to fit."""
+        remember_secret(HEX_SENTINEL)
+        half = len(HEX_SENTINEL) // 2
+        text = "x" * (MAX_SERVER_TEXT_CHARS - half) + HEX_SENTINEL
+        cleaned = redact_server_text(text)
+        assert cleaned == REDACTED
+        assert HEX_SENTINEL[:half] not in cleaned
+
+    @pytest.mark.parametrize("filler", ["x", "%", "%2", "%zz", "\u00e9"])
+    def test_text_at_the_length_bound_is_still_read(self, filler):
+        """Dense with escapes that are not escapes, and still its own text."""
+        text = (filler * MAX_SERVER_TEXT_CHARS)[:MAX_SERVER_TEXT_CHARS]
+        assert len(text) == MAX_SERVER_TEXT_CHARS
+        assert redact_server_text(text) == text
+
+    def test_the_readings_are_taken_one_at_a_time(self, monkeypatch):
+        """Nothing here needs every reading of its input held at once."""
+
+        def _must_not_collect(*args, **kwargs):
+            raise AssertionError("every reading was materialised")
+
+        remember_secret(HEX_SENTINEL)
+        monkeypatch.setattr(redact, "decoded_readings", _must_not_collect)
+        assert redact_server_text(_escaped(HEX_SENTINEL, 5)) == REDACTED
+        assert redact_server_text("a%252520b") == "a%252520b"
+
+    @pytest.mark.parametrize("spelled", [
+        "alpha+beta%20gamma+delta",
+        "alpha%2Bbeta%2520gamma+delta",
+        "alpha%252Bbeta+gamma%2Bdelta",
+    ])
+    def test_a_spaced_secret_spelled_with_a_plus(self, spelled):
+        """``+`` is a space to whatever parses a query string."""
+        secret = "alpha beta gamma delta"
+        assert redact_server_text(spelled, secrets=(secret,)) == REDACTED
+        remember_secret(secret)
+        assert redact_server_text(f"x.php?k={spelled}&a=1") == REDACTED
+
+    def test_a_secret_with_a_plus_and_a_space_in_either_spelling(self):
+        remember_secret(ESCAPED_SENTINEL)
+        for spelled in (
+            urllib.parse.quote_plus(ESCAPED_SENTINEL, safe="/="),
+            urllib.parse.quote_plus(ESCAPED_SENTINEL, safe="/=~"),
+            urllib.parse.quote_plus(urllib.parse.quote_plus(ESCAPED_SENTINEL)),
+        ):
+            cleaned = redact_server_text(f"leak {spelled} end")
+            assert "SENTINEL2" not in cleaned, (spelled, cleaned)
+
+    def test_a_plus_in_ordinary_text_is_left_alone(self):
+        """With a spaced secret registered, and without one."""
+        for text in ("C++ notes+answers.pdf", "a+b%20c", "1+1=2"):
+            assert redact_server_text(text) == text
+        remember_secret("alpha beta gamma delta")
+        for text in ("C++ notes+answers.pdf", "a+b%20c", "alpha+beta.pdf"):
+            assert redact_server_text(text) == text
 
 
 # ── The record-layer gaps this closed ─────────────────────────────
