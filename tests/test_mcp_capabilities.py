@@ -1980,6 +1980,9 @@ class TestSyncNowPausesOnAStateFileItCannotUse:
         assert answer["error_code"] == "sync_paused"
         assert answer["error_code"] in server.ERROR_CODES
         assert "no request was made" in answer["error"]
+        if "link" in spoiled:
+            # A link that reads well is not "cannot be read": said as it is.
+            assert "a link or something else Worsaga never writes through" in answer["error"]
         assert "worsaga purge --state --yes" in answer["error"]
         assert client.course_fetches == 0
         shown = [answer, [part.text for part in received.content]]

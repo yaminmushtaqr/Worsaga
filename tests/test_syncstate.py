@@ -1,6 +1,8 @@
 """Tests for sync outcome truthfulness, failure classes, and the circuit."""
 
 import json
+import logging
+import os
 import urllib.error
 
 import pytest
@@ -17,6 +19,7 @@ from worsaga.client import (
     MoodleWriteAttemptError,
 )
 from worsaga.sync import run_sync, sync_outcome
+from worsaga.synclock import SKIPPED_BUSY
 from worsaga.syncstate import (
     circuit_state,
     classify_failure,
@@ -968,18 +971,96 @@ class TestAStateFileThatCannotBeUsed:
         blocker.write_text("x", encoding="utf-8")
         monkeypatch.setenv("WORSAGA_STATE_DIR", str(blocker))
         path = syncstate.sync_state_path()
+        real_lstat = os.lstat
 
-        def opening(file, *args, **kwargs):
+        def looking(file, *args, **kwargs):
             if str(file) == str(path):
                 raise error
-            return open(file, *args, **kwargs)
+            return real_lstat(file, *args, **kwargs)
 
-        monkeypatch.setattr(syncstate, "open", opening, raising=False)
-        problem = syncstate.state_problem()
-        monkeypatch.delattr(syncstate, "open")
+        # Where the file is first looked at, which is before it is opened.
+        monkeypatch.setattr(syncstate.os, "lstat", looking)
+        try:
+            problem = syncstate.state_problem()
+        finally:
+            monkeypatch.setattr(syncstate.os, "lstat", real_lstat)
 
         assert problem is not None
         assert "not a folder but a file" in problem
+
+    def test_what_is_not_a_regular_file_is_never_opened(
+        self, tmp_path, monkeypatch,
+    ):
+        """A pipe opened for reading waits for a writer that may never
+        come; a folder stands in for one here, on every system. It is
+        looked at and refused, by a reader and by a writer, unopened."""
+        import pathlib
+
+        path = syncstate.sync_state_path()
+        path.mkdir(parents=True)
+        opened = []
+        real_open, real_read_bytes = open, pathlib.Path.read_bytes
+
+        def opening(file, *args, **kwargs):
+            if str(file) == str(path):
+                opened.append(file)
+            return real_open(file, *args, **kwargs)
+
+        def reading(self):
+            if str(self) == str(path):
+                opened.append(self)
+            return real_read_bytes(self)
+
+        monkeypatch.setattr(syncstate, "open", opening, raising=False)
+        monkeypatch.setattr(pathlib.Path, "read_bytes", reading)
+
+        problem = syncstate.state_problem()
+        circuit = syncstate.circuit_state(SITE)
+        record_outcome(SITE, "skipped", skipped_reason=SKIPPED_BUSY)
+        record_outcome(SITE, "failed", failure_class="auth")
+
+        assert problem is not None and "not a regular file" in problem
+        assert circuit is None
+        assert opened == []
+        assert path.is_dir()
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no named pipes here")
+    def test_a_named_pipe_pauses_an_unattended_run_rather_than_hanging_it(
+        self, tmp_path,
+    ):
+        import threading
+
+        path = syncstate.sync_state_path()
+        path.parent.mkdir(parents=True)
+        os.mkfifo(path)
+        problems = []
+        look = threading.Thread(
+            target=lambda: problems.append(syncstate.state_problem()), daemon=True,
+        )
+        look.start()
+        look.join(timeout=10)
+
+        assert not look.is_alive(), "the state file was opened, and waited on"
+        assert problems and "not a regular file" in problems[0]
+
+    def test_a_sync_somebody_starts_says_a_linked_file_was_not_written(
+        self, tmp_path, caplog,
+    ):
+        """The link reads as a good record, and the writer refuses it: the
+        run goes, and says its outcome was not recorded, as it says for a
+        file that cannot be read."""
+        target = self._link(tmp_path, to_a_record=True)
+        before = target.read_bytes()
+
+        with caplog.at_level(logging.WARNING, logger="worsaga.syncstate"):
+            result = run_sync(_FakeClient(), cache_path=tmp_path / "cache.db")
+
+        assert result["outcome"] == "success"
+        said = [r.getMessage() for r in caplog.records if r.name == "worsaga.syncstate"]
+        assert any(
+            "was not recorded" in line and "symbolic link" in line for line in said
+        ), said
+        assert target.read_bytes() == before
 
     @staticmethod
     def _link(tmp_path, *, to_a_record):

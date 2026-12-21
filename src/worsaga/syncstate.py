@@ -106,6 +106,8 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
+import stat
 import threading
 import time
 import urllib.error
@@ -121,11 +123,7 @@ from worsaga.client import (
     is_service_disabled_error,
 )
 from worsaga.config import default_state_dir
-from worsaga.secureio import (
-    SecureWriteError,
-    _refuse_unsafe_destination,
-    write_private_file,
-)
+from worsaga.secureio import write_private_file
 from worsaga.synclock import SKIPPED_BUSY, SKIPPED_UNAVAILABLE, SyncLock
 
 logger = logging.getLogger(__name__)
@@ -272,6 +270,13 @@ class _Unreadable(Exception):
     """The state file is there, and what it records could not be had."""
 
 
+#: What is wrong with a state file the private writer will not write.
+_NOT_WRITTEN_THROUGH = (
+    "is a symbolic link, or something else that is not a regular file, "
+    "which the sync state is never written through"
+)
+
+
 def _load_sites(path: Path) -> dict[str, Any]:
     """Return every site's recorded state, ``{}`` when nothing is recorded.
 
@@ -280,11 +285,16 @@ def _load_sites(path: Path) -> dict[str, Any]:
     writes, raises :class:`_Unreadable` saying which: what it holds is
     not known, which is not the same as there being nothing. So does a
     path that runs through a file instead of a folder, where nothing can
-    ever be recorded.
+    ever be recorded, and whatever the private writer will not write
+    over, a symbolic link above all: a reader would follow one to a good
+    record, or to nothing, and the writer refuses it either way.
+
+    That is looked at before anything is opened. Opening a pipe waits for
+    a writer that may never come, so an unattended run would hang where it
+    should have paused, and a link leads wherever it was pointed.
     """
     try:
-        with open(path, encoding="utf-8") as handle:
-            text = handle.read()
+        info = os.lstat(path)
     except (FileNotFoundError, NotADirectoryError):
         # A folder not made yet, or one whose name a file has taken:
         # POSIX tells the two apart and Windows does not, so they are
@@ -294,6 +304,17 @@ def _load_sites(path: Path) -> dict[str, Any]:
         except OSError as exc:
             reason = getattr(exc, "strerror", None) or str(exc)
             raise _Unreadable(f"could not be read ({reason})") from None
+        return {}
+    except (OSError, ValueError) as exc:
+        reason = getattr(exc, "strerror", None) or type(exc).__name__
+        raise _Unreadable(f"could not be read ({reason})") from None
+    if not stat.S_ISREG(info.st_mode):
+        raise _Unreadable(_NOT_WRITTEN_THROUGH)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+    except FileNotFoundError:
+        # Removed since it was looked at: nothing is recorded now.
         return {}
     except (OSError, ValueError) as exc:
         reason = getattr(exc, "strerror", None) or type(exc).__name__
@@ -332,22 +353,13 @@ def state_problem(path: Path | None = None) -> str | None:
     rather than go back with it every time (:func:`worsaga.sync.run_sync`).
 
     So does whatever the private writer will not write over, a symbolic
-    link above all: a reader follows one to a good record, or finds
-    nothing behind it, and the writer refuses it either way.
+    link above all, which is looked at and never opened (:func:`_load_sites`).
     """
     destination = path or sync_state_path()
     try:
         _load_sites(destination)
     except _Unreadable as unread:
         return f"the sync state file {destination} {unread}"
-    try:
-        _refuse_unsafe_destination(destination)
-    except SecureWriteError:
-        return (
-            f"the sync state file {destination} is a symbolic link, or "
-            "something else that is not a regular file, which the sync "
-            "state is never written through"
-        )
     return None
 
 
@@ -365,8 +377,14 @@ def _read_all(path: Path | None = None) -> dict[str, Any]:
 
 
 def _file_bytes(path: Path) -> bytes | None:
-    """Return the state file's bytes, or None when it cannot be read."""
+    """Return the state file's bytes, or None when it cannot be read.
+
+    Only a regular file's, looked at first, for the reason
+    :func:`_load_sites` gives.
+    """
     try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return None
         return path.read_bytes()
     except OSError:
         return None

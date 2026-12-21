@@ -2968,9 +2968,11 @@ def sync_now(
         return {
             "error": (
                 "syncing is paused and no request was made: Worsaga's sync "
-                "state file cannot be read, or is not Worsaga's record, so "
-                "a token the site has rejected could not be recorded and "
-                "nothing would stop the next sync presenting it again. Ask "
+                "state file cannot be read, is not Worsaga's record, or is "
+                "a link or something else Worsaga never writes through, "
+                "however well it reads, so a token the site has rejected "
+                "could not be recorded and nothing would stop the next sync "
+                "presenting it again. Ask "
                 "the user to run 'worsaga purge --state --yes', or to fix "
                 "or delete that file ('worsaga config' says where it is); "
                 "a 'worsaga sync' they start themselves still runs"
