@@ -394,6 +394,7 @@ INIT = ("demo/__init__.py", b"VERSION = '1.0'\n", {})
 REFUSED_SDIST = "AUDIT FAIL: the sdist holds what a distribution must not"
 REFUSED_WHEEL = "AUDIT FAIL: the wheel holds what a distribution must not"
 NOT_SHOWN = "     (not shown: this line holds one of the shapes being scanned for)"
+NO_END_MARKER = "     its tar stream has no end marker after its last member"
 
 
 def _truncate(path: Path) -> None:
@@ -1648,6 +1649,21 @@ def _damaged_checksum() -> bytes:
     return raw[:-8] + bytes(byte ^ 0xFF for byte in raw[-8:-4]) + raw[-4:]
 
 
+# A tar archive ends in two blocks of zeros. One member here is a header
+# block and one block of body, so the marker starts 1024 bytes in.
+def _no_end_marker() -> bytes:
+    return _gzipped(_tar(_member(*PKG_INFO))[:1024])
+
+
+def _half_an_end_marker() -> bytes:
+    return _gzipped(_tar(_member(*PKG_INFO))[:1536])
+
+
+def _member_longer_than_what_is_left() -> bytes:
+    """A header that promises two blocks of body, and one block after it."""
+    return _gzipped(_tar(_member("demo-1.0/PKG-INFO", b"Name: demo\n" * 60))[:1024])
+
+
 class TestBytesThatAreNotAMember:
     """Everything in a distribution is published; only members were read.
 
@@ -1682,6 +1698,18 @@ class TestBytesThatAreNotAMember:
             # a reader that stops at the tar's end marker never gets there.
             pytest.param(
                 _damaged_checksum, "     not unpacked: error", id="damaged-checksum",
+            ),
+            # Cut off cleanly after a member, there is nothing left over
+            # to object to -- and nothing to say the archive was whole.
+            pytest.param(_no_end_marker, NO_END_MARKER, id="no-end-marker"),
+            pytest.param(
+                _half_an_end_marker, NO_END_MARKER, id="half-an-end-marker",
+            ),
+            # Cut off inside a member, it is the reader that stops: this
+            # one never passed, and is here so that it never does.
+            pytest.param(
+                _member_longer_than_what_is_left, "     not unpacked: ReadError",
+                id="member-longer-than-what-is-left",
             ),
         ],
     )

@@ -1029,11 +1029,20 @@ try:
         with tarfile.open(fileobj=io.BytesIO(stream), mode="r:") as handle:
             members = list(tar_members(handle, outside))
             keep("sdist.tar-outside-members", outside)
-            # The reader stops, without complaint, at the end marker or at
-            # the first header it cannot make sense of. Either way, all
-            # that may follow where it stopped is the zero padding.
+            # The reader stops, without complaint, at the end marker, at
+            # the first header it cannot make sense of, or where the
+            # stream runs out. So the marker is asked for -- two blocks of
+            # zeros where the reader stopped -- and without it nothing
+            # says the archive is all there: cut off cleanly after a
+            # member, it reads as a shorter archive. (Cut off part of the
+            # way through a member, it is the reader that objects.) Then
+            # all that may follow the marker is more zero padding.
             ending = []
-            if len(stream) % 512 or any(stream[handle.offset:]):
+            if len(stream) < handle.offset + 1024:
+                ending.append(
+                    "its tar stream has no end marker after its last member"
+                )
+            elif len(stream) % 512 or any(stream[handle.offset:]):
                 ending.append(
                     "its tar stream does not end where its member list does: "
                     "something other than padding follows the last member read"
