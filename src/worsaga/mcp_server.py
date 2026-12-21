@@ -3247,18 +3247,33 @@ def main() -> None:
         except BaseException as exc:
             ending = _safe_ending(exc)
     finally:
-        if wrapper is not None:
+        try:
+            if wrapper is not None:
+                try:
+                    wrapper.flush()
+                except (OSError, ValueError):
+                    # A closed pipe: the client went away first, which is
+                    # how a session usually ends.
+                    pass
+                except BaseException as exc:
+                    # Anything else a host's stream raises is an ending
+                    # like a failed run, worded while the secrets are
+                    # still registered. The first ending is the one kept.
+                    if ending is None:
+                        ending = _safe_ending(exc)
+        finally:
+            # Unconditional, and each step whatever the one before it
+            # did: a host running the server in its own process gets back
+            # what it had, however the session and its drain ended.
             try:
-                wrapper.flush()
-            except (OSError, ValueError):
-                # A closed pipe: the client went away first, which is how
-                # a session usually ends.
-                pass
-            if sys.stderr is wrapper:
-                sys.stderr = original_stderr
-        _client = held_before
-        log_redaction.remove()
-        secrets.release()
+                if wrapper is not None and sys.stderr is wrapper:
+                    sys.stderr = original_stderr
+                _client = held_before
+            finally:
+                try:
+                    log_redaction.remove()
+                finally:
+                    secrets.release()
     if ending is not None:
         raise ending
 

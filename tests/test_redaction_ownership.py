@@ -646,6 +646,46 @@ class TestASessionOwnsWhatItArmed:
         finally:
             sys.stderr = stderr
 
+    @pytest.mark.parametrize("failure", [RuntimeError, LookupError])
+    def test_a_stream_that_will_not_drain_still_gives_everything_back(
+        self, server, monkeypatch, failure,
+    ):
+        """An embedding host's stream that flushes at start-up, not at the end.
+
+        Only a closed pipe was expected there. Anything else escaped the
+        drain before the restore, so the host kept the session's stream
+        wrapper, logging hooks, client and secrets, and caught an
+        exception worded with the token in it.
+        """
+        factory = logging.getLogRecordFactory()
+        before = object()
+        monkeypatch.setattr(server, "_client", before)
+
+        class _FailsAtTheEnd(io.StringIO):
+            ending = False
+
+            def flush(self):
+                if self.ending:
+                    raise failure(f"could not drain near {TOKEN}")
+                super().flush()
+
+        host_stream = _FailsAtTheEnd()
+        monkeypatch.setattr(sys, "stderr", host_stream)
+
+        def _session():
+            host_stream.ending = True
+
+        monkeypatch.setattr(server.mcp, "run", _session)
+        with pytest.raises(RuntimeError) as caught:
+            server.main()
+        assert "could not drain near" in str(caught.value)
+        assert TOKEN not in str(caught.value)
+        assert caught.value.__context__ is None
+        assert sys.stderr is host_stream
+        assert server._client is before
+        assert known_secrets() == ()
+        assert logging.getLogRecordFactory() is factory
+
     def test_an_interrupt_is_still_an_interrupt(self, server, monkeypatch):
         stderr = sys.stderr
 
