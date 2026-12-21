@@ -253,12 +253,17 @@ test and no workflow can check them:
 - **Scheduled runs stop after 60 days without activity** in a public
   repository: the weekly audit and code scan are then switched off until
   they are re-enabled from the Actions tab.
+- **Release tags are pushed one at a time.** GitHub starts no workflow
+  for tags when more than three are pushed at once, which leaves a tag
+  unscanned and unpublished. The secret scan runs on a tag's push beside
+  the publishing workflow, which does not wait for it; the tagged commit
+  is meant to be one main already has, where the scan has run.
 
 Dependabot keeps the pinned actions and `uv.lock` current. It does not see
 two versions that are written inside the workflows and raised by hand: the
 uv version (`version:` in `ci.yml`, `dependency-audit.yml` and
 `publish.yml`, which must agree), and the gitleaks version with its digest
-in `ci.yml`.
+in `secret-scan.yml`.
 
 When the dependency audit fails, the workflow file lists the ways forward
 in order: take the fixed version into the lock, change the declared range,

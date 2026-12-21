@@ -114,7 +114,8 @@ What stands between an upstream problem and a Worsaga release:
 - **Dependabot** proposes updates to the lock and to the pinned GitHub
   Actions once a week. Nothing is merged automatically.
 - **CodeQL** analyses the Python source and the workflow files.
-- **A secret scan** reads every commit that is pushed or proposed.
+- **A secret scan** reads every commit that is pushed, to any branch or
+  tag, and every commit a pull request proposes.
 - **Workflows that can do little.** Third-party actions are pinned to
   commits, tokens are read-only unless a job has to write, and releases go
   to PyPI through trusted publishing, so there is no stored upload

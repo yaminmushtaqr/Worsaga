@@ -1096,7 +1096,7 @@ class TestEveryWorkflowKeepsTheHouseRules:
         """Deleting one would leave every test about it with nothing to fail."""
         assert set(_ALL) >= {
             "ci.yml", "codeql.yml", "dependency-audit.yml",
-            "dependency-review.yml", "publish.yml",
+            "dependency-review.yml", "publish.yml", "secret-scan.yml",
         }
         assert DEPENDABOT.is_file()
 
@@ -1377,13 +1377,37 @@ _SCANNER = (
 
 
 class TestTheSecretScan:
+    NAME = "secret-scan.yml"
+
     def _step(self, marker: str) -> dict[tuple[str, ...], str]:
         (step,) = [
             step
-            for step in _jobs("ci.yml")["secret-scan"]
+            for step in _jobs(self.NAME)["secret-scan"]
             if marker in step.get(("run",), "")
         ]
         return step
+
+    def test_every_push_to_any_branch_or_tag_and_every_pull_request(self):
+        """A release is a tag, and a tag can point where main never went.
+
+        So the workflow that scans starts on every push and every pull
+        request, with no branch, tag or path filter on either: a filter
+        is a push that is never scanned.
+        """
+        scanning = {
+            name
+            for name in _ALL
+            for job in _jobs(name)
+            for line in _commands(name, job)
+            if line.startswith("gitleaks ")
+        }
+        assert scanning == {self.NAME}
+        text = _read(self.NAME)
+
+        assert _triggers(text) == {"push", "pull_request"}
+        assert [
+            path for path, _, _, _ in _scalars(text) if path[:1] == ("on",)
+        ] == []
 
     def _scanned(self, bash, tmp_path, repo, **event) -> tuple[set[str], list[str]]:
         seen = tmp_path / "seen"
@@ -1408,13 +1432,13 @@ class TestTheSecretScan:
 
     def test_all_of_history_is_fetched(self):
         """The default clone is one commit deep, and a range of it is empty."""
-        checkout = _jobs("ci.yml")["secret-scan"][0]
+        checkout = _jobs(self.NAME)["secret-scan"][0]
 
         assert "actions/checkout@" in checkout[("uses",)]
         assert checkout[("with", "fetch-depth")] == "0"
 
     def test_the_two_ends_of_the_range_are_the_ones_the_event_names(self):
-        steps = _jobs("ci.yml")["secret-scan"]
+        steps = _jobs(self.NAME)["secret-scan"]
         scan = self._step("gitleaks git")
 
         assert {path[1]: value for path, value in scan.items() if path[0] == "env"} == {
@@ -1427,7 +1451,7 @@ class TestTheSecretScan:
         # The checkout is the only action in the job: no action decides
         # what is scanned, and nothing asks the API for a list of commits.
         assert [("uses",) in step for step in steps] == [True, False, False]
-        script = "\n".join(_commands("ci.yml", "secret-scan"))
+        script = "\n".join(_commands(self.NAME, "secret-scan"))
         for narrowing in (
             "--first-parent", "--no-merges", "--max-count", "--since",
             "per_page", "api.github.com", "gh api", "GITHUB_TOKEN",
