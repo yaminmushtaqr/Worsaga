@@ -18,6 +18,7 @@ from worsaga.watch import (
     MIN_WATCH_INTERVAL,
     notification_text,
     run_watch,
+    watch_failed,
 )
 
 
@@ -404,6 +405,67 @@ class TestOutcomeDrivenCycles:
         assert [c["consecutive_failures"] for c in seen] == [1, 1, 2]
 
 
+class TestTheLoopsOwnVerdict:
+    """Every cycle is counted once, and the counts decide the verdict."""
+
+    def _summary(self, outcomes):
+        with patch.object(watch_mod, "run_sync", _outcome_sync(outcomes)):
+            return run_watch(
+                object(), max_cycles=len(outcomes), sleep_fn=lambda s: None,
+                rng=lambda: 0.5,
+            )
+
+    def test_each_cycle_is_exactly_one_of_three_things(self):
+        summary = self._summary(
+            ["success", "failed", "skipped", "partial", "failed"],
+        )
+        assert summary["succeeded"] == 2
+        assert summary["failures"] == 2
+        assert summary["skipped"] == 1
+        assert (
+            summary["succeeded"] + summary["failures"] + summary["skipped"]
+            == summary["cycles"] == 5
+        )
+
+    @pytest.mark.parametrize("outcomes, failed", [
+        (["failed"], True),
+        (["failed", "failed", "failed"], True),
+        # Nothing was synced by the run, and something did go wrong.
+        (["failed", "skipped"], True),
+        (["skipped", "failed"], True),
+        # One working cycle anywhere is a watch that reached the site.
+        (["failed", "success"], False),
+        (["success", "failed", "failed"], False),
+        (["failed", "partial"], False),
+        (["success"], False),
+        # Skipped is neither, here as everywhere: a run of nothing but
+        # skips is not a failure, exactly as one skipped sync is not.
+        (["skipped"], False),
+        (["skipped", "skipped"], False),
+    ])
+    def test_failed_means_something_failed_and_nothing_worked(
+        self, outcomes, failed,
+    ):
+        assert watch_failed(self._summary(outcomes)) is failed
+
+    def test_a_watch_that_ran_no_cycles_did_not_fail(self):
+        with patch.object(watch_mod, "run_sync", _outcome_sync([])):
+            summary = run_watch(object(), max_cycles=0)
+        assert summary["succeeded"] == 0
+        assert watch_failed(summary) is False
+
+    def test_a_raised_cycle_counts_as_a_failure_for_the_verdict(self):
+        def boom(client, **kwargs):
+            raise OSError("network down")
+
+        with patch.object(watch_mod, "run_sync", boom):
+            summary = run_watch(
+                object(), max_cycles=2, sleep_fn=lambda s: None,
+                rng=lambda: 0.5,
+            )
+        assert watch_failed(summary) is True
+
+
 class TestBackoff:
     def test_no_failures_keeps_the_base_interval(self):
         assert watch_mod.backoff_seconds(600, 0, rng=lambda: 0.5) == 600
@@ -673,6 +735,115 @@ class TestTheAnnouncementAsksMoodleNothing:
         assert "Sync cycle started..." in captured.err
         assert client.course_fetches == 1
         assert "sync failed" in captured.err
+
+
+class TestExitStatus:
+    """A bounded watch that reached nothing must not exit 0."""
+
+    @pytest.fixture(autouse=True)
+    def _no_sleep(self):
+        with patch("time.sleep"):
+            yield
+
+    def _run(self, outcomes, *argv):
+        """Run the command over *outcomes*; return its exit status."""
+        with patch.object(watch_mod, "run_sync", _outcome_sync(outcomes)):
+            try:
+                main([*argv, "watch", "--cycles", str(len(outcomes)),
+                      "--no-notify"])
+            except SystemExit as exc:
+                return exc.code
+        return 0
+
+    def test_every_cycle_failed_exits_one(self, capsys):
+        assert self._run(["failed", "failed"], "--demo") == 1
+        err = capsys.readouterr().err
+        # The summary still says what happened, and the error says what
+        # it amounts to.
+        assert "Watch finished: 2 cycle(s), 0 change(s), 2 failed cycle(s)." in err
+        assert "Error: no sync cycle succeeded (2 failed)." in err
+
+    def test_one_working_cycle_exits_zero(self, capsys):
+        assert self._run(["failed", "success", "failed"], "--demo") == 0
+        err = capsys.readouterr().err
+        assert "2 failed cycle(s)" in err
+        assert "Error:" not in err
+
+    def test_a_watch_that_only_skipped_exits_zero(self, capsys):
+        # The same answer `worsaga sync` gives for a skipped run.
+        assert self._run(["skipped", "skipped"], "--demo") == 0
+        err = capsys.readouterr().err
+        assert "0 failed cycle(s), 2 skipped." in err
+        assert "Error:" not in err
+
+    def test_failures_and_skips_with_nothing_synced_exit_one(self, capsys):
+        assert self._run(["skipped", "failed"], "--demo") == 1
+        assert (
+            "Error: no sync cycle succeeded (1 failed, 1 skipped)."
+            in capsys.readouterr().err
+        )
+
+    def test_quiet_keeps_the_error_and_the_status(self, capsys):
+        assert self._run(["failed"], "--demo", "-q") == 1
+        err = capsys.readouterr().err
+        # --quiet drops the summary, not the fact that the command failed.
+        assert "Watch finished" not in err
+        assert "Error: no sync cycle succeeded (1 failed)." in err
+
+    def test_json_agrees_with_the_status_and_stays_a_clean_stream(self, capsys):
+        assert self._run(["failed", "failed"], "--demo", "--json") == 1
+        captured = capsys.readouterr()
+        docs = [json.loads(line) for line in captured.out.splitlines() if line]
+        # One document per cycle and nothing else on stdout; each one
+        # already says what the exit status says.
+        assert [doc["ok"] for doc in docs] == [False, False]
+        assert [doc["outcome"] for doc in docs] == ["failed", "failed"]
+        assert "Error:" not in captured.err
+
+    def test_json_with_a_working_cycle_exits_zero(self, capsys):
+        assert self._run(["failed", "success"], "--demo", "--json") == 0
+        docs = [
+            json.loads(line)
+            for line in capsys.readouterr().out.splitlines() if line
+        ]
+        assert [doc["ok"] for doc in docs] == [False, True]
+
+    def test_yaml_agrees_with_the_status(self, capsys):
+        pytest.importorskip("yaml")
+        assert self._run(["failed"], "--demo", "--yaml") == 1
+        captured = capsys.readouterr()
+        assert captured.out.count("---") == 1
+        assert "Error:" not in captured.err
+
+    def test_ctrl_c_is_still_a_clean_stop(self, capsys):
+        # Interrupted in the wait after a failed cycle. Stopping a watch
+        # by hand is how a watch normally ends, so it stays exit 0 and
+        # says nothing about failure.
+        with patch("time.sleep", side_effect=KeyboardInterrupt):
+            assert self._run(["failed", "failed", "failed"], "--demo") == 0
+        err = capsys.readouterr().err
+        assert "Watch stopped." in err
+        assert "Error:" not in err
+
+    def test_a_watch_refused_by_the_circuit_exits_one_without_a_request(
+        self, capsys,
+    ):
+        # The whole path, nothing patched but the client: a rejected
+        # token, a bounded watch, no request, and a truthful status.
+        syncstate.record_outcome(SITE, "failed", failure_class="auth", now=10)
+        client = _OfflineClient()
+        with patch.object(cli_module, "_client", return_value=client):
+            with pytest.raises(SystemExit) as exc:
+                main(["watch", "--cycles", "2", "--no-notify"])
+        assert exc.value.code == 1
+        assert client.course_fetches == 0
+        err = capsys.readouterr().err
+        assert "Error: no sync cycle succeeded (2 failed)." in err
+
+    def test_a_demo_watch_still_exits_zero(self, capsys, tmp_path, monkeypatch):
+        monkeypatch.setenv("WORSAGA_CACHE_PATH", str(tmp_path / "cache.db"))
+        main(["--demo", "watch", "--cycles", "2", "--no-notify", "-q"])
+        assert "cycle 2:" in capsys.readouterr().out
 
 
 class TestCliSurface:

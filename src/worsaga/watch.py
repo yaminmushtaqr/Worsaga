@@ -30,6 +30,11 @@ interval. Cycles refused by the credential circuit breaker
 failures, so a revoked token costs an ever-shrinking number of wake-ups
 rather than a fixed drumbeat forever.
 
+A loop that ends at ``max_cycles`` has a verdict of its own,
+:func:`watch_failed`: it failed when cycles failed and none succeeded.
+``worsaga watch --cycles N`` exits non-zero on it, so a bounded watch
+that reached nothing is not mistaken for one that synced.
+
 Every cycle is an unattended sync, so it inherits the unattended
 collection default in :mod:`worsaga.sync`: deadlines, files, and grades,
 but not forums. Pass ``categories`` (``worsaga watch --categories ...``,
@@ -283,19 +288,24 @@ def run_watch(
     Returns
     -------
     dict
-        ``cycles``, ``changes_total``, ``failures``, ``skipped``,
-        ``interval_seconds``, ``consecutive_failures``.
+        ``cycles``, ``succeeded``, ``failures``, ``skipped``,
+        ``changes_total``, ``interval_seconds``,
+        ``consecutive_failures``. Every cycle is exactly one of
+        succeeded (the sync reported ``success`` or ``partial``), failed,
+        or skipped, so the three counts add up to ``cycles``.
+        :func:`watch_failed` turns them into the loop's own verdict.
     """
     interval_seconds = max(MIN_WATCH_INTERVAL, int(interval_seconds))
     # Resolved at call time so tests can patch time.sleep.
     if sleep_fn is None:
         sleep_fn = time.sleep
-    cycles = failures = changes_total = skipped = 0
+    cycles = succeeded = failures = changes_total = skipped = 0
     consecutive_failures = 0
 
     if max_cycles is not None and max_cycles <= 0:
         return {
             "cycles": 0,
+            "succeeded": 0,
             "changes_total": 0,
             "failures": 0,
             "skipped": 0,
@@ -341,6 +351,7 @@ def run_watch(
             # real failure streak off the hook.
             skipped += 1
         else:
+            succeeded += 1
             consecutive_failures = 0
         result["cycle"] = cycles
         result["consecutive_failures"] = consecutive_failures
@@ -369,12 +380,28 @@ def run_watch(
 
     return {
         "cycles": cycles,
+        "succeeded": succeeded,
         "changes_total": changes_total,
         "failures": failures,
         "skipped": skipped,
         "consecutive_failures": consecutive_failures,
         "interval_seconds": interval_seconds,
     }
+
+
+def watch_failed(summary: dict[str, Any]) -> bool:
+    """Whether a finished watch should be reported as a failed command.
+
+    True when at least one cycle failed and none succeeded: the loop ran
+    to its limit and reached nothing. One success anywhere in the run is
+    enough for False, because the cache then holds a sync from this run.
+
+    Skipped cycles decide nothing either way, which is what they mean
+    everywhere else: nothing was attempted, so nothing is claimed. A run
+    made only of skipped cycles is therefore not a failure, exactly as a
+    single ``worsaga sync`` that was skipped is not.
+    """
+    return bool(summary.get("failures")) and not summary.get("succeeded")
 
 
 __all__ = [
@@ -384,4 +411,5 @@ __all__ = [
     "backoff_seconds",
     "notification_text",
     "run_watch",
+    "watch_failed",
 ]

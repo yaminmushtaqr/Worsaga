@@ -120,7 +120,12 @@ from worsaga.sections import (
     week_not_found_message,
 )
 from worsaga.synclock import SKIPPED_UNAVAILABLE
-from worsaga.watch import DEFAULT_WATCH_INTERVAL, MIN_WATCH_INTERVAL, run_watch
+from worsaga.watch import (
+    DEFAULT_WATCH_INTERVAL,
+    MIN_WATCH_INTERVAL,
+    run_watch,
+    watch_failed,
+)
 from worsaga.studypack import build_study_pack, write_study_pack
 from worsaga.summaries import build_weekly_summary, format_bullets
 from worsaga.textindex import (
@@ -718,7 +723,10 @@ def _build_parser() -> argparse.ArgumentParser:
             "detected changes, and raise a local desktop notification "
             "when something changed. Runs in the foreground; stop with "
             "Ctrl+C. For unattended background syncs use "
-            "'worsaga auto-sync install' instead."
+            "'worsaga auto-sync install' instead. Exit status: a watch "
+            "that ends at its --cycles limit exits 1 when cycles failed "
+            "and none succeeded, and 0 otherwise; a skipped cycle counts "
+            "as neither. Stopping with Ctrl+C exits 0."
         ),
     )
     wt.add_argument(
@@ -731,7 +739,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     wt.add_argument(
         "--cycles", type=_non_negative_int, default=None,
-        help="Stop after this many sync cycles (default: run until Ctrl+C)",
+        help=(
+            "Stop after this many sync cycles (default: run until Ctrl+C). "
+            "Exits 1 if cycles failed and none of them succeeded"
+        ),
     )
     wt.add_argument(
         "--no-notify", action="store_true",
@@ -2320,15 +2331,29 @@ def cmd_watch(args: argparse.Namespace) -> None:
             print("\nWatch stopped.", file=sys.stderr)
         return
 
+    skipped = summary.get("skipped", 0)
+    skipped_note = f", {skipped} skipped" if skipped else ""
     if not structured and not args.quiet:
-        skipped = summary.get("skipped", 0)
-        skipped_note = f", {skipped} skipped" if skipped else ""
         print(
             f"Watch finished: {summary['cycles']} cycle(s), "
             f"{summary['changes_total']} change(s), "
             f"{summary['failures']} failed cycle(s){skipped_note}.",
             file=sys.stderr,
         )
+    if watch_failed(summary):
+        # A watch that ran to its limit without one working cycle is a
+        # failed command, for the same reason a sync that fetched nothing
+        # is: the exit code is the only verdict a script or a scheduler
+        # reads. Structured mode has already said so, cycle by cycle, in
+        # the stream it printed; the line below is for people, and like
+        # every other error it is not something --quiet hides.
+        if not structured:
+            print(
+                "Error: no sync cycle succeeded "
+                f"({summary['failures']} failed{skipped_note}).",
+                file=sys.stderr,
+            )
+        sys.exit(1)
 
 
 def cmd_autosync(args: argparse.Namespace) -> None:

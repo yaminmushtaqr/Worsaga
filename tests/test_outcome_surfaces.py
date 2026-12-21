@@ -214,7 +214,10 @@ class TestCliWatchBackoff:
                     "interval_seconds": 600}
 
         with patch.object(cli_module, "run_watch", _fake_watch):
-            main(["--demo", "watch", "--cycles", "1", "--no-notify"])
+            # Its only cycle failed, so the command itself has failed.
+            with pytest.raises(SystemExit) as exc:
+                main(["--demo", "watch", "--cycles", "1", "--no-notify"])
+        assert exc.value.code == 1
         err = capsys.readouterr().err
         assert "sync failed: courses: network down" in err
         assert "Backing off: next cycle in 1200s (2 consecutive failures)." in err
@@ -247,7 +250,9 @@ class TestCliWatchBackoff:
                     "interval_seconds": 600}
 
         with patch.object(cli_module, "run_watch", _fake_watch):
-            main(["--demo", "watch", "--cycles", "1", "--no-notify", "-q"])
+            with pytest.raises(SystemExit) as exc:
+                main(["--demo", "watch", "--cycles", "1", "--no-notify", "-q"])
+        assert exc.value.code == 1
         assert "Backing off" not in capsys.readouterr().err
 
     def test_demo_watch_reports_a_real_outcome(self, capsys, tmp_path,

@@ -329,6 +329,16 @@ class TestPolitenessPolicy:
         out = " ".join(capsys.readouterr().out.split())
         assert "minimum 300s" in out
 
+    def test_watch_help_states_the_exit_status(self, capsys):
+        with pytest.raises(SystemExit):
+            main(["watch", "--help"])
+        out = " ".join(capsys.readouterr().out.split())
+        # A script branching on the status has to be able to read the
+        # rule: when it is 1, that a skip is neither, and that Ctrl+C is 0.
+        assert "exits 1 when cycles failed and none succeeded" in out
+        assert "a skipped cycle counts as neither" in out
+        assert "Stopping with Ctrl+C exits 0" in out
+
     def test_autosync_help_states_the_floor(self, capsys):
         with pytest.raises(SystemExit):
             main(["auto-sync", "--help"])
