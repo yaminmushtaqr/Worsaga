@@ -110,7 +110,13 @@ worthless.
   drive, some network shares) Worsaga prints a warning and the file keeps
   its folder's permissions; where the list would shut Worsaga's own
   process out (some sandboxes), what the file had before is put back and
-  that is said too. The config file is
+  that is said too. One kind of file Worsaga does not create itself: the
+  journal SQLite keeps beside the cache or the index while it writes,
+  which takes whatever its folder passes on. In a folder Worsaga created,
+  that is the private list; with `WORSAGA_CACHE_PATH` or
+  `WORSAGA_INDEX_PATH` pointing into an existing folder that lets others
+  read new files, the journal is readable to them while it exists, and
+  Worsaga warns once when it opens a database there. The config file is
   in `%LOCALAPPDATA%\worsaga\worsaga\config.json`, inside your user
   profile. Files and folders written by older versions inherited the
   profile's permissions — which include any group another program has

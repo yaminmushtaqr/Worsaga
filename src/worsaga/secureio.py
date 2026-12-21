@@ -68,7 +68,10 @@ none of them an error:
 - a list that would shut the running process out of its own file — a
   sandbox that grants access through an extra group is the usual cause
   — is replaced at once by what the file had before: its folder's
-  permissions for a new file, its previous list for an existing one.
+  permissions for a new file, its previous list for an existing one;
+- SQLite creates a database's journal itself, beside it, with only what
+  the folder passes on: private in a folder Worsaga created, and said
+  once for an existing folder that passes access on to others.
 
 What is never done is leave something the running process cannot open:
 when the previous permissions cannot be put back, or do not let the
@@ -206,9 +209,20 @@ def ensure_private_file(
     older Worsaga is still holding course data), and only that step is
     non-fatal: a filesystem without permissions is no reason to refuse to
     open the cache.
+
+    On Windows SQLite creates the journal beside the database itself,
+    with nothing but what the folder passes on to a new file. A folder
+    this call creates passes on the private list, so the journal is
+    private too; an existing folder that passes on access for anyone
+    else is reported once per process (see
+    :func:`_warn_if_folder_shares`), and the database is opened all the
+    same.
     """
     target = Path(path)
+    existed = target.parent.is_dir()
     ensure_private_dir(target.parent)
+    if _ON_WINDOWS and existed:
+        _warn_if_folder_shares(target)
     try:
         os.close(open_new_private_file(target, mode=mode))
         return target
@@ -709,6 +723,62 @@ def _tighten_on_windows(path: Path) -> str | None:
 def _is_protected(sddl: str) -> bool:
     """Whether an SDDL access list blocks what its folder passes down."""
     return "P" in sddl[2:].split("(", 1)[0]
+
+
+#: Who an entry a folder passes on may name and still leave a new file
+#: private: CREATOR OWNER becomes the file's creator, and OWNER RIGHTS
+#: applies to its owner, both the account running Worsaga.
+_PASSED_ON_TO_THE_CREATOR = ("S-1-3-0", "S-1-3-4")
+
+
+def _folder_shares_new_files(folder: Path) -> bool:
+    """Whether a file created in *folder* would let anyone else in.
+
+    From the entries the folder passes on to files (``OI``): any allow
+    entry for an account other than this one, SYSTEM and Administrators
+    (or the creator and owner they become) does, and so does a list that
+    cannot be read entry by entry. A folder that passes nothing on gives
+    a new file the creating process's own default list. False where
+    nothing can be read at all: the volume's own warning covers that.
+    """
+    text = _dacl_text(folder)
+    if not text or not text.startswith("D:"):
+        return False
+    parsed = _dacl_entries(text)
+    if parsed is None:
+        return True
+    allowed = {*_ALWAYS_ALLOWED_SIDS, *_PASSED_ON_TO_THE_CREATOR, _account_sid()}
+    for kind, flags, _rights, account in parsed[1]:
+        if "OI" not in flags or kind == "D":
+            continue
+        if kind != "A" or _numeric_sid(account) not in allowed:
+            return True
+    return False
+
+
+def _warn_if_folder_shares(database: Path) -> None:
+    """Say once if SQLite's journal beside *database* will not be private.
+
+    SQLite creates the journal itself, with no access list of its own, so
+    it gets what the folder passes on: in a folder Worsaga did not create
+    (an override pointing into one), that can be read access for other
+    accounts, while the journal holds what is being written. A warning
+    rather than a refusal: the folder was chosen, the database itself is
+    private, and the journal exists only while a write is under way.
+    """
+    try:
+        if _no_permissions_here(database) or not _folder_shares_new_files(
+            database.parent,
+        ):
+            return
+    except Exception:  # noqa: BLE001 - a question, never a failure
+        return
+    _warn_unprotected(
+        database,
+        "SQLite creates the journal it keeps beside a database there itself, "
+        "with only what the folder passes on, which lets other accounts in",
+        directory=False,
+    )
 
 
 def _report_access_problem(path: Path, problem: str, *, directory: bool) -> None:

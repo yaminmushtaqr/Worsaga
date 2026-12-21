@@ -9,6 +9,7 @@ asserts the mode Worsaga *asks* for by recording the ``os.open`` /
 import functools
 import os
 import re
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -825,6 +826,61 @@ def _inheriting_sibling(folder):
     sibling = folder / "inheriting.txt"
     sibling.write_text("x", encoding="utf-8")
     return sibling
+
+
+@windows_only
+class TestSQLitesOwnFiles:
+    """SQLite makes a database's journal itself, beside it, with nothing
+    but what the folder passes on to a new file."""
+
+    @staticmethod
+    def _journal_is_private(database):
+        """Whether only SYSTEM, Administrators and this user may open the
+        journal, read while a write holds it. Its entries are inherited
+        from the folder, so it is the accounts that are compared."""
+        conn = sqlite3.connect(database, isolation_level=None)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("CREATE TABLE t (x)")
+            conn.execute("INSERT INTO t VALUES (1)")
+            journal = Path(f"{database}-journal")
+            assert journal.exists()
+            _, entries = _entries(journal)
+        finally:
+            conn.execute("ROLLBACK")
+            conn.close()
+        allowed = {_SYSTEM, _ADMINISTRATORS, _this_user()}
+        return bool(entries) and all(
+            kind == "A" and account in allowed for kind, _, _, account in entries
+        )
+
+    def test_in_a_folder_worsaga_made_it_is_private(self, tmp_path, capsys):
+        database = ensure_private_file(tmp_path / "made" / "cache.db")
+
+        assert self._journal_is_private(database) is True
+        assert capsys.readouterr().err == ""
+
+    def test_a_folder_that_passes_more_on_is_said_once(self, tmp_path, capsys):
+        shared = _make_permissive(tmp_path / "shared")
+
+        database = ensure_private_file(shared / "cache.db")
+        ensure_private_file(shared / "cache.db")
+        ensure_private_file(shared / "search.db")
+
+        err = capsys.readouterr().err
+        assert err.count("Warning:") == 1, err
+        assert "journal" in err and f"'{shared}'" in err
+        # A warning, not a refusal: the database itself is still private,
+        # and the journal is what the warning is about.
+        assert private_to_this_account(database) is True
+        assert self._journal_is_private(database) is False
+
+    def test_a_folder_that_passes_on_nothing_more_is_not_said(
+        self, tmp_path, capsys,
+    ):
+        ensure_private_file(tmp_path / "cache.db")
+
+        assert capsys.readouterr().err == ""
 
 
 class TestReadingAnAccessList:
