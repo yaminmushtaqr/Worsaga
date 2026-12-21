@@ -1811,35 +1811,50 @@ class TestUnreadableStores:
         assert result["warnings"] == [mcp_server._store_message("index", "newer")]
 
     @staticmethod
-    def _logged_in_a_session(monkeypatch, caplog, call):
-        """What the store modules log while the server serves *call*.
+    def _logged_in_a_session(monkeypatch, caplog, capsys, call, client=None):
+        """What Worsaga logs, and what reaches stderr, while the server serves *call*.
 
-        Through :func:`worsaga.mcp_server.main`, as a host starts it, so
-        the log is the one a host captures from the server's stderr.
+        Through :func:`worsaga.mcp_server.main`, as a host starts it. The
+        records of every logger under ``worsaga``, each with its traceback,
+        and the server's stderr as a host captures it: a handler writing
+        there, as a host's log is kept, and whatever is printed on it. The
+        tools are given *client*, the demo's by default.
         """
         import logging
+        import sys
 
         monkeypatch.setenv("WORSAGA_DEMO", "1")
         answers = []
 
         def _session():
-            with patch.object(mcp_server, "_get_client", return_value=_demo()):
+            with patch.object(
+                mcp_server, "_get_client", return_value=client or _demo(),
+            ):
                 answers.append(call())
 
         monkeypatch.setattr(mcp_server.mcp, "run", _session)
-        with caplog.at_level(logging.DEBUG, logger="worsaga"):
-            caplog.clear()
-            mcp_server.main()
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(logging.Formatter("%(name)s: %(message)s"))
+        root = logging.getLogger()
+        root.addHandler(handler)
+        try:
+            with caplog.at_level(logging.DEBUG, logger="worsaga"):
+                caplog.clear()
+                capsys.readouterr()
+                mcp_server.main()
+        finally:
+            root.removeHandler(handler)
         (answer,) = answers
         logged = [
-            record.getMessage() for record in caplog.records
-            if record.name in ("worsaga.sync", "worsaga.textindex", "worsaga.synclock")
+            record.getMessage() + (record.exc_text or "")
+            for record in caplog.records
+            if record.name == "worsaga" or record.name.startswith("worsaga.")
         ]
-        return answer, logged
+        return answer, logged, capsys.readouterr().err
 
     @pytest.mark.parametrize("store", ["cache", "index"])
     def test_what_the_server_logs_of_a_refusal_names_no_place_either(
-        self, tmp_path, monkeypatch, caplog, store,
+        self, tmp_path, monkeypatch, caplog, capsys, store,
     ):
         """The run logged the store's own sentence, path and all, before
         the tool put fixed words in the result; a host keeps that log. A
@@ -1860,11 +1875,14 @@ class TestUnreadableStores:
             said = "Nothing was indexed"
         _store_from_a_newer_worsaga(path)
 
-        answer, logged = self._logged_in_a_session(monkeypatch, caplog, call)
+        answer, logged, stderr = self._logged_in_a_session(
+            monkeypatch, caplog, capsys, call,
+        )
 
         assert "error_code" in answer or answer["outcome"] == "failed"
         assert any(line.startswith(said) for line in logged), logged
-        assert _names_no_local_path([answer, logged], path, tmp_path)
+        assert said in stderr
+        assert _names_no_local_path([answer, logged, stderr], path, tmp_path)
 
         with caplog.at_level(logging.DEBUG, logger="worsaga"):
             caplog.clear()
@@ -1873,13 +1891,13 @@ class TestUnreadableStores:
         outside = [record.getMessage() for record in caplog.records]
         assert not _names_no_local_path(outside, path)
 
-    @pytest.mark.parametrize("place", ["/Shared Drive/cache.db", "/cache.db"])
+    @pytest.mark.parametrize("place", ["/Shared Drive/cache.db", "/cache.db", "/db"])
     def test_a_store_moved_where_no_pattern_sees_a_path_is_not_logged(
         self, monkeypatch, place,
     ):
         """A path at the top of a drive, or under a folder with a space in
         its name, is no path to a pattern; the store's own file is known
-        however it is spelt."""
+        however it is spelt, and however short its name."""
         import logging
         from pathlib import Path
 
@@ -1891,15 +1909,39 @@ class TestUnreadableStores:
              "newer Worsaga",), None,
         )
 
-        mcp_server._NoLocalPathInStoreLogs().filter(record)
+        mcp_server._no_local_path_in(record)
 
         said = record.getMessage()
         assert said.startswith("Nothing was written to the local sync cache: ")
-        assert "cache.db" not in said
+        assert Path(place).as_posix() not in said
         assert "'worsaga sync'" in said
 
+    def test_a_store_kept_under_the_config_folder_is_not_logged_in_part(
+        self, monkeypatch,
+    ):
+        """The config folder is named in what is logged; a store kept under
+        it was named in part, and the rest of its path - a name its owner
+        chose - was left where no pattern sees a path."""
+        import logging
+
+        from worsaga import config
+
+        place = config.DEFAULT_CONFIG_PATH.parent / "Work" / "PrivateCourse.db"
+        monkeypatch.setattr(mcp_server, "default_cache_path", lambda: place)
+        record = logging.LogRecord(
+            "worsaga.principal", logging.WARNING, __file__, 1,
+            "Quarantined %d group(s) of older rows in the local %s at %s",
+            (1, "sync cache", str(place)), None,
+        )
+
+        mcp_server._no_local_path_in(record)
+
+        said = record.getMessage()
+        assert "PrivateCourse" not in said
+        assert "'worsaga config'" in said
+
     def test_what_the_sync_lock_logs_names_no_place(
-        self, tmp_path, monkeypatch, caplog,
+        self, tmp_path, monkeypatch, caplog, capsys,
     ):
         """A lock that cannot be made: a sync somebody asks for runs on
         without it, and says where it could not be made - in a terminal."""
@@ -1911,12 +1953,151 @@ class TestUnreadableStores:
         monkeypatch.setattr(synclock, "open_new_private_file", _refused)
         lock = synclock.SyncLock("https://moodle.test.invalid", tmp_path / "cache.db")
 
-        answer, logged = self._logged_in_a_session(monkeypatch, caplog, lock.acquire)
+        answer, logged, stderr = self._logged_in_a_session(
+            monkeypatch, caplog, capsys, lock.acquire,
+        )
 
         assert answer is True
         assert any(line.startswith("could not create the sync lock at") for line in logged), logged
         assert any("Permission denied" in line for line in logged), logged
-        assert _names_no_local_path(logged, tmp_path)
+        assert "could not create the sync lock at" in stderr
+        assert _names_no_local_path([logged, stderr], tmp_path)
+
+    def test_older_rows_set_aside_on_the_way_are_not_logged_with_their_store(
+        self, tmp_path, monkeypatch, caplog, capsys,
+    ):
+        """The first open of a store an older Worsaga wrote sets its rows
+        aside and says where - from the module that keys stores by account,
+        which a list of the sync's own modules left out."""
+        from test_principal import seed_legacy_cache
+
+        from worsaga.cache import demo_cache_path
+
+        path = demo_cache_path()
+        seed_legacy_cache(path, principal=None)
+
+        answer, logged, stderr = self._logged_in_a_session(
+            monkeypatch, caplog, capsys, mcp_server.sync_now,
+        )
+
+        assert answer["outcome"] in ("success", "partial"), answer
+        assert any(line.startswith("Quarantined 1 group(s)") for line in logged), logged
+        assert "Quarantined 1 group(s)" in stderr
+        assert _names_no_local_path([answer, logged, stderr], path, tmp_path)
+
+    def test_a_held_sync_state_lock_is_not_logged_with_its_file(
+        self, tmp_path, monkeypatch, caplog, capsys,
+    ):
+        """Another process holds the sync state's lock past the wait, and
+        the outcome is not recorded: said, without where the lock is."""
+        from worsaga import syncstate
+
+        destination = syncstate.sync_state_path()
+        holder = syncstate.SyncLock(
+            "worsaga-syncstate", destination,
+            path=syncstate.state_lock_path(destination),
+            ttl_seconds=syncstate.STATE_LOCK_TTL_SECONDS,
+        )
+        assert holder.acquire() is True
+        monkeypatch.setattr(syncstate, "_LOCK_ATTEMPTS", 2)
+        try:
+            answer, logged, stderr = self._logged_in_a_session(
+                monkeypatch, caplog, capsys,
+                lambda: syncstate.record_outcome(
+                    "https://moodle.test.invalid", "success",
+                ),
+            )
+        finally:
+            holder.release()
+
+        assert answer["last_outcome"] == "success"
+        assert any("has held the sync state lock" in line for line in logged), logged
+        assert "has held the sync state lock" in stderr
+        assert _names_no_local_path([logged, stderr], tmp_path)
+
+    def test_a_store_that_cannot_be_worked_out_fails_neither_the_sync_nor_its_log(
+        self, tmp_path, monkeypatch, caplog, capsys,
+    ):
+        """Python 3.10 to 3.12 raise RuntimeError, quoting the path, for a
+        store that is a link leading back to itself. The sync has already
+        kept what it fetched; neither its result nor what it logs may then
+        fail on, or quote, that store."""
+        from worsaga import textindex
+        from worsaga.demo import DemoMoodleClient
+
+        class _ASite(DemoMoodleClient):
+            """The demo's courses, synced as a real site's are."""
+
+            is_demo = False
+
+        looped = tmp_path / "search.db"
+
+        def _loops():
+            raise RuntimeError(f"Symlink loop from '{looped}'")
+
+        monkeypatch.setattr(textindex, "default_index_path", _loops)
+        monkeypatch.setattr(mcp_server, "default_index_path", _loops)
+
+        answer, logged, stderr = self._logged_in_a_session(
+            monkeypatch, caplog, capsys, mcp_server.sync_now, client=_ASite(),
+        )
+
+        assert answer["outcome"] in ("success", "partial"), answer
+        assert any("RuntimeError" in str(each) for each in answer["warnings"])
+        assert any(
+            line.startswith("could not update the search index") for line in logged
+        ), logged
+        assert _names_no_local_path([answer, logged, stderr], tmp_path)
+
+    def test_a_folder_whose_permissions_could_not_be_limited_is_not_named(
+        self, tmp_path, monkeypatch, caplog, capsys,
+    ):
+        """Printed on stderr rather than logged, so no log hook sees it:
+        the session words it without the folder. The command line names
+        it, for the person who can open it."""
+        from worsaga import secureio
+
+        monkeypatch.setattr(secureio, "_reported_access_problems", set())
+
+        def _loose():
+            secureio._warn_unprotected(
+                tmp_path / "cache.db", "the drive keeps no permissions",
+                directory=False,
+            )
+
+        _, _, stderr = self._logged_in_a_session(monkeypatch, caplog, capsys, _loose)
+
+        assert "could not limit the files it writes in one of its folders" in stderr
+        assert "'worsaga config'" in stderr
+        assert _names_no_local_path(stderr, tmp_path)
+
+        monkeypatch.setattr(secureio, "_reported_access_problems", set())
+        _loose()
+        assert not _names_no_local_path(capsys.readouterr().err, tmp_path)
+
+    def test_working_out_where_the_stores_are_prints_nothing(
+        self, monkeypatch, caplog, capsys,
+    ):
+        """An override that is refused is reported by the command that
+        uses it. Looked up to be recognised in what is logged, it was
+        printed on the server's stderr - the value it was set to with it."""
+        import logging
+
+        from worsaga.textindex import default_index_path
+
+        monkeypatch.setenv("WORSAGA_INDEX_PATH", "private-relative/some.db")
+        warned = logging.getLogger("worsaga.sync")
+
+        _, logged, stderr = self._logged_in_a_session(
+            monkeypatch, caplog, capsys,
+            lambda: warned.warning("sync fetch failed for %s: %s", "grades", "timed out"),
+        )
+
+        assert "sync fetch failed for grades: timed out" in stderr
+        assert "private-relative" not in stderr + "".join(logged)
+        # Not marked as said, either: what does use the index says it.
+        default_index_path()
+        assert "private-relative" in capsys.readouterr().err
 
     @pytest.mark.parametrize("kind", ["damaged", "directory"])
     def test_a_sync_or_build_that_cannot_open_its_store_does_not_say_where(

@@ -33,6 +33,7 @@ No secrets are hardcoded.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import ipaddress
 import json
 import os
@@ -113,6 +114,30 @@ def _forget_override_warnings() -> None:
     _reported_overrides.clear()
 
 
+#: Set while locations are worked out only to be recognised in text
+#: (:func:`overrides_unreported`).
+_overrides_unreported: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "worsaga_overrides_unreported", default=False,
+)
+
+
+@contextlib.contextmanager
+def overrides_unreported() -> Iterator[None]:
+    """Report no refused override while the block works out locations.
+
+    For a caller that works a store's location out only to recognise it
+    in text, as the MCP server does to keep it out of what it logs: the
+    refusal is a line printed on stderr, which that caller must not add.
+    Nor is it marked as reported, so the command that does use the store
+    still says it, once.
+    """
+    marker = _overrides_unreported.set(True)
+    try:
+        yield
+    finally:
+        _overrides_unreported.reset(marker)
+
+
 def _absolute_override(env_name: str, value: str) -> Path | None:
     """Return the absolute path *value* names, or None to use the default.
 
@@ -148,7 +173,7 @@ def _absolute_override(env_name: str, value: str) -> Path | None:
         candidate = Path(raw)
     if not candidate.is_absolute():
         key = (env_name, raw)
-        if key not in _reported_overrides:
+        if key not in _reported_overrides and not _overrides_unreported.get():
             _reported_overrides.add(key)
             _warn(
                 f"Warning: {env_name} must be an absolute path "

@@ -700,6 +700,35 @@ class TestLogRedaction:
             self._release(handler)
         assert "nothing secret here" in sink.getvalue()
 
+    def test_what_a_holder_asks_for_besides_runs_while_it_holds(self):
+        """On every record made, once cleaned. A record it fails on is
+        withheld rather than let through, and once the handle is removed
+        it is asked about nothing."""
+        seen = []
+
+        def also(record):
+            seen.append(record.getMessage())
+            if "refuse" in record.getMessage():
+                raise ValueError("cannot be looked at")
+
+        sink = io.StringIO()
+        handler = logging.StreamHandler(sink)
+        logging.getLogger().addHandler(handler)
+        handle = install_log_redaction(also=also)
+        logger = logging.getLogger("worsaga.sync")
+        try:
+            logger.warning("looked at")
+            logger.warning("refuse this one")
+        finally:
+            handle.remove()
+            logging.getLogger().removeHandler(handler)
+        logger.warning("after")
+
+        assert seen == ["looked at", "refuse this one"]
+        assert "looked at" in sink.getvalue()
+        assert "refuse this one" not in sink.getvalue()
+        assert "withheld" in sink.getvalue()
+
     def test_installing_twice_does_not_double_filter(self, armed):
         sink, handler = self._capture()
         try:

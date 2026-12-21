@@ -113,7 +113,7 @@ import re
 import threading
 import traceback
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any, Iterable, Iterator, Sequence
 
 from worsaga.controls import cut_point, split_unfinished, strip_control_sequences
@@ -1599,7 +1599,8 @@ class _RecordFactory:
     to do.
 
     A record whose cleaning fails is withheld rather than let through or
-    left to break the call that logged it.
+    left to break the call that logged it. So is one that what a holder
+    asked for besides (see :func:`install_log_redaction`) fails on.
     """
 
     def __init__(self, previous: Any):
@@ -1608,8 +1609,16 @@ class _RecordFactory:
 
     def __call__(self, *args: Any, **kwargs: Any) -> logging.LogRecord:
         record = self.previous(*args, **kwargs)
-        if self.holders:
+        holders = list(self.holders)
+        if holders:
             _clean_or_withhold(record)
+            for holder in holders:
+                if holder._also is None:
+                    continue
+                try:
+                    holder._also(record)
+                except Exception:
+                    _withhold(record.__dict__)
             try:
                 record.__dict__ = _CleaningRecordDict(record.__dict__)
             except (AttributeError, TypeError):
@@ -1663,9 +1672,12 @@ class LogRedaction:
     Removing twice is harmless.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self, also: Callable[[logging.LogRecord], None] | None = None,
+    ) -> None:
         self._attachments: list[_Attachment] = []
         self._factory: _RecordFactory | None = None
+        self._also = also
 
     def remove(self) -> None:
         """Detach what this installation put on, as far as nothing else holds it."""
@@ -1720,7 +1732,9 @@ def _attachment_for(target: Any) -> _Attachment | None:
     return None
 
 
-def install_log_redaction() -> LogRedaction:
+def install_log_redaction(
+    also: Callable[[logging.LogRecord], None] | None = None,
+) -> LogRedaction:
     """Redact every log record made until the returned handle is removed.
 
     Two hooks, and the handle holds both:
@@ -1742,8 +1756,13 @@ def install_log_redaction() -> LogRedaction:
     comes off while either still needs it. A target that already carries a
     :class:`RedactingLogFilter` somebody else attached is left alone. It
     is covered, and it is not this module's to take off again.
+
+    *also*, when given, is called with every record the factory makes
+    while this handle is held, once the record is cleaned: whatever else
+    the holder keeps out of what is logged, for as long as it holds it.
+    A record it raises on is withheld.
     """
-    handle = LogRedaction()
+    handle = LogRedaction(also)
     root = logging.getLogger()
     targets: list[Any] = [root, *root.handlers]
     if logging.lastResort is not None:

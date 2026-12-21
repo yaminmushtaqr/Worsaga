@@ -434,6 +434,11 @@ _ON_WINDOWS = sys.platform == "win32"
 #: unusual folder is one warning rather than one per file written there.
 _reported_access_problems: set[str] = set()
 
+#: Whether those warnings name the folder. Not while the MCP server serves
+#: (:func:`worsaga.mcp_server.main`): its stderr is a host's log, which
+#: names no place on this computer, and 'worsaga config' says where.
+folder_in_warnings = True
+
 _SE_FILE_OBJECT = 1
 _DACL_SECURITY_INFORMATION = 0x00000004
 _PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
@@ -832,6 +837,14 @@ def _report_access_problem(path: Path, problem: str, *, directory: bool) -> None
         "It keeps the permissions of the folder above it" if directory
         else "They keep the permissions they would have had without Worsaga"
     )
+    where = ""
+    if not folder_in_warnings:
+        # Reported once per folder all the same, as the key above says.
+        subject = (
+            "one of the folders it keeps files in" if directory
+            else "the files it writes in one of its folders"
+        )
+        where = " Running 'worsaga config' in a terminal shows where they are."
     if sys.stderr is None:
         # print() would write to stdout, which for the MCP server is the
         # protocol.
@@ -839,7 +852,7 @@ def _report_access_problem(path: Path, problem: str, *, directory: bool) -> None
     print(
         f"Warning: Worsaga could not limit {subject} to your Windows "
         f"account: {problem}. {consequence}, so anyone allowed to read "
-        "there can read what Worsaga keeps in it.",
+        f"there can read what Worsaga keeps in it.{where}",
         file=sys.stderr,
     )
 
