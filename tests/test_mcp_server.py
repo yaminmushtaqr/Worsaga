@@ -1262,6 +1262,18 @@ def _one_separator(text):
     return re.sub(r"[\\/]+", "/", text)
 
 
+def _leaves(value):
+    """Every value in *value* that holds no others, however deep."""
+    if isinstance(value, dict):
+        for item in value.values():
+            yield from _leaves(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _leaves(item)
+    else:
+        yield value
+
+
 def _names_no_local_path(value, *roots):
     """Whether nothing in *value* spells a path under any of *roots*.
 
@@ -1983,7 +1995,14 @@ class TestScheduledSyncStatusForAHost:
         assert status["record"]["command"] == report["record"]["command"]
         assert status["plist"] == report["plist"]
         assert "principal_userid" not in status["record"]
-        assert "999" not in json.dumps(status)
+        # The account id, as a value of its own or written into one. The
+        # paths are the test's own directory, whose name pytest numbers
+        # and can hold the same digits, so they are taken out first.
+        assert not any(
+            leaf == 999
+            or (isinstance(leaf, str) and "999" in leaf.replace(str(tmp_path), ""))
+            for leaf in _leaves(status)
+        )
         assert "something_a_later_version_adds" not in status["record"]
 
     @pytest.mark.parametrize("installed", [True, False])
