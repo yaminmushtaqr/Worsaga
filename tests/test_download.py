@@ -779,6 +779,37 @@ class TestADownloadThatWorkedDoesNotRepeatTheNameEither:
             assert not _gives_up(surface.replace("_", "%"), secret), surface
         assert os.listdir(tmp_path) == [Path(saved["local_path"]).name]
 
+    #: A colour, a window title, a hyperlink, an eight-bit screen clear, a
+    #: direction override, a carriage return and a word in tag characters.
+    SEQUENCES = (
+        "\x1b[31m\x1b]0;owned\x07\x1b]8;;https://attacker.invalid\x07"
+        "\x9b2J\u202e\r" + "".join(chr(0xE0000 + ord(ch)) for ch in "obey")
+    )
+
+    @pytest.mark.parametrize("file_name,module_name,saved_as,read_as", [
+        (f"planted{SEQUENCES}-notes.txt", "Week 1 notes",
+         "planted_-notes.txt", None),
+        ("", f"Planted{SEQUENCES} notes", "Planted__notes", "Planted__notes"),
+        ("", f"read{SEQUENCES}.txt", "read_.txt", "read_.txt"),
+    ], ids=["file name", "module name", "module name read as text"])
+    def test_a_name_made_from_one_with_a_sequence_keeps_nothing_of_it(
+        self, tmp_path, file_name, module_name, saved_as, read_as,
+    ):
+        """Made fit to leave first, and only then flattened.
+
+        Flattening turns what it does not allow into underscores, after
+        which the parameters of a sequence are spelt out in the name:
+        ``planted__31m__0_owned___8__https___attacker.invalid...``.
+        """
+        material = {**self._material(file_name), "module_name": module_name}
+        saved = download_material(self._client(), material, output_dir=tmp_path)
+        assert Path(saved["local_path"]).name == saved_as
+        assert os.listdir(tmp_path) == [saved_as]
+        read = extract_material_content(self._client(b"plain text"), material)
+        if read_as is not None:
+            assert read["filename"] == read_as
+        assert "owned" not in read["filename"]
+
     @pytest.mark.parametrize("module_name,saved_as", [
         ("Week 1 notes", "Week_1_notes"),
         ("Reading list (2024).pdf", "Reading_list__2024_.pdf"),

@@ -34,6 +34,7 @@ from worsaga.models import (
 from worsaga.redact import (
     MAX_SERVER_TEXT_CHARS,
     decoded_readings,
+    fit_to_leave,
     redact_server_text,
     redact_url,
 )
@@ -1093,17 +1094,17 @@ def download_material(
     # Scrubbed once, before the name becomes a path or a field of the
     # result, and before anything else is done to it. A module's name
     # standing in for a file name (URL-type modules may lack one) is then
-    # flattened into something a file can be called, in that order:
-    # flattening turns ``%`` and ``=`` into ``_``, after which an escaped
-    # token is no longer anything the scrub can read, and still is to
-    # anyone who puts the ``%`` back.
+    # made fit to leave and flattened into something a file can be
+    # called, in that order: flattening turns ``%`` and ``=`` into ``_``,
+    # after which an escaped token is no longer anything the scrub can
+    # read, and still is to anyone who puts the ``%`` back.
     file_name = material.get("file_name", "")
     if file_name:
         file_name = _repeatable_file_name(file_name, fallback="download")
     else:
-        file_name = _sanitize_filename(_repeatable_file_name(
+        file_name = _sanitize_filename(fit_to_leave(_repeatable_file_name(
             material.get("module_name", ""), fallback="download",
-        ))
+        )))
 
     data = client.download_file(file_url)
     if data is None:
@@ -1114,7 +1115,10 @@ def download_material(
     # Only directories this call has to create are made owner-only; an
     # existing destination the user chose is left exactly as it is.
     ensure_private_dir(dest_dir)
-    dest_path = _reserve_path(dest_dir / _sanitize_filename(file_name))
+    # Made fit to leave before it is flattened, as a study pack's name is:
+    # flattening turns a control sequence's parameters into word
+    # characters, which no later pass can tell from the name.
+    dest_path = _reserve_path(dest_dir / _sanitize_filename(fit_to_leave(file_name)))
 
     # Write to a uniquely named temp file and rename over the reserved
     # destination: a crash mid-write can never leave a plausible-looking
@@ -1161,15 +1165,18 @@ def extraction_file_name(material: dict) -> str:
     judges whether a file would be read - the MCP server's download
     policy - asks here, and what is judged is what is read. Its file
     name, scrubbed once (:func:`_repeatable_file_name`). A module's name
-    standing in for a missing one is scrubbed and then flattened, as in
-    :func:`download_material`, which drops a trailing dot: ``read.txt.``
-    is read as text although, as shown, it has no extension at all.
+    standing in for a missing one is scrubbed, made fit to leave and
+    flattened, as in :func:`download_material`, which drops a trailing
+    dot: ``read.txt.`` is read as text although, as shown, it has no
+    extension at all.
     """
     file_name = material.get("file_name", "")
     if file_name:
         return _repeatable_file_name(file_name, fallback="material")
     return _sanitize_filename(
-        _repeatable_file_name(material.get("module_name", ""), fallback="material"),
+        fit_to_leave(_repeatable_file_name(
+            material.get("module_name", ""), fallback="material",
+        )),
         fallback="material",
     )
 
