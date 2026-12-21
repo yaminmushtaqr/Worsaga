@@ -234,6 +234,32 @@ class TestRunSync:
         json.dumps(result)
 
 
+class TestAContentsReplyThatIsNotAList:
+    """The sync records what it sees and never reports a file as gone.
+
+    So a reply with nothing usable in it cannot announce a removal here
+    the way it could empty the search index. Pinned, because the day the
+    sync learns to report removals this stops being true.
+    """
+
+    @pytest.mark.parametrize("reply", [{}, []])
+    def test_it_announces_nothing_and_keeps_what_was_cached(
+        self, cache_path, reply,
+    ):
+        client = _FakeClient()
+        run_sync(client, cache_path=cache_path)
+        real, client.contents = client.contents, reply
+
+        during = run_sync(client, cache_path=cache_path)
+        assert during["changes"] == []
+        with CacheStore(cache_path) as cache:
+            assert len(cache.get_items(SCOPE, "files")) == 1
+
+        client.contents = real
+        after = run_sync(client, cache_path=cache_path)
+        assert after["changes"] == []
+
+
 class TestGetRecentChanges:
     def test_returns_recorded_changes_with_filters(self, cache_path):
         client = _FakeClient()
@@ -684,13 +710,62 @@ class TestKeysBuiltFromServerText:
 
         assert [c["kind"] for c in second["changes"]] == ["file_updated"]
         assert CREDENTIAL.encode() not in cache_path.read_bytes()
-        # The key the run reports is the key it stored. (The event's own
-        # fields are the live payload, which the output boundaries scrub;
-        # what is replayed from disk below was scrubbed on the way in.)
-        assert CREDENTIAL not in second["changes"][0]["item_key"]
+        # Nowhere in what the run hands back: not the key, not the title,
+        # not either side of the diff.
+        assert CREDENTIAL not in json.dumps(second)
         replayed = get_recent_changes(SITE, cache_path=cache_path)
         assert len(replayed) == 1
         assert CREDENTIAL not in json.dumps(replayed)
+        # And what it hands back is what the replay does.
+        assert second["changes"][0]["title"] == replayed[0]["title"]
+        assert second["changes"][0]["after"] == replayed[0]["after"]
+
+    def test_a_table_column_cannot_show_the_start_of_a_token(
+        self, cache_path, capsys,
+    ):
+        """Cut to twelve characters, a token is no longer the whole token.
+
+        So a boundary that redacts whole strings never saw it, and the
+        change table printed the first twelve characters of one.
+        """
+        from worsaga.cli import _print_change_table
+
+        remember_secret(CREDENTIAL)
+        client = _FakeClient()
+        client.courses[0]["shortname"] = CREDENTIAL
+        run_sync(client, cache_path=cache_path)
+        client.contents[0]["modules"][0]["contents"][0]["filesize"] = 999
+        second = run_sync(client, cache_path=cache_path)
+
+        assert [c["kind"] for c in second["changes"]] == ["file_updated"]
+        assert CREDENTIAL[:12] not in json.dumps(second)
+        _print_change_table(second["changes"])
+        assert CREDENTIAL[:12] not in capsys.readouterr().out
+
+    def test_a_warning_that_quotes_a_token_is_sanitized_too(self, cache_path):
+        remember_secret(CREDENTIAL)
+        client = _FakeClient()
+
+        def _fail(course_ids):
+            raise RuntimeError(f"refused: wstoken={CREDENTIAL}")
+
+        client.get_forums_by_courses = _fail
+        result = run_sync(client, cache_path=cache_path)
+        assert result["outcome"] == "partial"
+        assert [w for w in result["warnings"] if w.startswith("forums:")]
+        assert CREDENTIAL not in json.dumps(result)
+
+    def test_fingerprints_are_still_taken_from_what_moodle_sent(
+        self, cache_path,
+    ):
+        """Sanitizing the result must not reach back into the comparison."""
+        remember_secret(CREDENTIAL)
+        client = _TokenInNameClient()
+        run_sync(client, cache_path=cache_path)
+        for _ in range(2):
+            again = run_sync(client, cache_path=cache_path)
+            assert again["changes"] == []
+            assert again["categories"]["files"]["updated"] == 0
 
     def test_the_item_is_found_again_under_its_scrubbed_key(self, cache_path):
         """Looked up raw, it would be missed and reported as new every run."""

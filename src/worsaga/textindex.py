@@ -78,6 +78,7 @@ from worsaga.cache import (
     _statements,
     sanitize_key,
     sanitize_payload,
+    storable_text,
     stored_schema_version,
 )
 from worsaga.client import DownloadError, MoodleWriteAttemptError
@@ -105,6 +106,7 @@ from worsaga.principal import (
 from worsaga.principal import (
     bind_principal as _bind_principal,
 )
+from worsaga.syncstate import classify_failure, worst_failure_class
 
 if TYPE_CHECKING:
     from worsaga.client import MoodleClient
@@ -919,19 +921,22 @@ class TextIndexStore:
         included, which is built from a server-chosen file name and URL
         path and so can carry a credential exactly as a stored string
         can (:func:`worsaga.cache.sanitize_key`; a key holding none is
-        stored unchanged).
+        stored unchanged). They are also made storable
+        (:func:`worsaga.cache.storable_text`): a name or a page holding
+        a character SQLite will not bind used to raise out of the insert
+        and take the rest of the build with it.
         """
         now = int(time.time()) if now is None else int(now)
         doc_key = sanitize_key(doc_key)
         clean = {
-            key: sanitize_payload(str(meta.get(key, "")))
+            key: storable_text(sanitize_payload(str(meta.get(key, ""))))
             for key in (
                 "course_shortname", "section_name", "module_name",
                 "file_name", "file_type", "view_url",
             )
         }
         stored_pages = [
-            (page, sanitize_payload(text))
+            (page, storable_text(sanitize_payload(text)))
             for page, text in pages
             if text and text.strip()
         ]
@@ -1147,6 +1152,17 @@ def _coverage_without_opening(
         conn.close()
 
 
+def _is_section_list(sections: Any) -> bool:
+    """Whether a course-contents reply has the shape of one.
+
+    A list of section records, possibly empty. Anything else is a reply
+    that says nothing about what the course holds.
+    """
+    return isinstance(sections, list) and all(
+        isinstance(section, dict) for section in sections
+    )
+
+
 def build_text_index(
     client: "MoodleClient",
     *,
@@ -1183,14 +1199,24 @@ def build_text_index(
       (``courses_failed`` says how many);
     - ``failed`` — nothing could be indexed at all, with a
       ``failure_reason``: ``write_refused`` (the index was written by a
-      newer Worsaga; ``write_refused`` is also ``True``, and no request
-      was made), ``unverified_account`` (no Moodle account was verified,
-      so there is nobody to file documents under), or ``fetch_failed``
-      (every course's contents fetch failed).
+      newer Worsaga, or could not be read; ``write_refused`` is also
+      ``True``, and no request was made), ``unverified_account`` (no
+      Moodle account was verified, so there is nobody to file documents
+      under), or ``fetch_failed`` (the course list could not be fetched,
+      or every course's contents could not be). A ``fetch_failed``
+      result also carries ``failure_class``, the coarse reason
+      ``run_sync`` reports the same way: ``auth``, ``network``,
+      ``rate_limited``, ``service_disabled`` or ``other``.
+
+    A course whose contents reply is not a list of sections counts as a
+    course that could not be fetched: it is not an empty course, and
+    nothing indexed for it is removed.
 
     Individual files that fail to download or extract do not change the
     outcome; they are counted in ``files_failed`` and named in
-    ``warnings``.
+    ``warnings``. A file whose extraction failed outright is one of
+    them: whatever the index already held for it is kept, and it is
+    fetched again by the next build.
 
     *refusal* is for a caller that has already asked :func:`build_refusal`
     and been told no, usually to skip a request of its own. Passing the
@@ -1214,6 +1240,7 @@ def build_text_index(
     pages_indexed = courses_failed = 0
     budget_exhausted = False
     failure_reason: str | None = None
+    failures: list[str] = []
     covered: list[dict[str, Any]] = []
     courses: list[dict[str, Any]] = []
 
@@ -1256,6 +1283,8 @@ def build_text_index(
         }
         if failure_reason is not None:
             summary["failure_reason"] = failure_reason
+        if failure_reason == "fetch_failed":
+            summary["failure_class"] = worst_failure_class(failures)
         # Belt-and-braces: nothing here should carry tokens, but every
         # returned string passes through the same redaction as storage.
         return sanitize_payload(summary)
@@ -1288,8 +1317,26 @@ def build_text_index(
     if refusal is not None:
         return _refused(refusal)
 
+    try:
+        enrolled = client.get_courses()
+    except MoodleWriteAttemptError:
+        # Safety invariant — never downgraded to a warning.
+        raise
+    except Exception as exc:
+        # The same answer ``run_sync`` gives when it cannot list the
+        # courses: an outcome a caller can branch on, not an exception
+        # that leaves a structured caller with nothing to parse.
+        logger.warning("index course discovery failed: %s", exc)
+        warnings.append(f"courses: {exc}")
+        failures.append(classify_failure(exc))
+        failure_reason = "fetch_failed"
+        principal = known_principal(client)
+        scope = None if principal is None else scope_key(site, principal)
+        return _summary(
+            _coverage_without_opening(store_path, scope), str(store_path),
+        )
     courses = [
-        course for course in client.get_courses()
+        course for course in enrolled
         if course.get("id")
         and (course_id is None or course["id"] == course_id)
     ]
@@ -1355,16 +1402,38 @@ def build_text_index(
                 raise
             except Exception as exc:
                 warnings.append(f"{shortname or cid}: contents fetch failed: {exc}")
+                failures.append(classify_failure(exc))
                 courses_failed += 1
                 continue
-            if week is None:
-                materials = extract_materials(
-                    sections, cid, base_url=client.base_url,
+            # A reply that is not a list of sections is a fetch that
+            # failed, not a course with nothing in it. Read as empty, it
+            # had every document indexed for the course deleted as
+            # withdrawn — and, while a keying pass was waiting, the
+            # course recorded as rebuilt in full on top of that. A real
+            # empty list is still an empty course.
+            materials = None
+            if _is_section_list(sections):
+                try:
+                    if week is None:
+                        materials = extract_materials(
+                            sections, cid, base_url=client.base_url,
+                        )
+                    else:
+                        materials = get_section_materials(
+                            sections, cid, week, base_url=client.base_url,
+                        )
+                except (AttributeError, KeyError, TypeError, ValueError) as exc:
+                    logger.debug(
+                        "course %s: contents could not be read: %s", cid, exc,
+                    )
+            if materials is None:
+                warnings.append(
+                    f"{shortname or cid}: contents fetch failed: the reply "
+                    "was not a list of course sections"
                 )
-            else:
-                materials = get_section_materials(
-                    sections, cid, week, base_url=client.base_url,
-                )
+                failures.append("other")
+                courses_failed += 1
+                continue
             covered.append({"course_id": cid, "course_shortname": shortname})
 
             # Every supported material enumerated this run — including
@@ -1396,20 +1465,23 @@ def build_text_index(
                     break
 
                 file_name = str(material.get("file_name", ""))
+                # For everything said about the file. A name SQLite will
+                # not bind is one a terminal will not print either.
+                shown_name = storable_text(file_name)
                 if on_file is not None:
-                    on_file(file_name)
+                    on_file(shown_name)
                 try:
                     data = client.download_file(material["file_url"])
                 except DownloadError as exc:
                     failed += 1
                     course_complete = False
-                    warnings.append(f"{shortname or cid}: {file_name}: {exc}")
+                    warnings.append(f"{shortname or cid}: {shown_name}: {exc}")
                     continue
                 if not data:
                     failed += 1
                     course_complete = False
                     warnings.append(
-                        f"{shortname or cid}: {file_name}: empty download"
+                        f"{shortname or cid}: {shown_name}: empty download"
                     )
                     continue
 
@@ -1421,7 +1493,20 @@ def build_text_index(
                     for page in result.get("pages", [])
                 ]
                 for warning in result.get("warnings", []):
-                    warnings.append(f"{shortname or cid}: {file_name}: {warning}")
+                    warnings.append(
+                        f"{shortname or cid}: {shown_name}: {warning}"
+                    )
+                if not pages and result.get("warnings"):
+                    # The extractor reports a file it could not read at
+                    # all as no pages and the reason why; a file it read
+                    # and found empty has no reason to give. The first
+                    # is a failed file, not an indexed one: storing it
+                    # would replace whatever the index already held for
+                    # it with nothing, and mark it as up to date so that
+                    # no later build looked again.
+                    failed += 1
+                    course_complete = False
+                    continue
                 store.upsert_document(
                     scope, doc_key, fingerprint,
                     {

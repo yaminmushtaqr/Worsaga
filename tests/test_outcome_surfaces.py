@@ -901,6 +901,33 @@ class TestCliIndexExitCode:
         assert payload["files_indexed"] == 0
         assert payload["warnings"] == ["nothing was indexed: it said no, once"]
 
+    @pytest.mark.parametrize("flag", ["--json", None])
+    def test_a_course_list_that_cannot_be_fetched_is_an_outcome(
+        self, capsys, tmp_path, monkeypatch, flag,
+    ):
+        """Structured output used to be empty: the failure was an exception."""
+        from worsaga.demo import DemoMoodleClient
+
+        monkeypatch.setenv("WORSAGA_INDEX_PATH", str(tmp_path / "search.db"))
+
+        def _down(self):
+            raise OSError("network down")
+
+        monkeypatch.setattr(DemoMoodleClient, "get_courses", _down)
+        argv = ["--demo", "index"] + ([flag] if flag else ["-q"])
+        with pytest.raises(SystemExit) as exc:
+            main(argv)
+        assert exc.value.code == 1
+        captured = capsys.readouterr()
+        if flag:
+            payload = json.loads(captured.out)
+            assert payload["outcome"] == "failed"
+            assert payload["failure_reason"] == "fetch_failed"
+            assert payload["failure_class"] == "network"
+        else:
+            assert captured.err.startswith("Error: the index build failed")
+            assert "courses: network down" in captured.err
+
     def test_a_named_course_is_still_resolved_for_an_ordinary_index(
         self, capsys, tmp_path, monkeypatch,
     ):
@@ -962,6 +989,23 @@ class TestMcpBuildSearchIndex:
         assert result["write_refused"] is True
         assert result["courses"] == []
         assert result["files_indexed"] == 0
+
+    def test_a_course_list_that_cannot_be_fetched_is_an_outcome(
+        self, monkeypatch, tmp_path,
+    ):
+        from worsaga.demo import DemoMoodleClient
+
+        mcp_server, _ = self._server(monkeypatch, tmp_path)
+
+        def _limited(self):
+            raise MoodleRateLimitedError("slow down", status=429)
+
+        monkeypatch.setattr(DemoMoodleClient, "get_courses", _limited)
+        result = mcp_server.build_search_index()
+        assert result["outcome"] == "failed"
+        assert result["failure_reason"] == "fetch_failed"
+        assert result["failure_class"] == "rate_limited"
+        assert [w for w in result["warnings"] if w.startswith("courses:")]
 
     def test_the_outcome_is_documented_for_the_agent(self):
         from worsaga import mcp_server

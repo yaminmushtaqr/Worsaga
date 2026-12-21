@@ -696,6 +696,22 @@ _KEY_TAG_CHARS = 16
 _KEY_TAG_SEPARATOR = "~"
 
 
+def storable_text(text: str) -> str:
+    """Return *text* in a form SQLite will bind and a terminal will print.
+
+    Unchanged unless it holds a lone surrogate — which JSON decodes
+    without complaint and UTF-8 cannot encode, so SQLite refuses the
+    value and one such file name aborted a whole run at the first write.
+    The surrogate is escaped rather than dropped: what is stored still
+    says which character was there.
+    """
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return text.encode("utf-8", "backslashreplace").decode("utf-8")
+    return text
+
+
 def _key_tag(raw: str) -> str:
     """Return the short digest that carries *raw*'s identity."""
     digest = hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()
@@ -768,14 +784,9 @@ def sanitize_key(key: Any) -> str:
     mapping.
     """
     raw = str(key)
-    text = raw
-    try:
-        text.encode("utf-8")
-    except UnicodeEncodeError:
-        # Escaped before anything is looked for, so that what is looked
-        # at is what will be stored.
-        text = text.encode("utf-8", "backslashreplace").decode("utf-8")
-    text = _key_text(text)
+    # Escaped before anything is looked for, so that what is looked at is
+    # what will be stored.
+    text = _key_text(storable_text(raw))
     if text == raw:
         return raw
     return f"{_key_tag(raw)}{_KEY_TAG_SEPARATOR}{text}"

@@ -91,6 +91,7 @@ from worsaga.cache import (
     StoreUnreadableError,
     default_cache_path,
     sanitize_key,
+    sanitize_payload,
     write_refusal,
 )
 from worsaga.client import MoodleClient, MoodleWriteAttemptError
@@ -818,7 +819,7 @@ def _no_run_result(
     }
     if extra:
         result.update(extra)
-    return result
+    return sanitize_payload(result)
 
 
 def run_sync(
@@ -971,7 +972,16 @@ def _run_sync_locked(
                 failure_class=result.get("failure_class"),
                 now=started_at,
             )
-        return result
+        # Sanitised here, where the result is made, and after every
+        # fingerprint has been computed from the fetched values. The
+        # change events are built from what Moodle sent, and this
+        # function is called by more than the two surfaces that redact
+        # their own output: a watch loop's callbacks, and any caller of
+        # the package. A boundary that redacts whole strings also comes
+        # too late for one that has already been cut short for a table
+        # column. What is returned now matches what was stored and what
+        # the replay hands back.
+        return sanitize_payload(result)
 
     def _nothing_written(path: str, *, refused: bool) -> dict[str, Any]:
         """Return the result of a run that wrote no rows at all.

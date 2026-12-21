@@ -787,6 +787,253 @@ class TestBuildOutcome:
         assert result["courses_failed"] == 0
 
 
+def _docx(text):
+    """Return the bytes of a minimal DOCX whose body is *text*."""
+    import io
+    import zipfile
+
+    body = (
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/'
+        'wordprocessingml/2006/main"><w:body><w:p><w:r>'
+        f"<w:t>{text}</w:t></w:r></w:p></w:body></w:document>"
+    )
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("word/document.xml", body)
+    return buffer.getvalue()
+
+
+class _DownloadCountingClient(_MutableClient):
+    def __init__(self):
+        super().__init__()
+        self.downloads = 0
+
+    def download_file(self, fileurl):
+        self.downloads += 1
+        return super().download_file(fileurl)
+
+
+class TestAFileThatCouldNotBeReadIsNotAnIndexedFile:
+    """No pages and a reason why is a failure, not an empty document."""
+
+    def _client(self, name, data):
+        client = _DownloadCountingClient()
+        client.files = {name: data}
+        client.module_ids = {name: 100}
+        return client
+
+    @pytest.mark.parametrize("name", ["deck.pptx", "notes.docx", "paper.pdf"])
+    def test_it_is_counted_as_failed_and_fetched_again(self, index_path, name):
+        client = self._client(name, b"this is not that kind of file")
+        result = build_text_index(client, index_path=index_path)
+
+        assert (result["files_indexed"], result["files_failed"]) == (0, 1)
+        assert result["index"]["documents"] == 0
+        assert [w for w in result["warnings"] if "could not be parsed" in w]
+        # Nothing was recorded as up to date, so the next build looks again.
+        again = build_text_index(client, index_path=index_path)
+        assert again["files_failed"] == 1
+        assert client.downloads == 2
+
+    def test_the_copy_already_indexed_is_kept(self, index_path):
+        client = self._client("notes.docx", _docx("Convex duality notes"))
+        first = build_text_index(client, index_path=index_path)
+        assert first["files_indexed"] == 1
+        assert search_text_index(SITE, "duality", index_path=index_path)["hits"]
+
+        # Re-uploaded, and this time the bytes are not a document.
+        client.files["notes.docx"] = b"truncated in transit"
+        result = build_text_index(client, index_path=index_path)
+
+        assert (result["files_indexed"], result["files_failed"]) == (0, 1)
+        assert result["files_removed"] == 0
+        assert result["index"]["documents"] == 1
+        assert search_text_index(SITE, "duality", index_path=index_path)["hits"]
+
+    def test_a_file_that_reads_as_empty_is_still_indexed(self, index_path):
+        """Read, and nothing in it: there is no reason to give."""
+        client = self._client("blank.txt", b"   \n")
+        result = build_text_index(client, index_path=index_path)
+        assert (result["files_indexed"], result["files_failed"]) == (1, 0)
+        again = build_text_index(client, index_path=index_path)
+        assert again["files_unchanged"] == 1
+        assert client.downloads == 1
+
+
+class TestAReplyThatIsNotACourseIsNotAnEmptyCourse:
+    """ ``{}`` where a list of sections belongs used to empty the index."""
+
+    MALFORMED = [
+        {}, None, "an error page", 7, [1, 2], ["section"],
+        [{"modules": "not a list"}], [{"modules": [7]}],
+        [{"modules": [{"contents": [7]}]}],
+    ]
+
+    @pytest.mark.parametrize("reply", MALFORMED, ids=repr)
+    def test_nothing_indexed_for_the_course_is_removed(self, index_path, reply):
+        client = _MutableClient()
+        build_text_index(client, index_path=index_path)
+        client.get_course_contents = lambda course_id: reply
+
+        result = build_text_index(client, index_path=index_path)
+
+        assert result["files_removed"] == 0
+        assert result["index"]["documents"] == 2
+        assert result["courses_failed"] == 1
+        assert result["outcome"] == "failed"
+        assert result["failure_reason"] == "fetch_failed"
+        assert [w for w in result["warnings"] if "contents fetch failed" in w]
+        assert search_text_index(SITE, "gradient", index_path=index_path)["hits"]
+
+    def test_one_such_course_among_several_is_a_partial_build(self, index_path):
+        client = _ThreeCourseClient()
+        real = client.get_course_contents
+        client.get_course_contents = (
+            lambda course_id: {} if course_id == 2 else real(course_id)
+        )
+        result = build_text_index(client, index_path=index_path)
+        assert result["outcome"] == "partial"
+        assert result["courses_failed"] == 1
+        assert [c["course_shortname"] for c in result["courses"]] == [
+            "ECON101", "PSY110",
+        ]
+
+    def test_a_real_empty_list_is_still_an_empty_course(self, index_path):
+        client = _MutableClient()
+        build_text_index(client, index_path=index_path)
+        client.get_course_contents = lambda course_id: []
+        result = build_text_index(client, index_path=index_path)
+        assert result["outcome"] == "success"
+        assert result["files_removed"] == 2
+        assert result["index"]["documents"] == 0
+
+
+class TestTextSqliteWillNotBind:
+    """A lone surrogate, which JSON decodes and UTF-8 cannot encode."""
+
+    ODD = json.loads('"odd\\ud800name"')
+
+    def _client(self):
+        client = _MutableClient()
+        name = f"{self.ODD}.txt"
+        client.files = {
+            "alpha-notes.txt": b"The alpha topic covers gradient descent.",
+            name: b"The odd topic covers convex duality.",
+        }
+        client.module_ids = {"alpha-notes.txt": 100, name: 101}
+        return client
+
+    def test_a_file_name_does_not_abort_the_build(self, index_path):
+        seen = []
+        client = self._client()
+        result = build_text_index(
+            client, index_path=index_path, on_file=seen.append,
+        )
+
+        assert result["outcome"] == "success"
+        assert (result["files_indexed"], result["files_failed"]) == (2, 0)
+        hits = search_text_index(SITE, "duality", index_path=index_path)["hits"]
+        assert [hit["file_name"] for hit in hits] == ["odd\\ud800name.txt"]
+        # What the progress callback is handed can be printed.
+        for name in seen:
+            name.encode("utf-8")
+        json.dumps(result).encode("utf-8")
+
+        again = build_text_index(client, index_path=index_path)
+        assert (again["files_unchanged"], again["files_indexed"]) == (2, 0)
+
+    def test_a_section_or_module_name_does_not_either(self, index_path):
+        client = _MutableClient()
+        real = client.get_course_contents
+
+        def _contents(course_id):
+            sections = real(course_id)
+            sections[0]["name"] = f"Week {self.ODD}"
+            for module in sections[0]["modules"]:
+                module["name"] = f"{self.ODD} {module['name']}"
+            return sections
+
+        client.get_course_contents = _contents
+        client.get_courses = lambda: [
+            {"id": 1, "shortname": f"T{self.ODD}", "fullname": "Testing"},
+        ]
+        result = build_text_index(client, index_path=index_path)
+        assert result["outcome"] == "success"
+        assert result["files_indexed"] == 2
+
+    def test_page_text_is_made_storable_at_the_store(self, index_path):
+        with TextIndexStore(index_path) as store:
+            store.upsert_document(
+                SCOPE, "1:k", "fp", {"course_id": 1, "file_name": "a.txt"},
+                [(1, f"before {self.ODD} after")],
+            )
+            assert store.search(SCOPE, "before")
+            assert store.stats(SCOPE)["pages"] == 1
+
+
+class TestCourseDiscoveryThatFails:
+    """An outcome to branch on, as a sync gives for the same failure."""
+
+    def _failing(self, exc):
+        client = _MutableClient()
+
+        def _fail():
+            raise exc
+
+        client.get_courses = _fail
+        return client
+
+    def test_it_is_a_failed_build_with_a_reason(self, index_path):
+        result = build_text_index(
+            self._failing(OSError("network down")), index_path=index_path,
+        )
+        assert result["outcome"] == "failed"
+        assert result["failure_reason"] == "fetch_failed"
+        assert result["write_refused"] is False
+        assert result["warnings"] == ["courses: network down"]
+        assert result["index_path"] == str(index_path)
+        # Nothing to write, so nothing was opened or created.
+        assert not index_path.exists()
+
+    def test_the_kind_of_failure_is_carried(self, index_path):
+        from worsaga.client import MoodleRateLimitedError
+
+        limited = build_text_index(
+            self._failing(MoodleRateLimitedError("slow down", status=429)),
+            index_path=index_path,
+        )
+        assert limited["failure_class"] == "rate_limited"
+        timed_out = build_text_index(
+            self._failing(TimeoutError("timed out")), index_path=index_path,
+        )
+        assert timed_out["failure_class"] == "network"
+
+    def test_every_course_failing_carries_it_too(self, index_path):
+        client = _ThreeCourseClient()
+        client.failing = {1, 2, 3}
+        result = build_text_index(client, index_path=index_path)
+        assert result["failure_reason"] == "fetch_failed"
+        assert result["failure_class"] == "network"
+
+    def test_a_blocked_write_is_still_never_an_outcome(self, index_path):
+        with pytest.raises(MoodleWriteAttemptError):
+            build_text_index(
+                self._failing(MoodleWriteAttemptError("blocked write")),
+                index_path=index_path,
+            )
+
+    def test_a_course_that_is_not_enrolled_is_still_an_error(self, index_path):
+        with pytest.raises(ValueError, match="no enrolled course"):
+            build_text_index(
+                _MutableClient(), course_id=999, index_path=index_path,
+            )
+
+    def test_other_outcomes_carry_no_failure_class(self, index_path):
+        assert "failure_class" not in build_text_index(
+            _MutableClient(), index_path=index_path,
+        )
+
+
 def _newer_index(path, *, with_tables):
     """An index as a later Worsaga might leave it."""
     if with_tables:

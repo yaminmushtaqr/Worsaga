@@ -2445,14 +2445,30 @@ class _CourseFilesClient:
         raise AssertionError(f"unexpected download: {name}")
 
 
-def _legacy_index(path, *, stamped=True):
+def _docx(text):
+    """Return the bytes of a minimal DOCX whose body is *text*."""
+    import io
+    import zipfile
+
+    body = (
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/'
+        'wordprocessingml/2006/main"><w:body><w:p><w:r>'
+        f"<w:t>{text}</w:t></w:r></w:p></w:body></w:document>"
+    )
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("word/document.xml", body)
+    return buffer.getvalue()
+
+
+def _legacy_index(path, *, stamped=True, client=None):
     """Build a real index, then put it back in the layout 0.8.2 left.
 
     Built by the real build so the document keys are exactly the ones a
     later build computes; then the rows go back under the bare site key,
     the stamp with them, and the keying marker is removed.
     """
-    build_text_index(_CourseFilesClient(), index_path=path)
+    build_text_index(client or _CourseFilesClient(), index_path=path)
     scope = scope_key(SITE, 41)
     conn = sqlite3.connect(path, isolation_level=None)
     try:
@@ -2542,6 +2558,35 @@ class TestOnlyAFinishedCourseSupersedesItsOlderDocuments:
         result = build_text_index(client, index_path=path)
         assert result["files_removed"] == 1
         assert _hits(path, "marginal") == []
+
+    def test_a_file_that_could_not_be_read_leaves_its_course_unfinished(
+        self, tmp_path, monkeypatch,
+    ):
+        """Stored as an empty document, it made the course look complete.
+
+        The older, readable copy was then left behind as stale, and what
+        replaced it in search was nothing.
+        """
+        path = tmp_path / "search.db"
+        client = _CourseFilesClient()
+        client.files[101]["notes.docx"] = _docx("Scarcity and opportunity cost.")
+        _legacy_index(path, client=client)
+        del client.files[101]["week2.txt"]
+        client.files[101]["notes.docx"] = b"truncated in transit"
+        defer_the_keying(
+            monkeypatch, TextIndexStore, "_namespace_documents_locked",
+        )
+        result = build_text_index(client, index_path=path)
+        monkeypatch.undo()
+
+        assert result["files_failed"] == 1
+        assert result["outcome"] == "success"
+        # ECON101 was not finished, so its older documents are adopted:
+        # the copy that could be read is still the one search finds.
+        assert _hits(path, "scarcity")
+        assert _hits(path, "elasticity")
+        # CS210 was, and is untouched by any of this.
+        assert _hits(path, "binary")
 
     def test_a_build_that_ran_out_of_budget_hides_nothing_it_did_not_fetch(
         self, tmp_path, monkeypatch,
