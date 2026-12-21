@@ -281,6 +281,21 @@ def write_private_file(
     return dest
 
 
+def prepare_private_destination(path: str | Path) -> Path:
+    """Check that :func:`write_private_file` can write *path*, ahead of time.
+
+    For a caller with something to do first that is harder to undo than
+    a refused write — putting a token in the credential store before the
+    config file that names it. Refuses a destination that is a symbolic
+    link or not a regular file, as the writer would, and creates the
+    folder (owner-only) if it is missing. Writes nothing to *path*.
+    """
+    dest = Path(path)
+    _refuse_unsafe_destination(dest)
+    ensure_private_dir(dest.parent)
+    return dest
+
+
 def child_env(env: dict[str, str] | None = None) -> dict[str, str]:
     """Return an environment for a child process with secrets removed.
 
@@ -1102,6 +1117,7 @@ __all__ = [
     "ensure_private_file",
     "open_new_private_file",
     "open_private_temp",
+    "prepare_private_destination",
     "private_to_this_account",
     "write_private_file",
 ]

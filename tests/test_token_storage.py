@@ -7,6 +7,7 @@ config file is the one ``conftest.py`` redirects into ``tmp_path``.
 
 import json
 import os
+import types
 from pathlib import Path
 from unittest.mock import patch
 
@@ -18,10 +19,11 @@ from worsaga.config import MoodleConfig
 from worsaga.redact import known_secrets
 
 SITE = "https://moodle.test.invalid"
+OTHER_SITE = "https://other.test.invalid"
 STORE_TOKEN = "token-kept-in-the-store-0001"
 FILE_TOKEN = "token-kept-in-the-file-0002"
-SERVICE = f"worsaga:{SITE}"
-USER = "user id 42"
+SERVICE, USER = credstore.entry_name(SITE, 42)
+ENTRY = {"service": SERVICE, "username": USER}
 
 
 @pytest.fixture
@@ -169,20 +171,32 @@ class TestLoadingFromTheStore:
     def test_a_backend_error_reaches_the_caller_without_the_token(
         self, memory_store, no_env_token, config_path,
     ):
+        """In a fresh process the token being read is registered nowhere
+        yet, so the backend's words are not repeated at all."""
         _write(config_path, url=SITE, userid=42, token_store="keyring")
         memory_store.fail_on["get"] = RuntimeError(
-            f"keychain locked while holding {FILE_TOKEN}"
+            f"keychain locked while holding {STORE_TOKEN}"
         )
-        # The file's own token is registered first, as it always was.
-        config_path.write_text(json.dumps({
-            "url": SITE, "userid": 42, "token_store": "keyring",
-        }))
 
         with pytest.raises(ValueError) as caught:
             MoodleConfig.load()
 
-        assert "keychain locked" in str(caught.value)
+        assert STORE_TOKEN not in str(caught.value)
+        assert "keychain locked" not in str(caught.value)
+        assert "RuntimeError" in str(caught.value)
         assert caught.value.__context__ is None
+
+    def test_doctor_json_never_shows_what_a_failing_backend_said(
+        self, memory_store, no_env_token, config_path, capsys,
+    ):
+        _write(config_path, url=SITE, userid=42, token_store="keyring")
+        memory_store.fail_on["get"] = RuntimeError(f"unreadable secret: {STORE_TOKEN}")
+
+        code, out, err = _run(["--json", "doctor"], capsys)
+
+        assert code == 1
+        assert STORE_TOKEN not in out + err
+        assert "could not read the entry" in out
 
     def test_the_mcp_server_reads_it_the_same_way(
         self, memory_store, no_env_token, config_path,
@@ -212,8 +226,56 @@ class TestWritingTheConfig:
 
         assert json.loads(config_path.read_text()) == {
             "url": SITE, "userid": 42, "token_store": "keyring",
+            "token_entry": ENTRY,
         }
         assert STORE_TOKEN not in config_path.read_text()
+        assert memory_store.entries == {(SERVICE, USER): STORE_TOKEN}
+
+    def test_a_destination_that_cannot_be_written_is_found_before_the_store(
+        self, memory_store, config_path,
+    ):
+        config_path.mkdir()
+
+        with pytest.raises(OSError):
+            MoodleConfig.write_config(SITE, STORE_TOKEN, 42, token_storage="keyring")
+
+        assert memory_store.calls == []
+
+    def test_a_new_entry_is_taken_back_out_when_the_file_cannot_be_written(
+        self, memory_store, config_path, monkeypatch,
+    ):
+        """An entry no config file names is a token no command finds."""
+        def refuse(*args, **kwargs):
+            raise PermissionError(13, "Permission denied")
+
+        monkeypatch.setattr(config, "write_private_file", refuse)
+
+        with pytest.raises(PermissionError):
+            MoodleConfig.write_config(SITE, STORE_TOKEN, 42, token_storage="keyring")
+
+        assert memory_store.entries == {}
+
+    def test_a_replaced_entry_gets_its_token_back_when_the_file_cannot_be_written(
+        self, memory_store, config_path, monkeypatch,
+    ):
+        memory_store.entries[(SERVICE, USER)] = FILE_TOKEN
+
+        def refuse(*args, **kwargs):
+            raise PermissionError(13, "Permission denied")
+
+        monkeypatch.setattr(config, "write_private_file", refuse)
+
+        with pytest.raises(PermissionError):
+            MoodleConfig.write_config(SITE, STORE_TOKEN, 42, token_storage="keyring")
+
+        assert memory_store.entries == {(SERVICE, USER): FILE_TOKEN}
+
+    def test_a_user_id_given_as_text_is_written_as_a_number(
+        self, memory_store, config_path,
+    ):
+        MoodleConfig.write_config(SITE, STORE_TOKEN, "42", token_storage="keyring")
+
+        assert json.loads(config_path.read_text())["userid"] == 42
         assert memory_store.entries == {(SERVICE, USER): STORE_TOKEN}
 
     def test_a_refusing_store_writes_nothing_at_all(
@@ -249,14 +311,11 @@ class TestMovingTheToken:
         assert memory_store.entries == {(SERVICE, USER): FILE_TOKEN}
         assert json.loads(config_path.read_text()) == {
             "url": SITE, "userid": 42, "extra": "kept",
-            "token_store": "keyring",
+            "token_store": "keyring", "token_entry": ENTRY,
         }
 
-    def test_the_store_is_written_and_read_back_before_the_file_changes(
-        self, memory_store, config_path, monkeypatch,
-    ):
-        _write(config_path, url=SITE, userid=42, token=FILE_TOKEN)
-        order = []
+    def _record(self, memory_store, monkeypatch, order):
+        """Note every store read (and what it gave), write, and file write."""
         real = config.write_private_file
         monkeypatch.setattr(
             config, "write_private_file",
@@ -267,10 +326,58 @@ class TestMovingTheToken:
             memory_store, "set_password",
             lambda *a: (order.append("store"), real_set(*a))[1],
         )
+        real_get = memory_store.get_password
+
+        def get(service, username):
+            value = real_get(service, username)
+            order.append(f"read {value}")
+            return value
+
+        monkeypatch.setattr(memory_store, "get_password", get)
+
+    def test_the_store_is_written_and_read_back_before_the_file_changes(
+        self, memory_store, config_path, monkeypatch,
+    ):
+        _write(config_path, url=SITE, userid=42, token=FILE_TOKEN)
+        order = []
+        self._record(memory_store, monkeypatch, order)
 
         config.move_token_to_store()
 
-        assert order == ["store", "file"]
+        # The look at what is there, the write, the read that gives the
+        # token back, and only then the file.
+        assert order.index(f"read {FILE_TOKEN}") > order.index("store")
+        assert order.index(f"read {FILE_TOKEN}") < order.index("file")
+        assert order[-1] == "file"
+
+    @pytest.mark.parametrize("write", ["wrong value", "nothing"])
+    def test_a_read_back_that_fails_leaves_the_file_and_the_earlier_token(
+        self, memory_store, config_path, monkeypatch, write,
+    ):
+        """An entry that already held something keeps it; the file is
+        not touched."""
+        _write(config_path, url=SITE, userid=42, token=FILE_TOKEN)
+        before = config_path.read_bytes()
+        memory_store.entries[(SERVICE, USER)] = STORE_TOKEN
+
+        real_set = memory_store.set_password
+
+        def bad_write(service, username, password):
+            """Fails for the new token; putting the earlier one back works."""
+            if password == STORE_TOKEN:
+                real_set(service, username, password)
+            elif write == "wrong value":
+                memory_store.entries[(service, username)] = password[:-3]
+            else:
+                memory_store.entries.pop((service, username), None)
+
+        monkeypatch.setattr(memory_store, "set_password", bad_write)
+
+        with pytest.raises(credstore.CredentialStoreError):
+            config.move_token_to_store()
+
+        assert config_path.read_bytes() == before
+        assert memory_store.entries == {(SERVICE, USER): STORE_TOKEN}
 
     def test_a_store_that_refuses_leaves_the_file_alone(
         self, memory_store, config_path,
@@ -296,7 +403,7 @@ class TestMovingTheToken:
         assert config_path.read_bytes() == before
         assert "secure" in str(caught.value)
 
-    def test_a_file_that_cannot_be_rewritten_leaves_both_copies(
+    def test_a_file_that_cannot_be_rewritten_takes_the_store_copy_back_out(
         self, memory_store, config_path, monkeypatch,
     ):
         _write(config_path, url=SITE, userid=42, token=FILE_TOKEN)
@@ -306,11 +413,44 @@ class TestMovingTheToken:
 
         monkeypatch.setattr(config, "write_private_file", refuse)
 
-        with pytest.raises(OSError, match="both hold the same token"):
+        with pytest.raises(OSError, match="nothing was moved"):
             config.move_token_to_store()
 
-        assert memory_store.entries == {(SERVICE, USER): FILE_TOKEN}
+        assert memory_store.entries == {}
         assert json.loads(config_path.read_text())["token"] == FILE_TOKEN
+
+    def test_a_store_that_forgets_at_sign_out_is_refused(
+        self, memory_store, config_path, monkeypatch,
+    ):
+        """The file's copy would be gone, and the store's with the session."""
+        _write(config_path, url=SITE, userid=42, token=FILE_TOKEN)
+        before = config_path.read_bytes()
+        monkeypatch.setattr(
+            credstore, "status",
+            lambda: credstore.StoreStatus(
+                credstore.READY, backend="in-memory test store",
+                persistence=credstore.SESSION,
+            ),
+        )
+
+        with pytest.raises(credstore.CredentialStoreError, match="sign out"):
+            config.move_token_to_store()
+
+        assert config_path.read_bytes() == before
+        assert memory_store.entries == {}
+
+    def test_a_site_address_holding_the_token_is_not_moved(
+        self, memory_store, config_path,
+    ):
+        _write(config_path, url=f"{SITE}/{FILE_TOKEN}", userid=42, token=FILE_TOKEN)
+        before = config_path.read_bytes()
+
+        with pytest.raises(ValueError, match="contains the token") as caught:
+            config.move_token_to_store()
+
+        assert FILE_TOKEN not in str(caught.value)
+        assert config_path.read_bytes() == before
+        assert memory_store.calls == []
 
     def test_a_different_token_already_in_use_is_not_overwritten(
         self, memory_store, config_path,
@@ -334,6 +474,23 @@ class TestMovingTheToken:
 
         assert result["moved"] is False
         assert result["already"] is True
+
+    def test_already_moved_is_said_only_when_the_store_gives_it_back(
+        self, memory_store, config_path,
+    ):
+        """The marker says where the token was put, not that it is there."""
+        _write(config_path, url=SITE, userid=42, token_store="keyring")
+
+        with pytest.raises(ValueError, match="there is no token there"):
+            config.move_token_to_store()
+
+    def test_already_moved_is_not_said_without_a_usable_store(
+        self, unusable_store, config_path,
+    ):
+        _write(config_path, url=SITE, userid=42, token_store="keyring")
+
+        with pytest.raises(ValueError, match="cannot be used here"):
+            config.move_token_to_store()
 
 
 class TestRemovingTheFilesToken:
@@ -389,7 +546,7 @@ class TestSetupStoresInTheCredentialStore:
     ):
         """Setup has always replaced the stored token; an entry the new
         file no longer points at would be one nobody can find again."""
-        old = ("worsaga:https://old.test.invalid", "user id 7")
+        old = credstore.entry_name("https://old.test.invalid", 7)
         memory_store.entries[old] = "token-of-the-old-account"
         _write(
             config_path, url="https://old.test.invalid", userid=7,
@@ -738,6 +895,28 @@ class TestWhereTheTokenIsSaid:
 
         assert "Token: taken from the WORSAGA_TOKEN environment variable" in out
 
+    @pytest.mark.parametrize("content, says, never", [
+        ({"token_store": "keyring"}, "is kept in the operating system's "
+         "credential store; no token", "and the API token"),
+        ({"token": FILE_TOKEN}, "user id and the API token", "credential store"),
+        ({}, "no API token", "credential store"),
+    ])
+    def test_the_listing_says_what_the_config_file_holds(
+        self, no_env_token, config_path, capsys, content, says, never,
+    ):
+        """Not "the API token" for a file that no longer holds one."""
+        _write(config_path, url=SITE, userid=42, **content)
+
+        _, out, _ = _run(["--json", "config"], capsys)
+
+        listed = next(
+            entry for entry in json.loads(out)["locations"]
+            if entry["name"] == "config"
+        )
+        assert says in listed["holds"]
+        assert never not in listed["holds"]
+        assert listed["files"][0]["what"] == listed["holds"]
+
     def test_config_json(self, memory_store, no_env_token, config_path, capsys):
         _write(config_path, url=SITE, userid=42, token_store="keyring")
 
@@ -832,6 +1011,366 @@ class TestWhereTheTokenIsSaid:
 
         assert "cannot be used here" in out
         assert "keeps nothing" in out
+
+
+# ── A stored token goes only to its own site ──────────────────────
+
+
+class TestAStoredTokenGoesOnlyToItsSite:
+    def test_another_site_on_the_command_line_is_refused(
+        self, memory_store, no_env_token, config_path, capsys,
+    ):
+        _write(config_path, url=SITE, userid=42, token_store="keyring")
+        memory_store.entries[(SERVICE, USER)] = STORE_TOKEN
+
+        code, out, err = _run(["--url", OTHER_SITE, "courses"], capsys)
+
+        assert code == 1
+        assert "only sent to the site it was stored for" in err
+        # Not even read: the token for another site is never in hand.
+        assert memory_store.calls == []
+        assert STORE_TOKEN not in out + err
+
+    def test_another_site_in_the_environment_is_refused(
+        self, memory_store, no_env_token, config_path, monkeypatch,
+    ):
+        _write(config_path, url=SITE, userid=42, token_store="keyring")
+        memory_store.entries[(SERVICE, USER)] = STORE_TOKEN
+        monkeypatch.setenv("WORSAGA_URL", OTHER_SITE)
+
+        with pytest.raises(ValueError, match="WORSAGA_URL names"):
+            MoodleConfig.load()
+
+    def test_the_file_copy_is_bound_to_its_site_too(
+        self, no_env_token, config_path,
+    ):
+        _write(config_path, url=SITE, userid=42, token=FILE_TOKEN)
+
+        with pytest.raises(ValueError, match="stored for"):
+            MoodleConfig.load(url=OTHER_SITE)
+
+    def test_the_same_site_spelled_differently_is_the_same_site(
+        self, memory_store, no_env_token, config_path,
+    ):
+        _write(config_path, url=SITE, userid=42, token_store="keyring")
+        memory_store.entries[(SERVICE, USER)] = STORE_TOKEN
+
+        loaded = MoodleConfig.load(url="https://MOODLE.test.invalid:443/")
+
+        assert loaded.token == STORE_TOKEN
+
+    def test_a_token_given_for_the_other_site_is_used_there(
+        self, memory_store, no_env_token, config_path,
+    ):
+        _write(config_path, url=SITE, userid=42, token=FILE_TOKEN)
+
+        loaded = MoodleConfig.load(url=OTHER_SITE, token=STORE_TOKEN)
+
+        assert (loaded.url, loaded.token) == (OTHER_SITE, STORE_TOKEN)
+
+    def test_a_recorded_entry_for_another_site_is_not_read(
+        self, memory_store, no_env_token, config_path,
+    ):
+        """The file's site was edited after setup: its token stays put."""
+        other = credstore.entry_name(OTHER_SITE, 42)
+        memory_store.entries[other] = STORE_TOKEN
+        _write(
+            config_path, url=SITE, userid=42, token_store="keyring",
+            token_entry={"service": other[0], "username": other[1]},
+        )
+
+        with pytest.raises(ValueError, match="not the one its token was stored for"):
+            MoodleConfig.load()
+        assert memory_store.calls == []
+
+
+# ── A site address holding the token ──────────────────────────────
+
+
+class TestASiteAddressHoldingTheToken:
+    @pytest.mark.parametrize("spelling", ["as written", "escaped"])
+    def test_setup_refuses_it_before_anything_is_sent_or_saved(
+        self, memory_store, site_answers, config_path, capsys, spelling,
+    ):
+        hidden = FILE_TOKEN if spelling == "as written" else "".join(
+            f"%{ord(c):02X}" for c in FILE_TOKEN
+        )
+
+        code, out, err = _run(
+            ["setup", "--url", f"{SITE}/{hidden}", "--token", FILE_TOKEN],
+            capsys,
+        )
+
+        assert code == 1
+        assert "contains the token" in err
+        site_answers.assert_not_called()
+        assert not config_path.exists()
+        assert memory_store.calls == []
+
+    def test_config_never_prints_it_from_a_hand_edited_file(
+        self, memory_store, no_env_token, config_path, capsys,
+    ):
+        """'config' reads no secret, so nothing it prints may carry one."""
+        _write(
+            config_path, url=f"{SITE}/{STORE_TOKEN}", userid=42,
+            token_store="keyring",
+        )
+
+        code, out, err = _run(["config"], capsys)
+        _, json_out, _ = _run(["--json", "config"], capsys)
+
+        assert code == 0
+        assert STORE_TOKEN not in out + err + json_out
+
+
+# ── setup never removes what it has just written ──────────────────
+
+
+class TestSetupKeepsWhatItWrote:
+    def test_a_user_id_the_site_gives_as_text_is_one_account(
+        self, memory_store, config_path, capsys,
+    ):
+        with patch("worsaga.cli.test_connection", return_value={"userid": "42"}):
+            _run(["setup", "--url", SITE, "--token", FILE_TOKEN], capsys)
+            code, out, err = _run(
+                ["setup", "--url", SITE, "--token", STORE_TOKEN], capsys,
+            )
+
+        assert code == 0, err
+        assert memory_store.entries == {(SERVICE, USER): STORE_TOKEN}
+        assert json.loads(config_path.read_text())["userid"] == 42
+        assert "Removed an earlier token" not in out
+
+
+@pytest.fixture
+def windows_vault(monkeypatch):
+    """The package's own Windows backend, over an in-memory vault.
+
+    Credential Manager's rules as the backend meets them: one credential
+    per target name, target names compared without regard to case.
+    """
+    windows = pytest.importorskip("keyring.backends.Windows")
+    vault = {}
+
+    class CredError(Exception):
+        def __init__(self, winerror, funcname):
+            super().__init__(winerror, funcname, "Element not found.")
+            self.winerror, self.funcname = winerror, funcname
+
+    class FakeCred:
+        CRED_TYPE_GENERIC = 1
+        CRED_PERSIST_SESSION = 1
+        CRED_PERSIST_LOCAL_MACHINE = 2
+        CRED_PERSIST_ENTERPRISE = 3
+
+        @staticmethod
+        def CredRead(Type, TargetName):  # noqa: N802, N803 - the API's names
+            found = vault.get(TargetName.casefold())
+            if found is None:
+                raise CredError(1168, "CredRead")
+            return {
+                "TargetName": found[0], "UserName": found[1],
+                "CredentialBlob": found[2].encode("utf-16"),
+            }
+
+        @staticmethod
+        def CredWrite(credential, flags):  # noqa: N802 - the API's name
+            vault[credential["TargetName"].casefold()] = (
+                credential["TargetName"], credential["UserName"],
+                credential["CredentialBlob"],
+            )
+
+        @staticmethod
+        def CredDelete(Type, TargetName):  # noqa: N802, N803 - the API's names
+            if vault.pop(TargetName.casefold(), None) is None:
+                raise CredError(1168, "CredDelete")
+
+    monkeypatch.setattr(windows, "win32cred", FakeCred, raising=False)
+    monkeypatch.setattr(
+        windows, "pywintypes", types.SimpleNamespace(error=CredError),
+        raising=False,
+    )
+    backend = windows.WinVaultKeyring()
+    monkeypatch.setattr(credstore, "_find_backend", lambda: backend)
+    return vault
+
+
+class TestWindowsCredentialManager:
+    def test_rotating_the_token_leaves_no_earlier_copy(
+        self, windows_vault, site_answers, config_path, capsys,
+    ):
+        """The backend moves a credential it replaces to a second name."""
+        _run(["setup", "--url", SITE, "--token", FILE_TOKEN], capsys)
+        code, _, err = _run(["setup", "--url", SITE, "--token", STORE_TOKEN], capsys)
+
+        assert code == 0, err
+        held = [blob for _, _, blob in windows_vault.values()]
+        assert held == [STORE_TOKEN]
+
+    def test_a_path_in_another_letter_case_keeps_the_new_entry(
+        self, windows_vault, site_answers, config_path, no_env_token, capsys,
+    ):
+        _run(["setup", "--url", f"{SITE}/Study", "--token", FILE_TOKEN], capsys)
+        code, _, err = _run(
+            ["setup", "--url", f"{SITE}/study", "--token", STORE_TOKEN], capsys,
+        )
+
+        assert code == 0, err
+        assert MoodleConfig.load().token == STORE_TOKEN
+        assert [blob for _, _, blob in windows_vault.values()] == [STORE_TOKEN]
+
+    def test_a_second_account_on_one_site_replaces_the_first_cleanly(
+        self, windows_vault, config_path, no_env_token, capsys,
+    ):
+        """The backend moves the first account's credential aside to write
+        the second; setup's clean-up and logout still find each."""
+        with patch("worsaga.cli.test_connection", return_value={"userid": 42}):
+            _run(["setup", "--url", SITE, "--token", FILE_TOKEN], capsys)
+        previous = json.loads(config_path.read_text())
+        with patch("worsaga.cli.test_connection", return_value={"userid": 43}):
+            _run(["setup", "--url", SITE, "--token", STORE_TOKEN], capsys)
+
+        # Setup replaces the configuration it found: 42's token goes.
+        assert previous["userid"] == 42
+        assert [blob for _, _, blob in windows_vault.values()] == [STORE_TOKEN]
+        code, _, err = _run(["logout"], capsys)
+        assert code == 0, err
+        assert windows_vault == {}
+
+
+# ── logout removes the entry setup wrote ──────────────────────────
+
+
+class TestLogoutFindsTheEntrySetupWrote:
+    def test_after_the_user_id_in_the_file_was_changed(
+        self, memory_store, site_answers, config_path, no_env_token, capsys,
+    ):
+        _run(["setup", "--url", SITE, "--token", STORE_TOKEN], capsys)
+        edited = json.loads(config_path.read_text())
+        edited["userid"] = 43
+        config_path.write_text(json.dumps(edited))
+
+        code, out, err = _run(["logout"], capsys)
+
+        assert code == 0, err
+        assert memory_store.entries == {}
+        assert "token_store" not in json.loads(config_path.read_text())
+
+    def test_a_marked_entry_that_is_not_there_is_a_discrepancy(
+        self, memory_store, no_env_token, config_path, capsys,
+    ):
+        """Not "logged out": the store answering for the wrong backend,
+        or an entry removed by hand, looks just the same."""
+        _write(
+            config_path, url=SITE, userid=42, token_store="keyring",
+            token_entry=ENTRY,
+        )
+
+        code, out, err = _run(["logout"], capsys)
+
+        assert code == 1
+        assert "there is no such entry there" in err
+        assert json.loads(config_path.read_text())["token_entry"] == ENTRY
+
+    def test_a_made_up_entry_in_the_file_is_never_removed(
+        self, memory_store, no_env_token, config_path, capsys,
+    ):
+        memory_store.entries[("another-program", "admin")] = STORE_TOKEN
+        _write(
+            config_path, url=SITE, userid=42, token_store="keyring",
+            token_entry={"service": "another-program", "username": "admin"},
+        )
+
+        code, _, _ = _run(["logout"], capsys)
+
+        assert code == 1
+        assert memory_store.entries == {("another-program", "admin"): STORE_TOKEN}
+
+
+# ── demo mode ─────────────────────────────────────────────────────
+
+
+class TestDemoModeNeverTouchesRealCredentials:
+    def test_setup_move_to_keyring(self, memory_store, config_path, capsys):
+        _write(config_path, url=SITE, userid=42, token=FILE_TOKEN)
+        before = config_path.read_bytes()
+
+        code, out, err = _run(["--demo", "setup", "--move-to-keyring"], capsys)
+
+        assert code == 1
+        assert "demo mode" in err
+        assert config_path.read_bytes() == before
+        assert memory_store.calls == []
+
+    def test_purge_of_the_stored_token(
+        self, memory_store, no_env_token, config_path, capsys,
+    ):
+        _write(config_path, url=SITE, userid=42, token_store="keyring")
+        memory_store.entries[(SERVICE, USER)] = STORE_TOKEN
+        before = config_path.read_bytes()
+
+        _run(["--demo", "purge", "--config", "--yes"], capsys)
+        _run(["--demo", "purge"], capsys)
+
+        assert memory_store.calls == []
+        assert config_path.read_bytes() == before
+
+    def test_mcp_server_startup(
+        self, memory_store, no_env_token, config_path, monkeypatch,
+    ):
+        pytest.importorskip("mcp")
+        from worsaga import mcp_server
+
+        _write(config_path, url=SITE, userid=42, token=FILE_TOKEN, token_store="keyring")
+        memory_store.entries[(SERVICE, USER)] = STORE_TOKEN
+        monkeypatch.setenv("WORSAGA_DEMO", "1")
+
+        mcp_server._arm_redaction()
+
+        assert memory_store.calls == []
+        assert FILE_TOKEN not in known_secrets()
+
+
+# ── doctor on a failed connection ─────────────────────────────────
+
+
+class TestDoctorOnAFailedConnection:
+    def test_a_rejected_token_comes_with_where_the_tokens_are(
+        self, memory_store, no_env_token, config_path, capsys,
+    ):
+        from worsaga.client import MoodleRequestError
+
+        _write(
+            config_path, url=SITE, userid=42, token=FILE_TOKEN,
+            token_store="keyring",
+        )
+        memory_store.entries[(SERVICE, USER)] = STORE_TOKEN
+        rejected = MoodleRequestError("Invalid token", errorcode="invalidtoken")
+
+        with patch("worsaga.cli.test_connection", side_effect=rejected):
+            code, out, _ = _run(["doctor"], capsys)
+
+        assert code == 1
+        assert "kept in two places" in out
+        assert "differ" in out
+        assert FILE_TOKEN not in out and STORE_TOKEN not in out
+
+    def test_a_site_without_web_services_is_not_about_the_token(
+        self, memory_store, no_env_token, config_path, capsys,
+    ):
+        from worsaga.client import MoodleServiceDisabledError
+
+        _write(config_path, url=SITE, userid=42, token_store="keyring")
+        memory_store.entries[(SERVICE, USER)] = STORE_TOKEN
+
+        with patch(
+            "worsaga.cli.test_connection",
+            side_effect=MoodleServiceDisabledError(errorcode="enablewsdescription"),
+        ):
+            code, out, _ = _run(["doctor"], capsys)
+
+        assert code == 1
+        assert "Token:" not in out
 
 
 def test_no_test_here_touched_the_real_store():

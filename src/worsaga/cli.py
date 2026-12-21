@@ -56,6 +56,7 @@ from worsaga.client import (
     CourseNotFoundError,
     MoodleClient,
     MoodleRateLimitedError,
+    is_service_disabled_error,
 )
 from worsaga.courses import (
     CourseAmbiguousError,
@@ -75,8 +76,10 @@ from worsaga.config import (
     describe_token,
     move_token_to_store,
     read_config_quietly,
+    refuse_token_in_url,
     test_connection,
     tidy_store_entries,
+    whole_userid,
 )
 from worsaga.cache import default_cache_path
 
@@ -1244,11 +1247,21 @@ def _since_to_days(value: str | None, *, default_days: int) -> int:
     return max(1, int(math.ceil((now - since_ts) / 86400)))
 
 
+def _windows_wording() -> bool:
+    """Whether to tell the user what a Windows user is told.
+
+    One place for the decision, so a test can ask for either answer
+    without changing ``os.name`` for the whole process, which also
+    changes which kind of path ``Path`` builds on Python 3.10 and 3.11.
+    """
+    return os.name == "nt"
+
+
 def _invocation_hint() -> str:
     """Return the command prefix most likely to work for the user."""
     if sys.argv and "worsaga" in sys.argv[0]:
         if "worsaga.cli" in sys.argv[0]:
-            python = "py" if os.name == "nt" else "python"
+            python = "py" if _windows_wording() else "python"
             return f"{python} -m worsaga.cli"
     return "worsaga"
 
@@ -1772,6 +1785,8 @@ def _print_setup_success(
             f"Token saved in {status.describe()}{where}. The config file "
             "holds the site address and user id, and no token."
         )
+        if status.persistence_note():
+            print(status.persistence_note())
     else:
         print(
             "Token saved in that file, in plain text: any program running "
@@ -1779,7 +1794,7 @@ def _print_setup_success(
         )
         if why_file:
             print(why_file)
-    if os.name != "nt":
+    if not _windows_wording():
         print("Permissions set to owner-only (600).")
     elif secureio.private_to_this_account(dest):
         print(
@@ -3533,11 +3548,14 @@ def cmd_doctor(args: argparse.Namespace) -> None:
                 "locations": locations,
             })
         else:
-            # Not the token's whereabouts here: the site's answer is the
-            # thing to read, and a mention of the token beside a site that
-            # offers no web services sends people to reissue one that was
-            # never the problem. 'worsaga config' still says where it is.
             print(f"FAIL: {e}")
+            # Where the token is kept is often the explanation — a stale
+            # one in the credential store beside a working one in the file
+            # — except for a site that offers no web services, where a
+            # mention of the token sends people to reissue one that was
+            # never the problem. 'worsaga config' still says where it is.
+            if not is_service_disabled_error(e):
+                _print_token_report(token_report)
             print(_LOCATIONS_HINT)
         sys.exit(1)
 
@@ -4278,9 +4296,11 @@ def _save_setup(
     """Write the verified credentials where *storage* says, and report it."""
     previous = read_config_quietly()
     failure = None
+    store_notes: list[str] = []
     try:
         dest = MoodleConfig.write_config(
             url=url, token=token, userid=userid, token_storage=storage,
+            notes=store_notes,
         )
     except credstore.CredentialStoreError as exc:
         failure = str(exc)
@@ -4302,11 +4322,11 @@ def _save_setup(
             url=url, token=token, userid=userid, token_storage=storage,
         )
     try:
-        notes = tidy_store_entries(
+        notes = store_notes + tidy_store_entries(
             previous, url=url, userid=userid, token_storage=storage,
         )
     except ValueError:
-        notes = []
+        notes = store_notes
     entry = None
     if storage == "keyring":
         entry = credstore.entry_name(canonical_moodle_url(url), userid)
@@ -4333,6 +4353,9 @@ def _move_token(args: argparse.Namespace) -> None:
         f"credential store) as {entry}, checked that it reads back, and "
         f"removed it from {result['path']}."
     )
+    note = credstore.status().persistence_note()
+    for line in [*result.get("notes", []), *([note] if note else [])]:
+        print(line)
     print(
         "The old file's bytes are not overwritten in place, and backups or "
         "file-sync folders may still hold an earlier copy of it. Resetting "
@@ -4341,11 +4364,42 @@ def _move_token(args: argparse.Namespace) -> None:
     )
 
 
+def _site_userid(info: dict) -> int:
+    """The user id a site reported, as a number; 0 when it gave none usable.
+
+    ``"42"`` and ``42`` are one account: a string here once made setup
+    remove the credential-store entry it had just written, as "another"
+    account's.
+    """
+    try:
+        return whole_userid(info.get("userid", 0))
+    except ValueError:
+        return 0
+
+
+def _check_url_and_token(url: str, token: str) -> None:
+    """Refuse, before anything is sent, a site address holding the token."""
+    try:
+        refuse_token_in_url(url, token)
+    except ValueError as exc:
+        _setup_fail(str(exc))
+
+
 def cmd_setup(args: argparse.Namespace) -> None:
     # Non-interactive mode: all required args provided on CLI
     setup_url = getattr(args, "url", None) or getattr(args, "setup_url", None)
     setup_token = getattr(args, "token", None) or getattr(args, "setup_token", None)
     setup_userid = getattr(args, "userid", None) or getattr(args, "setup_userid", None)
+
+    if _demo_mode(args):
+        # Demo mode uses no credentials, and the real ones — the config
+        # file and the credential store — are not a demo's to read or
+        # change, the token moved by --move-to-keyring included.
+        _setup_fail(
+            "setup configures a real Moodle account, and demo mode uses no "
+            "credentials, so nothing was read or saved. Run 'worsaga setup' "
+            "without --demo (and with WORSAGA_DEMO unset).",
+        )
 
     if getattr(args, "setup_move_to_keyring", False):
         if setup_url or setup_token or setup_userid is not None or (
@@ -4384,6 +4438,7 @@ def cmd_setup(args: argparse.Namespace) -> None:
         # Fully non-interactive path. Where the token will go is settled
         # first: a store that cannot be used stops setup before a request
         # is made, rather than after.
+        _check_url_and_token(setup_url, setup_token)
         storage, status, why_file = _setup_storage(args, interactive=False)
         print("worsaga setup (non-interactive)")
         print("=" * 40)
@@ -4396,7 +4451,7 @@ def cmd_setup(args: argparse.Namespace) -> None:
             print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
 
-        detected_userid = info.get("userid", 0)
+        detected_userid = _site_userid(info)
         if setup_userid is not None:
             userid = setup_userid
         elif detected_userid:
@@ -4501,6 +4556,7 @@ def cmd_setup(args: argparse.Namespace) -> None:
             print("Error: User ID must be a number.", file=sys.stderr)
             sys.exit(1)
 
+    _check_url_and_token(url, token)
     print("\nVerifying connection... ", end="", flush=True)
     try:
         cfg = MoodleConfig(url=url.rstrip("/"), token=token, userid=0)
@@ -4510,7 +4566,7 @@ def cmd_setup(args: argparse.Namespace) -> None:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
-    detected_userid = info.get("userid", 0)
+    detected_userid = _site_userid(info)
     if userid_override is not None:
         userid = userid_override
     elif detected_userid:

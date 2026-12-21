@@ -8,6 +8,8 @@ package set its backend to one of its own do-nothing ones for the length
 of the test.
 """
 
+import importlib.abc
+import importlib.util
 import sys
 import types
 
@@ -19,8 +21,8 @@ from worsaga.redact import known_secrets, redact_text
 
 SITE = "https://moodle.test.invalid"
 TOKEN = "store-token-" + "0123456789"
-SERVICE = f"worsaga:{SITE}"
-USER = "user id 42"
+OLD_TOKEN = "an-older-token-" + "0123456789"
+SERVICE, USER = credstore.entry_name(SITE, 42)
 
 
 #: The real function, captured at import, before any fixture replaces it.
@@ -42,8 +44,12 @@ def _fake_keyring(monkeypatch, backend=None, *, raises=None):
     return module
 
 
-def _backend_class(priority, *, name="Stand-in", persist=False):
+def _backend_class(
+    priority, *, name="Stand-in", persist=False, module=__name__,
+    class_name="StandInKeyring",
+):
     attributes = {
+        "__module__": module,
         "priority": priority,
         "name": name,
         "get_password": lambda self, s, u: None,
@@ -52,23 +58,85 @@ def _backend_class(priority, *, name="Stand-in", persist=False):
     }
     if persist:
         attributes["persist"] = "enterprise"
-    return type("StandInKeyring", (), attributes)
+    return type(class_name, (), attributes)
+
+
+def _chain(*members):
+    """A stand-in for the package's chainer: a priority of 10 over *members*."""
+    return type("ChainerBackend", (), {
+        "priority": 10, "name": "keyring ChainerBackend",
+        "backends": list(members),
+    })()
+
+
+class _BrokenKeyring(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+    """Make ``import keyring`` fail the way a broken install does."""
+
+    def __init__(self, error):
+        self.error = error
+
+    def find_spec(self, name, path=None, target=None):
+        if name == "keyring":
+            return importlib.util.spec_from_loader(name, self)
+        return None
+
+    def create_module(self, spec):
+        return None
+
+    def exec_module(self, module):
+        raise self.error
 
 
 class TestEntryNames:
     def test_one_entry_per_site_and_account(self):
-        assert credstore.entry_name(SITE, 42) == (SERVICE, USER)
+        service, user = credstore.entry_name(SITE, 42)
+
+        assert service.startswith("worsaga:")
+        assert len(service) == len("worsaga:") + 16
+        assert user == "user id 42"
+        assert credstore.is_entry_name(service, user)
+
+    def test_the_site_address_is_not_in_the_name(self):
+        """A name is printed without the token having been read, and an
+        address can carry anything, a pasted token included."""
+        service, _ = credstore.entry_name(f"{SITE}/{TOKEN}", 42)
+
+        assert TOKEN not in service
+        assert "moodle.test.invalid" not in service
 
     def test_two_sites_never_share_an_entry(self):
         assert credstore.entry_name(SITE, 42) != credstore.entry_name(
             "https://other.test.invalid", 42,
         )
 
+    def test_paths_differing_only_in_case_never_share_one_either(self):
+        """Windows Credential Manager compares names without regard to
+        case; a Moodle path may not."""
+        upper = credstore.entry_name(f"{SITE}/Study", 42)
+        lower = credstore.entry_name(f"{SITE}/study", 42)
+
+        assert not credstore.same_entry(upper, lower)
+
     def test_two_accounts_on_one_site_never_share_an_entry(self):
         assert credstore.entry_name(SITE, 42) != credstore.entry_name(SITE, 43)
 
     def test_an_unknown_user_id_is_zero(self):
         assert credstore.entry_name(SITE, None)[1] == "user id 0"
+
+    def test_a_user_id_written_as_text_is_the_same_account(self):
+        assert credstore.entry_name(SITE, "42") == credstore.entry_name(SITE, 42)
+
+    def test_the_same_entry_in_another_letter_case_is_the_same_entry(self):
+        assert credstore.same_entry((SERVICE, USER), (SERVICE.upper(), USER.upper()))
+
+    @pytest.mark.parametrize("name", [
+        ("worsaga:https://moodle.test.invalid", "user id 42"),
+        ("some-other-program", "user id 42"),
+        (SERVICE, "admin"),
+        (SERVICE, None),
+    ])
+    def test_only_names_of_worsagas_own_shape_are_its_entries(self, name):
+        assert not credstore.is_entry_name(*name)
 
 
 class TestWhetherAStoreIsUsable:
@@ -82,6 +150,25 @@ class TestWhetherAStoreIsUsable:
         assert not status.ready
         assert "not installed" in status.reason
 
+    @pytest.mark.parametrize("error", [
+        ModuleNotFoundError("No module named 'jaraco'", name="jaraco"),
+        ImportError("DLL load failed"),
+        RuntimeError("something else entirely"),
+    ])
+    def test_an_installed_package_that_fails_to_load_is_unusable(
+        self, monkeypatch, error,
+    ):
+        """Not "not installed": that answer writes plain text without
+        asking, and installing the extra asked for the opposite."""
+        monkeypatch.delitem(sys.modules, "keyring", raising=False)
+        monkeypatch.setattr(sys, "meta_path", [_BrokenKeyring(error), *sys.meta_path])
+        monkeypatch.setattr(credstore, "_find_backend", _REAL_FIND_BACKEND)
+
+        status = credstore.status()
+
+        assert status.state == credstore.UNUSABLE
+        assert "could not be loaded" in status.reason
+
     @pytest.mark.parametrize("priority", [0, -1, 0.0])
     def test_a_backend_the_package_would_not_recommend_is_unusable(
         self, monkeypatch, priority,
@@ -94,6 +181,58 @@ class TestWhetherAStoreIsUsable:
         assert status.state == credstore.UNUSABLE
         assert "keeps nothing" in status.reason
         assert "null Keyring" in status.reason
+
+    def test_a_priority_below_the_packages_own_bar_is_unusable(self, monkeypatch):
+        """keyring.core.recommended: a priority of at least 1."""
+        _fake_keyring(monkeypatch, _backend_class(0.6, name="encrypted file")())
+
+        status = credstore.status()
+
+        assert status.state == credstore.UNUSABLE
+        assert "does not itself recommend" in status.reason
+
+    @pytest.mark.parametrize("priority", [0.5, 5])
+    def test_a_plain_text_backend_is_unusable_whatever_it_claims(
+        self, monkeypatch, priority,
+    ):
+        plain = _backend_class(
+            priority, name="file PlaintextKeyring", module="keyrings.alt.file",
+            class_name="PlaintextKeyring",
+        )()
+        _fake_keyring(monkeypatch, plain)
+
+        status = credstore.status()
+
+        assert status.state == credstore.UNUSABLE
+        assert "plain text" in status.reason
+
+    def test_a_plain_text_backend_inside_a_chain_is_unusable(self, monkeypatch):
+        plain = _backend_class(
+            0.5, name="file PlaintextKeyring", module="keyrings.alt.file",
+            class_name="PlaintextKeyring",
+        )()
+        _fake_keyring(monkeypatch, _chain(_backend_class(5, name="Vault")(), plain))
+
+        assert "plain text" in credstore.status().reason
+
+    def test_a_chain_is_judged_by_the_backend_that_writes(self, monkeypatch):
+        """The chain's priority is 10 whatever it chains."""
+        _fake_keyring(monkeypatch, _chain(_backend_class(0.6, name="weak")()))
+
+        status = credstore.status()
+
+        assert status.state == credstore.UNUSABLE
+        assert "weak" in status.reason
+
+    def test_a_good_chain_is_named_by_its_writer(self, monkeypatch):
+        _fake_keyring(monkeypatch, _chain(
+            _backend_class(5, name="Windows Vault")(), _backend_class(3, name="b")(),
+        ))
+
+        status = credstore.status()
+
+        assert status.ready
+        assert status.backend == "Windows Vault"
 
     def test_a_backend_that_raises_while_being_chosen_is_unusable(
         self, monkeypatch,
@@ -141,18 +280,54 @@ class TestWhetherAStoreIsUsable:
         backend = _backend_class(5, persist=True)()
         _fake_keyring(monkeypatch, backend)
 
-        credstore.status()
+        status = credstore.status()
 
         assert backend.persist == "local machine"
+        assert status.persistence == credstore.LOCAL_MACHINE
+        assert status.persistence_note() == ""
 
-    def test_a_persistence_the_user_chose_is_left_alone(self, monkeypatch):
+    def test_inside_a_chain_it_is_the_writer_that_is_told(self, monkeypatch):
+        monkeypatch.delenv("KEYRING_PROPERTY_PERSIST", raising=False)
+        writer = _backend_class(5, persist=True, name="Windows Vault")()
+        chain = _chain(writer, _backend_class(3, name="b")())
+        _fake_keyring(monkeypatch, chain)
+
+        assert credstore.status().ready
+        assert writer.persist == "local machine"
+        assert not hasattr(chain, "persist")
+
+    def test_a_setting_that_does_not_take_makes_the_store_unusable(
+        self, monkeypatch,
+    ):
+        """Checked by reading it back: a store that would roam the token
+        without being told to is not one to put it in."""
+        monkeypatch.delenv("KEYRING_PROPERTY_PERSIST", raising=False)
+
+        class Stubborn:
+            priority = 5
+            name = "Windows Vault"
+            persist = property(lambda self: 3, lambda self, value: None)
+
+        _fake_keyring(monkeypatch, Stubborn())
+
+        status = credstore.status()
+
+        assert status.state == credstore.UNUSABLE
+        assert "roams" in status.reason
+
+    def test_a_persistence_the_user_chose_is_left_alone_and_said(
+        self, monkeypatch,
+    ):
         monkeypatch.setenv("KEYRING_PROPERTY_PERSIST", "session")
-        backend = _backend_class(5, persist=True)()
+        backend = _backend_class(5, persist=True, name="Windows Vault")()
+        backend.persist = "session"
         _fake_keyring(monkeypatch, backend)
 
-        credstore.status()
+        status = credstore.status()
 
-        assert backend.persist == "enterprise"
+        assert backend.persist == "session"
+        assert status.persistence == credstore.SESSION
+        assert "sign out" in status.persistence_note()
 
 
 class TestTheRealPackagesPlaceholders:
@@ -179,20 +354,22 @@ class TestTheRealPackagesPlaceholders:
 
         assert status.state == credstore.UNUSABLE
         with pytest.raises(CredentialStoreError):
-            credstore.read_token(SITE, 42)
+            credstore.read_token(SERVICE, USER)
 
 
 class TestReadingSavingDeleting:
     def test_a_token_saved_is_read_back(self, memory_store):
-        credstore.save_token(SITE, 42, TOKEN)
+        credstore.save_token(SERVICE, USER, TOKEN)
 
         assert memory_store.entries == {(SERVICE, USER): TOKEN}
-        assert credstore.read_token(SITE, 42) == TOKEN
+        assert credstore.read_token(SERVICE, USER) == TOKEN
 
-    def test_saving_checks_the_token_reads_back(self, memory_store):
-        credstore.save_token(SITE, 42, TOKEN)
+    def test_saving_reads_what_was_there_then_checks_the_token_reads_back(
+        self, memory_store,
+    ):
+        credstore.save_token(SERVICE, USER, TOKEN)
 
-        assert [call[0] for call in memory_store.calls] == ["set", "get"]
+        assert [call[0] for call in memory_store.calls] == ["get", "set", "get"]
 
     def test_a_store_that_gives_back_something_else_keeps_nothing(
         self, memory_store, monkeypatch,
@@ -203,45 +380,133 @@ class TestReadingSavingDeleting:
         monkeypatch.setattr(memory_store, "set_password", mangle)
 
         with pytest.raises(CredentialStoreError, match="did not give back"):
-            credstore.save_token(SITE, 42, TOKEN)
+            credstore.save_token(SERVICE, USER, TOKEN)
         assert memory_store.entries == {}
 
+    def test_a_write_that_does_nothing_leaves_the_earlier_token(
+        self, memory_store, monkeypatch,
+    ):
+        """Not deleted for reading back wrong: it is the one that works."""
+        memory_store.entries[(SERVICE, USER)] = OLD_TOKEN
+        monkeypatch.setattr(memory_store, "set_password", lambda s, u, p: None)
+
+        with pytest.raises(CredentialStoreError, match="left as it was"):
+            credstore.save_token(SERVICE, USER, TOKEN)
+        assert memory_store.entries == {(SERVICE, USER): OLD_TOKEN}
+
+    def test_a_backend_that_deletes_before_it_fails_to_add_is_put_back(
+        self, memory_store, monkeypatch,
+    ):
+        """The macOS backend removes the old item before adding the new."""
+        memory_store.entries[(SERVICE, USER)] = OLD_TOKEN
+        real_set = memory_store.set_password
+        attempts = []
+
+        def delete_then_fail_once(service, username, password):
+            attempts.append(password)
+            memory_store.entries.pop((service, username), None)
+            if len(attempts) == 1:
+                raise RuntimeError("User interaction is not allowed")
+            real_set(service, username, password)
+
+        monkeypatch.setattr(memory_store, "set_password", delete_then_fail_once)
+
+        with pytest.raises(CredentialStoreError, match="left as it was"):
+            credstore.save_token(SERVICE, USER, TOKEN)
+        assert memory_store.entries == {(SERVICE, USER): OLD_TOKEN}
+
+    def test_an_earlier_token_that_cannot_be_put_back_is_said(
+        self, memory_store, monkeypatch,
+    ):
+        memory_store.entries[(SERVICE, USER)] = OLD_TOKEN
+
+        def delete_and_fail(service, username, password):
+            memory_store.entries.pop((service, username), None)
+            raise RuntimeError("locked")
+
+        monkeypatch.setattr(memory_store, "set_password", delete_and_fail)
+
+        with pytest.raises(CredentialStoreError) as caught:
+            credstore.save_token(SERVICE, USER, TOKEN)
+        assert "could not be put back" in str(caught.value)
+        assert OLD_TOKEN not in str(caught.value)
+
+    def test_the_same_token_again_writes_nothing(self, memory_store):
+        memory_store.entries[(SERVICE, USER)] = TOKEN
+
+        saved = credstore.save_token(SERVICE, USER, TOKEN)
+
+        assert saved.changed is False
+        assert "set" not in [call[0] for call in memory_store.calls]
+
+    def test_undoing_a_new_entry_removes_it(self, memory_store):
+        saved = credstore.save_token(SERVICE, USER, TOKEN)
+
+        credstore.undo_save(saved, TOKEN)
+
+        assert memory_store.entries == {}
+
+    def test_undoing_a_replacement_puts_the_earlier_token_back(self, memory_store):
+        memory_store.entries[(SERVICE, USER)] = OLD_TOKEN
+        saved = credstore.save_token(SERVICE, USER, TOKEN)
+
+        credstore.undo_save(saved, TOKEN)
+
+        assert memory_store.entries == {(SERVICE, USER): OLD_TOKEN}
+
+    def test_undoing_leaves_an_entry_someone_else_changed_since(self, memory_store):
+        saved = credstore.save_token(SERVICE, USER, TOKEN)
+        memory_store.entries[(SERVICE, USER)] = "changed-by-someone-" + "0123456789"
+
+        with pytest.raises(CredentialStoreError, match="left alone"):
+            credstore.undo_save(saved, TOKEN)
+        assert (SERVICE, USER) in memory_store.entries
+
     def test_nothing_there_reads_as_none(self, memory_store):
-        assert credstore.read_token(SITE, 42) is None
+        assert credstore.read_token(SERVICE, USER) is None
 
     def test_a_token_read_is_registered_for_redaction(self, memory_store):
         memory_store.entries[(SERVICE, USER)] = TOKEN
 
-        credstore.read_token(SITE, 42)
+        credstore.read_token(SERVICE, USER)
 
         assert TOKEN in known_secrets()
         assert TOKEN not in redact_text(f"the token is {TOKEN}")
+
+    def test_what_an_entry_held_before_is_registered_too(self, memory_store):
+        memory_store.entries[(SERVICE, USER)] = OLD_TOKEN
+
+        credstore.save_token(SERVICE, USER, TOKEN)
+
+        assert OLD_TOKEN in known_secrets()
 
     def test_a_token_saved_is_registered_before_the_store_sees_it(
         self, memory_store, monkeypatch,
     ):
         seen = []
+        reads = iter([None, TOKEN])
 
         def spy(service, username, password):
             seen.append(password in known_secrets())
 
         monkeypatch.setattr(memory_store, "set_password", spy)
-        monkeypatch.setattr(memory_store, "get_password", lambda s, u: TOKEN)
+        monkeypatch.setattr(memory_store, "get_password", lambda s, u: next(reads))
 
-        credstore.save_token(SITE, 42, TOKEN)
+        credstore.save_token(SERVICE, USER, TOKEN)
 
         assert seen == [True]
 
     def test_deleting_removes_the_entry_and_says_so(self, memory_store):
         memory_store.entries[(SERVICE, USER)] = TOKEN
-        memory_store.entries[("worsaga:https://other.test.invalid", USER)] = "x" * 12
+        other = credstore.entry_name("https://other.test.invalid", 42)
+        memory_store.entries[other] = "x" * 12
 
-        assert credstore.delete_token(SITE, 42) is True
+        assert credstore.delete_token(SERVICE, USER) is True
         assert (SERVICE, USER) not in memory_store.entries
         assert len(memory_store.entries) == 1
 
     def test_deleting_nothing_is_false_not_an_error(self, memory_store):
-        assert credstore.delete_token(SITE, 42) is False
+        assert credstore.delete_token(SERVICE, USER) is False
         assert "delete" not in [call[0] for call in memory_store.calls]
 
     def test_an_entry_still_there_after_deleting_is_an_error(
@@ -251,11 +516,25 @@ class TestReadingSavingDeleting:
         monkeypatch.setattr(memory_store, "delete_password", lambda s, u: None)
 
         with pytest.raises(CredentialStoreError, match="still in"):
-            credstore.delete_token(SITE, 42)
+            credstore.delete_token(SERVICE, USER)
+
+    def test_a_name_worsaga_does_not_write_is_never_touched(self, memory_store):
+        """A hand-edited config file must not make logout delete another
+        program's credential."""
+        memory_store.entries[("another-program", "admin")] = TOKEN
+
+        for call in (
+            lambda: credstore.read_token("another-program", "admin"),
+            lambda: credstore.delete_token("another-program", "admin"),
+            lambda: credstore.save_token("another-program", "admin", TOKEN),
+        ):
+            with pytest.raises(CredentialStoreError, match="not one Worsaga writes"):
+                call()
+        assert memory_store.calls == []
 
     def test_no_store_is_an_error_saying_why(self):
         with pytest.raises(CredentialStoreError, match="not installed"):
-            credstore.save_token(SITE, 42, TOKEN)
+            credstore.save_token(SERVICE, USER, TOKEN)
 
 
 class TestABackendsErrorNeverCarriesTheToken:
@@ -270,7 +549,7 @@ class TestABackendsErrorNeverCarriesTheToken:
         )
 
         with pytest.raises(CredentialStoreError) as caught:
-            credstore.save_token(SITE, 42, TOKEN)
+            credstore.save_token(SERVICE, USER, TOKEN)
 
         error = caught.value
         assert TOKEN not in str(error)
@@ -278,21 +557,55 @@ class TestABackendsErrorNeverCarriesTheToken:
         assert error.__cause__ is None
         assert error.__context__ is None
 
-    def test_a_read_failure_is_restated_without_a_chain(self, memory_store):
+    def test_a_read_failure_repeats_nothing_the_backend_said(self, memory_store):
+        """The token in it is the one being read: nothing has registered it."""
+        memory_store.entries[(SERVICE, USER)] = TOKEN
+        memory_store.fail_on["get"] = RuntimeError(f"unreadable secret: {TOKEN}")
+
+        with pytest.raises(CredentialStoreError) as caught:
+            credstore.read_token(SERVICE, USER)
+
+        assert TOKEN not in str(caught.value)
+        assert "unreadable secret" not in str(caught.value)
+        assert "RuntimeError" in str(caught.value)
+        assert TOKEN not in known_secrets()
+        assert caught.value.__context__ is None
+
+    def test_a_read_failure_keeps_the_systems_error_number(self, memory_store):
         memory_store.fail_on["get"] = OSError(1312, "A specified logon session does not exist")
 
         with pytest.raises(CredentialStoreError) as caught:
-            credstore.read_token(SITE, 42)
+            credstore.read_token(SERVICE, USER)
 
-        assert "logon session" in str(caught.value)
+        assert "OSError 1312" in str(caught.value)
+        assert "logon session" not in str(caught.value)
         assert caught.value.__context__ is None
+
+    def test_a_failed_check_that_the_token_reads_back_repeats_nothing(
+        self, memory_store, monkeypatch,
+    ):
+        reads = []
+        stored_secret = "a-third-secret-" + "0123456789"
+
+        def read(service, username):
+            reads.append(1)
+            if len(reads) == 2:
+                raise RuntimeError(f"read back {stored_secret}")
+            return memory_store.entries.get((service, username))
+
+        monkeypatch.setattr(memory_store, "get_password", read)
+
+        with pytest.raises(CredentialStoreError) as caught:
+            credstore.save_token(SERVICE, USER, TOKEN)
+
+        assert stored_secret not in str(caught.value)
 
     def test_a_delete_failure_is_scrubbed(self, memory_store):
         memory_store.entries[(SERVICE, USER)] = TOKEN
         memory_store.fail_on["delete"] = RuntimeError(f"locked: {TOKEN}")
 
         with pytest.raises(CredentialStoreError) as caught:
-            credstore.delete_token(SITE, 42)
+            credstore.delete_token(SERVICE, USER)
 
         assert TOKEN not in str(caught.value)
         assert caught.value.__context__ is None
@@ -303,7 +616,7 @@ class TestABackendsErrorNeverCarriesTheToken:
         _fake_keyring(monkeypatch, raises=RuntimeError("boom"))
 
         with pytest.raises(CredentialStoreError) as caught:
-            credstore.read_token(SITE, 42)
+            credstore.read_token(SERVICE, USER)
 
         assert caught.value.__context__ is None
         assert "boom" in str(caught.value)

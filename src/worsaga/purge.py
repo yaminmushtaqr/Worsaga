@@ -424,7 +424,7 @@ def _remember_store_token(stored: dict[str, Any]) -> None:
     if not config.points_to_store(stored):
         return
     try:
-        entry = config.store_entry(stored)
+        entry = config.token_entry(stored)
     except ValueError:
         return
     if not credstore.status().ready:
@@ -812,13 +812,10 @@ def storage_locations(
         locations.append(entry)
 
     owned = _owned_config_path()
+    owned_holds = _config_holds(owned)
 
     def _config_files(path: Path) -> list[dict[str, Any]]:
-        files = [_file_entry(
-            path,
-            "Moodle URL, user id, and the API token or a note that it is in "
-            "the operating system's credential store",
-        )]
+        files = [_file_entry(path, owned_holds)]
         files.extend(
             _file_entry(
                 leftover,
@@ -830,10 +827,7 @@ def storage_locations(
 
     _add(
         "config", "Config file", lambda: owned, env="WORSAGA_CREDS_PATH",
-        holds=(
-            "Moodle site address and user id, and the API token unless it "
-            "is kept in the operating system's credential store"
-        ),
+        holds=owned_holds,
         remove_with="worsaga logout",
         files_of=_config_files,
         note=(
@@ -903,13 +897,39 @@ def storage_locations(
     return locations
 
 
+def _config_holds(path: Path) -> str:
+    """Say what the config file holds, from the file itself; no secret read."""
+    stored = _read_stored(path)
+    if stored is None:
+        return (
+            "Moodle site address and user id, and the API token unless it "
+            "is kept in the operating system's credential store"
+        )
+    token = stored.get("token")
+    holds = isinstance(token, str) and bool(token.strip())
+    if config.points_to_store(stored):
+        if holds:
+            return (
+                "Moodle site address, user id and the API token, and a note "
+                "that a token is also kept in the operating system's "
+                "credential store"
+            )
+        return (
+            "Moodle site address and user id, and a note that the API token "
+            "is kept in the operating system's credential store; no token"
+        )
+    if holds:
+        return "Moodle site address, user id and the API token"
+    return "Moodle site address and user id; no API token"
+
+
 def _store_note(owned: Path) -> str:
     """Say where the token is when the config file keeps it in the store.
 
     From the file alone: listing where things are never asks the store,
-    which may be locked or may prompt. The entry's name is not given,
-    because it is built from the site address, and a token pasted into
-    that address is one this listing has had no chance to learn.
+    which may be locked or may prompt. The entry's name is left to the
+    token line of 'worsaga config', which says it beside where the token
+    is used from.
     """
     stored = _read_stored(owned)
     if not config.points_to_store(stored):
@@ -917,12 +937,11 @@ def _store_note(owned: Path) -> str:
     if _store_entry_of(stored) is None:
         return (
             ". It says the token is in the operating system's credential "
-            "store, but names no site or user id to find it by"
+            "store, but names no entry, site or user id to find it by"
         )
     return (
         ". The token itself is in the operating system's credential store, "
-        "under this file's site and user id; 'worsaga logout' removes it "
-        "from there"
+        "in the entry this file names; 'worsaga logout' removes it from there"
     )
 
 
@@ -1772,12 +1791,16 @@ def _store_label(backend: str) -> str:
     return f"the operating system's credential store ({backend})"
 
 
-def _store_entry_of(stored: dict[str, Any] | None) -> tuple[str, int] | None:
-    """The store entry a config file's token would be under, if it names one."""
+def _store_entry_of(stored: dict[str, Any] | None) -> tuple[str, str] | None:
+    """The store entry a config file's token would be under, if it names one.
+
+    ``(service, user name)``: the entry the file records ``setup`` wrote,
+    else the one its site and user id name.
+    """
     if stored is None:
         return None
     try:
-        return config.store_entry(stored)
+        return config.token_entry(stored)
     except ValueError:
         return None
 
@@ -1800,10 +1823,11 @@ def _store_preview(
         if pointed:
             return None, (
                 "the config file keeps its token in the operating system's "
-                "credential store but names no site or user id to find it by"
+                "credential store but names no entry, site or user id to "
+                "find it by"
             )
         return None, None
-    service, user = credstore.entry_name(*entry)
+    service, user = entry
     status = credstore.status()
     if not status.ready:
         if pointed:
@@ -1813,13 +1837,27 @@ def _store_preview(
                 f"{status.reason}"
             )
         return None, None
+    failure = None
     try:
         found = credstore.read_token(*entry)
-    except credstore.CredentialStoreError:
-        found = None
+    except credstore.CredentialStoreError as exc:
+        found, failure = None, str(exc)
     remember_secret(found)
     if not pointed and found is None:
         return None, None
+    if found is None:
+        # Said, not taken for "already clear": a store that answers for
+        # another backend, or an entry removed by hand, looks the same,
+        # and the note in the file is what finds the token again.
+        return None, (
+            f"the config file says the token is in {_store_label(status.backend)} "
+            f"as '{service}' for '{user}', but "
+            + (f"that entry could not be read ({failure})" if failure
+               else "there is no such entry there")
+            + ". Nothing is removed from the store, and the config file "
+            "keeps saying where the token was. If it was removed already, "
+            "run 'worsaga setup' again, or delete the config file"
+        )
     return {
         "remove_token": f"{_store_label(status.backend)} as '{service}' for '{user}'",
         "what": "the stored token, kept in the operating system's credential store",
@@ -1854,7 +1892,7 @@ def _token_sources(
         entry = _store_entry_of(theirs)
         if config.points_to_store(theirs) and not (theirs or {}).get("token"):
             where = (
-                "'{}' for '{}'".format(*credstore.entry_name(*entry))
+                "'{}' for '{}'".format(*entry)
                 if entry is not None else "an entry it does not name"
             )
             detail = (
@@ -3175,7 +3213,7 @@ def logout(
     store_cleared = True
     if entry is not None and decision["store_action"] is not None:
         status = credstore.status()
-        service, user = credstore.entry_name(*entry)
+        service, user = entry
         try:
             removed = credstore.delete_token(*entry)
         except credstore.CredentialStoreError as exc:
@@ -3192,6 +3230,15 @@ def logout(
                     "service": service,
                     "username": user,
                 })
+            elif pointed:
+                # Gone between the look and the removal: not proof that
+                # the token is nowhere, so the note stays and it is said.
+                store_cleared = False
+                failures.append(
+                    f"the entry '{service}' for '{user}' was no longer in "
+                    f"{_store_label(status.backend)} when it was to be "
+                    "removed, so the config file still says where the token was"
+                )
     elif pointed:
         store_cleared = False
     try:

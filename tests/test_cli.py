@@ -2083,7 +2083,9 @@ class TestSetupMessaging:
     @patch("worsaga.cli.test_connection")
     @patch("worsaga.cli.MoodleConfig.write_config")
     def test_no_600_on_windows(self, mock_write, mock_test_conn, monkeypatch, capsys, tmp_path):
-        monkeypatch.setattr(os, "name", "nt")
+        # The wording decision, not os.name: changing that changes which
+        # kind of path Path builds on Python 3.10 and 3.11.
+        monkeypatch.setattr("worsaga.cli._windows_wording", lambda: True)
         mock_test_conn.return_value = {"userid": 42}
         mock_write.return_value = tmp_path / "config.json"
         main(["setup", "--url", "https://m.example.com", "--token", "tok123"])
@@ -2094,7 +2096,7 @@ class TestSetupMessaging:
     @patch("worsaga.cli.test_connection")
     @patch("worsaga.cli.MoodleConfig.write_config")
     def test_600_on_unix(self, mock_write, mock_test_conn, monkeypatch, capsys, tmp_path):
-        monkeypatch.setattr(os, "name", "posix")
+        monkeypatch.setattr("worsaga.cli._windows_wording", lambda: False)
         mock_test_conn.return_value = {"userid": 42}
         mock_write.return_value = tmp_path / "config.json"
         main(["setup", "--url", "https://m.example.com", "--token", "tok123"])
@@ -2139,7 +2141,7 @@ class TestSetupMessaging:
     @patch("worsaga.cli.MoodleConfig.write_config")
     def test_module_invocation_hint(self, mock_write, mock_test_conn, monkeypatch, capsys, tmp_path):
         """When invoked via python -m, next-step hints should use module form."""
-        monkeypatch.setattr(os, "name", "posix")
+        monkeypatch.setattr("worsaga.cli._windows_wording", lambda: False)
         monkeypatch.setattr(sys, "argv", ["/path/to/worsaga.cli", "setup"])
         mock_test_conn.return_value = {"userid": 42}
         mock_write.return_value = tmp_path / "config.json"

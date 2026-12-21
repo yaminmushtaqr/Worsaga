@@ -2955,8 +2955,15 @@ def _arm_redaction() -> None:
     one whose owner then sees a startup error quoting their settings back.
     Taking the token out of the JSON first means a configuration mistake
     cannot cost the redactor its secret.
+
+    In demo mode only the environment's token is registered: the server
+    uses no credentials then, and the real ones — the config file and
+    the operating system's credential store it may point to — are not a
+    demo's to read.
     """
     remember_secret(os.environ.get("WORSAGA_TOKEN", ""))
+    if demo_mode_enabled():
+        return
     try:
         path = _find_config_file()
         if path is not None:
