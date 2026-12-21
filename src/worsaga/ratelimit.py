@@ -364,6 +364,20 @@ class OriginCoordinator:
             self._next_start = start + self.min_gap
             return start, start - now
 
+    def _cooldown_outlasts(self, start: float) -> bool:
+        """Whether the cooldown now ends after the reserved *start*.
+
+        Compared with the reservation rather than with the clock. A
+        reservation is never earlier than the cooldown known when it was
+        made, so "later than my start" can only mean the cooldown moved
+        while this thread slept — and it stays exact on a platform whose
+        monotonic clock ticks more coarsely than its sleep, where "is any
+        cooldown left right now?" would read a few milliseconds of an
+        already-honoured wait as a new one.
+        """
+        with self._lock:
+            return self._cooldown_until > start
+
     def acquire(self) -> float:
         """Wait for permission to issue one request; return its start time.
 
@@ -373,6 +387,15 @@ class OriginCoordinator:
         active cooldown is then sat out in full — that is what stops a
         fan-out from piling in behind the one request the server already
         refused — and only then is the pacing slot claimed.
+
+        The cooldown is looked at once more when the slot comes due. With
+        two requests allowed in flight, one can be refused while the other
+        is still sleeping toward a start it reserved a moment earlier;
+        without the second look that request would go out inside the wait
+        the server had just asked for. It gives its reservation up and
+        takes a new one behind the cooldown instead, and does so again if
+        the cooldown moves again, so the start it finally returns is never
+        earlier than the cooldown in force when it is granted.
         """
         self._slots.acquire()
         try:
@@ -385,10 +408,12 @@ class OriginCoordinator:
             remaining = self.cooldown_remaining()
             if remaining > 0:
                 self._sleep(remaining)
-            start, wait = self._reserve()
-            if wait > 0:
-                self._sleep(wait)
-            return start
+            while True:
+                start, wait = self._reserve()
+                if wait > 0:
+                    self._sleep(wait)
+                if not self._cooldown_outlasts(start):
+                    return start
         except BaseException:
             self._slots.release()
             raise

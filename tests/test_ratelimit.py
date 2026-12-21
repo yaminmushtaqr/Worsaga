@@ -400,6 +400,125 @@ class TestCooldown:
         assert coordinator.cooldown_remaining() == 60.0
 
 
+class TestCooldownIsRecheckedWhenTheSlotComesDue:
+    """A refusal that lands while a request waits for its slot still counts.
+
+    Two requests may be in flight, so one can be refused while the other
+    has already reserved its start and is sleeping toward it. The sleeping
+    one is the request under test here; the refusal is delivered from
+    inside the injected sleep, which is exactly when it would arrive.
+    """
+
+    def _refused_during(self, clock, waits):
+        """Return a sleep that records one refusal per entry in *waits*.
+
+        Each sleep advances the fake clock and then, while entries remain,
+        plays the part of the other in-flight request being told to back
+        off for that many seconds.
+        """
+        pending = list(waits)
+        holder: dict = {}
+
+        def sleep(seconds: float) -> None:
+            clock.sleep(seconds)
+            if pending:
+                holder["coordinator"].note_backpressure(
+                    retry_after=str(pending.pop(0)),
+                )
+
+        return sleep, holder
+
+    def _primed(self, waits, *, min_gap=0.25):
+        clock = FakeClock()
+        sleep, holder = self._refused_during(clock, waits)
+        coordinator = _coordinator(clock, min_gap=min_gap, sleep_fn=sleep)
+        holder["coordinator"] = coordinator
+        # One request has just gone out, so the next start is a gap away
+        # and the request under test has something to sleep toward.
+        with coordinator.request_slot():
+            pass
+        assert clock.sleeps == []
+        return coordinator, clock
+
+    def test_a_cooldown_that_lands_during_the_wait_is_sat_out(self):
+        coordinator, clock = self._primed([30])
+        with coordinator.request_slot() as start:
+            granted_at = clock.monotonic()
+        # Slept the gap, was refused-by-proxy at 1000.25 for 30s, and sat
+        # that out instead of going on the wire inside it.
+        assert clock.sleeps == [0.25, 30.0]
+        assert start == 1030.25
+        assert granted_at == 1030.25
+        assert coordinator.cooldown_remaining() == 0.0
+
+    def test_a_cooldown_that_moves_again_is_sat_out_again(self):
+        # One second look is not enough: the cooldown can be extended
+        # while the request is sitting the first one out.
+        coordinator, clock = self._primed([30, 60])
+        with coordinator.request_slot() as start:
+            pass
+        assert clock.sleeps == [0.25, 30.0, 60.0]
+        assert start == 1090.25
+        assert coordinator.cooldown_remaining() == 0.0
+
+    def test_a_cooldown_that_ends_before_the_slot_costs_nothing(self):
+        # A ten-second gap, and a refusal halfway through it asking for
+        # two: the reserved start already honours that wait, so the
+        # request must not be pushed back a second time.
+        clock = FakeClock()
+        holder: dict = {}
+
+        def sleep(seconds: float) -> None:
+            clock.sleep(seconds / 2)
+            holder["coordinator"].note_backpressure(retry_after="2")
+            clock.sleep(seconds / 2)
+
+        coordinator = _coordinator(clock, min_gap=10.0, sleep_fn=sleep)
+        holder["coordinator"] = coordinator
+        with coordinator.request_slot():
+            pass
+        with coordinator.request_slot() as start:
+            pass
+        assert clock.sleeps == [5.0, 5.0]
+        assert start == 1010.0
+
+    def test_the_request_behind_it_keeps_its_gap(self):
+        coordinator, clock = self._primed([30])
+        with coordinator.request_slot() as first:
+            pass
+        with coordinator.request_slot() as second:
+            pass
+        # The abandoned reservation is not handed to anyone: the next
+        # request is still a full gap behind the one that waited.
+        assert round(second - first, 6) == 0.25
+
+    def test_an_interrupted_sit_out_gives_the_slot_back(self):
+        clock = FakeClock()
+        calls = {"n": 0}
+        holder: dict = {}
+
+        def sleep(seconds: float) -> None:
+            calls["n"] += 1
+            clock.sleep(seconds)
+            if calls["n"] == 1:
+                holder["coordinator"].note_backpressure(retry_after="30")
+            else:
+                raise KeyboardInterrupt
+
+        coordinator = _coordinator(
+            clock, min_gap=0.25, max_in_flight=1, sleep_fn=sleep,
+        )
+        holder["coordinator"] = coordinator
+        with coordinator.request_slot():
+            pass
+        with pytest.raises(KeyboardInterrupt):
+            coordinator.acquire()
+        # A slot leaked here would deadlock every later request to the
+        # origin. There is only one, so it is free only if it came back.
+        assert coordinator._slots.acquire(blocking=False)
+        coordinator._slots.release()
+
+
 class TestRetryBudget:
     def test_budget_is_shared_and_bounded(self):
         coordinator = _coordinator()
