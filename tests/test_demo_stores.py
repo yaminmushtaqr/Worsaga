@@ -113,6 +113,74 @@ class TestDemoSyncWritesItsOwnFile:
         assert [event["title"] for event in events] == ["Real notes"]
 
 
+class _DemoOutage(DemoMoodleClient):
+    """The demo client on a day when nothing can be fetched."""
+
+    def get_courses(self):
+        raise OSError("network down")
+
+
+class _DemoNeverVerified(_DemoOutage):
+    """And one that never learned which account it is."""
+
+    verified_userid = None
+
+
+class TestADemoSyncThatFetchesNothing:
+    """The ways a sync ends without writing rows are demo-routed too.
+
+    A run that fetched nothing ends early, before the cache is opened,
+    when no account was verified; otherwise it still opens the cache to
+    record the account. Both happen after the demo file has been chosen,
+    and neither may open, create or name the real one.
+    """
+
+    def test_ending_before_the_cache_names_the_demo_file_and_opens_neither(
+        self, real_cache, demo_cache,
+    ):
+        _seed_real_cache(real_cache)
+        before = real_cache.read_bytes()
+
+        result = run_sync(_DemoNeverVerified())
+
+        assert result["outcome"] == "failed"
+        assert result["cache_path"] == str(demo_cache)
+        assert real_cache.read_bytes() == before
+        # Nothing to file and nobody to file it under: no file is made.
+        assert not demo_cache.exists()
+
+    def test_recording_the_account_goes_to_the_demo_file(
+        self, real_cache, demo_cache,
+    ):
+        result = run_sync(_DemoOutage())
+
+        assert result["outcome"] == "failed"
+        assert result["cache_path"] == str(demo_cache)
+        assert demo_cache.exists()
+        assert not real_cache.exists()
+
+    def test_a_demo_file_that_cannot_be_opened_is_not_swapped_for_the_real_one(
+        self, real_cache, demo_cache, monkeypatch,
+    ):
+        from worsaga import sync as sync_module
+
+        _seed_real_cache(real_cache)
+        before = real_cache.read_bytes()
+        asked_for = []
+
+        def refuse(path=None, *args, **kwargs):
+            asked_for.append(str(path))
+            raise PermissionError(13, "Permission denied")
+
+        monkeypatch.setattr(sync_module, "CacheStore", refuse)
+        result = run_sync(_DemoOutage())
+
+        assert asked_for == [str(demo_cache)]
+        assert result["outcome"] == "failed"
+        assert result["cache_path"] == str(demo_cache)
+        assert real_cache.read_bytes() == before
+
+
 class TestEveryDemoReaderAgrees:
     """What a demo sync wrote is what each demo read finds."""
 
