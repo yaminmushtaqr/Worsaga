@@ -28,6 +28,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import urllib.parse
 from pathlib import Path
 
@@ -1179,12 +1180,18 @@ def _LeakyDemoClient(sentinel):  # noqa: N802 - reads as a constructor
     redaction runs. Here it appears in every URL, in every prose field,
     and therefore in anything built from them.
     """
+    from collections import Counter
+
     from worsaga.demo import DemoMoodleClient
 
     client = DemoMoodleClient()
+    #: How many times each wrapped method was asked, so a sweep can show
+    #: that what it says it covered was read at all.
+    client.reads = Counter()
 
-    def _wrap(original):
+    def _wrap(name, original):
         def _leaky(*args, **kwargs):
+            client.reads[name] += 1
             return _inject(original(*args, **kwargs), sentinel)
         return _leaky
 
@@ -1196,7 +1203,7 @@ def _LeakyDemoClient(sentinel):  # noqa: N802 - reads as a constructor
             # every wrapper on MoodleClient. Skipping is fine; the guard
             # test below asserts the injection actually landed somewhere.
             continue
-        setattr(client, name, _wrap(original))
+        setattr(client, name, _wrap(name, original))
         wrapped += 1
     assert wrapped >= 10, "the leaky client wrapped almost nothing"
     return client
@@ -2645,10 +2652,20 @@ def test_a_real_process_leaves_a_subcommand_word_alone(tmp_path):
 
 @pytest.fixture
 def leaky_mcp(monkeypatch, tmp_path):
-    """The MCP module served by the leaking client, writes in tmp_path."""
+    """The MCP module served by the leaking client, writes in tmp_path.
+
+    With every capability granted. The sweep is of what each tool can
+    hand back, and under the default profile the tools that read other
+    people's writing answer without reading it: the sync is refused, the
+    digest leaves three sections empty, and the replay has nothing to
+    replay.
+    """
     pytest.importorskip("mcp")
     from worsaga import mcp_server
 
+    monkeypatch.setattr(
+        mcp_server, "ACTIVE_CAPABILITIES", frozenset(mcp_server.MCP_CAPABILITIES),
+    )
     remember_secret(SENTINEL)
     monkeypatch.setenv("WORSAGA_CACHE_PATH", str(tmp_path / "cache.db"))
     monkeypatch.setenv("WORSAGA_INDEX_PATH", str(tmp_path / "search.db"))
@@ -2713,10 +2730,55 @@ def test_the_sweep_covers_every_mcp_tool(leaky_mcp):
     assert set(_mcp_calls(leaky_mcp)) == set(leaky_mcp.ALL_TOOLS)
 
 
+def _an_error(result):
+    """Whether a tool answered with an error instead of what it was asked for."""
+    records = result if isinstance(result, list) else [result]
+    return any(
+        isinstance(record, dict) and (
+            "error_code" in record
+            or set(record) == {"error"}
+            or record.get("outcome") == "failed"
+        )
+        for record in records
+    )
+
+
 def test_no_mcp_tool_returns_the_token(leaky_mcp):
+    from collections import Counter
+
+    client = leaky_mcp._get_client()
+    # A first sync is the baseline and records no change. One discussion
+    # posted after it is a change the sweep's own sync records, so the
+    # replay below has events - forum ones among them - to hand back.
+    assert leaky_mcp.sync_now(categories="all")["outcome"] == "success"
+    client._data["discussions"][6101].append({
+        "discussion": 399, "name": "A question after the baseline",
+        "userfullname": "Demo Student", "created": int(time.time()),
+        "timemodified": int(time.time()), "numunread": 1,
+    })
+
+    answered, read_by = {}, {}
     for name, call in _mcp_calls(leaky_mcp).items():
-        rendered = json.dumps(call(), default=str)
+        before = Counter(client.reads)
+        result = call()
+        read_by[name] = client.reads - before
+        rendered = json.dumps(result, default=str)
         assert SENTINEL not in rendered, name
+        # An error answers without reading: a sweep through refusals
+        # asserts nothing about what the tool hands back when it works.
+        assert not _an_error(result), (name, rendered[:400])
+        answered[name] = result
+
+    # The sources other people write were read, by the tools that gather
+    # them in one call as well as by their own.
+    for source in ("_get_forum_discussions", "get_popup_notifications", "get_messages"):
+        assert read_by["get_digest"][source] > 0, source
+    assert read_by["sync_now"]["_get_forum_discussions"] > 0
+    assert answered["sync_now"]["categories"]["forums"]["synced"] is True
+    assert "withheld" not in answered["get_digest"]
+    assert answered["get_digest"]["updates"] and answered["get_digest"]["messages"]
+    assert answered["get_notifications"]["notifications"]
+    assert "forums" in {event["category"] for event in answered["get_changes"]}
 
 
 def test_an_mcp_result_is_redacted_however_deeply_nested(leaky_mcp):
