@@ -3146,7 +3146,15 @@ def main() -> None:
     the environment and from the config file — is struck out of it.
 
     ``sys.stderr`` is wrapped as well, for anything that writes to it
-    directly and for handlers installed later.
+    directly and for handlers installed later. A host may start this
+    process with no error stream at all (``pythonw.exe`` does, and so
+    can any host that hands over only the protocol's two pipes), and
+    ``sys.stderr`` is None then. It is left None: wrapped, it looked like
+    a stream to everything that checks for one, and failed at the first
+    write - here, at the profile line, before the server ever started.
+    Nothing is printed in its place either, because ``print`` given no
+    stream writes to stdout, which is the protocol. A stream that is
+    there and already closed costs the profile line and nothing else.
 
     All of it belongs to the session. When ``mcp.run()`` returns - the
     client has gone - the stream is put back, the logging hooks come off,
@@ -3162,18 +3170,26 @@ def main() -> None:
     log_redaction = install_log_redaction()
     _arm_redaction()
     original_stderr = sys.stderr
-    wrapper = RedactingStream(original_stderr)
-    sys.stderr = wrapper
-    print(profile_summary(), file=sys.stderr, flush=True)
+    wrapper = None
+    if original_stderr is not None:
+        wrapper = RedactingStream(original_stderr)
+        sys.stderr = wrapper
+        try:
+            print(profile_summary(), file=wrapper, flush=True)
+        except (OSError, ValueError):
+            # Closed by the host before the server started. The line is
+            # for a person reading a log, and the server serves without it.
+            pass
     mcp.run()
-    try:
-        wrapper.flush()
-    except (OSError, ValueError):
-        # A closed pipe: the client went away first, which is how a
-        # session usually ends.
-        pass
-    if sys.stderr is wrapper:
-        sys.stderr = original_stderr
+    if wrapper is not None:
+        try:
+            wrapper.flush()
+        except (OSError, ValueError):
+            # A closed pipe: the client went away first, which is how a
+            # session usually ends.
+            pass
+        if sys.stderr is wrapper:
+            sys.stderr = original_stderr
     log_redaction.remove()
     secrets.release()
 

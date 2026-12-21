@@ -5106,12 +5106,22 @@ def _redact_streams(
     (which reaches stderr through a handler, not through ``print``) and a
     parse failure quoting the command line back are covered by the same
     rule.
+
+    A stream the process was started without is None (``pythonw.exe``,
+    or a host that gave it none), and stays None, with None for its
+    wrapper. There is nothing to redact on the way to no stream, and
+    wrapped, it looked like a stream to everything that checks for one
+    and failed at the first write or the drain: the command had worked
+    and still ended in a crash.
     """
     remember_secret(os.environ.get("WORSAGA_TOKEN", ""))
     _remember_argv_tokens(argv)
     log_redaction = install_log_redaction()
     original = (sys.stdout, sys.stderr)
-    wrappers = (RedactingStream(sys.stdout), RedactingStream(sys.stderr))
+    wrappers = tuple(
+        None if stream is None else RedactingStream(stream)
+        for stream in original
+    )
     sys.stdout, sys.stderr = wrappers
     return original, wrappers, log_redaction
 
@@ -5334,8 +5344,10 @@ def main(argv: list[str] | None = None) -> None:
     except BaseException as exc:
         # Written to the wrapper rather than to sys.stderr so it lands on
         # the redacting stream even if the command replaced sys.stderr.
+        # With no error stream there is nowhere to write it.
         try:
-            wrappers[1].write(_crash_report(exc))
+            if wrappers[1] is not None:
+                wrappers[1].write(_crash_report(exc))
         except BaseException:
             # BaseException, and nothing further attempted. The report is
             # already redacted, so a stream that will not take it will not
@@ -5356,6 +5368,9 @@ def main(argv: list[str] | None = None) -> None:
         drain_failure: str | None = None
         try:
             for wrapper in wrappers:
+                if wrapper is None:
+                    # A stream the process never had: nothing was held.
+                    continue
                 try:
                     wrapper.flush()
                 except (OSError, ValueError):
