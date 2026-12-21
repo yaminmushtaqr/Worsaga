@@ -315,6 +315,37 @@ class TestAFileThatIsNotALock:
         assert path.read_text(encoding="utf-8") == _CREDENTIALS
 
 
+class TestAFolderUnderALocksName:
+    """A folder where the lock file goes cannot be a lock being written.
+
+    POSIX refuses the exclusive create of an existing folder as
+    ``EEXIST``, so the folder used to read as a lock somebody else held,
+    and every run waited and then blamed a process that did not exist;
+    Windows refuses it as access denied. Both say the same now: the lock
+    cannot be had, and the folder is left where it is.
+    """
+
+    def test_it_is_unavailable_and_left_alone(self, tmp_path, monkeypatch):
+        where = tmp_path / "sync.lock"
+        where.mkdir()
+        lock = SyncLock(SITE, tmp_path / "cache.db", path=where, required=True)
+        # What a POSIX system answers for the create.
+        monkeypatch.setattr(lock, "_create", lambda: "exists")
+
+        assert lock.acquire() is False
+        assert lock.skipped_reason == SKIPPED_UNAVAILABLE
+        assert where.is_dir()
+
+    def test_and_so_it_is_without_the_simulation(self, tmp_path):
+        where = tmp_path / "sync.lock"
+        where.mkdir()
+        lock = SyncLock(SITE, tmp_path / "cache.db", path=where, required=True)
+
+        assert lock.acquire() is False
+        assert lock.skipped_reason == SKIPPED_UNAVAILABLE
+        assert where.is_dir()
+
+
 class TestOwnershipToken:
     def test_the_lock_records_a_token(self, cache):
         lock = SyncLock(SITE, cache)

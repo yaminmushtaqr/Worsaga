@@ -76,6 +76,7 @@ import json
 import logging
 import os
 import secrets
+import stat
 import time
 from hashlib import sha256
 from pathlib import Path
@@ -582,6 +583,22 @@ class SyncLock:
         and not a record (``whole``), it is not a lock part-way through
         being written either, which reads as part of one.
         """
+        try:
+            mode = os.lstat(self.path).st_mode
+        except FileNotFoundError:
+            return {}
+        except OSError:
+            mode = None
+        if mode is not None and not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+            # A folder (or a device, a pipe) is never a lock part-way
+            # through being written. POSIX refuses the exclusive create of
+            # an existing folder as EEXIST, which made one read as a lock
+            # somebody held; Windows refuses it as access denied. Either
+            # way the lock cannot be had, and the thing is left alone.
+            return {
+                "unreadable": True, "stranger": True, "whole": True,
+                "mtime": self._mtime(),
+            }
         try:
             with open(self.path, "rb") as handle:
                 data = handle.read(_RECORD_MAX_BYTES + 1)
