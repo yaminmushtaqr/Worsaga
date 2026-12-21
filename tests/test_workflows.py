@@ -1076,3 +1076,42 @@ class TestTheSecretScan:
             assert result.returncode == 0, result.stderr
             assert unpacked.is_file()
             assert path_file.read_text().strip().endswith("gitleaks-bin")
+
+
+class TestThePackageSmoke:
+    @pytest.mark.parametrize("artifact", ["dist/*.whl", "dist/*.tar.gz"])
+    def test_the_mcp_server_is_run_out_of_the_built_artifact(self, artifact):
+        """With every extra a user can ask for, installed from the artifact.
+
+        Without [mcp] the server module is never imported at all, and a
+        smoke test that passes has said nothing about it. The script that
+        runs it refuses a module that did not come from the environment's
+        own site-packages; PYTHONPATH is cleared so that it has no reason
+        to.
+        """
+        (script,) = [
+            step[("run",)]
+            for step in _jobs("ci.yml")["package-smoke"]
+            if artifact in step.get(("run",), "")
+        ]
+        lines = script.splitlines()
+        (install,) = [line for line in lines if "pip install" in line]
+        (smoke,) = [line for line in lines if "scripts/mcp_smoke.py" in line]
+        extras = set(re.findall(r"^([\w-]+) = ", _optional_dependencies(), re.M))
+        environment = install.split("/python ")[0]
+
+        assert lines[0] == "unset PYTHONPATH"
+        assert {"mcp", "yaml", "dev"} <= extras
+        shipped = ",".join(sorted(extras - {"dev"}))
+        assert f'"$(ls {artifact})[{shipped}]"' in install
+        assert '--constraint "$RUNNER_TEMP/constraints.txt"' in install
+        assert smoke == f"WORSAGA_DEMO=1 {environment}/python scripts/mcp_smoke.py"
+        assert lines.index(install) < lines.index(smoke)
+
+    def test_the_constraints_are_the_whole_lock_and_nothing_else(self):
+        (export,) = [
+            line for line in _commands("ci.yml", "package-smoke") if "uv export" in line
+        ]
+
+        assert "--all-extras" in export and "--no-emit-project" in export
+        assert '--output-file "$RUNNER_TEMP/constraints.txt"' in export

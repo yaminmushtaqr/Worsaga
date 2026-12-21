@@ -196,28 +196,63 @@ jobs:
           - os: windows-latest
             venv-bin: Scripts
     runs-on: ${{ matrix.os }}
+    env:
+      UV_PYTHON: "3.12"
+      UV_PYTHON_DOWNLOADS: never
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.12"
+          require-checksums: true
+          enable-cache: false
       - name: Build sdist and wheel
         run: |
           python -m pip install --upgrade pip build
           python -m build
+      # The versions uv.lock pins, as a pip constraints file. The two
+      # installs below are of the built artifacts, by pip, the way a user
+      # installs them -- but held to the lock, so that this job says
+      # something about the package and not about what was released
+      # upstream this morning. --locked makes the export fail if the lock
+      # is out of step, like every other install here.
+      - name: Write the locked versions out as pip constraints
+        shell: bash
+        run: uv export --locked --all-extras --no-emit-project --no-hashes --output-file "$RUNNER_TEMP/constraints.txt"
+      # Both smokes install the artifact with its extras and then run the
+      # MCP server out of it. The extras are the point: a dependency that
+      # is right in pyproject.toml and wrong in the built metadata only
+      # shows when the artifact is what gets installed, and without [mcp]
+      # the server module is never imported at all.
+      #
+      # scripts/mcp_smoke.py fails unless the module it imported sits in
+      # the virtual environment's own site-packages, and PYTHONPATH is
+      # cleared first for the same reason: a value pointing at src/ would
+      # answer every question from the checkout.
       - name: Smoke-test wheel install
         shell: bash
         run: |
+          unset PYTHONPATH
           python -m venv test-wheel
-          test-wheel/${{ matrix.venv-bin }}/pip install dist/*.whl
+          test-wheel/${{ matrix.venv-bin }}/python -m pip install --constraint "$RUNNER_TEMP/constraints.txt" "$(ls dist/*.whl)[mcp,yaml]"
           test-wheel/${{ matrix.venv-bin }}/worsaga --help
           test-wheel/${{ matrix.venv-bin }}/python -m worsaga.cli --help
           test-wheel/${{ matrix.venv-bin }}/worsaga config --json
+          test-wheel/${{ matrix.venv-bin }}/python -c "import yaml"
+          WORSAGA_DEMO=1 test-wheel/${{ matrix.venv-bin }}/python scripts/mcp_smoke.py
       - name: Smoke-test sdist install
         shell: bash
         run: |
+          unset PYTHONPATH
           python -m venv test-sdist
-          test-sdist/${{ matrix.venv-bin }}/pip install dist/*.tar.gz
+          test-sdist/${{ matrix.venv-bin }}/python -m pip install --constraint "$RUNNER_TEMP/constraints.txt" "$(ls dist/*.tar.gz)[mcp,yaml]"
           test-sdist/${{ matrix.venv-bin }}/worsaga --help
           test-sdist/${{ matrix.venv-bin }}/python -m worsaga.cli --help
           test-sdist/${{ matrix.venv-bin }}/worsaga config --json
+          test-sdist/${{ matrix.venv-bin }}/python -c "import yaml"
+          WORSAGA_DEMO=1 test-sdist/${{ matrix.venv-bin }}/python scripts/mcp_smoke.py
