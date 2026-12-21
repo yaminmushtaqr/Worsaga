@@ -30,10 +30,17 @@ left in a shell history, or read off a shared machine:
 1. **Revoke it in Moodle first.** Profile → **Preferences** → **Security
    keys** → **Reset** on the relevant service. This is the only step that
    actually stops the token working; everything else is cleanup.
-2. **Delete Worsaga's local data.** The configuration file holds the token,
-   and the cache, index, and downloads hold course data. Every path is listed
-   in [What Worsaga stores](README.md#what-worsaga-stores) in the README,
-   with what it contains and how to remove it.
+2. **Remove the local copies.** `worsaga logout` takes the token out of
+   Worsaga's configuration file and prints the address of the page in step
+   1; it contacts nobody, which is why step 1 is still yours to do. If the
+   token was supplied through `WORSAGA_TOKEN` or a credentials file of your
+   own (`WORSAGA_CREDS_PATH`, `--creds-path`), Worsaga cannot remove it:
+   `logout` says where it is and exits 1, and you remove it there — a shell
+   profile, an MCP client's configuration, that file. The cache, index and
+   downloads hold course data rather than the token; `worsaga purge` lists
+   them and `worsaga purge --all --yes` deletes them. Every path is in
+   [What Worsaga stores](README.md#what-worsaga-stores) in the README, and
+   `worsaga config` prints where each one is on your machine.
 3. **Report it privately** — via the Security tab, as above — if you think
    Worsaga itself is at fault: if it wrote the token somewhere it should not
    have, printed it in output, or failed to redact it.
@@ -42,7 +49,8 @@ left in a shell history, or read off a shared machine:
    reproduction even in a private report.
 
 Bear in mind that backups, filesystem snapshots, and cloud file-sync clients
-may still hold a copy of the configuration file after you delete it. That is
+may still hold a copy of the configuration file after `worsaga logout`, or
+after you delete it, and that neither is secure erasure of the disk. That is
 why step 1 comes first: revoking the token is what makes those copies
 worthless.
 

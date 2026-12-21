@@ -224,7 +224,11 @@ worsaga watch --interval 15m # Foreground sync loop with notifications
 worsaga auto-sync install    # Register a scheduled background sync
 worsaga auto-sync status     # Is the background sync registered?
 worsaga auto-sync remove     # Unregister it again
-worsaga doctor               # Check auth and connectivity
+worsaga doctor               # Check auth and connectivity; list every stored location
+worsaga config               # Where everything is stored, how big, what moves it
+worsaga purge                # List what could be deleted (deletes nothing)
+worsaga purge --all --yes    # Delete cache, index, downloads and state records
+worsaga logout               # Remove the stored token from this machine
 worsaga setup                # Guided first-time setup
 worsaga update               # Show the safe upgrade command
 ```
@@ -622,10 +626,10 @@ real course data. The MCP equivalents are `sync_now()` and `get_changes()`.
 **Upgrading an older store.** Rows written before per-account keying carry
 no account, and Worsaga will not guess whose they are: it adopts them only
 when the store itself recorded the account, and otherwise **quarantines**
-them — they stay in the file and are ignored by every query. No command
-removes quarantined rows yet: they are there until you delete the store file
-itself (`worsaga config` prints both paths), which also removes the current
-data in it, and `worsaga sync` or `worsaga index` then builds a fresh one. A
+them — they stay in the file and are ignored by every query. They stay
+until you ask for them to go: `worsaga purge` lists how many each store
+holds, and `worsaga purge --cache --index --quarantined --yes` removes them
+(along with the current account's rows; any other account's are kept). A
 store written by 0.8.2 carries that record, so the ordinary upgrade is
 seamless. An older one may not, in which case your cached history or search
 results go quiet; the one-line notice printed on the first run afterwards
@@ -966,9 +970,18 @@ hosts you trust — see [Where MCP results end up](#where-mcp-results-end-up).
 Everything Worsaga keeps is a file on your own machine. Nothing is uploaded,
 and there is no account, server, or telemetry anywhere in the project.
 
-**Run `worsaga config`** (or `worsaga config --json`) to see where the
-config file, downloads directory, cache, search index, and state directory
-actually resolve to on your system, including any relocation you have set.
+**Run `worsaga config`** (or `worsaga config --json`; `worsaga doctor`
+prints the same list when its check passes) to see every location as it actually resolves on your
+system, including any relocation you have set: the config file, the sync
+cache and search index and their demo-mode siblings, the downloads
+directory, the state directory and each record in it, and the auto-sync
+record. For each it says whether anything is there, how big it is, which
+environment variable overrides it, and which command removes it.
+
+**Run `worsaga purge`** to see what can be deleted — it lists everything
+and deletes nothing — and see [Deleting what is stored](#deleting-what-is-stored)
+below for the commands that do.
+
 The table below describes the defaults, using `DATA` for the
 platform-native data directory and `CONFIG` for the config directory:
 
@@ -980,32 +993,98 @@ platform-native data directory and `CONFIG` for the config directory:
 
 | What | Where | What it contains | Default state | How to delete it |
 |---|---|---|---|---|
-| Credentials | `CONFIG/config.json` | Moodle URL, **web-service token**, user id | Plaintext JSON, owner-only where the OS supports it | Delete the file; also reset the token in Moodle |
-| Sync cache | `DATA/cache.db` (`WORSAGA_CACHE_PATH`) | Deadlines, file metadata, grades, forum discussion metadata, recorded change events | Forums excluded from unattended syncs; instructor feedback stored as presence + hash, never text, unless `--store-feedback` | Delete the file |
-| Search index | `DATA/search.db` (`WORSAGA_INDEX_PATH`) | Extracted page text of your course materials (SQLite FTS5) | Built only when you run `worsaga index` | Delete the file |
-| Downloads | `DATA/downloads/` (`WORSAGA_DOWNLOADS_DIR`) | Course files you downloaded | Created on first download | Delete the directory |
-| Study packs | `DATA/downloads/` unless `--output` says otherwise | A week's extracted material as Markdown | Written only when you ask for one | Delete the files |
+| Credentials | `CONFIG/config.json` | Moodle URL, **web-service token**, user id | Plaintext JSON, owner-only where the OS supports it | `worsaga logout` removes the token and keeps the URL; also reset the token in Moodle |
+| Sync cache | `DATA/cache.db` (`WORSAGA_CACHE_PATH`) | Deadlines, file metadata, grades, forum discussion metadata, recorded change events | Forums excluded from unattended syncs; instructor feedback stored as presence + hash, never text, unless `--store-feedback` | `worsaga purge --cache --yes` |
+| Demo sync cache | `DATA/cache-demo.db` (always beside the sync cache) | Fabricated demo-mode rows only | Only after a `--demo` sync | `worsaga purge --cache --yes` |
+| Search index | `DATA/search.db` (`WORSAGA_INDEX_PATH`) | Extracted page text of your course materials (SQLite FTS5) | Built only when you run `worsaga index` | `worsaga purge --index --yes` |
+| Demo search index | `DATA/search-demo.db` (always beside the search index) | Fabricated demo-mode documents only | Only after a `--demo` index | `worsaga purge --index --yes` |
+| Downloads | `DATA/downloads/` (`WORSAGA_DOWNLOADS_DIR`) | Course files you downloaded, and unfinished downloads (`*.part`) | Created on first download | `worsaga purge --downloads --yes` |
+| Study packs | `DATA/downloads/` unless `--output` says otherwise | A week's extracted material as Markdown | Written only when you ask for one | `worsaga purge --downloads --yes`; one written with `--output` is yours to delete |
 | Auto-sync record | `DATA/autosync.json` | The scheduled command line and install metadata — never credentials | Only after `worsaga auto-sync install` | `worsaga auto-sync remove` |
 | Auto-sync registration | Task Scheduler (Windows), `~/Library/LaunchAgents/*.plist` (macOS), `~/.config/systemd/user/worsaga-autosync.{service,timer}` (Linux) | A command line that loads credentials the same way a manual run does | Only after `worsaga auto-sync install` | `worsaga auto-sync remove` |
-| First-use notice record | `DATA/notices.json` (`WORSAGA_STATE_DIR`) | Which sites have already seen the third-party-content notice | Written the first time a real site's forums, messages, or notifications are read | Delete the file |
-| Sync outcome and circuit state | `DATA/syncstate.json` | Per-site outcome, failure counts, failure class, circuit-breaker state | Written after each sync | Delete the file |
-| Rate-limit cooldown | `DATA/backpressure.json` | Per-origin backoff deadlines shared between processes | Written when a site asks for fewer requests | Delete the file |
-| Lock files | `DATA/cache.db.sync-*.lock`, `DATA/syncstate.lock`, `DATA/notices.lock` | Ownership tokens and liveness stamps; no course data | Held only while a sync or a state write runs | Delete when nothing is running |
+| First-use notice record | `DATA/notices.json` (`WORSAGA_STATE_DIR`) | Which sites have already seen the third-party-content notice | Written the first time a real site's forums, messages, or notifications are read | `worsaga purge --state --yes` |
+| Sync outcome and circuit state | `DATA/syncstate.json` | Per-site outcome, failure counts, failure class, circuit-breaker state | Written after each sync | `worsaga purge --state --yes` |
+| Rate-limit cooldown | `DATA/backpressure.json` | Per-origin backoff deadlines shared between processes | Written when a site asks for fewer requests | `worsaga purge --state --yes` |
+| Lock files | `DATA/cache.db.sync-*.lock`, `DATA/syncstate.lock`, `DATA/notices.lock` | Ownership tokens and liveness stamps; no course data | Held only while a sync or a state write runs | Removed with the store or records they guard |
 
 Worsaga writes **no log files of its own**. A scheduled sync's output is
 whatever your platform's scheduler captures — the systemd journal, macOS's
 unified log, Task Scheduler's history — and is deleted through that platform,
 not through Worsaga.
 
-Deleting all of it is deleting `CONFIG/` and `DATA/`, plus any `--output`
-directories you chose, and running `worsaga auto-sync remove` first if a
-scheduled sync is registered. A single command that does all of it is
-something the project wants to add; it does not exist yet, so today this is
-a manual job.
+### Deleting what is stored
 
-**Check for relocations before you assume you are done.** Any of these
-moves a store out of the directories above, and a store you moved is a
-store `rm -rf ~/.local/share/worsaga` will not touch:
+`worsaga purge` on its own deletes nothing. It prints what each flag would
+remove — paths, sizes, and how many rows or documents each Moodle account
+has in each store — and exits. Deleting takes a selection **and** `--yes`;
+a selection without `--yes` prints the same list for that selection and the
+command to run. `--json` gives either as structured data.
+
+| Flag | Removes |
+|---|---|
+| `--cache` | The current account's rows in the sync cache, any demo-mode rows, and the demo cache beside it |
+| `--index` | The current account's documents in the search index, and the demo index beside it |
+| `--downloads` | Everything in Worsaga's downloads directory, unfinished downloads included |
+| `--state` | The cooldown, sync-outcome and notice records in the state directory, with their lock files and any unfinished writes |
+| `--all` | `--cache`, `--index`, `--downloads` and `--state` together. **Never the token** |
+| `--config` | The stored token. The same operation as `worsaga logout`, and never part of `--all` |
+| `--quarantined` | With `--cache` or `--index`: also the older rows no account can read |
+| `--all-accounts` | With `--cache` or `--index`: the whole file, whatever accounts it holds |
+
+```
+worsaga purge                      # list everything, delete nothing
+worsaga purge --all --yes          # cache, index, downloads, state records
+worsaga logout                     # the stored token
+worsaga auto-sync remove           # the scheduled sync, if you installed one
+```
+
+What that does and does not do:
+
+- **One account at a time.** A store can hold more than one Moodle account.
+  By default only the current one's rows go — the configured site and user
+  id — and the listing says what else the file holds. Another account's
+  rows, and quarantined rows, stay unless you name them with
+  `--all-accounts` or `--quarantined`. When what you selected is all a file
+  holds, the file itself is deleted, along with its SQLite sidecars
+  (`-journal`, `-wal`, `-shm`) and, for the cache, its sync lock files.
+  Otherwise the selected rows are deleted and the file is rebuilt with
+  SQLite's `VACUUM`: best-effort space reclamation, **not secure erasure**.
+- **Only Worsaga's own locations.** A file you saved with `--output`, and
+  anything in the directory you ran the command from, is never touched.
+  `--downloads` empties the downloads directory and nothing else, and
+  refuses outright if `WORSAGA_DOWNLOADS_DIR` points at your home
+  directory, a directory containing it, a drive or filesystem root, a
+  directory with a git repository anywhere in it, or a directory that also
+  holds another Worsaga store.
+- **The token is separate.** `--all` leaves `config.json` alone. `worsaga
+  logout` (or `purge --config --yes`) removes the token from it and keeps
+  the site address. Neither contacts Moodle, so the token keeps working
+  until you reset it on the site's *Security keys* page
+  (`https://<your-moodle-site>/user/managetoken.php`), which `logout`
+  prints the address of. A token supplied through `WORSAGA_TOKEN`, or held
+  in a credentials file named with `WORSAGA_CREDS_PATH` or `--creds-path`,
+  is not Worsaga's to remove: `logout` says so and exits 1.
+- **The scheduled sync is separate too.** If one is installed, `purge` says
+  so and names `worsaga auto-sync remove`; it does not remove it, and a
+  scheduled sync will write the cache again at its next run.
+- **A file in use is reported, not half-removed.** A purge holds the sync
+  lock while it works on the cache, and a store that another program has
+  open, or that a sync is writing, is left whole and reported as not
+  removed; the command then exits 1. Stop the `worsaga watch`, MCP server
+  or sync that has it open and run the purge again.
+- **Demo mode keeps to itself.** `worsaga --demo purge ...` reaches only the
+  two demo stores.
+
+After `worsaga purge --all --yes`, `worsaga logout` and `worsaga auto-sync
+remove`, what is left is `config.json` without a token, any `--output`
+directories you chose, and — only if a store held them — another account's
+rows or quarantined rows, which the purge names and which
+`--all-accounts` or `--quarantined` removes.
+
+**Check for relocations before you assume you are done.** `worsaga purge`
+follows every override below, because it resolves each location exactly as
+the commands that write it do. Deleting by hand does not: a store you moved
+is a store `rm -rf ~/.local/share/worsaga` will not touch.
 
 | Override | Moves |
 |---|---|
@@ -1027,12 +1106,14 @@ process agrees on one.
 `worsaga config` prints the resolved location of each, which is the
 reliable way to find out rather than remembering what you set.
 
-One honest caveat: deleting a local file does not necessarily delete every
-copy of it. Time Machine, File History, `restic`/Borg backups, filesystem
-snapshots (APFS, Btrfs, ZFS, VSS), and cloud file-sync clients may hold
-earlier versions of any of these paths — including the configuration file
-with your token in it. If a token has been exposed, resetting it in Moodle is
-what actually revokes it; deleting the local file is not a substitute.
+One honest caveat: deleting a local file — by hand or with `worsaga purge`
+or `worsaga logout` — does not necessarily delete every copy of it. Time
+Machine, File History, `restic`/Borg backups, filesystem snapshots (APFS,
+Btrfs, ZFS, VSS), and cloud file-sync clients may hold earlier versions of
+any of these paths — including the configuration file with your token in
+it — and nothing Worsaga does reaches those. If a token has been exposed,
+resetting it in Moodle is what actually revokes it; deleting the local copy
+is not a substitute.
 
 ## For Moodle administrators
 
