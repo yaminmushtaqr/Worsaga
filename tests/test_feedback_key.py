@@ -21,7 +21,11 @@ from pathlib import Path
 import pytest
 
 from worsaga import autosync, config, credstore
-from worsaga.cache import FEEDBACK_KEYED_META_KEY, CacheStore
+from worsaga.cache import (
+    FEEDBACK_KEYED_META_KEY,
+    FEEDBACK_UNKEYED_THROUGH_META_KEY,
+    CacheStore,
+)
 from worsaga.cli import main
 from worsaga.demo import DEMO_BASE_URL, DEMO_USERID, DemoMoodleClient
 from worsaga.grademeta import (
@@ -156,10 +160,17 @@ def _previous_release_cache(cache_path, client, *, stale_item=False):
 
 
 def _raw_delete_marker(cache_path):
-    """Take the keying marker out, as a cache from before it never had one."""
+    """Take the keying pass's records out, as a cache from before it had none.
+
+    The marker, and where the events it converted end: this build writes
+    both when it creates a store, and that release wrote neither.
+    """
     conn = sqlite3.connect(cache_path, isolation_level=None)
     try:
-        conn.execute("DELETE FROM meta WHERE key = ?", (FEEDBACK_KEYED_META_KEY,))
+        conn.execute(
+            "DELETE FROM meta WHERE key IN (?, ?)",
+            (FEEDBACK_KEYED_META_KEY, FEEDBACK_UNKEYED_THROUGH_META_KEY),
+        )
     finally:
         conn.close()
 
@@ -777,8 +788,9 @@ class TestTheKeyingWaitsForTheScrub:
         conn = sqlite3.connect(cache_path, isolation_level=None)
         try:
             conn.execute(
-                "DELETE FROM meta WHERE key IN (?, ?)",
-                (FEEDBACK_SCRUB_META_KEY, FEEDBACK_KEYED_META_KEY),
+                "DELETE FROM meta WHERE key IN (?, ?, ?)",
+                (FEEDBACK_SCRUB_META_KEY, FEEDBACK_KEYED_META_KEY,
+                 FEEDBACK_UNKEYED_THROUGH_META_KEY),
             )
             conn.execute(
                 "INSERT INTO changes (site, category, item_key, kind, detail,"
@@ -850,6 +862,38 @@ class TestTheScrubAndTheKeyingMarkersApart:
             pass
 
         assert _raw(cache_path, query) == before
+
+    @pytest.mark.parametrize("start", ["fresh", "upgraded"])
+    def test_keying_again_leaves_the_recorded_changes_alone(
+        self, cache_path, start,
+    ):
+        """A grade row's fingerprint says it is keyed; an event says nothing.
+
+        The pass recorded where the events it converted end in the same
+        transaction as its own marker, so a pass run again after that
+        marker is lost keys no event a second time, whether the pass
+        converted it or a later sync recorded it keyed.
+        """
+        client = _Gradebook()
+        if start == "upgraded":
+            _previous_release_cache(cache_path, client)
+        _sync(client, cache_path)
+        client.items[9] = ("72.00", "Regraded after the appeal.")
+        result = _sync(client, cache_path)
+        assert _updated_items(result) == ["101:9"]
+        self._set_meta(cache_path, FEEDBACK_KEYED_META_KEY, "damaged")
+        items = "SELECT item_key, fingerprint, payload FROM items ORDER BY item_key"
+        changes = "SELECT id, item_key, detail FROM changes ORDER BY id"
+        before = (_raw(cache_path, items), _raw(cache_path, changes))
+        assert any("feedback_hash" in detail for _, _, detail in before[1])
+
+        with CacheStore(cache_path):
+            pass
+
+        assert (_raw(cache_path, items), _raw(cache_path, changes)) == before
+        assert _raw(
+            cache_path, "SELECT value FROM meta WHERE key = ?", FEEDBACK_KEYED_META_KEY,
+        ) != [("damaged",)]
 
 
 # ── Losing the key ────────────────────────────────────────────────

@@ -183,7 +183,10 @@ FEEDBACK_KEYED_VERSION = 1
 #: first recorded one into a store whose digests are still waiting for
 #: that pass. Every event this build records carries keyed digests, so
 #: only events up to this one can hold plain ones; keying a later one
-#: would key it twice.
+#: would key it twice. The pass sets it to 0 in the transaction that
+#: records it done, as no event is left unkeyed then: a grade row's
+#: fingerprint says whether it is keyed, an event's detail does not, so a
+#: pass run again (its marker lost) would otherwise key every one again.
 FEEDBACK_UNKEYED_THROUGH_META_KEY = "grades_feedback_unkeyed_through"
 
 #: Tables whose ``site`` column holds a scope key, in the order the
@@ -2500,6 +2503,9 @@ class CacheStore:
                     (text, rekeyed[1], site, ident),
                 )
                 rows += 1
+            # Every event there is now keyed, and every later one is
+            # recorded keyed: none is left for a repeated pass to convert.
+            self._set_meta(FEEDBACK_UNKEYED_THROUGH_META_KEY, 0)
             self._set_meta(FEEDBACK_KEYED_META_KEY, FEEDBACK_KEYED_VERSION)
             self._conn.execute("COMMIT")
         except Exception as exc:
