@@ -1,0 +1,71 @@
+# Update pull requests for the two things in this repository that are
+# pinned: the Python versions in uv.lock, and the commits the workflows'
+# actions are pinned to.
+#
+# Weekly, and grouped. A project with one maintainer gets at most four of
+# these a week, and usually two: one for the routine updates of each kind,
+# which are tested together because they are installed together, and one
+# for major versions, which are the ones that break things and should not
+# be able to hide inside, or hold up, the routine ones.
+#
+# Nothing here merges anything. Each pull request runs CI like any other
+# and waits for a person.
+#
+# cooldown leaves a release alone until it is a week old. A release that
+# turns out to be broken, or to be something other than what its
+# maintainers meant to publish, is usually withdrawn within days, and this
+# keeps it from being proposed here in the meantime. It does not delay
+# Dependabot's security updates, which are a repository setting and are
+# raised as soon as a fix exists.
+
+version: 2
+updates:
+  # uv.lock only. The ranges in pyproject.toml say which versions Worsaga
+  # supports, and they are changed by hand: a lock-only update never
+  # proposes a version outside them, so mcp 2, which removed the module
+  # the MCP server imports, is not offered while the range excludes it.
+  - package-ecosystem: uv
+    directory: "/"
+    schedule:
+      interval: weekly
+    versioning-strategy: lockfile-only
+    cooldown:
+      default-days: 7
+    groups:
+      python:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+      python-major:
+        patterns:
+          - "*"
+        update-types:
+          - major
+
+  # The actions, which are pinned to commits. Dependabot moves the commit
+  # and the version in the comment beside it together, which is what
+  # keeps that comment true.
+  #
+  # It does not see versions written anywhere else in a workflow: the uv
+  # version the setup action is asked for, and the scanner the secret
+  # scan downloads, are raised by hand.
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+      actions-major:
+        patterns:
+          - "*"
+        update-types:
+          - major

@@ -1,0 +1,55 @@
+name: CodeQL
+
+# Static analysis of the Python source and of these workflow files.
+#
+# This is code scanning's "advanced setup": a workflow in the repository.
+# GitHub also offers a "default setup", switched on in the repository's
+# settings, and the two cannot both be on -- with default setup enabled,
+# GitHub refuses the results this workflow uploads. Default setup has to
+# stay off for as long as this file exists.
+#
+# Results go to the repository's Security tab. Uploading them is the one
+# thing here that needs more than read access, and only the analyze job
+# has it. On a pull request from a fork the token is read-only whatever
+# this file says; GitHub accepts the upload for the pull_request event all
+# the same, which is why this runs on pull_request and not on a trigger
+# that would hand a fork's code a token that can write.
+#
+# The weekly run is for the queries, which change with the pinned action:
+# code that has not changed can still gain a finding.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "41 4 * * 3"
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [actions, python]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Neither language is compiled, so there is nothing to build and
+      # nothing from the repository is installed or run.
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: "/language:${{ matrix.language }}"

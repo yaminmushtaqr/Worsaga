@@ -1,0 +1,44 @@
+name: Dependency review
+
+# GitHub's own comparison of the dependencies before and after a pull
+# request, failing when the change brings in a version with a published
+# advisory. It only looks at what the pull request adds, so an advisory
+# against something already there never fails an unrelated change.
+#
+# What it can see is what GitHub's dependency graph can read, and that is
+# its limit here: the Python files the graph is documented to read are
+# those of pip, Pipenv and Poetry, and uv.lock is not among them. Until it
+# is, a change to uv.lock is invisible to this job, and the check that
+# reads the lock on a pull request is the "Dependency audit" workflow.
+# This one costs nothing to keep, reports on whatever the graph does
+# understand, and starts covering the lock the day GitHub's graph does.
+#
+# The dependency graph has to be switched on for the repository, which it
+# is by default when the repository is public. With it off, this job fails
+# on every pull request instead of passing quietly.
+#
+# It needs to read the repository and nothing more, so it works unchanged
+# on a pull request from a fork, where the token is read-only. The summary
+# goes to the job's own page: commenting on the pull request would need
+# write access, and is left off.
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  dependency-review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: low
+          # Not only what ships: CI installs the development tools too.
+          fail-on-scopes: runtime, development, unknown
+          comment-summary-in-pr: never

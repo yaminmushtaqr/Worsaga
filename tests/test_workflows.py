@@ -749,6 +749,121 @@ def _optional_dependencies() -> str:
     ).group(1)
 
 
+class TestEveryWorkflowKeepsTheHouseRules:
+    @pytest.mark.parametrize("name", _ALL)
+    def test_every_action_is_pinned_to_a_commit_with_its_version_beside_it(
+        self, name,
+    ):
+        """A tag can be moved to other code; a commit cannot be.
+
+        The version in the comment is what a person reads and what
+        Dependabot rewrites together with the commit, so it has to be
+        there, on the same line.
+        """
+        text = _read(name)
+        written = [
+            line.strip().removeprefix("- ")
+            for line in text.splitlines()
+            if re.match(r"\s*(- )?uses:", line)
+        ]
+        read = [
+            scalar for path, _, scalar, _ in _scalars(text) if path[-1:] == ("uses",)
+        ]
+
+        assert written
+        # Every use the reader found is one of the lines just matched: a
+        # `uses` spelled some way the pattern above cannot see would be
+        # one nobody checked.
+        assert len(read) == len(written)
+        for line in written:
+            assert _PINNED.fullmatch(line), line
+
+    @pytest.mark.parametrize("name", _ALL)
+    def test_the_token_starts_out_able_to_read_and_nothing_more(self, name):
+        granted = {
+            path[1:]: scalar
+            for path, _, scalar, _ in _scalars(_read(name))
+            if path[:1] == ("permissions",)
+        }
+
+        assert granted == {("contents",): "read"}
+
+    def test_only_the_two_jobs_that_have_to_write_can(self):
+        """Publishing mints an identity token; code scanning uploads results.
+
+        Nothing else is given anything but read access, which is also what
+        keeps a workflow from commenting, pushing, merging or releasing.
+        """
+        widened = {
+            (name, path[1], path[3:], scalar)
+            for name in _ALL
+            for path, _, scalar, _ in _scalars(_read(name))
+            if path[:1] == ("jobs",)
+            and path[2:3] == ("permissions",)
+            and scalar not in ("read", "none")
+        }
+
+        assert widened == {
+            ("codeql.yml", "analyze", ("security-events",), "write"),
+            ("publish.yml", "publish", ("id-token",), "write"),
+        }
+
+    @pytest.mark.parametrize("name", _ALL)
+    def test_no_secret_is_read_but_the_token_github_provides(self, name):
+        read = set()
+        for path, _, scalar, _ in _scalars(_read(name)):
+            # jobs.<job_id>.secrets hands secrets on to a called workflow.
+            assert path[2:3] != ("secrets",)
+            for expression in _expressions(path, scalar)[0]:
+                read.update(
+                    (match.group(1) or "every one of them").upper()
+                    for match in re.finditer(
+                        r"(?<![\w.-])secrets\b(?:\.([\w-]+))?",
+                        _STRING.sub("''", expression),
+                        re.IGNORECASE,
+                    )
+                )
+
+        assert read <= {"GITHUB_TOKEN"}
+
+    @pytest.mark.parametrize("name", _ALL)
+    def test_it_starts_only_on_events_that_give_a_fork_no_write_access(
+        self, name,
+    ):
+        """A pull request from a fork runs with a token that can only read.
+
+        The events that would run a fork's code with more than that --
+        pull_request_target, workflow_run -- are not used anywhere.
+        """
+        events = _triggers(_read(name))
+
+        assert events
+        assert events <= {"push", "pull_request", "schedule", "workflow_dispatch"}
+
+    # publish.yml checks out with the default and is not held to this.
+    @pytest.mark.parametrize("name", sorted(set(_ALL) - {"publish.yml"}))
+    def test_a_checkout_does_not_leave_the_token_in_the_clone(self, name):
+        """No job here pushes, so none needs git to stay signed in."""
+        checkouts = [
+            step
+            for steps in _jobs(name).values()
+            for step in steps
+            if "actions/checkout@" in step.get(("uses",), "")
+        ]
+
+        assert checkouts
+        for step in checkouts:
+            assert step.get(("with", "persist-credentials")) == "false"
+
+    def test_the_workflows_this_rests_on_are_all_there(self):
+        """Deleting one would leave every test about it with nothing to fail."""
+        assert set(_ALL) >= {
+            "ci.yml", "codeql.yml", "dependency-audit.yml",
+            "dependency-review.yml", "publish.yml",
+        }
+        assert DEPENDABOT.is_file()
+
+
 class TestWhatTheJobsInstall:
     def test_the_tests_run_on_what_the_lock_pins(self):
         commands = _commands("ci.yml", "test")
@@ -1286,3 +1401,110 @@ class TestTheDependencyAudit:
         }
 
         assert rewrites == {("dependency-audit.yml", "latest", "uv lock --upgrade")}
+
+
+class TestCodeScanning:
+    def test_the_python_source_and_the_workflows_are_both_analysed(self):
+        around = dict(_around_the_steps("codeql.yml", "analyze"))
+        steps = _jobs("codeql.yml")["analyze"]
+        init, analyze = (
+            [
+                step for step in steps
+                if f"codeql-action/{part}@" in step.get(("uses",), "")
+            ]
+            for part in ("init", "analyze")
+        )
+
+        assert around[("strategy", "matrix", "language")] == "[actions, python]"
+        assert len(init) == len(analyze) == 1
+        assert init[0][("with", "languages")] == "${{ matrix.language }}"
+        assert steps.index(init[0]) < steps.index(analyze[0])
+        # The two halves of one analysis have to be the same release.
+        assert (
+            init[0][("uses",)].split("@")[1] == analyze[0][("uses",)].split("@")[1]
+        )
+
+    def test_it_runs_on_pushes_pull_requests_and_a_schedule(self):
+        assert _triggers(_read("codeql.yml")) == {"push", "pull_request", "schedule"}
+
+
+class TestDependencyReview:
+    def test_every_pull_request_is_reviewed_and_nothing_is_only_a_warning(self):
+        text = _read("dependency-review.yml")
+        (review,) = [
+            step
+            for step in _jobs("dependency-review.yml")["dependency-review"]
+            if "actions/dependency-review-action@" in step.get(("uses",), "")
+        ]
+        scopes = {
+            scope.strip() for scope in review[("with", "fail-on-scopes")].split(",")
+        }
+
+        assert _triggers(text) == {"pull_request"}
+        assert review[("with", "fail-on-severity")] == "low"
+        assert scopes == {"runtime", "development", "unknown"}
+        assert review.get(("with", "warn-only"), "false") == "false"
+        assert review.get(("with", "vulnerability-check"), "true") == "true"
+        # Commenting needs write access, which this workflow does not have.
+        assert review.get(("with", "comment-summary-in-pr"), "never") == "never"
+
+
+class TestDependabot:
+    def _updates(self) -> dict[str, list[tuple[tuple[str, ...], str]]]:
+        """Each entry under ``updates``, by the ecosystem it is for."""
+        entries: dict[str, list[tuple[tuple[str, ...], str]]] = {}
+        current = None
+        for path, _, scalar, _ in _scalars(DEPENDABOT.read_text(encoding="utf-8")):
+            if path == ("updates", "package-ecosystem"):
+                current = entries.setdefault(scalar, [])
+            elif path[:1] == ("updates",):
+                current.append((path[1:], scalar))
+        return entries
+
+    def test_the_file_is_one_this_reader_can_follow(self):
+        """It is not a workflow, but it is YAML, and misread just as easily."""
+        text = DEPENDABOT.read_text(encoding="utf-8")
+
+        assert lint(text) == []
+        assert [
+            scalar for path, _, scalar, _ in _scalars(text) if path == ("version",)
+        ] == ["2"]
+
+    def test_the_lock_and_the_actions_are_updated_every_week(self):
+        updates = self._updates()
+
+        assert set(updates) == {"uv", "github-actions"}
+        for entry in updates.values():
+            assert (("directory",), "/") in entry
+            assert (("schedule", "interval"), "weekly") in entry
+
+    def test_the_declared_ranges_are_left_to_a_person(self):
+        """mcp 2 is outside the range on purpose; only the lock is updated."""
+        assert (("versioning-strategy",), "lockfile-only") in self._updates()["uv"]
+
+    @pytest.mark.parametrize("ecosystem", ["uv", "github-actions"])
+    def test_every_update_lands_in_a_group(self, ecosystem):
+        """Grouped, a week's updates are a few pull requests, not one each."""
+        entry = self._updates()[ecosystem]
+        groups = {path[1] for path, _ in entry if path[0] == "groups"}
+        covered = set()
+        for group in groups:
+            assert (("groups", group, "patterns"), "*") in entry
+            covered.update(
+                scalar
+                for path, scalar in entry
+                if path == ("groups", group, "update-types")
+            )
+
+        assert len(groups) == 2
+        assert covered == {"major", "minor", "patch"}
+
+    @pytest.mark.parametrize("ecosystem", ["uv", "github-actions"])
+    def test_a_release_is_given_time_to_be_withdrawn(self, ecosystem):
+        (days,) = [
+            scalar
+            for path, scalar in self._updates()[ecosystem]
+            if path == ("cooldown", "default-days")
+        ]
+
+        assert int(days) >= 3
