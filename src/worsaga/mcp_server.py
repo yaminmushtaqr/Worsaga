@@ -295,6 +295,16 @@ _report_own_version(mcp)
 _client: MoodleClient | None = None
 
 
+#: What a tool says when the credentials file is there and cannot be
+#: read. Fixed wording: the operating system's own names the file.
+_CREDENTIALS_UNREADABLE = (
+    "The Worsaga credentials file could not be read: it may be in use by "
+    "another program, or not a file this user may read. Run 'worsaga "
+    "config' to see which file this server uses, or give it WORSAGA_URL "
+    "and WORSAGA_TOKEN in its own environment."
+)
+
+
 def _get_client() -> MoodleClient:
     global _client
     if _client is None:
@@ -303,7 +313,17 @@ def _get_client() -> MoodleClient:
             # credentials and no network access.
             _client = DemoMoodleClient()
         else:
-            _client = MoodleClient(MoodleConfig.load())
+            try:
+                config = MoodleConfig.load()
+            except OSError:
+                # The file exists and would not open. That is the same
+                # kind of answer as no credentials at all, so it is the
+                # same exception: every tool that answers for a server
+                # that is not configured answers for this one too. The
+                # system's message is not chained or quoted - it is the
+                # path of a file in the user's home directory.
+                raise ValueError(_CREDENTIALS_UNREADABLE) from None
+            _client = MoodleClient(config)
     return _client
 
 

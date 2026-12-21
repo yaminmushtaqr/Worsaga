@@ -1791,6 +1791,53 @@ class TestMissingConfiguration:
         assert result.isError is False
         assert result.structuredContent["result"][0]["error_code"] == "auth"
 
+    def _an_unreadable_credentials_file(self, monkeypatch, tmp_path):
+        """A credentials file that exists and that the system will not open."""
+        from worsaga import config as config_module
+
+        self._unconfigure(monkeypatch)
+        path = tmp_path / "private" / "credentials.json"
+        path.parent.mkdir()
+        path.write_text("{}")
+        monkeypatch.setenv("WORSAGA_CREDS_PATH", str(path))
+        monkeypatch.setattr(config_module, "_load_config_file", _denied)
+        return path
+
+    def test_an_unreadable_credentials_file_is_the_same_kind_of_answer(
+        self, monkeypatch, tmp_path,
+    ):
+        path = self._an_unreadable_credentials_file(monkeypatch, tmp_path)
+
+        changes = mcp_server.get_changes()
+        connection = mcp_server.get_connection_info()
+
+        assert [set(record) for record in changes] == [{"error", "error_code"}]
+        for record in (changes[0], connection):
+            assert record["error_code"] == "auth"
+            assert "credentials file could not be read" in record["error"]
+            assert "'worsaga config'" in record["error"]
+            assert _names_no_local_path(record, path.parent, tmp_path)
+        assert not (tmp_path / "cache.db").exists()
+
+    @pytest.mark.parametrize("name,arguments", [
+        ("get_changes", {}),
+        ("search_text", {"query": "elasticity"}),
+        ("list_courses", {}),
+        ("get_connection_info", {}),
+    ])
+    def test_a_host_is_never_told_where_that_file_is(
+        self, name, arguments, monkeypatch, tmp_path,
+    ):
+        """Whatever shape the answer takes for the tool, it names no file."""
+        path = self._an_unreadable_credentials_file(monkeypatch, tmp_path)
+
+        result = call_through_a_client(mcp_server, name, arguments)
+
+        received = [result.structuredContent, [b.text for b in result.content]]
+        assert "credentials file could not be read" in json.dumps(received)
+        assert _names_no_local_path(received, path.parent, tmp_path)
+        assert path.name not in json.dumps(received)
+
 
 # ── What the server says it is ─────────────────────────────────────────
 
