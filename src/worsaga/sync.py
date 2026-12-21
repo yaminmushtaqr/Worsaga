@@ -823,7 +823,10 @@ def _fetch_file_metadata(
             named = storable_text(str(course.get("shortname") or course_id))
             raise CourseContentsError(f"{named}: {exc}") from None
         materials = strip_file_urls(
-            extract_materials(sections, course_id, base_url=client.base_url)
+            extract_materials(
+                sections, course_id, base_url=client.base_url,
+                whole_course=True,
+            )
         )
         for material in materials:
             material["course_shortname"] = str(course.get("shortname", ""))

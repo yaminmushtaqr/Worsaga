@@ -984,16 +984,29 @@ class TestWhatARecordCarries:
         )
         assert record["file_name"] == "a.pdf"
 
+    @pytest.mark.parametrize("whole_course", [True, False])
     @pytest.mark.parametrize("blank", ["", "   "], ids=repr)
-    def test_a_blank_type_or_file_name_is_no_type_or_name(self, blank):
+    def test_a_blank_type_is_no_type(self, blank, whole_course):
         from worsaga.materials import FileRecordError
 
-        for field in ("type", "filename"):
-            entry = {**_file("notes.pdf"), field: blank}
-            with pytest.raises(FileRecordError, match="no type or no file"):
-                extract_materials(
-                    _course_with(_file("a.pdf"), entry), COURSE_ID,
-                )
+        entry = {**_file("notes.pdf"), "type": blank}
+        with pytest.raises(FileRecordError, match="no type or no file"):
+            extract_materials(
+                _course_with(_file("a.pdf"), entry), COURSE_ID,
+                whole_course=whole_course,
+            )
+
+    @pytest.mark.parametrize("blank", ["", "   "], ids=repr)
+    def test_a_blank_file_name_is_no_name_to_a_whole_course_reader(self, blank):
+        from worsaga.materials import FileRecordError
+
+        entry = {**_file("notes.pdf"), "filename": blank}
+        course = _course_with(_file("a.pdf"), entry)
+        with pytest.raises(FileRecordError, match="no type or no file"):
+            extract_materials(course, COURSE_ID, whole_course=True)
+        # Fetching one file names it after its module instead.
+        records = extract_materials(course, COURSE_ID)
+        assert [record["file_name"] for record in records] == ["a.pdf", blank]
 
     def test_a_link_or_a_body_with_a_blank_name_is_still_read(self):
         """Only a stored file always has a name; a link's may come blank."""
@@ -1001,6 +1014,7 @@ class TestWhatARecordCarries:
         body = {**_file("ignored"), "type": "content", "filename": ""}
         records = extract_materials(
             _course_with(_file("a.pdf"), link, body), COURSE_ID,
+            whole_course=True,
         )
         assert [record["file_name"] for record in records] == ["a.pdf", ""]
 

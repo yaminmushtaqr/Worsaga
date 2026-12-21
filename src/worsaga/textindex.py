@@ -2236,6 +2236,7 @@ def build_text_index(
                     if week is None:
                         materials = extract_materials(
                             sections, cid, base_url=client.base_url,
+                            whole_course=True,
                         )
                     else:
                         materials = get_section_materials(

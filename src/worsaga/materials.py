@@ -471,6 +471,7 @@ def extract_materials(
     *,
     base_url: str = "",
     dedupe: bool = True,
+    whole_course: bool = False,
 ) -> list[dict]:
     """Extract material records from Moodle course sections.
 
@@ -486,6 +487,12 @@ def extract_materials(
         to the human-readable module page.
     dedupe : bool
         Suppress duplicates sharing the same ``dedupe_key``.
+    whole_course : bool
+        The caller takes the records as everything the course holds, so
+        a file it held before and does not find now was withdrawn: the
+        search index and a sync. A file record with a blank name is then
+        refused too (see Raises). Fetching one file names such a file
+        after its module instead (:func:`download_material`).
 
     Returns
     -------
@@ -501,11 +508,13 @@ def extract_materials(
         a file left out of a course's listing reads as a file withdrawn:
         the search index deleted its copy and a sync recorded it removed.
         The whole course is refused instead, so nothing is decided from it.
-        A blank type is refused the same way, and so is a blank name on a
-        record of type ``file``: a file Moodle stores always has a name. A
-        link's or a page body's name is left as sent, because a link
-        named in nothing but characters a file name cannot hold reaches
-        here as ""; refusing it would refuse the course on every run.
+        A blank type is refused the same way. With *whole_course*, so is a
+        blank name on a record of type ``file``, which a file Moodle
+        stores always has: the file read under a key without its name,
+        the copy kept under its name was deleted as withdrawn. A link's
+        or a page body's name is left as sent, because a link named in
+        nothing but characters a file name cannot hold reaches here as
+        ""; refusing it would refuse the course on every run.
     """
     materials: list[dict] = []
     seen: set[str] = set()
@@ -521,7 +530,8 @@ def extract_materials(
                         and _named(file_info.get("type"))
                         and isinstance(file_info.get("filename"), str)
                         and (
-                            file_info["type"] != "file"
+                            not whole_course
+                            or file_info["type"] != "file"
                             or _named(file_info["filename"])
                         )
                     ):
