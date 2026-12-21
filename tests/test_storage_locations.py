@@ -384,8 +384,8 @@ class TestACredentialsFileThatCannotBeLookedAt:
         )
 
         names = [entry["name"] for entry in payload["locations"]]
-        assert names == [*EVERY_LOCATION[:1], "credentials_file", *EVERY_LOCATION[1:]]
-        entry = payload["locations"][1]
+        assert names == [*EVERY_LOCATION[:2], "credentials_file", *EVERY_LOCATION[2:]]
+        entry = {e["name"]: e for e in payload["locations"]}["credentials_file"]
         assert "Permission denied" in entry["error"]
         assert payload["token"]["in_use"] == "unknown"
 
