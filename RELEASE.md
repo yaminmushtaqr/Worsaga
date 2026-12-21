@@ -4,7 +4,9 @@ Worsaga releases are published to PyPI.
 
 ## Pre-release checks
 
-Run from a clean checkout:
+Run from the top of a clean checkout. The audit needs `git`, `bash` and
+`python` (or `python3`) on `PATH`, and refuses to run from a subdirectory,
+where it would only see that subtree:
 
 ```bash
 git status --short
@@ -29,30 +31,35 @@ rather than replacing it, so an earlier version's wheel or sdist survives
 there, gets audited alongside the new one, and is uploaded by any command
 that expands `dist/*`. The audit refuses a `dist/` holding anything other
 than exactly one sdist, exactly one wheel and nothing else — a stray
-archive in a third format, a directory and a hidden file all fail it, since
-an entry the audit does not recognise is an entry it never opened and the
-upload takes it anyway. A name that starts with a dot is a hidden file
-whatever it ends in: `dist/.demo-1.0.tar.gz` is not the sdist, because
+archive in a third format, a directory and a hidden file all fail it. An
+entry the audit does not recognise is an entry it never opened, and whether
+an upload then takes it depends on the tool doing the uploading, which is
+not something to leave to chance. A name that starts with a dot is a hidden
+file whatever it ends in: `dist/.demo-1.0.tar.gz` is not the sdist, because
 nothing that expands `dist/*` ever sees it. The two archives the count
 found are the two that are unpacked and scanned, and each has to unpack to
 at least one file of its own — the audit refuses an archive it cannot
 extract, or one with nothing in it, rather than scanning the empty
-directory that would leave.
+directory that would leave. Their own file names are checked before
+anything is hashed or printed, since those names are published as they are.
 
 Add `--manifest PATH` if something downstream should check the artifacts
 against what was audited. It writes the sha256 of every file in `dist/` in
 `sha256sum`'s own format, and only on a passing audit, so `sha256sum -c
-PATH` immediately before an upload compares the bytes that were cleared
-against the bytes about to be published. Point it outside the checkout
+PATH` (`shasum -a 256 -c PATH` on macOS) immediately before an upload
+compares the bytes that were cleared against the bytes about to be
+published. Point it outside the checkout
 (`--manifest "${TMPDIR:-/tmp}/dist-digests.txt"`) so the `git status
 --short` above stays clean.
 
 Anything already at `PATH` is deleted before the audit starts, so a failed
 run cannot leave an earlier run's manifest for the next step to read as
-current. `PATH` inside `dist/` is refused outright: the one-sdist-one-wheel
-check has already run by the time the manifest is written, so a manifest
-there would be a third entry nothing ever inspected and every upload of the
-whole directory would take.
+current. `PATH` inside `dist/` is refused outright, by whatever route it
+gets there: the one-sdist-one-wheel check has already run by the time the
+manifest is written, so a manifest there would be a third entry nothing
+ever inspected. That question is settled before the deletion, and if it
+cannot be answered — the interpreter is missing or fails — the audit stops
+without removing anything.
 
 Then run the MCP server out of the wheel itself, in a virtual environment
 that has nothing else in it (`smoke-env/Scripts/` on Windows):
@@ -79,20 +86,50 @@ Confirm the source distribution and wheel do not include credentials, local
 planning files, private deployment notes, or institution-specific data. The
 audit script also unpacks and scans both built artifacts.
 
-Before it unpacks either one it reads the archive's member list and refuses
-the whole archive if the list holds anything the scans would not then read:
-a symbolic or hard link, a device or a FIFO; a name listed twice, or two
-names that differ only in letter case, where the later member overwrites
-the earlier; an absolute path or one that climbs out with `..`. It does
-this from the list rather than from what lands on disk because the disk
-gives a different answer on each platform — one `tar` recreates a link,
-another copies the target in its place or stops because the target is
-missing, and unpacking a wheel writes a link entry out as an ordinary file.
-The members are then written out by the audit itself, each to a new file,
-and the files on disk are compared with the names in the list, so a member
-that did not arrive under its own name fails the audit instead of going
-unread. No `tar` or `unzip` is involved, so what a member list is judged to
-hold does not depend on the platform the audit runs on.
+The scans read what unpacks, so the audit first requires each archive to be
+nothing but its members, laid out the way `python -m build` lays them out,
+and refuses the whole archive otherwise. It does not try to make sense of
+every way an archive can be put together; it asks for the plain shape and
+turns the rest away:
+
+- An sdist is one gzip stream, with no header field but the file name,
+  holding one tar archive that ends at its end marker. A second stream or a
+  second archive after the first would never be listed, let alone read.
+- A wheel is its entries end to end, then its directory and end record: no
+  archive or entry comment, no extra field, nothing before, between or
+  after. Each entry's compressed bytes must end where its records say and
+  inflate to the length and checksum they give, because a reader stops at
+  the declared size and never sees what was stored past it.
+- A member is a regular file or an empty directory, under a relative path
+  of its own. A symbolic or hard link, a device, a FIFO or a sparse file is
+  refused; so is a tar member with an extended header beyond the few a
+  plain file needs, a name listed twice or twice but for letter case (the
+  later member overwrites the earlier), an absolute path, a drive letter,
+  a path that climbs out with `..`, and a name with a NUL or a line break
+  in it.
+
+It judges all of that from the archive's own records rather than from what
+lands on disk, because the disk gives a different answer on each platform —
+one `tar` recreates a link, another copies the target in its place or stops
+because the target is missing, and unpacking a wheel writes a link entry
+out as an ordinary file. Nothing is written until the whole list has
+passed. The members are then written out by the audit itself, each to a
+new file, and the files on disk are compared with the names in the list, so
+a member that did not arrive under its own name fails the audit instead of
+going unread. No `tar` or `unzip` is involved, so what an archive is judged
+to hold does not depend on the platform the audit runs on.
+
+What is left of an sdist once its members' bodies are set aside — the gzip
+header, the fields and padding of each tar header — is scanned for the
+leak-shaped patterns as it stands. A wheel that has passed the checks above
+has nothing left over to scan: every byte of it is a member's body, a
+member's name, or a fixed field a few bytes long.
+
+A tar header also records the account and group that built it. On Linux
+and macOS those are the names of whoever ran the build, and they are
+published with the sdist. The audit prints them and does not fail on them:
+the build that reaches PyPI runs as the CI runner's account. If you build
+a release by hand, read that line of the output.
 
 Files carrying a NUL byte — the tracked screenshot, and any compiled member
 of an artifact — are scanned too, but only for the leak-shaped patterns: a
@@ -111,13 +148,31 @@ between every two characters of anything inside it. The audit detects wide
 text, decodes it, and scans the result with the full pattern set, listing
 what it decoded and in which encoding.
 
+Deciding that a file is prose is deliberately strict, and looking for a
+token is not allowed to wait on it. A file that opens with a byte-order
+mark is decoded as far as it goes and scanned for the leak-shaped patterns
+even if it is cut off mid-character or is mostly not printable, and every
+file with a NUL byte is scanned for them a second time with its NUL bytes
+taken out.
+
 Names are scanned as well as contents — a secret can be the file name — and
 so are the targets of symbolic links, which are never followed: the target
 string is the whole of what git stores and what an archive ships, so
 reading through a link scans some other file and leaves the link itself
-unexamined. A link inside a built artifact fails the audit outright, since
-a member that is not a regular file is a member nothing opened; its target
-is not printed.
+unexamined. A link's name and its target are two separate strings to the
+scans, so a link called `.env` is still a file called `.env`. Inside an
+artifact the names come from the archive's own list, directories included,
+and a link there fails the audit outright; its target is not printed. A
+tracked file whose name has a line break in it fails too, because names
+are reported by line.
+
+A few things are let through on purpose: an example hostname, the
+placeholder home directory `/home/user/`, the commit an action is pinned
+to, and the hashes in a lock file or a wheel's `RECORD`. Each excuses the
+one value it matches and nothing else on the line, so a real hostname
+beside an example one is still a finding, and so is a password in the
+comment after a pinned action. The exception for hashes covers a bare hex
+run in such a file; it is never applied to a name.
 
 A finding says where and which pattern, and never what the text was. It
 prints the file and the line number — just the file, for one read as binary
@@ -178,13 +233,16 @@ The workflow builds the distributions once, then audits them, checks their
 metadata, runs the tests, smoke-tests the wheel's MCP server, and publishes
 those same files.
 
-The audit writes a digest manifest, which is verified twice: at the end of
-the build job, immediately before the upload, and again in the publish job
-after the download, on the other runner. Both checks compare membership as
-well as digests, so a file that appeared in `dist/` after the audit fails
-there instead of being published. The steps in between — the editable
-install and the test suite — run code from the tree, which is why a printed
-digest that nothing compares is not enough.
+The audit writes a digest manifest, and the build job stores it as an
+artifact in the very next step — before the editable install and the test
+suite, which run code from the tree as the same user. The publish job
+downloads that stored copy and the distributions, and checks one against
+the other before it uploads anything; that is the check a release rests
+on. The build job also compares `dist/` with its own copy of the manifest
+just before uploading the distributions, which fails earlier and says why,
+but proves less. Both checks compare membership as well as digests, so a
+file that appeared in `dist/` after the audit fails there instead of being
+published.
 
 A `workflow_dispatch` run against a tag publishes, exactly as a tag push
 does; the publish job is gated on the ref being a tag, not on how the run
