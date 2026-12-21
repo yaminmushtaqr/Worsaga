@@ -18,6 +18,8 @@ from worsaga.cli import main
 from worsaga.config import MoodleConfig
 from worsaga.redact import decoded_readings, known_secrets
 
+from conftest import ReadOnlyStore
+
 SITE = "https://moodle.test.invalid"
 OTHER_SITE = "https://other.test.invalid"
 STORE_TOKEN = "token-kept-in-the-store-0001"
@@ -1340,6 +1342,112 @@ class TestWindowsCredentialManager:
         code, _, err = _run(["logout"], capsys)
         assert code == 0, err
         assert windows_vault == {}
+
+
+@pytest.fixture
+def vault(package_backend, memory_vault, monkeypatch):
+    """Windows Credential Manager's rules in memory, behind the real backend.
+
+    Found and judged the real way, so the backend is set to keep entries
+    on this machine unless ``KEYRING_PROPERTY_PERSIST`` says otherwise;
+    a test that wants another setting builds its own.
+    """
+    monkeypatch.delenv("KEYRING_PROPERTY_PERSIST", raising=False)
+    package_backend(memory_vault.backend(monkeypatch))
+    return memory_vault
+
+
+def _hold(vault, token, persistence, *, service=SERVICE, user=USER):
+    vault.credentials[service.casefold()] = {
+        "TargetName": service, "UserName": user,
+        "CredentialBlob": token, "Persist": persistence,
+    }
+
+
+SESSION, LOCAL_MACHINE = 1, 2
+COPY = f"{USER}@{SERVICE}"
+
+
+def _refuse_the_file(monkeypatch):
+    def refuse(*args, **kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(config, "write_private_file", refuse)
+
+
+class TestWindowsPersistenceIsReadNotAssumed:
+    def test_moving_rewrites_an_equal_token_kept_only_until_sign_out(
+        self, vault, config_path,
+    ):
+        """Moving takes the file's copy away: the one left must last."""
+        _hold(vault, FILE_TOKEN, SESSION)
+        _write(config_path, url=SITE, userid=42, token=FILE_TOKEN)
+
+        result = config.move_token_to_store()
+
+        assert result["moved"] is True
+        assert vault.held() == {SERVICE: (USER, FILE_TOKEN, LOCAL_MACHINE)}
+        assert "token" not in json.loads(config_path.read_text())
+
+    def test_a_failed_setup_gives_back_the_persistence_the_token_had(
+        self, monkeypatch, package_backend, memory_vault, config_path,
+    ):
+        """Not the session-only one the backend is now set to."""
+        monkeypatch.setenv("KEYRING_PROPERTY_PERSIST", "session")
+        package_backend(memory_vault.backend(monkeypatch))
+        _hold(memory_vault, FILE_TOKEN, LOCAL_MACHINE)
+        _refuse_the_file(monkeypatch)
+
+        with pytest.raises(PermissionError):
+            MoodleConfig.write_config(SITE, STORE_TOKEN, 42, token_storage="keyring")
+
+        assert memory_vault.held() == {SERVICE: (USER, FILE_TOKEN, LOCAL_MACHINE)}
+
+
+class TestTheCopyWindowsMovesAside:
+    def test_is_removed_when_the_write_itself_fails(self, vault):
+        """The backend moved the earlier token aside before it failed."""
+        _hold(vault, FILE_TOKEN, LOCAL_MACHINE)
+        vault.fail_write.add(SERVICE.casefold())
+
+        with pytest.raises(credstore.CredentialStoreError, match="left as it was"):
+            credstore.save_token(SERVICE, USER, STORE_TOKEN)
+
+        assert vault.held() == {SERVICE: (USER, FILE_TOKEN, LOCAL_MACHINE)}
+
+    def test_one_that_cannot_be_removed_after_putting_back_is_said(
+        self, vault, monkeypatch, config_path,
+    ):
+        """Not "taken back out" while the new token is still there."""
+        _hold(vault, FILE_TOKEN, LOCAL_MACHINE)
+        vault.fail_delete.add(COPY.casefold())
+        _refuse_the_file(monkeypatch)
+
+        with pytest.raises(OSError) as caught:
+            MoodleConfig.write_config(SITE, STORE_TOKEN, 42, token_storage="keyring")
+
+        assert COPY in str(caught.value)
+        assert "still in" in str(caught.value)
+        assert STORE_TOKEN not in str(caught.value)
+        assert vault.held()[SERVICE] == (USER, FILE_TOKEN, LOCAL_MACHINE)
+
+
+class TestAChainStoresOnlyWhereItWasChecked:
+    def test_moving_never_lands_in_a_store_set_to_forget_at_sign_out(
+        self, monkeypatch, package_backend, memory_vault, config_path,
+    ):
+        """The chain's first store only reads; the vault behind it was
+        never checked, and is set to keep entries until sign-out."""
+        monkeypatch.setenv("KEYRING_PROPERTY_PERSIST", "session")
+        package_backend(ReadOnlyStore(), memory_vault.backend(monkeypatch))
+        _write(config_path, url=SITE, userid=42, token=FILE_TOKEN)
+        before = config_path.read_bytes()
+
+        with pytest.raises(credstore.CredentialStoreError):
+            config.move_token_to_store()
+
+        assert memory_vault.held() == {}
+        assert config_path.read_bytes() == before
 
 
 # ── logout removes the entry setup wrote ──────────────────────────

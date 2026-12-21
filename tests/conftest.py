@@ -48,6 +48,7 @@ to reach the real network. `urlopen` stays blocked anyway, because it is
 the name any *other* module (or a future one) would reach for.
 """
 
+import types
 import urllib.request
 
 import pytest
@@ -105,6 +106,147 @@ class MemoryCredentialStore:
         if (service, username) not in self.entries:
             raise LookupError("no such entry")
         del self.entries[(service, username)]
+
+
+class MemoryWindowsVault:
+    """Windows Credential Manager's rules, kept in memory, for the real backend.
+
+    One credential per target name, target names compared without regard
+    to case, and each credential written with the persistence it was
+    given. :meth:`backend` returns the ``keyring`` package's own
+    ``WinVaultKeyring`` reading and writing here instead of the machine's
+    Credential Manager, on any platform. ``fail_write`` and
+    ``fail_delete`` name targets whose write or removal is refused.
+    """
+
+    CRED_TYPE_GENERIC = 1
+    CRED_PERSIST_SESSION = 1
+    CRED_PERSIST_LOCAL_MACHINE = 2
+    CRED_PERSIST_ENTERPRISE = 3
+
+    def __init__(self):
+        self.credentials: dict[str, dict] = {}
+        self.fail_write: set[str] = set()
+        self.fail_delete: set[str] = set()
+
+    def held(self) -> dict[str, tuple[str, str, int]]:
+        """``{target: (user name, secret, persistence)}``."""
+        return {
+            found["TargetName"]: (
+                found["UserName"], found["CredentialBlob"], found["Persist"],
+            )
+            for found in self.credentials.values()
+        }
+
+    def backend(self, monkeypatch):
+        windows = pytest.importorskip("keyring.backends.Windows")
+        vault = self
+
+        class CredError(Exception):
+            def __init__(self, winerror, funcname):
+                super().__init__(winerror, funcname, "Element not found.")
+                self.winerror, self.funcname = winerror, funcname
+
+        class Api:
+            CRED_TYPE_GENERIC = vault.CRED_TYPE_GENERIC
+            CRED_PERSIST_SESSION = vault.CRED_PERSIST_SESSION
+            CRED_PERSIST_LOCAL_MACHINE = vault.CRED_PERSIST_LOCAL_MACHINE
+            CRED_PERSIST_ENTERPRISE = vault.CRED_PERSIST_ENTERPRISE
+
+            @staticmethod
+            def CredRead(Type, TargetName):  # noqa: N802, N803 - the API's names
+                found = vault.credentials.get(TargetName.casefold())
+                if found is None:
+                    raise CredError(1168, "CredRead")
+                return {
+                    **found,
+                    "CredentialBlob": found["CredentialBlob"].encode("utf-16"),
+                }
+
+            @staticmethod
+            def CredWrite(credential, flags):  # noqa: N802 - the API's name
+                if credential["TargetName"].casefold() in vault.fail_write:
+                    raise CredError(5, "CredWrite")
+                vault.credentials[credential["TargetName"].casefold()] = {
+                    key: credential[key] for key in (
+                        "TargetName", "UserName", "CredentialBlob", "Persist",
+                    )
+                }
+
+            @staticmethod
+            def CredDelete(Type, TargetName):  # noqa: N802, N803 - the API's names
+                if TargetName.casefold() in vault.fail_delete:
+                    raise CredError(5, "CredDelete")
+                if vault.credentials.pop(TargetName.casefold(), None) is None:
+                    raise CredError(1168, "CredDelete")
+
+        monkeypatch.setattr(windows, "win32cred", Api, raising=False)
+        monkeypatch.setattr(
+            windows, "pywintypes", types.SimpleNamespace(error=CredError),
+            raising=False,
+        )
+        # Its priority asks for the Windows API, which other platforms lack.
+        monkeypatch.setattr(windows.WinVaultKeyring, "priority", 5)
+        return windows.WinVaultKeyring()
+
+
+@pytest.fixture
+def memory_vault():
+    return MemoryWindowsVault()
+
+
+#: The real backend lookup, captured at import, before any fixture
+#: replaces it.
+REAL_FIND_BACKEND = credstore_module._find_backend
+
+
+class ReadOnlyStore:
+    """A store that reads and never writes, as package-index keyrings do.
+
+    It refuses a write as not implemented, which is what the package's
+    chainer takes as "ask the next store", and it ranks above Windows
+    Credential Manager, as the real ones do.
+    """
+
+    name = "read-only index keyring"
+    priority = 9
+
+    def get_password(self, service, username):
+        return None
+
+    def set_password(self, service, username, password):
+        raise NotImplementedError
+
+    def delete_password(self, service, username):
+        raise NotImplementedError
+
+
+@pytest.fixture
+def package_backend(monkeypatch):
+    """Make the ``keyring`` package's choice *backend*, found the real way.
+
+    ``install(backend)`` sets the package's current backend and puts the
+    real ``credstore._find_backend`` back, so the backend is judged and
+    used exactly as it would be on a machine. ``install(*members)`` with
+    more than one makes it the package's own chainer over *members*.
+    """
+    pytest.importorskip("keyring")
+    import keyring.backend
+    import keyring.core
+    from keyring.backends import chainer
+
+    def install(*members):
+        backend = members[0]
+        if len(members) > 1:
+            monkeypatch.setattr(
+                keyring.backend, "get_all_keyring", lambda: list(members),
+            )
+            backend = chainer.ChainerBackend()
+        monkeypatch.setattr(keyring.core, "_keyring_backend", backend)
+        monkeypatch.setattr(credstore_module, "_find_backend", REAL_FIND_BACKEND)
+        return backend
+
+    return install
 
 
 @pytest.fixture

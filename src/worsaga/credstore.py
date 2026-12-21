@@ -19,9 +19,11 @@ the user, because installing the extra asked for the token to be kept
 out of plain text. The package can also load and still have nowhere
 safe to put a secret: when it finds no real store it falls back to
 backends that refuse every operation or keep nothing, and third-party
-backends exist that keep secrets in a plain-text file. So the backend
-that would actually write — the first one of a chain, when the package
-chains several — must be one the package itself recommends (its
+backends exist that keep secrets in a plain-text file. So one backend
+is chosen — the first of a chain, when the package chains several —
+and every read, write, check and removal goes to it directly, never
+through the chain, which would pass a write that backend refuses on
+to the next. It must be one the package itself recommends (its
 ``keyring.core.recommended`` test: a priority of at least 1), and none
 in the chain may be a known plain-text one. On Windows that backend is
 told to keep the entry on this machine rather than roam it with the
@@ -42,10 +44,13 @@ written or removed.
 
 **What is never lost.** Before an entry is replaced, what it holds is
 read and registered; when the write or the check that it reads back
-fails, that is put back (some backends delete before they add) and the
-restore is checked. Windows Credential Manager's backend copies an
-entry it is about to replace to a second name; once the replacement is
-in place and reads back, that copy is removed too.
+fails, that is put back (some backends delete before
+they add) and the restore is checked. In Windows Credential Manager the
+persistence an entry has is read from the entry rather than assumed, a
+rewrite is checked for it, and what is put back keeps the persistence
+it had. Windows Credential Manager's backend copies an entry it is
+about to replace to a second name; that copy is removed whichever way
+the write ends, and said when it cannot be.
 
 **What an error may say.** A token is registered with the output
 redactor before it is handed to a backend, and the moment a backend
@@ -171,7 +176,10 @@ class SavedToken:
 
     *previous* is what the entry held before, or None; *changed* is
     False when it already held the token and nothing was written.
-    *notes* are lines worth telling the user.
+    *notes* are lines worth telling the user. *previous_persistence* is
+    how long Windows Credential Manager was keeping what the entry held
+    (its own number for it; None for another store, or an empty entry),
+    and *store* the backend that was written, which undoing uses again.
     """
 
     service: str
@@ -180,6 +188,8 @@ class SavedToken:
     previous: str | None = field(default=None, repr=False)
     changed: bool = True
     notes: tuple[str, ...] = ()
+    previous_persistence: int | None = None
+    store: Any = field(default=None, repr=False, compare=False)
 
 
 class _Unavailable(Exception):
@@ -278,19 +288,22 @@ def _backend_name(backend: Any) -> str:
     return str(name or type(backend).__name__)
 
 
-def _chained(backend: Any) -> list[Any]:
-    """The backends a chaining backend passes requests to, in order; else []."""
+_NOT_A_CHAIN = object()
+
+
+def _chained(backend: Any) -> list[Any] | None:
+    """The backends a chaining backend passes requests to, in order.
+
+    None for a backend that does not chain; an empty list for one that
+    does and whose backends cannot be listed.
+    """
     try:
-        members = getattr(backend, "backends", None)
-    except Exception:  # noqa: BLE001 - not a chain, then
+        members = getattr(backend, "backends", _NOT_A_CHAIN)
+    except Exception:  # noqa: BLE001 - a chain that will not say what it chains
         return []
+    if members is _NOT_A_CHAIN:
+        return None
     return list(members) if isinstance(members, (list, tuple)) else []
-
-
-def _writer(backend: Any) -> Any:
-    """The backend that writes an entry: the first of a chain, or itself."""
-    members = _chained(backend)
-    return members[0] if members else backend
 
 
 def _plain_text(backend: Any) -> bool:
@@ -357,6 +370,16 @@ def _priority(backend: Any) -> float:
 def _find_backend() -> Any:
     """Return the backend to use, or raise :class:`_Unavailable`.
 
+    The one backend every read, write, check and removal goes to. When
+    the package chains several stores, that is the first of the chain,
+    used directly and never through the chain: the chain hands a write
+    the first store refuses as not implemented (a store that only reads,
+    as some package indexes' are) on to the next one, which nothing here
+    has checked, so the store that was judged fit would not be the one
+    that kept the token. A store that only reads therefore makes saving
+    fail and say so, and a chain whose stores cannot be listed is one
+    whose writer cannot be told, and is not used.
+
     The single seam the test suite replaces, so no test can reach the
     store of the machine it runs on.
     """
@@ -383,7 +406,8 @@ def _find_backend() -> Any:
         )
     try:
         backend = keyring.get_keyring()
-        members = _chained(backend) or [backend]
+        chained = _chained(backend)
+        members = chained or [backend]
         priorities = [_priority(backend), *(_priority(m) for m in members)]
     except Exception as exc:  # noqa: BLE001 - any backend can fail its own way
         failure = _describe(exc)
@@ -401,6 +425,13 @@ def _find_backend() -> Any:
             f"store it can use here (it fell back to "
             f"{_backend_name(writer)}, which keeps nothing)",
         )
+    if chained == []:
+        raise _Unavailable(
+            UNUSABLE,
+            f"the keyring package would use {_backend_name(backend)}, which "
+            "passes the token on to other credential stores without saying "
+            "which, so which one would keep it cannot be told",
+        )
     plain = [m for m in (backend, *members) if _plain_text(m)]
     if plain:
         raise _Unavailable(
@@ -415,7 +446,7 @@ def _find_backend() -> Any:
             "it does not itself recommend (its priority is below 1)",
         )
     _keep_on_this_machine(writer)
-    return backend
+    return writer
 
 
 def status() -> StoreStatus:
@@ -424,9 +455,8 @@ def status() -> StoreStatus:
         backend = _find_backend()
     except _Unavailable as missing:
         return StoreStatus(missing.state, reason=missing.reason)
-    writer = _writer(backend)
     return StoreStatus(
-        READY, backend=_backend_name(writer), persistence=_persistence(writer),
+        READY, backend=_backend_name(backend), persistence=_persistence(backend),
     )
 
 
@@ -466,7 +496,7 @@ def _read(
         failure = _kind(exc)
     if failure is not None:
         raise CredentialStoreError(
-            f"{_backend_name(_writer(backend))} could not read the entry "
+            f"{_backend_name(backend)} could not read the entry "
             f"({failure}; what it said is not repeated, since it could "
             f"include the {what})"
         )
@@ -474,7 +504,7 @@ def _read(
         return None
     if not isinstance(value, str):
         raise CredentialStoreError(
-            f"{_backend_name(_writer(backend))} returned something other "
+            f"{_backend_name(backend)} returned something other "
             "than text for the entry"
         )
     remember_secret(value)
@@ -494,72 +524,145 @@ def read_token(
     return _read(_require_backend(), service, username, what=what)
 
 
-def _displaced(backend: Any, service: str, username: str) -> tuple[Any, str] | None:
-    """Where the backend keeps the copy it makes of an entry it replaces.
+def _number(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _persist_setting(backend: Any) -> int | None:
+    """The persistence *backend* writes with, in Windows' own numbers.
+
+    None for a store with no such setting, or one that cannot be read.
+    """
+    if not hasattr(type(backend), "persist"):
+        return None
+    try:
+        return _number(backend.persist)
+    except Exception:  # noqa: BLE001 - unknown, then
+        return None
+
+
+def _entry_persistence(backend: Any, service: str, username: str) -> int | None:
+    """The persistence the entry itself has now, in Windows' own numbers.
+
+    Read from the credential, found the way the package's Windows backend
+    finds it to read the password: an entry written earlier (by hand, by
+    another program, under another setting) keeps what it was written
+    with, whatever the backend is set to now. None for a store with no
+    such setting, for no entry, and for one that cannot be read this way.
+    """
+    if _persist_setting(backend) is None:
+        return None
+    resolve = getattr(backend, "_resolve_credential", None)
+    if not callable(resolve):
+        return None
+    try:
+        found = resolve(service, username)
+    except Exception:  # noqa: BLE001 - unknown, then
+        return None
+    return _number(found.get("Persist")) if isinstance(found, dict) else None
+
+
+def _persistence_kept(
+    backend: Any, service: str, username: str, wanted: int | None,
+) -> bool:
+    """Whether the entry has the persistence *wanted*, as far as can be told."""
+    if wanted is None:
+        return True
+    return _entry_persistence(backend, service, username) in (None, wanted)
+
+
+def _write(
+    backend: Any, service: str, username: str, value: str,
+    *, persistence: int | None = None,
+) -> None:
+    """Write one entry; with *persistence*, for this write only."""
+    if persistence is None or _persist_setting(backend) is None:
+        backend.set_password(service, username, value)
+        return
+    setting = backend.persist
+    backend.persist = persistence
+    try:
+        backend.set_password(service, username, value)
+    finally:
+        backend.persist = setting
+
+
+def _drop_displaced(
+    backend: Any, service: str, username: str, value: str | None, *, whose: str,
+) -> str | None:
+    """Remove the copy of *value* a replacement left aside; None once gone.
 
     Windows Credential Manager holds one credential per service name, so
     the package's Windows backend moves an existing one aside, to
     ``<user name>@<service>``, before writing another under the name —
-    the same user name included. ``(writer, that name)``, or None for a
-    backend that keeps no such copy.
+    the same user name included. Only a copy holding exactly *value* is
+    removed. Otherwise a sentence saying where it still is, *whose*
+    naming it.
     """
-    writer = _writer(backend)
-    compound = getattr(type(writer), "_compound_name", None)
+    if value is None:
+        return None
+    compound = getattr(type(backend), "_compound_name", None)
     if not callable(compound):
         return None
-    return writer, compound(username, service)
-
-
-def _drop_displaced(
-    backend: Any, service: str, username: str, value: str | None,
-) -> tuple[str, ...]:
-    """Remove the copy of *value* a replacement left aside; notes if it stayed."""
-    if value is None:
-        return ()
-    found = _displaced(backend, service, username)
-    if found is None:
-        return ()
-    writer, target = found
+    target = compound(username, service)
     try:
-        held = writer.get_password(target, username)
+        held = backend.get_password(target, username)
         if held is None:
-            return ()
+            return None
         remember_secret(held)
         if held != value:
-            return ()
-        writer.delete_password(target, username)
-        if writer.get_password(target, username) is None:
-            return ()
+            return None
+        backend.delete_password(target, username)
+        if backend.get_password(target, username) is None:
+            return None
     except Exception:  # noqa: BLE001 - said below, without the backend's words
         pass
     return (
-        f"An earlier token is still in {_backend_name(writer)} as "
-        f"'{target}' for '{username}', where nothing reads it. Remove it "
-        "with your system's credential manager.",
+        f"{whose} is still in {_backend_name(backend)} as '{target}' for "
+        f"'{username}', where nothing reads it. Remove it with your "
+        "system's credential manager."
     )
+
+
+def _and(sentence: str | None) -> str | None:
+    """*sentence* as the tail of an error message, or None for none."""
+    return None if sentence is None else f"and {sentence[:1].lower()}{sentence[1:]}"
 
 
 def _put_back(
     backend: Any, service: str, username: str, previous: str | None,
-    *, written: str,
+    *, written: str, persistence: int | None, label: str = "token",
 ) -> str | None:
     """Return the entry to *previous* (None: no entry). None if done, else why not.
 
     Called after a write that did not take, or did and must be undone.
     An entry that held nothing before is removed; one that held a token
-    is given it back. Each is checked by reading the entry again.
+    is given it back, with the persistence it had then (*persistence*,
+    None where there is no such thing) rather than the one the store is
+    set to now. Each is checked by reading the entry again. A copy the
+    store moved aside on the way, of what the entry held when it was
+    written over, is removed as well, on every path, and said when it
+    cannot be: an early write that failed may already have moved the
+    earlier token aside, and putting it back moves aside what was
+    written.
     """
     try:
         current = _read(backend, service, username)
     except CredentialStoreError:
         current = written
-    if current == previous:
-        return None
+    if current == previous and (
+        previous is None
+        or _persistence_kept(backend, service, username, persistence)
+    ):
+        return _and(_drop_displaced(
+            backend, service, username, previous,
+            whose=f"A copy of the earlier {label}",
+        ))
     try:
         if previous is None:
             backend.delete_password(service, username)
         else:
-            backend.set_password(service, username, previous)
+            _write(backend, service, username, previous, persistence=persistence)
         after = _read(backend, service, username)
     except CredentialStoreError as exc:
         return f"and checking it failed: {exc}"
@@ -569,9 +672,17 @@ def _put_back(
     else:
         failure = None
     if after == previous:
-        if previous is not None:
-            _drop_displaced(backend, service, username, written)
-        return None
+        if previous is None:
+            return None
+        if not _persistence_kept(backend, service, username, persistence):
+            return (
+                f"and the {label} the entry held before was put back, but "
+                "not with the persistence it had"
+            )
+        return _and(_drop_displaced(
+            backend, service, username, written,
+            whose=f"The {label} that was being stored",
+        ))
     if previous is None:
         return (
             "and the entry it made could not be removed again"
@@ -580,9 +691,46 @@ def _put_back(
             "credential manager"
         )
     return (
-        "and the token the entry held before could not be put back"
+        f"and the {label} the entry held before could not be put back"
         + (f" ({failure})" if failure else "")
     )
+
+
+def _store_and_check(
+    backend: Any, service: str, username: str, token: str,
+    *, label: str, wanted: int | None,
+) -> str | None:
+    """Write *token* and read it back: None when the entry holds it, else why not."""
+    name = _backend_name(backend)
+    try:
+        backend.set_password(service, username, token)
+    except NotImplementedError:
+        # How a store that only reads refuses; a chain would pass the
+        # write on to the next store, which nothing here has checked.
+        return (
+            f"could not store the {label} in {name}: it only reads entries "
+            "and keeps no new ones. It is the credential store the keyring "
+            "package puts first here, and the only one Worsaga has checked, "
+            f"so the {label} was not handed on to another. To use another "
+            "store, name it in PYTHON_KEYRING_BACKEND for every Worsaga run"
+        )
+    except Exception as exc:  # noqa: BLE001 - restated, without a chain
+        return f"could not store the {label} in {name}: {_describe(exc)}"
+    try:
+        readback = _read(backend, service, username, what=label)
+    except CredentialStoreError as exc:
+        return f"could not store the {label} in {name}: {exc}"
+    if readback != token:
+        return (
+            f"{name} did not give back the {label} it was given, so it was "
+            "not kept there"
+        )
+    if not _persistence_kept(backend, service, username, wanted):
+        return (
+            f"{name} did not keep the {label} with the persistence it was "
+            "set to, so it was not kept there"
+        )
+    return None
 
 
 def save_token(
@@ -594,40 +742,50 @@ def save_token(
     exactly *token*: an entry that cannot be read back is no place to
     keep the only copy of anything. What the entry held before is read
     first, and is what it holds again after any failure — never simply
-    deleted. Returns a :class:`SavedToken` for :func:`undo_save`. *what*
-    names the secret in a message, as for :func:`read_token`.
+    deleted. Returns a :class:`SavedToken` for
+    :func:`undo_save`. *what* names the secret in a message, as for
+    :func:`read_token`.
+
+    In Windows Credential Manager the persistence the entry has is read
+    too, not assumed: an entry that already holds *token* is written
+    again when it is kept for another length of time than the backend is
+    set to keep it (until sign-out, say, where the backend is set to keep
+    it on this machine), and is checked afterwards like the token.
     """
     remember_secret(token)
     _check_entry(service, username)
     backend = _require_backend()
-    name = _backend_name(_writer(backend))
+    name = _backend_name(backend)
     label = what
     previous = _read(backend, service, username, what=label)
-    if previous == token:
-        return SavedToken(service, username, name, previous, changed=False)
-    failure = None
-    try:
-        backend.set_password(service, username, token)
-    except Exception as exc:  # noqa: BLE001 - restated below, without a chain
-        failure = _describe(exc)
-    readback = None
-    if failure is None:
-        try:
-            readback = _read(backend, service, username, what=label)
-        except CredentialStoreError as exc:
-            failure = str(exc)
-    if failure is None and readback == token:
-        notes = _drop_displaced(backend, service, username, previous)
-        return SavedToken(service, username, name, previous, notes=notes)
-    what = (
-        f"could not store the {label} in {name}: {failure}" if failure
-        else f"{name} did not give back the {label} it was given, so it was "
-             "not kept there"
+    persistence = (
+        None if previous is None
+        else _entry_persistence(backend, service, username)
     )
-    problem = _put_back(backend, service, username, previous, written=token)
+    wanted = _persist_setting(backend)
+    if previous == token and persistence in (None, wanted):
+        return SavedToken(
+            service, username, name, previous, changed=False,
+            previous_persistence=persistence, store=backend,
+        )
+    failure = _store_and_check(
+        backend, service, username, token, label=label, wanted=wanted,
+    )
+    if failure is None:
+        note = _drop_displaced(
+            backend, service, username, previous, whose=f"An earlier {label}",
+        )
+        return SavedToken(
+            service, username, name, previous, notes=(note,) if note else (),
+            previous_persistence=persistence, store=backend,
+        )
+    problem = _put_back(
+        backend, service, username, previous,
+        written=token, persistence=persistence, label=label,
+    )
     if problem is None:
-        raise CredentialStoreError(f"{what}; the entry was left as it was")
-    raise CredentialStoreError(f"{what}, {problem}")
+        raise CredentialStoreError(f"{failure}; the entry was left as it was")
+    raise CredentialStoreError(f"{failure}, {problem}")
 
 
 def undo_save(saved: SavedToken, token: str) -> None:
@@ -636,11 +794,14 @@ def undo_save(saved: SavedToken, token: str) -> None:
     For a write that must not stand — the config file that was to point
     to it could not be written. Only an entry that still holds *token*
     is changed: anything else has been changed since by someone else.
-    Raises :class:`CredentialStoreError` when it cannot be done.
+    The backend written is the one put back, and what the entry held is
+    given back with the persistence it had. Raises
+    :class:`CredentialStoreError` when it cannot be done, a copy left
+    aside that could not be removed included.
     """
     if not saved.changed:
         return
-    backend = _require_backend()
+    backend = saved.store if saved.store is not None else _require_backend()
     current = _read(backend, saved.service, saved.username)
     if current != token:
         raise CredentialStoreError(
@@ -648,7 +809,8 @@ def undo_save(saved: SavedToken, token: str) -> None:
             "it was left alone"
         )
     problem = _put_back(
-        backend, saved.service, saved.username, saved.previous, written=token,
+        backend, saved.service, saved.username, saved.previous,
+        written=token, persistence=saved.previous_persistence,
     )
     if problem is not None:
         raise CredentialStoreError(f"the store was not returned to how it was, {problem}")
@@ -666,12 +828,14 @@ def delete_token(
     """
     _check_entry(service, username)
     backend = _require_backend()
-    name = _backend_name(_writer(backend))
+    name = _backend_name(backend)
     if _read(backend, service, username, what=what) is None:
         return False
     failure = None
     try:
         backend.delete_password(service, username)
+    except NotImplementedError:
+        failure = "it only reads entries and removes none"
     except Exception as exc:  # noqa: BLE001 - restated below, without a chain
         failure = _describe(exc)
     if failure is not None:

@@ -19,6 +19,8 @@ from worsaga import credstore
 from worsaga.credstore import CredentialStoreError
 from worsaga.redact import known_secrets, redact_text
 
+from conftest import MemoryCredentialStore, ReadOnlyStore
+
 SITE = "https://moodle.test.invalid"
 TOKEN = "store-token-" + "0123456789"
 OLD_TOKEN = "an-older-token-" + "0123456789"
@@ -535,6 +537,94 @@ class TestReadingSavingDeleting:
     def test_no_store_is_an_error_saying_why(self):
         with pytest.raises(CredentialStoreError, match="not installed"):
             credstore.save_token(SERVICE, USER, TOKEN)
+
+
+class _Weak(MemoryCredentialStore):
+    """A store the package itself would not recommend."""
+
+    name = "weak file keyring"
+    priority = 0.5
+
+
+class TestAChainIsWrittenOnlyWhereItWasChecked:
+    """The package's own chainer hands a write its first store refuses as
+    not implemented on to the next store, which nothing had checked."""
+
+    def test_a_store_that_only_reads_is_not_passed_over(
+        self, package_backend, memory_vault, monkeypatch,
+    ):
+        monkeypatch.delenv("KEYRING_PROPERTY_PERSIST", raising=False)
+        package_backend(ReadOnlyStore(), memory_vault.backend(monkeypatch))
+
+        assert credstore.status().backend == ReadOnlyStore.name
+        with pytest.raises(CredentialStoreError, match="only reads entries") as caught:
+            credstore.save_token(SERVICE, USER, TOKEN)
+
+        assert memory_vault.held() == {}
+        assert TOKEN not in str(caught.value)
+
+    def test_nor_is_a_weaker_store_behind_it_written(self, package_backend):
+        weak = _Weak()
+        package_backend(ReadOnlyStore(), weak)
+
+        with pytest.raises(CredentialStoreError):
+            credstore.save_token(SERVICE, USER, TOKEN)
+
+        assert weak.entries == {}
+
+    def test_the_feedback_key_is_held_to_the_same_store(
+        self, package_backend, memory_vault, monkeypatch,
+    ):
+        package_backend(ReadOnlyStore(), memory_vault.backend(monkeypatch))
+        key_service, key_user = credstore.key_entry_name(SERVICE, USER)
+
+        with pytest.raises(CredentialStoreError, match="feedback key"):
+            credstore.save_token(
+                key_service, key_user, "k" * 64, what="feedback key",
+            )
+
+        assert memory_vault.held() == {}
+
+    def test_the_first_store_is_the_only_one_read_written_and_tidied(
+        self, package_backend, memory_vault, monkeypatch,
+    ):
+        monkeypatch.delenv("KEYRING_PROPERTY_PERSIST", raising=False)
+        other = MemoryCredentialStore()
+        package_backend(memory_vault.backend(monkeypatch), other)
+
+        credstore.save_token(SERVICE, USER, OLD_TOKEN)
+        credstore.save_token(SERVICE, USER, TOKEN)
+        key_service, key_user = credstore.key_entry_name(SERVICE, USER)
+        credstore.save_token(key_service, key_user, "k" * 64, what="feedback key")
+
+        local_machine = memory_vault.CRED_PERSIST_LOCAL_MACHINE
+        assert memory_vault.held() == {
+            SERVICE: (USER, TOKEN, local_machine),
+            key_service: (key_user, "k" * 64, local_machine),
+        }
+        assert credstore.read_token(SERVICE, USER) == TOKEN
+        assert other.calls == []
+
+    def test_a_chain_that_cannot_say_what_it_chains_is_unusable(
+        self, monkeypatch,
+    ):
+        class Opaque:
+            priority = 10
+            name = "opaque chain"
+
+            @property
+            def backends(self):
+                raise RuntimeError("cannot list them")
+
+            def set_password(self, service, username, password):
+                raise AssertionError("written through")
+
+        _fake_keyring(monkeypatch, Opaque())
+
+        status = credstore.status()
+
+        assert status.state == credstore.UNUSABLE
+        assert "cannot be told" in status.reason
 
 
 class TestABackendsErrorNeverCarriesTheToken:
