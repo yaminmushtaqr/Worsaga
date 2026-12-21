@@ -2682,6 +2682,8 @@ class TestThePackageSmoke:
             pytest.param("secure-not-provided", False, id="an-extra-not-provided"),
             pytest.param("mcp-from-3.12", False, id="mcp-only-from-python-3.12"),
             pytest.param("mcp-on-this-platform", False, id="mcp-only-on-this-platform"),
+            pytest.param("python-3.12-and-later", False, id="the-package-only-on-3.12-and-later"),
+            pytest.param("any-python", False, id="the-package-on-any-python"),
         ],
     )
     def test_an_artifact_that_declares_something_else_is_caught(
@@ -2692,8 +2694,10 @@ class TestThePackageSmoke:
         Each one of these installs the right versions under the lock's
         constraints and passes every smoke above. A condition added to a
         requirement is caught whether or not it holds where the comparison
-        runs: the last one holds on every machine that runs this test, and
-        users anywhere else would get no mcp with [mcp].
+        runs: the one limited to this platform holds on every machine that
+        runs this test, and users anywhere else would get no mcp with
+        [mcp]. So is a change to the Pythons the package accepts, which
+        the smoke's own 3.12 satisfies either way.
         """
         self._metadata(tmp_path / "site", change)
 
@@ -2758,6 +2762,14 @@ class TestThePackageSmoke:
             requires.append("requests>=2")
         if change == "secure-not-provided":
             provided.remove("secure")
+        pythons = [f"Requires-Python: {project['requires-python']}"]
+        if change == "written-otherwise":
+            # Spaced out, as a hand-written range might be.
+            pythons = [f"Requires-Python: {project['requires-python'].replace('>=', '>= ')}"]
+        elif change == "python-3.12-and-later":
+            pythons = ["Requires-Python: >=3.12"]
+        elif change == "any-python":
+            pythons = []
         info = site / f"{project['name']}-{project['version']}.dist-info"
         info.mkdir(parents=True)
         (info / "METADATA").write_text(
@@ -2765,6 +2777,7 @@ class TestThePackageSmoke:
                 "Metadata-Version: 2.4",
                 f"Name: {project['name']}",
                 f"Version: {project['version']}",
+                *pythons,
                 *(f"Provides-Extra: {extra}" for extra in provided),
                 *(f"Requires-Dist: {text}" for text in requires),
             ]) + "\n",

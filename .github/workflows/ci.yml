@@ -300,6 +300,10 @@ jobs:
       # pyproject.toml. A condition is compared as written, not evaluated
       # here: on this job's Python 3.12 a requirement that has become
       # "only on 3.12 and later" would look the same as one with no limit.
+      # The Pythons the package itself accepts are compared the same way,
+      # and for the same reason: an artifact that had come to require
+      # 3.12 installs and passes on this job's 3.12, and pip refuses it
+      # on the 3.10 and 3.11 that pyproject.toml promises.
       # The comparison runs on the interpreter that built the artifacts,
       # which has `packaging` because build needs it; the environments
       # under test hold only what they installed.
@@ -315,6 +319,7 @@ jobs:
 
           from packaging.markers import Marker
           from packaging.requirements import Requirement
+          from packaging.specifiers import SpecifierSet
           from packaging.utils import canonicalize_name
 
           site = sys.argv[1]
@@ -353,7 +358,15 @@ jobs:
                       yield requirement
 
 
+          def pythons(text):
+              """The Python versions a package accepts, however they were spelt."""
+              return None if text is None else str(SpecifierSet(text))
+
+
           differences = []
+          built_python = installed.metadata.get("Requires-Python")
+          if pythons(built_python) != pythons(project.get("requires-python")):
+              differences.append(f"Requires-Python: installed {built_python}, declared {project.get('requires-python')}")
           provided = {canonicalize_name(name) for name in installed.metadata.get_all("Provides-Extra") or []}
           if provided != {canonicalize_name(name) for name in optional}:
               differences.append(f"extras: installed {sorted(provided)}, declared {sorted(optional)}")
