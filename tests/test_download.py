@@ -372,8 +372,31 @@ class TestDownloadPermissions:
             return real_open(path, flags, mode, **kwargs)
 
         monkeypatch.setattr(secureio.os, "open", spy)
+        # The POSIX branch, on every platform: Windows creates the file
+        # through its own API, with an access list instead of a mode.
+        monkeypatch.setattr(secureio, "_ON_WINDOWS", False)
         _reserve_path(tmp_path / "slides.pdf")
         assert modes == [0o600]
+
+    def test_the_temporary_file_is_created_owner_only(
+        self, tmp_path, monkeypatch,
+    ):
+        modes = []
+        real_open = os.open
+
+        def spy(path, flags, mode=0o777, **kwargs):
+            if flags & os.O_CREAT:
+                modes.append((Path(path).suffix, mode))
+            return real_open(path, flags, mode, **kwargs)
+
+        monkeypatch.setattr(secureio.os, "open", spy)
+        monkeypatch.setattr(secureio, "_ON_WINDOWS", False)
+        mock_client = MagicMock()
+        mock_client.download_file.return_value = b"data"
+
+        download_material(mock_client, _materials()[0], output_dir=tmp_path)
+
+        assert modes == [(".pdf", 0o600), (".part", 0o600)]
 
     @pytest.mark.skipif(
         os.name == "nt", reason="POSIX permissions are not applicable on Windows"
@@ -406,6 +429,35 @@ class TestDownloadPermissions:
         mock_client.download_file.return_value = b"data"
         download_material(mock_client, _materials()[0], output_dir=shared)
         assert stat.S_IMODE(shared.stat().st_mode) == 0o755
+
+    @pytest.mark.skipif(
+        os.name != "nt", reason="Windows access lists exist only on Windows"
+    )
+    def test_the_finished_download_is_private_in_a_permissive_folder(
+        self, tmp_path,
+    ):
+        """The temporary file is the one renamed into place, permissions
+        and all, so it must be as private as the reservation it replaces."""
+        shared = tmp_path / "shared"
+        shared.mkdir()
+        # The local Users group may read whatever is created here.
+        assert secureio._set_dacl(
+            shared,
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)"
+            "(A;OICI;FR;;;BU)",
+            protect=True,
+        ) == 0
+        mock_client = MagicMock()
+        mock_client.download_file.return_value = b"data"
+
+        result = download_material(mock_client, _materials()[0], output_dir=shared)
+
+        saved = Path(result["local_path"])
+        assert saved.read_bytes() == b"data"
+        listing = secureio._dacl_text(saved)
+        assert listing.startswith("D:P"), listing
+        assert "BU" not in listing and "S-1-5-32-545" not in listing, listing
+        assert secureio.private_to_this_account(saved) is True
 
 
 class TestNoTokenLeak:

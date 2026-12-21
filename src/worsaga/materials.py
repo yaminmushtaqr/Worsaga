@@ -13,7 +13,6 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-import tempfile
 import urllib.parse
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -33,7 +32,11 @@ from worsaga.redact import (
     redact_server_text,
     redact_url,
 )
-from worsaga.secureio import ensure_private_dir, open_new_private_file
+from worsaga.secureio import (
+    ensure_private_dir,
+    open_new_private_file,
+    open_private_temp,
+)
 
 if TYPE_CHECKING:
     from worsaga.client import MoodleClient
@@ -1075,16 +1078,20 @@ def download_material(
     # Write to a uniquely named temp file and rename over the reserved
     # destination: a crash mid-write can never leave a plausible-looking
     # partial download, and concurrent downloads can never share (or
-    # truncate) each other's temp file or final name.
-    fd, tmp_name = tempfile.mkstemp(
-        dir=dest_dir, prefix=f"{dest_path.name}.", suffix=".part",
-    )
+    # truncate) each other's temp file or final name. The temp file is
+    # the one that becomes the download, permissions and all, so it is
+    # created owner-only like the reservation it replaces.
+    try:
+        fd, tmp_path = open_private_temp(dest_path, suffix=".part")
+    except OSError:
+        dest_path.unlink(missing_ok=True)  # remove the empty placeholder
+        raise
     try:
         with os.fdopen(fd, "wb") as tmp_file:
             tmp_file.write(data)
-        os.replace(tmp_name, dest_path)
+        os.replace(tmp_path, dest_path)
     except OSError:
-        Path(tmp_name).unlink(missing_ok=True)
+        tmp_path.unlink(missing_ok=True)
         dest_path.unlink(missing_ok=True)  # remove the empty placeholder
         raise
 
