@@ -573,7 +573,10 @@ class TestARecordThatCannotBeReadIsNotReplaced:
         assert path.read_bytes() == before
         assert "was not recorded" in caplog.text
 
-    @pytest.mark.parametrize("body", ['{"sites": 4}', "[]"])
+    @pytest.mark.parametrize("body", [
+        '{"sites": 4}', "[]", "{}", '{"version": 1}',
+        '{"version": 1, "site": {"other": {"circuit_open": true}}}',
+    ], ids=["sites-a-number", "list", "empty-object", "no-sites", "misnamed"])
     def test_one_that_is_not_the_record_is_left_as_it_was(self, body):
         path = syncstate.sync_state_path()
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -821,6 +824,116 @@ class TestCircuitBreaker:
 
         run_sync(_Demo(), cache_path=tmp_path / "cache.db")
         assert not syncstate.sync_state_path().exists()
+
+
+class _NoRequests(_FakeClient):
+    def get_courses(self):
+        raise AssertionError("no request may be made")
+
+
+class TestAStateFileThatCannotBeUsed:
+    """A record that is there and cannot be had is not "nothing recorded".
+
+    A reader takes it for a closed circuit, and nothing can be recorded
+    in it, so a token the site has just rejected never opens the circuit
+    and every scheduled run goes back with it. An unattended run does not
+    go while it is there; a run somebody started does, and says the
+    record is not being kept.
+    """
+
+    def _plant(self, body):
+        path = syncstate.sync_state_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body, encoding="utf-8")
+        return path
+
+    @pytest.mark.parametrize("body", [
+        "{bad", "[]", "{}",
+        '{"version": 1, "site": {"other": {"circuit_open": true}}}',
+    ], ids=["not-json", "list", "empty-object", "misnamed"])
+    def test_an_unattended_run_stops_before_the_network(self, tmp_path, body):
+        path = self._plant(body)
+
+        result = run_sync(
+            _NoRequests(), cache_path=tmp_path / "cache.db", unattended=True,
+        )
+
+        assert result["outcome"] == "failed"
+        assert result["state_unreadable"] is True
+        warning = result["warnings"][0]
+        assert str(path) in warning
+        assert "worsaga purge --state --yes" in warning
+        assert "no request" in warning
+        assert path.read_text(encoding="utf-8") == body
+        assert not (tmp_path / "cache.db").exists()
+
+    def test_one_that_cannot_be_opened_stops_it_too(self, tmp_path, monkeypatch):
+        path = self._plant('{"version": 1, "sites": {}}')
+
+        def refusing(file, *args, **kwargs):
+            if str(file) == str(path):
+                raise PermissionError(13, "Permission denied")
+            return open(file, *args, **kwargs)
+
+        monkeypatch.setattr(syncstate, "open", refusing, raising=False)
+        result = run_sync(
+            _NoRequests(), cache_path=tmp_path / "cache.db", unattended=True,
+        )
+        monkeypatch.delattr(syncstate, "open")
+
+        assert result["outcome"] == "failed"
+        assert result["state_unreadable"] is True
+        assert "could not be read" in result["warnings"][0]
+
+    def test_a_run_somebody_started_goes_ahead_and_says_so(
+        self, tmp_path, caplog,
+    ):
+        path = self._plant("{bad")
+
+        with caplog.at_level("WARNING", logger="worsaga.syncstate"):
+            result = run_sync(_FakeClient(), cache_path=tmp_path / "cache.db")
+
+        assert result["outcome"] == "success"
+        assert path.read_text(encoding="utf-8") == "{bad"
+        assert str(path) in caplog.text
+        assert "worsaga purge --state --yes" in caplog.text
+
+    def test_unattended_runs_go_again_once_it_is_gone(self, tmp_path):
+        path = self._plant("{bad")
+        cache_path = tmp_path / "cache.db"
+        assert run_sync(
+            _NoRequests(), cache_path=cache_path, unattended=True,
+        )["outcome"] == "failed"
+
+        path.unlink()
+
+        result = run_sync(_FakeClient(), cache_path=cache_path, unattended=True)
+        assert result["outcome"] == "success"
+        assert "state_unreadable" not in result
+
+    @pytest.mark.parametrize("body", ["", "  \n", '{"version": 1, "sites": {}}'])
+    def test_a_file_holding_nothing_or_the_record_is_no_reason_to_stop(
+        self, tmp_path, body,
+    ):
+        """Guards the guard."""
+        self._plant(body)
+        result = run_sync(
+            _FakeClient(), cache_path=tmp_path / "cache.db", unattended=True,
+        )
+        assert result["outcome"] == "success"
+
+    def test_a_watch_cycle_is_refused_the_same_way(self, tmp_path):
+        from worsaga.watch import run_watch
+
+        self._plant("{bad")
+        seen = []
+        summary = run_watch(
+            _NoRequests(), cache_path=tmp_path / "cache.db",
+            interval_seconds=60, max_cycles=1, on_cycle=seen.append,
+            sleep_fn=lambda _seconds: None,
+        )
+        assert summary["failures"] == 1
+        assert seen[0]["state_unreadable"] is True
 
 
 # ── The lock in run_sync ───────────────────────────────────────────

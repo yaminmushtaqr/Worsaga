@@ -155,10 +155,12 @@ from worsaga.models import change_record
 from worsaga.principal import canonical_origin, known_principal, scope_key
 from worsaga.synclock import SyncLock
 from worsaga.syncstate import (
+    STATE_REMEDY,
     circuit_message,
     circuit_state,
     classify_failure,
     record_outcome,
+    state_problem,
     worst_failure_class,
 )
 
@@ -1243,9 +1245,32 @@ def run_sync(
     )
 
     def _refused_by_circuit() -> dict[str, Any] | None:
-        """Return the refusal for an open circuit, or None to go ahead."""
+        """Return the refusal for an open circuit, or None to go ahead.
+
+        Also for a state file that is there and cannot be used. Read as
+        no circuit, and with nothing recordable in it, it would let every
+        unattended run go back to the site with a token it had rejected.
+        """
         if not unattended or is_demo:
             return None
+        problem = state_problem()
+        if problem is not None:
+            message = (
+                f"unattended syncs are paused, and this run made no request: "
+                f"{problem}, so whether the site turned away an earlier sync "
+                f"cannot be told. {STATE_REMEDY}; a 'worsaga sync' you start "
+                "yourself still runs"
+            )
+            logger.info("Skipping the unattended sync of %s: %s", site, message)
+            return _no_run_result(
+                site,
+                started_at=started_at,
+                cache_path=cache_path,
+                outcome="failed",
+                warning=message,
+                categories=selected,
+                extra={"state_unreadable": True},
+            )
         blocked = circuit_state(origin)
         if blocked is None:
             return None

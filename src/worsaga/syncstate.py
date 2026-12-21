@@ -72,10 +72,15 @@ direction.
 
 The state lives in one small owner-only JSON file in
 :func:`worsaga.config.default_state_dir` (``WORSAGA_STATE_DIR`` relocates
-it). Losing or corrupting it costs a forgotten failure count and nothing
-else, so every read failure is treated as "no history" and every field is
-coerced on the way in — a hand-edited ``"consecutive_failures": "lots"``
-must not crash an unattended run at three in the morning.
+it). Losing it costs a forgotten failure count and nothing else, and
+every field is coerced on the way in — a hand-edited
+``"consecutive_failures": "lots"`` must not crash an unattended run at
+three in the morning. A file that is there and cannot be read, or is not
+this record at all, is different: a reader takes it for "no history",
+but nothing can be recorded in it either, so a rejected token would never
+open the circuit. Unattended runs stop on it until it is fixed or
+removed (:func:`state_problem`); a run somebody started goes ahead and
+says the record is not kept.
 
 Updates are read-modify-write over the whole file, which two processes can
 lose to each other: a run skipped because another sync held the lock
@@ -284,10 +289,39 @@ def _load_sites(path: Path) -> dict[str, Any]:
         state = json.loads(text)
     except ValueError:
         raise _Unreadable("could not be read as JSON") from None
-    sites = state.get("sites", {}) if isinstance(state, dict) else None
+    # Every record this has written names its sites, none or many. One
+    # that does not is somebody else's, or a hand edit gone wrong, and
+    # taking it for an empty record would have the next update write
+    # over whatever it does hold.
+    sites = state.get("sites") if isinstance(state, dict) else None
     if not isinstance(sites, dict):
         raise _Unreadable("does not hold a record of sites")
     return sites
+
+
+#: What to do about a state file that is there and cannot be used.
+STATE_REMEDY = (
+    "Fix or delete that file, or run 'worsaga purge --state --yes', to "
+    "start the record again"
+)
+
+
+def state_problem(path: Path | None = None) -> str | None:
+    """Say what is wrong with the state file, or None when it can be used.
+
+    None when there is no file, one holding nothing at all, or the record
+    this module writes. Otherwise the file and what is wrong with it. A
+    reader takes such a file for a closed circuit, and nothing can be
+    recorded in it (:func:`_update_site`), so a token the site has just
+    rejected would never open one: an unattended run stops on this
+    rather than go back with it every time (:func:`worsaga.sync.run_sync`).
+    """
+    destination = path or sync_state_path()
+    try:
+        _load_sites(destination)
+    except _Unreadable as unread:
+        return f"the sync state file {destination} {unread}"
+    return None
 
 
 def _read_all(path: Path | None = None) -> dict[str, Any]:
@@ -578,9 +612,10 @@ def _update_site(
             (logger.debug if needs_lock else logger.warning)(
                 "%s was not recorded for %s: the sync state file %s %s, so "
                 "it was left as it is rather than replaced by one that "
-                "knows only this site. Fix or delete that file to start the "
-                "record again.",
+                "knows only this site. Unattended syncs do not run while "
+                "it is so. %s.",
                 what[:1].upper() + what[1:], site, destination, unread,
+                STATE_REMEDY,
             )
             return entry or {}
         entry = mutate(_normalise(sites.get(key)))
@@ -638,6 +673,7 @@ __all__ = [
     "OUTCOMES",
     "SKIPPED_REASONS",
     "STATE_LOCK_TTL_SECONDS",
+    "STATE_REMEDY",
     "circuit_message",
     "circuit_state",
     "classify_failure",
@@ -645,6 +681,7 @@ __all__ = [
     "read_site_state",
     "record_outcome",
     "state_lock_path",
+    "state_problem",
     "sync_state_path",
     "worst_failure_class",
 ]
