@@ -351,7 +351,7 @@ def resolve_store_feedback(store_feedback: bool | None = None) -> bool:
     return _env_flag(STORE_FEEDBACK_ENV)
 
 
-def _feedback_key(client: MoodleClient) -> bytes:
+def _feedback_key(client: MoodleClient, *, make: bool = True) -> bytes:
     """Return the key this client's grades are digested with.
 
     Demo mode's own fixed key for the demo site: its grades are
@@ -364,7 +364,12 @@ def _feedback_key(client: MoodleClient) -> bytes:
     """
     if is_demo_site(client.base_url):
         return DEMO_FEEDBACK_KEY
-    return load_feedback_key()
+    key = load_feedback_key(create=make)
+    if key is None:
+        raise FeedbackKeyError(
+            "no feedback key has been made yet, and only a sync makes one"
+        )
+    return key
 
 
 def _collect_keyed_grades(
@@ -372,6 +377,7 @@ def _collect_keyed_grades(
     *,
     courses: list[dict[str, Any]],
     on_progress: ProgressCallback | None,
+    make_key: bool = True,
 ) -> dict[str, Any]:
     """Collect every gradebook, each item's feedback with its keyed digest.
 
@@ -385,7 +391,8 @@ def _collect_keyed_grades(
     a failed grades fetch: a warning that says why, the cached grades
     left exactly as they were, and the next run trying again — never a
     key made up for one run, whose digests the next run would see as a
-    gradebook of changed feedback.
+    gradebook of changed feedback. Without *make_key* (a collector that
+    only fetches) a key already made is used and none is made.
     """
     result = collect_grades(client, courses=courses, on_progress=on_progress)
     key: bytes | None = None
@@ -394,9 +401,9 @@ def _collect_keyed_grades(
             grade.update(feedback_present=False, feedback_hash="")
             continue
         if key is None:
-            key = _feedback_key(client)
+            key = _feedback_key(client, make=make_key)
         grade.update(feedback_fields(grade, key))
-    if key is None:
+    if key is None and make_key:
         # Nothing to digest this run, but the cache this run is about to
         # open may hold digests an earlier version made without a key,
         # and only a writer may make one for it to key them with. Not
@@ -903,6 +910,11 @@ def collect_snapshots(
     ``on_progress`` (default silent) receives per-course/per-forum progress
     from the grades, files, and forums fan-outs, each label prefixed with
     its phase (e.g. ``files: ECON101``).
+
+    Fetching writes nothing: grades' feedback is digested with the key a
+    sync made, and with none made yet the grades fetch is reported as
+    failed, saying why, rather than a key being made here
+    (:func:`worsaga.config.load_feedback_key`).
     """
     snapshots, scopes, warnings, _ = _collect_snapshots(
         client, lookahead_days=lookahead_days, on_progress=on_progress,
@@ -918,6 +930,7 @@ def _collect_snapshots(
     on_progress: ProgressCallback | None = None,
     heartbeat: Callable[[], None] | None = None,
     categories: Sequence[str] | None = None,
+    make_key: bool = False,
 ) -> tuple[
     dict[str, list[dict[str, Any]] | None],
     dict[str, list[Any] | None],
@@ -984,6 +997,7 @@ def _collect_snapshots(
         "grades", warnings,
         lambda: _collect_keyed_grades(
             client, courses=courses, on_progress=_phase("grades"),
+            make_key=make_key,
         ),
         failures,
     ) if "grades" in selected else None
@@ -1403,7 +1417,7 @@ def _run_sync_locked(
     listed = _CourseListRecorder(client)
     snapshots, scopes, warnings, failures = _collect_snapshots(
         listed, lookahead_days=lookahead_days, on_progress=on_progress,
-        heartbeat=heartbeat, categories=selected,
+        heartbeat=heartbeat, categories=selected, make_key=True,
     )
     enrolled = complete_enrolment(listed.courses)
 

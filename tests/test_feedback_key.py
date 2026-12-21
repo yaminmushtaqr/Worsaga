@@ -273,6 +273,36 @@ class TestTheKeyFile:
         assert path.is_dir()
 
 
+class TestOnlyASyncMakesTheKey:
+    """``collect_snapshots`` fetches; it is not a writer, and makes no key."""
+
+    @pytest.mark.parametrize("courses", [True, False], ids=["grades", "no-courses"])
+    def test_collecting_snapshots_makes_none(self, courses):
+        from worsaga.sync import collect_snapshots
+
+        client = _Gradebook()
+        if not courses:
+            client.get_courses = lambda: []
+            client.enrolled_course_ids = lambda: frozenset()
+
+        snapshots, _, warnings = collect_snapshots(client, categories=["grades"])
+
+        assert not config.feedback_key_path().exists()
+        if courses:
+            assert snapshots["grades"] is None
+            assert any("feedback key" in warning for warning in warnings)
+
+    def test_collecting_snapshots_uses_the_key_a_sync_made(self):
+        from worsaga.sync import collect_snapshots
+
+        key = config.load_feedback_key()
+
+        snapshots, _, _ = collect_snapshots(_Gradebook(), categories=["grades"])
+
+        digests = {grade.get("feedback_hash") for grade in snapshots["grades"]}
+        assert feedback_hash(FIRST, key) in digests
+
+
 class TestTheKeyInTheCredentialStore:
     TOKEN = "0123456789abcdef" * 2
 
