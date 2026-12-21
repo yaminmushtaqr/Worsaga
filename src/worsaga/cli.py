@@ -83,7 +83,12 @@ from worsaga.config import (
     tidy_store_entries,
     whole_userid,
 )
-from worsaga.cache import default_cache_path
+from worsaga.cache import (
+    CacheStore,
+    cache_path_for,
+    course_matcher,
+    default_cache_path,
+)
 
 from worsaga.deadlines import get_upcoming_deadlines
 from worsaga.demo import DemoMoodleClient, demo_mode_enabled
@@ -180,7 +185,6 @@ from worsaga.sync import (
     resolve_retention,
     resolve_sync_categories,
     run_sync,
-    unenrolled_courses,
 )
 from worsaga.messages import get_messages as get_messages_data
 from worsaga.messages import get_notifications as get_notifications_data
@@ -3202,6 +3206,33 @@ def _print_sync_housekeeping(result: dict) -> None:
             print(line)
 
 
+def _changes_held_back(
+    site: str, *, principal: int | None, since_ts: int, category: str | None,
+) -> tuple[list[dict], int]:
+    """The courses left, and how many recorded changes about them are held back.
+
+    Both from one open of the cache, so the number is of the events about
+    exactly the courses named beside it; and counted, every one in the
+    window, not worked out as the difference between two reads that each
+    stop at 500 events, which could say none were held back when some
+    were, or a number below zero.
+    """
+    with CacheStore(cache_path_for(site)) as cache:
+        scope = cache.read_scope(site, principal)
+        marks = {} if scope is None else cache.unenrolled_courses(scope)
+        if not marks:
+            return [], 0
+        hidden = cache.count_changes(
+            scope, since_ts=since_ts, category=category,
+            only=course_matcher(marks),
+        )
+    left = [
+        {"course_id": course_id, "course_shortname": mark["shortname"]}
+        for course_id, mark in sorted(marks.items())
+    ]
+    return left, hidden
+
+
 def cmd_changes(args: argparse.Namespace) -> None:
     import time as _time
 
@@ -3228,12 +3259,10 @@ def cmd_changes(args: argparse.Namespace) -> None:
     left: list = []
     hidden = 0
     if not include:
-        left = unenrolled_courses(client.base_url, principal=principal)
-        if left:
-            hidden = len(get_recent_changes(
-                client.base_url, since_ts=since_ts, category=args.category,
-                principal=principal, include_unenrolled=True,
-            )) - len(changes)
+        left, hidden = _changes_held_back(
+            client.base_url, principal=principal, since_ts=since_ts,
+            category=args.category,
+        )
     if not changes:
         label = f" in category '{args.category}'" if args.category else ""
         print(

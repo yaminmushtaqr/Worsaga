@@ -775,6 +775,52 @@ class TestCommandLine:
         assert "econ-extra.txt" in shown.out
         assert "no longer enrolled" not in shown.err
 
+    def test_every_change_held_back_is_counted(self, capsys, monkeypatch):
+        """More events in the window than one read returns, the newest of
+        them about a course left: every one of those is counted."""
+        from worsaga.cache import demo_cache_path
+        from worsaga.cli import main
+        from worsaga.demo import DEMO_BASE_URL, DEMO_USERID, DemoMoodleClient
+
+        main(["--demo", "sync"])
+        courses = DemoMoodleClient.get_courses
+        monkeypatch.setattr(
+            DemoMoodleClient, "get_courses",
+            lambda self: [c for c in courses(self) if c["id"] != 101],
+        )
+        main(["--demo", "sync"])
+        demo_scope = scope_key(DEMO_BASE_URL, DEMO_USERID)
+        staying = next(c for c in courses(DemoMoodleClient()) if c["id"] != 101)
+        already = sum(
+            1 for event in get_recent_changes(
+                DEMO_BASE_URL, since_days=1, limit=100_000,
+                include_unenrolled=True,
+            ) if event.get("course_id") == 101
+        )
+        now = int(time.time())
+        with CacheStore(demo_cache_path()) as cache:
+            cache.begin_immediate()
+            for number in range(500):
+                cache.record_change(demo_scope, "files", f"kept:{number}", {
+                    "kind": "new_file", "title": f"file {number}",
+                    "course_id": staying["id"],
+                    "course_shortname": staying["shortname"],
+                }, now=now)
+            for number in range(5):
+                cache.record_change(demo_scope, "files", f"left:{number}", {
+                    "kind": "new_file", "title": f"left {number}",
+                    "course_id": 101, "course_shortname": "ECON101",
+                }, now=now + 1)
+            cache.commit()
+        capsys.readouterr()
+
+        main(["--demo", "changes", "--since", "1d"])
+
+        assert (
+            f"{already + 5} more from courses you are no longer enrolled in "
+            "(ECON101)"
+        ) in capsys.readouterr().err
+
 
 def _break_fts_format(index_path):
     """Give the index's full-text tables a format this SQLite does not know.

@@ -82,6 +82,7 @@ for that rule and its one honest gap.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import hashlib
 import json
@@ -92,7 +93,7 @@ import sqlite3
 import stat
 import time
 from pathlib import Path, PurePath
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 import platformdirs
 
@@ -3162,6 +3163,58 @@ class CacheStore:
         fetched - which is before this method has the row to skip, so a
         single such value ended the read for every event behind it.
         """
+        wanted = max(1, int(limit))
+        results: list[dict[str, Any]] = []
+        # The read stops at the last event needed, and the cursor is let
+        # go then: an unfinished SELECT keeps its read lock until it is.
+        with contextlib.closing(self._recorded_events(
+            scope, since_ts=since_ts, category=category, categories=categories,
+        )) as events:
+            for change in events:
+                if hide is not None and hide(
+                    change.get("course_id"), change.get("course_shortname"),
+                ):
+                    continue
+                results.append(change)
+                if len(results) >= wanted:
+                    break
+        return results
+
+    @_reads
+    def count_changes(
+        self,
+        scope: str,
+        *,
+        since_ts: int | None = None,
+        category: str | None = None,
+        only: Callable[[Any, Any], bool],
+    ) -> int:
+        """Count the recorded change events *only* answers yes for.
+
+        Every one there is, with no *limit*: the number of events about
+        the courses :func:`course_matcher` describes that
+        :meth:`get_changes` hides, which used to be worked out as the
+        difference between two capped reads, each in an open of its own.
+        Counted as :meth:`get_changes` reads them, so an event it would
+        leave out as no event is not counted either.
+        """
+        with contextlib.closing(self._recorded_events(
+            scope, since_ts=since_ts, category=category, categories=None,
+        )) as events:
+            return sum(
+                1 for change in events
+                if only(change.get("course_id"), change.get("course_shortname"))
+            )
+
+    def _recorded_events(
+        self,
+        scope: str,
+        *,
+        since_ts: int | None,
+        category: str | None,
+        categories: tuple[str, ...] | frozenset[str] | None,
+    ) -> Iterator[dict[str, Any]]:
+        """Yield *scope*'s change events newest first, as :meth:`get_changes` reads them."""
         query = (
             "SELECT CAST(category AS BLOB), CAST(item_key AS BLOB),"
             " CAST(detail AS BLOB) FROM changes WHERE site = ?"
@@ -3176,15 +3229,12 @@ class CacheStore:
         if categories is not None:
             permitted = sorted({str(name) for name in categories})
             if not permitted:
-                return []
+                return
             query += f" AND category IN ({', '.join('?' for _ in permitted)})"
             params.extend(permitted)
         # No LIMIT in the statement: how many rows it takes to find *limit*
-        # events is not known until they have been decoded. The rows are
-        # read newest first and the read stops at the last one needed.
+        # events is not known until they have been decoded.
         query += " ORDER BY detected_at DESC, id DESC"
-        wanted = max(1, int(limit))
-        results: list[dict[str, Any]] = []
         cursor = self._conn.execute(query, params)
         try:
             for stored_category, stored_key, detail in cursor:
@@ -3198,19 +3248,11 @@ class CacheStore:
                 if not isinstance(change, dict):
                     logger.debug("skipped a recorded change that is not an event")
                     continue
-                if hide is not None and hide(
-                    change.get("course_id"), change.get("course_shortname"),
-                ):
-                    continue
                 change["category"] = row_category
                 change["item_key"] = sanitize_key(item_key)
-                results.append(change)
-                if len(results) >= wanted:
-                    break
+                yield change
         finally:
-            # An unfinished SELECT keeps its read lock until it is reset.
             cursor.close()
-        return results
 
     # ── Sync runs ─────────────────────────────────────────────────
 
