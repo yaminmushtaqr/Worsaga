@@ -357,6 +357,33 @@ class TestOwnStyling:
         stream.write(f"x{ESC}[31my\n")
         assert sink.getvalue() == "xy\n"
 
+    @pytest.mark.parametrize("block", ["own_styling", "structured_output"])
+    def test_every_rule_resumes_even_if_the_last_write_of_the_block_fails(
+        self, block,
+    ):
+        # What the block wrote with no line break after it is held, and
+        # pushed out on the way out: a reader that has gone away makes
+        # that write fail, and something that carries on writing to the
+        # stream afterwards must not be writing in the block's mode.
+        class Unplugged(io.StringIO):
+            unplugged = False
+
+            def write(self, text):
+                if self.unplugged:
+                    raise BrokenPipeError("the reader went away")
+                return super().write(text)
+
+        sink = Unplugged()
+        stream = RedactingStream(sink)
+        with pytest.raises(BrokenPipeError):
+            with getattr(stream, block)():
+                stream.write("no line break yet")
+                sink.unplugged = True
+        sink.unplugged = False
+        stream.write(f"after token=abc {ESC}[31mx\n")
+        stream.flush()
+        assert sink.getvalue() == f"after token={REDACTED} x\n"
+
     @pytest.mark.parametrize("force_ansi", [True, False])
     def test_the_banner_keeps_its_colour(self, monkeypatch, force_ansi):
         sink = io.StringIO()

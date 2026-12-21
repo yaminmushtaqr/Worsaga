@@ -1155,15 +1155,19 @@ class RedactingStream:
         written before the block is pushed out, stripped, on the way in,
         and what was written inside it is pushed out on the way back, so
         neither side's text is ever treated as the other's. Redaction
-        applies inside the block as it does everywhere.
+        applies inside the block as it does everywhere. Stripping resumes
+        even when pushing that text out fails, a reader that went away
+        for one: whatever writes next is not writing inside the block.
         """
         self._drain()
         self._redactor.keep_controls = True
         try:
             yield
         finally:
-            self._drain()
-            self._redactor.keep_controls = False
+            try:
+                self._drain()
+            finally:
+                self._redactor.keep_controls = False
 
     @contextlib.contextmanager
     def structured_output(self) -> Iterator[None]:
@@ -1186,15 +1190,18 @@ class RedactingStream:
         characters, which for a real token are hexadecimal digits and
         never part of a document's structure. What was written before the
         block, and what is written after it, is treated as usual, exactly
-        as for :meth:`own_styling`.
+        as for :meth:`own_styling`, even when pushing out what the block
+        wrote fails.
         """
         self._drain()
         self._redactor.finished = True
         try:
             yield
         finally:
-            self._drain()
-            self._redactor.finished = False
+            try:
+                self._drain()
+            finally:
+                self._redactor.finished = False
 
     @property
     def buffer(self) -> Any:
