@@ -1017,6 +1017,93 @@ def _known_scopes(conn: sqlite3.Connection) -> set[str]:
     return _read_snapshot(conn, _SCOPED_TABLES)[0]
 
 
+def _row_counts(
+    conn: sqlite3.Connection, tables: tuple[str, ...],
+) -> list[dict[str, Any]]:
+    """Count the rows *tables* hold under each key, with whose they are.
+
+    One entry per key that holds rows or carries an account stamp, sorted
+    by key: ``key``, ``rows`` (across all of *tables*), and ``principal``
+    — the user id the store's own stamp records for that key, or ``None``
+    when no stamp names anybody. A stamped key with no rows is listed
+    with a count of zero, for the reason :meth:`CacheStore.known_scopes`
+    gives: it is still an account this store knows about.
+
+    Read as one moment of the store, like :func:`_read_snapshot`.
+    """
+    own = not conn.in_transaction
+    if own:
+        conn.execute("BEGIN")
+    try:
+        stamps = _principal_stamps(conn)
+        counts: dict[str, int] = {key: 0 for key in stamps}
+        for table in tables:
+            for key, rows in conn.execute(
+                f"SELECT site, COUNT(*) FROM {table} GROUP BY site"
+            ).fetchall():
+                counts[str(key)] = counts.get(str(key), 0) + int(rows)
+    finally:
+        if own and conn.in_transaction:
+            conn.execute("COMMIT")
+    return [
+        {"key": key, "rows": counts[key], "principal": stamps.get(key)}
+        for key in sorted(counts)
+    ]
+
+
+def stored_row_counts(
+    path: str | Path | None = None,
+) -> list[dict[str, Any]] | None:
+    """Count what the cache at *path* holds for each account, read-only.
+
+    For a caller that wants to say what is in a cache without changing
+    it: the file is opened with SQLite's ``mode=ro``, so nothing is
+    created, migrated or re-permissioned on the way to an answer. See
+    :func:`_row_counts` for the entries. ``None`` when there is no cache
+    there at all.
+
+    Raises :class:`StoreUnreadableError` when the file is there and
+    cannot be counted — it is not a database, a table this build reads is
+    missing, or a crashed write has left it needing a writer first.
+    "Nothing in it" and "could not look" are different answers.
+    """
+    target = Path(path) if path else default_cache_path()
+    return _count_read_only(target, _SCOPED_TABLES, _row_counts)
+
+
+def _count_read_only(
+    path: Path,
+    tables: tuple[str, ...],
+    count: Callable[[sqlite3.Connection, tuple[str, ...]], list[dict[str, Any]]],
+) -> list[dict[str, Any]] | None:
+    """Run *count* over a read-only connection to the store at *path*.
+
+    Shared with the search index. A store that has never been
+    initialised (a file with no tables in it) holds nothing, and says so
+    rather than failing.
+    """
+    try:
+        conn = _open_read_only(path)
+        if conn is None:
+            return None
+        try:
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                " AND name = 'meta'"
+            ).fetchone() is None:
+                return []
+            return count(conn, tables)
+        finally:
+            conn.close()
+    except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+        reason = str(exc) or type(exc).__name__
+        raise StoreUnreadableError(
+            f"the store at {path} could not be read: {reason}",
+            reason=reason,
+            needs_writable_open=_needs_writable_open(exc),
+        ) from exc
+
+
 def _read_snapshot(
     conn: sqlite3.Connection,
     tables: tuple[str, ...],
@@ -1935,6 +2022,64 @@ class CacheStore:
             self._rollback_quietly()
             raise
         return removed
+
+    @_reads
+    def row_counts(self) -> list[dict[str, Any]]:
+        """Count what this cache holds for each account. See :func:`_row_counts`."""
+        return _row_counts(self._conn, _SCOPED_TABLES)
+
+    @_mutates
+    def purge_unattributable(self) -> int:
+        """Delete the rows under every key no account stamp gives to anybody.
+
+        Returns the count. These are the quarantined rows: written before
+        per-account keying, under a bare site key, with nothing in the
+        store to say whose they were. No query reads them, so the only
+        thing removing them costs is the possibility of ever finding out.
+
+        A legacy key that *does* carry a stamp is somebody's — that
+        account's rows waiting to be re-keyed while the migration is
+        deferred — and is left for :meth:`purge_scope` on that account.
+        Deleting it here would be removing one account's data on another
+        account's say-so, which is the thing the keying exists to stop.
+        """
+        removed = 0
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            stamps = _principal_stamps(self._conn)
+            for key in sorted(_known_scopes(self._conn)):
+                if is_scoped_key(key) or stamps.get(key) is not None:
+                    continue
+                for table in _SCOPED_TABLES:
+                    cursor = self._conn.execute(
+                        f"DELETE FROM {table} WHERE site = ?", (key,),
+                    )
+                    removed += max(0, cursor.rowcount)
+                # A stamp that names nobody (not a number) goes with the
+                # rows it failed to attribute.
+                self._conn.execute(
+                    "DELETE FROM meta WHERE key = ?",
+                    (principal_meta_key(key),),
+                )
+            self._conn.execute("COMMIT")
+        except BaseException:
+            self._rollback_quietly()
+            raise
+        return removed
+
+    @_mutates
+    def vacuum(self) -> None:
+        """Rebuild the file so pages a purge freed are given back.
+
+        Best-effort space reclamation and nothing more. ``secure_delete``
+        already zeroes freed content as it is deleted; this returns the
+        emptied pages to the filesystem. Neither is secure erasure: what
+        the filesystem, a snapshot or a backup kept of the old file is
+        out of SQLite's reach. Raises ``sqlite3.Error`` when the rebuild
+        cannot run (another connection is using the file, or the disk is
+        full), and the rows are gone either way.
+        """
+        self._conn.execute("VACUUM")
 
     @_mutates
     def scrub_keys(self, scope: str) -> int:

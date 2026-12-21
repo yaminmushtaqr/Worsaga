@@ -1,0 +1,1426 @@
+"""Tests for ``worsaga purge``: what it lists, what it deletes, what it leaves.
+
+Every store path is redirected into ``tmp_path`` by ``conftest.py``; the
+fixture below does the same for the two things that file does not
+cover, the auto-sync record and the scheduler query, so no test here
+reads or asks about the machine it runs on.
+
+The "current account" in these tests is the one ``conftest.py``
+configures through the environment: ``SITE`` and user id ``MINE``.
+"""
+
+import errno
+import json
+import os
+import sqlite3
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from worsaga import autosync, purge
+from worsaga import cache as cache_module
+from worsaga.cache import CacheStore, default_cache_path
+from worsaga.cli import main
+from worsaga.config import default_downloads_dir, default_state_dir
+from worsaga.demo import DEMO_BASE_URL, DEMO_USERID
+from worsaga.principal import principal_meta_key, scope_key
+from worsaga.synclock import SyncLock
+from worsaga.textindex import TextIndexStore, default_index_path
+
+SITE = "https://moodle.test.invalid"
+MINE = 424242
+THEIRS = 77
+LEGACY_SITE = "https://old.test.invalid"
+
+
+@pytest.fixture(autouse=True)
+def no_real_scheduler(tmp_path, monkeypatch):
+    """Keep the auto-sync record and the scheduler query off this machine."""
+    monkeypatch.setattr(
+        autosync, "autosync_record_path", lambda: tmp_path / "autosync.json",
+    )
+    monkeypatch.setattr(
+        autosync, "autosync_status", lambda: {"state": "absent"},
+    )
+
+
+# ── Seeding ───────────────────────────────────────────────────────
+
+
+def _fill_cache(site, user, rows, *, path=None):
+    """Give one account *rows* items, as many change events, and a run."""
+    scope = scope_key(site, user)
+    now = int(time.time())
+    with CacheStore(path) as store:
+        store.begin_immediate()
+        store.bind_principal(scope, user)
+        for number in range(rows):
+            store.upsert_item(
+                scope, "files", f"file:{number}", f"fp{number}",
+                {"title": f"user {user} file {number}"}, now=now,
+            )
+            store.record_change(
+                scope, "files", f"file:{number}",
+                {"kind": "new_file", "title": f"user {user} file {number}"},
+                now=now,
+            )
+        store.record_sync_run(scope, now - 5, now, {"outcome": "success"})
+        store.commit()
+    return scope
+
+
+def _fill_index(site, user, documents, *, path=None):
+    scope = scope_key(site, user)
+    with TextIndexStore(path) as store:
+        store.bind_principal(scope, user)
+        for number in range(documents):
+            store.upsert_document(
+                scope, f"doc:{number}", f"fp{number}",
+                {"course_id": 1, "file_name": f"user{user}-{number}.pdf"},
+                [(1, f"elasticity notes of user {user}"), (2, "second page")],
+            )
+    return scope
+
+
+def _quarantine_in_cache(rows=4, *, path=None):
+    """Add rows under a bare site key with no stamp, as an old release left."""
+    now = int(time.time())
+    conn = sqlite3.connect(path or default_cache_path(), isolation_level=None)
+    try:
+        for number in range(rows):
+            conn.execute(
+                "INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (LEGACY_SITE, "files", f"old:{number}", "fp",
+                 json.dumps({"title": "old"}), now, now, now),
+            )
+    finally:
+        conn.close()
+
+
+def _quarantine_in_index(*, path=None, site=LEGACY_SITE, key="old:1"):
+    now = int(time.time())
+    conn = sqlite3.connect(path or default_index_path(), isolation_level=None)
+    try:
+        conn.execute(
+            "INSERT INTO documents (site, doc_key, course_id, fingerprint,"
+            " page_count, indexed_at) VALUES (?, ?, 1, 'fp', 1, ?)",
+            (site, key, now),
+        )
+        doc_id = conn.execute(
+            "SELECT id FROM documents WHERE site = ? AND doc_key = ?",
+            (site, key),
+        ).fetchone()[0]
+        conn.execute(
+            "INSERT INTO pages (text, doc_id, page) VALUES (?, ?, 1)",
+            ("quarantined page text", doc_id),
+        )
+    finally:
+        conn.close()
+
+
+def _cache_rows(path=None):
+    """Return ``{site key: item rows}`` straight from the file."""
+    conn = sqlite3.connect(path or default_cache_path())
+    try:
+        return dict(conn.execute(
+            "SELECT site, COUNT(*) FROM items GROUP BY site"
+        ).fetchall())
+    finally:
+        conn.close()
+
+
+def _index_rows(path=None):
+    conn = sqlite3.connect(path or default_index_path())
+    try:
+        return dict(conn.execute(
+            "SELECT site, COUNT(*) FROM documents GROUP BY site"
+        ).fetchall())
+    finally:
+        conn.close()
+
+
+def _seed_downloads():
+    downloads = default_downloads_dir()
+    (downloads / "ECON101" / "week3").mkdir(parents=True)
+    (downloads / "ECON101" / "week3" / "slides.pdf").write_bytes(b"x" * 300)
+    (downloads / "ECON101-week3-pack.md").write_text("# pack\n")
+    (downloads / "notes.pdf.ab12cd.part").write_bytes(b"partial")
+    return downloads
+
+
+def _seed_state():
+    state = default_state_dir()
+    state.mkdir(parents=True, exist_ok=True)
+    names = (
+        "backpressure.json", "syncstate.json", "syncstate.lock",
+        "notices.json", "notices.lock", "syncstate.json.0123456789ab.tmp",
+    )
+    for name in names:
+        (state / name).write_text("{}")
+    return [state / name for name in names]
+
+
+def _snapshot(root):
+    """Return ``{relative path: bytes}`` for every file under *root*."""
+    return {
+        str(path.relative_to(root)): path.read_bytes()
+        for path in sorted(Path(root).rglob("*")) if path.is_file()
+    }
+
+
+def _run(argv, capsys):
+    """Run the CLI; return ``(exit code, stdout, stderr)``."""
+    code = 0
+    try:
+        main(argv)
+    except SystemExit as exc:
+        code = exc.code or 0
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def _run_json(argv, capsys):
+    code, out, _ = _run(["--json", *argv], capsys)
+    return code, json.loads(out)
+
+
+def _target(result, name):
+    return next(t for t in result["targets"] if t["name"] == name)
+
+
+# ── The listing ───────────────────────────────────────────────────
+
+
+class TestListingDeletesNothing:
+    def _everything(self):
+        _fill_cache(SITE, MINE, 3)
+        _fill_index(SITE, MINE, 2)
+        _seed_downloads()
+        _seed_state()
+
+    def test_no_flags_lists_what_each_flag_would_delete(self, tmp_path, capsys):
+        self._everything()
+        before = _snapshot(tmp_path)
+
+        code, out, _ = _run(["purge"], capsys)
+
+        assert code == 0
+        assert _snapshot(tmp_path) == before
+        for flag in ("--cache", "--index", "--downloads", "--state", "--config"):
+            assert f"\n{flag}\n" in out
+        assert str(default_cache_path()) in out
+        assert str(default_downloads_dir()) in out
+        assert "Nothing was deleted" in out
+        assert "worsaga purge --all --yes" in out
+
+    def test_the_listing_counts_rows_and_documents_per_account(self, capsys):
+        _fill_cache(SITE, MINE, 3)
+        _fill_cache(SITE, THEIRS, 1)
+        _fill_index(SITE, MINE, 2)
+
+        code, result = _run_json(["purge"], capsys)
+
+        assert code == 0
+        cache = {
+            (group["site"], group["user_id"]): group
+            for group in _target(result, "cache")["contents"]
+        }
+        # Three items, three change events and one run each.
+        assert cache[(SITE, MINE)]["rows"] == 7
+        assert cache[(SITE, MINE)]["current"] is True
+        assert cache[(SITE, THEIRS)]["rows"] == 3
+        assert cache[(SITE, THEIRS)]["selected"] is False
+        index = _target(result, "index")["contents"]
+        assert [(g["rows"], g["pages"]) for g in index] == [(2, 4)]
+        assert _target(result, "cache")["size_bytes"] > 0
+
+    def test_a_selection_without_yes_is_still_a_dry_run(self, tmp_path, capsys):
+        self._everything()
+        before = _snapshot(tmp_path)
+
+        code, out, _ = _run(["purge", "--cache", "--downloads"], capsys)
+
+        assert code == 0
+        assert _snapshot(tmp_path) == before
+        assert "Dry run" in out
+        assert "worsaga purge --cache --downloads --yes" in out
+        assert "\n--index\n" not in out
+
+    def test_the_plan_follows_the_actions_pattern(self, capsys):
+        self._everything()
+
+        _, result = _run_json(["purge", "--all"], capsys)
+
+        assert result["dry_run"] is True
+        assert result["selected"] is True
+        assert result["selection"] == ["cache", "index", "downloads", "state"]
+        verbs = {next(iter(action)) for action in result["actions"]}
+        assert verbs == {"delete", "delete_tree"}
+        assert all("target" in action for action in result["actions"])
+        deleted = {a["delete"] for a in result["actions"] if "delete" in a}
+        assert str(default_cache_path()) in deleted
+        assert str(default_index_path()) in deleted
+
+    def test_listing_creates_nothing_where_nothing_was(self, tmp_path, capsys):
+        code, out, _ = _run(["purge"], capsys)
+
+        assert code == 0
+        assert _snapshot(tmp_path) == {}
+        assert not default_cache_path().exists()
+        assert "nothing there" in out
+
+    def test_listing_does_not_migrate_a_store_it_only_describes(self, capsys):
+        """A store an older release wrote is counted as it is, not opened."""
+        _fill_cache(SITE, MINE, 2)
+        conn = sqlite3.connect(default_cache_path(), isolation_level=None)
+        try:
+            conn.execute("DELETE FROM meta WHERE key = 'store_scope_namespaced'")
+        finally:
+            conn.close()
+        before = default_cache_path().read_bytes()
+
+        _run(["purge"], capsys)
+
+        assert default_cache_path().read_bytes() == before
+
+    def test_yes_with_nothing_selected_is_an_error(self, tmp_path, capsys):
+        self._everything()
+        before = _snapshot(tmp_path)
+
+        code, _, err = _run(["purge", "--yes"], capsys)
+
+        assert code == 1
+        assert "--yes needs something to delete" in err
+        assert _snapshot(tmp_path) == before
+
+    def test_an_abbreviated_yes_is_not_a_yes(self, tmp_path, capsys):
+        self._everything()
+        before = _snapshot(tmp_path)
+
+        code, _, _ = _run(["purge", "--all", "--y"], capsys)
+
+        assert code == 2
+        assert _snapshot(tmp_path) == before
+
+    def test_account_modifiers_need_a_store(self, capsys):
+        code, _, err = _run(["purge", "--downloads", "--all-accounts"], capsys)
+
+        assert code == 1
+        assert "--cache, --index or --all" in err
+
+    def test_a_plan_nothing_was_selected_for_cannot_be_run(self):
+        with pytest.raises(ValueError, match="nothing was selected"):
+            purge.run_purge(purge.preview_purge())
+
+    def test_an_unknown_selection_is_refused(self):
+        with pytest.raises(ValueError, match="unknown purge selection"):
+            purge.preview_purge(["everything"])
+
+
+# ── Whose rows ────────────────────────────────────────────────────
+
+
+class TestAccountSafety:
+    def test_purging_one_account_leaves_the_other_intact(self, capsys):
+        mine = _fill_cache(SITE, MINE, 3)
+        theirs = _fill_cache(SITE, THEIRS, 2)
+        _fill_index(SITE, MINE, 2)
+        their_docs = _fill_index(SITE, THEIRS, 1)
+
+        code, out, _ = _run(["purge", "--cache", "--index", "--yes"], capsys)
+
+        assert code == 0
+        assert _cache_rows() == {theirs: 2}
+        assert _index_rows() == {their_docs: 1}
+        with CacheStore() as store:
+            assert len(store.get_changes(theirs, since_ts=0)) == 2
+            assert store.get_changes(mine, since_ts=0) == []
+            assert store.get_principal(theirs) == THEIRS
+            assert store.get_principal(mine) is None
+        with TextIndexStore() as store:
+            assert store.search(their_docs, "elasticity")
+        assert "another account" in out
+        assert "--all-accounts" in out
+
+    def test_quarantined_rows_stay_unless_asked_for(self, capsys):
+        _fill_cache(SITE, MINE, 2)
+        _quarantine_in_cache(4)
+        _fill_index(SITE, MINE, 1)
+        _quarantine_in_index()
+
+        code, out, _ = _run(["purge", "--cache", "--index", "--yes"], capsys)
+
+        assert code == 0
+        assert _cache_rows() == {LEGACY_SITE: 4}
+        assert _index_rows() == {LEGACY_SITE: 1}
+        assert "--quarantined" in out
+
+    def test_quarantined_removes_them_and_only_them(self, capsys):
+        theirs = _fill_cache(SITE, THEIRS, 2)
+        _quarantine_in_cache(4)
+        their_docs = _fill_index(SITE, THEIRS, 1)
+        _quarantine_in_index()
+
+        code, result = _run_json(
+            ["purge", "--cache", "--index", "--quarantined", "--yes"], capsys,
+        )
+
+        assert code == 0
+        assert _cache_rows() == {theirs: 2}
+        assert _index_rows() == {their_docs: 1}
+        assert _target(result, "cache")["status"] == "purged"
+        # No page of a removed document is left behind for nothing to find.
+        conn = sqlite3.connect(default_index_path())
+        try:
+            orphans = conn.execute(
+                "SELECT COUNT(*) FROM pages WHERE doc_id NOT IN"
+                " (SELECT id FROM documents)"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        assert orphans == 0
+
+    def test_a_store_with_nothing_else_in_it_is_deleted_as_a_file(self, capsys):
+        _fill_cache(SITE, MINE, 3)
+        _fill_index(SITE, MINE, 2)
+
+        code, result = _run_json(["purge", "--cache", "--index", "--yes"], capsys)
+
+        assert code == 0
+        assert not default_cache_path().exists()
+        assert not default_index_path().exists()
+        assert _target(result, "cache")["status"] == "deleted"
+        assert list(default_cache_path().parent.glob("cache.db*")) == []
+
+    def test_all_accounts_deletes_the_whole_file(self, capsys):
+        _fill_cache(SITE, MINE, 1)
+        _fill_cache(SITE, THEIRS, 1)
+        _quarantine_in_cache(2)
+
+        code, _, _ = _run(["purge", "--cache", "--all-accounts", "--yes"], capsys)
+
+        assert code == 0
+        assert not default_cache_path().exists()
+
+    def test_demo_rows_in_a_real_store_do_not_keep_the_file(self, capsys):
+        """Rows an older release's demo mode left in the real cache."""
+        _fill_cache(SITE, MINE, 2)
+        _fill_cache(DEMO_BASE_URL, DEMO_USERID, 2)
+
+        code, out, _ = _run(["purge", "--cache", "--yes"], capsys)
+
+        assert code == 0
+        assert not default_cache_path().exists()
+        assert "demo data" in out
+
+    def test_another_accounts_store_is_left_exactly_as_it_was(self, capsys):
+        theirs = _fill_cache(SITE, THEIRS, 2)
+
+        code, result = _run_json(["purge", "--cache", "--yes"], capsys)
+
+        assert code == 0
+        assert _target(result, "cache")["status"] == "nothing"
+        assert _cache_rows() == {theirs: 2}
+
+    def test_without_a_user_id_the_only_account_is_the_current_one(
+        self, monkeypatch, capsys,
+    ):
+        monkeypatch.delenv("WORSAGA_USERID")
+        _fill_cache(SITE, THEIRS, 2)
+
+        code, _, _ = _run(["purge", "--cache", "--yes"], capsys)
+
+        assert code == 0
+        assert not default_cache_path().exists()
+
+    def test_without_a_user_id_two_accounts_are_nobodys(
+        self, monkeypatch, capsys,
+    ):
+        monkeypatch.delenv("WORSAGA_USERID")
+        mine = _fill_cache(SITE, MINE, 2)
+        theirs = _fill_cache(SITE, THEIRS, 2)
+
+        code, out, _ = _run(["purge", "--cache", "--yes"], capsys)
+
+        assert code == 1
+        assert _cache_rows() == {mine: 2, theirs: 2}
+        assert "no telling which is the current one" in out
+
+    def test_with_no_site_configured_nothing_is_guessed(
+        self, monkeypatch, capsys,
+    ):
+        monkeypatch.delenv("WORSAGA_URL")
+        mine = _fill_cache(SITE, MINE, 2)
+
+        code, out, _ = _run(["purge", "--cache", "--yes"], capsys)
+
+        assert code == 1
+        assert _cache_rows() == {mine: 2}
+        assert "no Moodle site is configured" in out
+
+    def test_the_account_can_be_named_on_the_command_line(
+        self, monkeypatch, capsys,
+    ):
+        monkeypatch.delenv("WORSAGA_URL")
+        monkeypatch.delenv("WORSAGA_USERID")
+        mine = _fill_cache(SITE, MINE, 2)
+        _fill_cache(SITE, THEIRS, 2)
+
+        code, _, _ = _run(
+            ["--url", SITE, "--userid", str(THEIRS), "purge", "--cache", "--yes"],
+            capsys,
+        )
+
+        assert code == 0
+        assert _cache_rows() == {mine: 2}
+
+    def test_rows_waiting_to_be_re_keyed_go_with_their_account(self, capsys):
+        """A legacy key the store's own stamp gives to this account is its."""
+        theirs = _fill_cache(SITE, THEIRS, 1)
+        conn = sqlite3.connect(default_cache_path(), isolation_level=None)
+        try:
+            for number in range(3):
+                conn.execute(
+                    "INSERT INTO items VALUES (?, 'files', ?, 'fp', '{}', 1, 1, 1)",
+                    (SITE, f"waiting:{number}"),
+                )
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES (?, ?)",
+                (principal_meta_key(SITE), str(MINE)),
+            )
+        finally:
+            conn.close()
+
+        _, listing = _run_json(["purge", "--cache"], capsys)
+        code, _, _ = _run(["purge", "--cache", "--yes"], capsys)
+
+        mine = next(
+            group for group in _target(listing, "cache")["contents"]
+            if group["user_id"] == MINE
+        )
+        assert (mine["kind"], mine["rows"], mine["selected"]) == ("account", 3, True)
+        assert code == 0
+        assert _cache_rows() == {theirs: 1}
+
+    def test_a_purge_works_for_an_account_that_has_logged_out(
+        self, monkeypatch, capsys,
+    ):
+        """The token is not needed to know whose rows these are."""
+        for name in ("WORSAGA_URL", "WORSAGA_TOKEN", "WORSAGA_USERID"):
+            monkeypatch.delenv(name)
+        from worsaga import config
+
+        path = Path(config.DEFAULT_CONFIG_PATH)
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"url": SITE, "userid": MINE}))
+        _fill_cache(SITE, MINE, 2)
+        theirs = _fill_cache(SITE, THEIRS, 1)
+
+        code, _, _ = _run(["purge", "--cache", "--yes"], capsys)
+
+        assert code == 0
+        assert _cache_rows() == {theirs: 1}
+
+
+class TestStoreAdditions:
+    """The store-level pieces the purge is built from."""
+
+    def test_row_counts_read_only_matches_the_open_store(self):
+        _fill_cache(SITE, MINE, 3)
+        _quarantine_in_cache(2)
+
+        counted = cache_module.stored_row_counts()
+        with CacheStore() as store:
+            assert store.row_counts() == counted
+        assert {entry["key"]: entry["rows"] for entry in counted} == {
+            scope_key(SITE, MINE): 7, LEGACY_SITE: 2,
+        }
+        assert {entry["key"]: entry["principal"] for entry in counted} == {
+            scope_key(SITE, MINE): MINE, LEGACY_SITE: None,
+        }
+
+    def test_counting_a_missing_store_creates_nothing(self):
+        from worsaga import textindex
+
+        assert cache_module.stored_row_counts() is None
+        assert textindex.stored_row_counts() is None
+        assert not default_cache_path().exists()
+        assert not default_index_path().exists()
+
+    def test_counting_a_file_that_is_not_a_database_says_so(self):
+        default_cache_path().write_bytes(b"this is not a database" * 100)
+
+        with pytest.raises(cache_module.StoreUnreadableError):
+            cache_module.stored_row_counts()
+
+    def test_an_account_with_a_stamp_and_no_rows_is_still_counted(self):
+        scope = scope_key(SITE, MINE)
+        with CacheStore() as store:
+            store.begin_immediate()
+            store.bind_principal(scope, MINE)
+            store.commit()
+
+        assert cache_module.stored_row_counts() == [
+            {"key": scope, "rows": 0, "principal": MINE},
+        ]
+
+    def test_a_stamped_legacy_key_is_somebodys_and_is_not_swept(self):
+        """Rows waiting to be re-keyed belong to the account the stamp names."""
+        _fill_cache(SITE, MINE, 1)
+        _quarantine_in_cache(2)
+        conn = sqlite3.connect(default_cache_path(), isolation_level=None)
+        try:
+            conn.execute(
+                "INSERT INTO items VALUES (?, 'files', 'k', 'fp', '{}', 1, 1, 1)",
+                ("https://waiting.test.invalid",),
+            )
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES (?, ?)",
+                (principal_meta_key("https://waiting.test.invalid"), "5"),
+            )
+        finally:
+            conn.close()
+        # Reach past the store so opening it does not re-key the rows first.
+        removed = _purge_unattributable_raw(default_cache_path())
+
+        assert removed == 2
+        rows = _cache_rows()
+        assert rows["https://waiting.test.invalid"] == 1
+        assert LEGACY_SITE not in rows
+
+    def test_the_index_sweep_takes_the_pages_with_the_documents(self):
+        their_docs = _fill_index(SITE, THEIRS, 1)
+        _quarantine_in_index()
+
+        with TextIndexStore() as store:
+            assert store.purge_unattributable() == 1
+            assert store.search(their_docs, "elasticity")
+
+        conn = sqlite3.connect(default_index_path())
+        try:
+            texts = [row[0] for row in conn.execute("SELECT text FROM pages")]
+        finally:
+            conn.close()
+        assert "quarantined page text" not in texts
+        assert len(texts) == 2
+
+    def test_a_newer_store_refuses_the_sweep_and_the_rebuild(self):
+        _fill_cache(SITE, MINE, 1)
+        _mark_newer(default_cache_path())
+
+        with CacheStore() as store:
+            assert store.refuses_writes
+            with pytest.raises(cache_module.StoreRefusedError):
+                store.purge_unattributable()
+            with pytest.raises(cache_module.StoreRefusedError):
+                store.vacuum()
+
+
+def _purge_unattributable_raw(path):
+    """Call the sweep on a store opened without running its migrations."""
+    store = CacheStore.__new__(CacheStore)
+    store.path = Path(path)
+    store.refuses_writes = None
+    store._conn = sqlite3.connect(path, isolation_level=None)
+    try:
+        return store.purge_unattributable()
+    finally:
+        store._conn.close()
+
+
+def _mark_newer(path):
+    conn = sqlite3.connect(path, isolation_level=None)
+    try:
+        conn.execute("UPDATE meta SET value = '99' WHERE key = 'schema_version'")
+    finally:
+        conn.close()
+
+
+# ── Credentials ───────────────────────────────────────────────────
+
+
+class TestCredentialsAreNotPartOfAll:
+    def _stored_config(self, monkeypatch):
+        from worsaga import config
+
+        monkeypatch.delenv("WORSAGA_TOKEN")
+        path = Path(config.DEFAULT_CONFIG_PATH)
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(
+            {"url": SITE, "token": "stored-token-value", "userid": MINE},
+        ))
+        return path
+
+    def test_all_leaves_the_stored_token_exactly_as_it_was(
+        self, monkeypatch, capsys,
+    ):
+        path = self._stored_config(monkeypatch)
+        before = path.read_bytes()
+        _fill_cache(SITE, MINE, 2)
+        _seed_downloads()
+        _seed_state()
+
+        code, result = _run_json(
+            ["purge", "--all", "--all-accounts", "--quarantined", "--yes"],
+            capsys,
+        )
+
+        assert code == 0
+        assert path.read_bytes() == before
+        assert "config" not in result["selection"]
+        assert all(t["name"] != "config" for t in result["targets"])
+        assert not default_cache_path().exists()
+
+    def test_config_removes_the_token_and_keeps_the_site(
+        self, monkeypatch, capsys,
+    ):
+        path = self._stored_config(monkeypatch)
+
+        code, out, _ = _run(["purge", "--config", "--yes"], capsys)
+
+        assert code == 0
+        assert json.loads(path.read_text()) == {"url": SITE, "userid": MINE}
+        assert "removed the stored token" in out
+        assert f"{SITE}/user/managetoken.php" in out
+        assert "stored-token-value" not in out
+
+    def test_config_without_yes_only_says_what_it_would_do(
+        self, monkeypatch, capsys,
+    ):
+        path = self._stored_config(monkeypatch)
+        before = path.read_bytes()
+
+        code, out, _ = _run(["purge", "--config"], capsys)
+
+        assert code == 0
+        assert path.read_bytes() == before
+        assert "would remove the stored token" in out
+
+    def test_config_cannot_remove_a_token_from_the_environment(self, capsys):
+        code, out, err = _run(["purge", "--config", "--yes"], capsys)
+
+        assert code == 1
+        assert "WORSAGA_TOKEN" in out
+        assert "could not be removed" in err
+
+
+# ── Downloads ─────────────────────────────────────────────────────
+
+
+class TestDownloads:
+    def test_everything_in_the_downloads_directory_goes(self, capsys):
+        downloads = _seed_downloads()
+
+        code, result = _run_json(["purge", "--downloads", "--yes"], capsys)
+
+        assert code == 0
+        assert not downloads.exists()
+        target = _target(result, "downloads")
+        assert target["status"] == "deleted"
+        assert target["partial_downloads"] == 1
+        assert target["actions"][0]["files_deleted"] == 3
+
+    def test_only_the_downloads_directory_is_touched(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        """Not a directory chosen with --output, and not the working one."""
+        _seed_downloads()
+        chosen = tmp_path / "chosen-with-output"
+        work = tmp_path / "work"
+        for directory in (chosen, work):
+            directory.mkdir()
+            (directory / "slides.pdf").write_bytes(b"keep me")
+            (directory / "pack.md").write_text("# keep me\n")
+        monkeypatch.chdir(work)
+
+        code, _, _ = _run(
+            ["purge", "--all", "--all-accounts", "--yes"], capsys,
+        )
+
+        assert code == 0
+        for directory in (chosen, work):
+            assert sorted(p.name for p in directory.iterdir()) == [
+                "pack.md", "slides.pdf",
+            ]
+
+    def _refused(self, capsys, *, reason):
+        code, out, _ = _run(["purge", "--downloads", "--yes"], capsys)
+        assert code == 1
+        assert "NOT REMOVED" in out
+        assert reason in out
+        assert "WORSAGA_DOWNLOADS_DIR" in out
+
+    def test_a_home_directory_is_refused(self, tmp_path, monkeypatch, capsys):
+        home = tmp_path / "home" / "student"
+        home.mkdir(parents=True)
+        (home / "thesis.docx").write_bytes(b"years of work")
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+        monkeypatch.setenv("WORSAGA_DOWNLOADS_DIR", str(home))
+
+        self._refused(capsys, reason="it is your home directory")
+        assert (home / "thesis.docx").read_bytes() == b"years of work"
+
+    def test_a_directory_holding_the_home_directory_is_refused(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        home = tmp_path / "home" / "student"
+        home.mkdir(parents=True)
+        (home / "thesis.docx").write_bytes(b"years of work")
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+        monkeypatch.setenv("WORSAGA_DOWNLOADS_DIR", str(tmp_path / "home"))
+
+        self._refused(capsys, reason="your home directory is inside it")
+        assert (home / "thesis.docx").exists()
+
+    def test_a_drive_root_is_refused(self):
+        root = Path(Path.cwd().anchor)
+
+        refusal = purge.downloads_refusal(root)
+
+        assert refusal is not None
+        assert "root of a drive or filesystem" in refusal
+
+    @pytest.mark.parametrize("where", [".git", "projects/thesis/.git"])
+    def test_a_directory_with_a_repository_in_it_is_refused(
+        self, where, tmp_path, monkeypatch, capsys,
+    ):
+        target = tmp_path / "work-tree"
+        (target / where).mkdir(parents=True)
+        (target / where / "HEAD").write_text("ref: refs/heads/main\n")
+        (target / "chapter.md").write_text("draft\n")
+        monkeypatch.setenv("WORSAGA_DOWNLOADS_DIR", str(target))
+
+        self._refused(capsys, reason="it contains a git repository")
+        assert (target / where / "HEAD").exists()
+        assert (target / "chapter.md").exists()
+
+    def test_a_directory_that_also_holds_a_store_is_refused(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        """--downloads did not ask for the cache to go."""
+        shared = tmp_path / "everything-in-one-place"
+        shared.mkdir()
+        monkeypatch.setenv("WORSAGA_CACHE_PATH", str(shared / "cache.db"))
+        monkeypatch.setenv("WORSAGA_DOWNLOADS_DIR", str(shared))
+        _fill_cache(SITE, MINE, 1)
+        (shared / "slides.pdf").write_bytes(b"a download")
+
+        self._refused(capsys, reason="it also holds Worsaga's sync cache")
+        assert default_cache_path().exists()
+        assert (shared / "slides.pdf").exists()
+
+    def test_a_refused_directory_is_named_in_the_listing_too(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        target = tmp_path / "work-tree"
+        (target / ".git").mkdir(parents=True)
+        monkeypatch.setenv("WORSAGA_DOWNLOADS_DIR", str(target))
+
+        code, out, _ = _run(["purge"], capsys)
+
+        assert code == 0
+        assert "would NOT be removed" in out
+        assert "it contains a git repository" in out
+
+    def test_a_path_that_is_a_file_is_not_a_downloads_directory(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        target = tmp_path / "not-a-directory"
+        target.write_text("a file\n")
+        monkeypatch.setenv("WORSAGA_DOWNLOADS_DIR", str(target))
+
+        code, out, _ = _run(["purge", "--downloads", "--yes"], capsys)
+
+        assert code == 1
+        assert target.read_text() == "a file\n"
+        assert "is not a directory" in out
+
+    def test_a_link_out_of_the_directory_is_removed_not_followed(
+        self, tmp_path, capsys,
+    ):
+        downloads = _seed_downloads()
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "keep.txt").write_text("not Worsaga's\n")
+        try:
+            os.symlink(outside, downloads / "shortcut", target_is_directory=True)
+        except (OSError, NotImplementedError):
+            pytest.skip("this platform will not create a symbolic link here")
+
+        code, _, _ = _run(["purge", "--downloads", "--yes"], capsys)
+
+        assert code == 0
+        assert not downloads.exists()
+        assert (outside / "keep.txt").read_text() == "not Worsaga's\n"
+
+    def test_a_file_that_will_not_go_is_reported_and_the_rest_go(
+        self, monkeypatch, capsys,
+    ):
+        downloads = _seed_downloads()
+        stuck = downloads / "ECON101" / "week3" / "slides.pdf"
+        real_unlink = os.unlink
+
+        def unlink(path, *args, **kwargs):
+            if Path(path) == stuck:
+                error = PermissionError(errno.EACCES, "Access is denied")
+                error.winerror = 32
+                raise error
+            return real_unlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(purge.os, "unlink", unlink)
+
+        code, result = _run_json(["purge", "--downloads", "--yes"], capsys)
+
+        assert code == 1
+        target = _target(result, "downloads")
+        assert target["status"] == "failed"
+        assert "1 item(s)" in target["error"]
+        assert "in use by another program" in target["error"]
+        assert stuck.exists()
+        assert not (downloads / "ECON101-week3-pack.md").exists()
+
+
+# ── Completeness ──────────────────────────────────────────────────
+
+
+class TestCompleteness:
+    def test_sidecars_and_lock_files_go_with_the_cache(self, capsys):
+        _fill_cache(SITE, MINE, 1)
+        cache = default_cache_path()
+        litter = [
+            cache.with_name(cache.name + suffix)
+            for suffix in ("-journal", "-wal", "-shm")
+        ]
+        for path in litter:
+            path.write_bytes(b"")
+        # A lock a crashed sync left: nothing has touched it in a day.
+        stale = cache.with_name(f"{cache.name}.sync-0123456789abcdef.lock")
+        stale.write_text(json.dumps(
+            {"pid": 0, "started_at": 1, "site": SITE, "token": "gone"},
+        ))
+        yesterday = time.time() - 86400
+        os.utime(stale, (yesterday, yesterday))
+
+        code, _, _ = _run(["purge", "--cache", "--all-accounts", "--yes"], capsys)
+
+        assert code == 0
+        assert list(cache.parent.glob("cache.db*")) == []
+
+    def test_litter_beside_a_cache_that_is_gone_still_goes(self, capsys):
+        cache = default_cache_path()
+        journal = cache.with_name(cache.name + "-journal")
+        journal.write_bytes(b"left by a crash")
+
+        code, result = _run_json(["purge", "--cache", "--yes"], capsys)
+
+        assert code == 0
+        assert not journal.exists()
+        assert _target(result, "cache")["status"] == "deleted"
+
+    def test_state_records_and_their_leftovers_go(self, capsys):
+        files = _seed_state()
+
+        code, result = _run_json(["purge", "--state", "--yes"], capsys)
+
+        assert code == 0
+        assert not any(path.exists() for path in files)
+        assert not default_state_dir().exists()
+        assert len(_target(result, "state")["actions"]) == len(files)
+
+    def test_a_file_that_is_not_a_state_record_is_left_in_the_directory(
+        self, capsys,
+    ):
+        _seed_state()
+        other = default_state_dir() / "something-else.txt"
+        other.write_text("not Worsaga's\n")
+
+        code, _, _ = _run(["purge", "--state", "--yes"], capsys)
+
+        assert code == 0
+        assert [p.name for p in default_state_dir().iterdir()] == [other.name]
+
+    def test_all_covers_every_selection_but_the_token(self, capsys):
+        _fill_cache(SITE, MINE, 1)
+        _fill_index(SITE, MINE, 1)
+        _seed_downloads()
+        _seed_state()
+
+        code, result = _run_json(["purge", "--all", "--yes"], capsys)
+
+        assert code == 0
+        assert result["all_selects"] == ["cache", "index", "downloads", "state"]
+        assert not default_cache_path().exists()
+        assert not default_index_path().exists()
+        assert not default_downloads_dir().exists()
+        assert not default_state_dir().exists()
+
+    def test_a_row_level_purge_rebuilds_the_file(self, capsys):
+        scope = scope_key(SITE, MINE)
+        _fill_cache(SITE, THEIRS, 1)
+        with CacheStore() as store:
+            store.begin_immediate()
+            store.bind_principal(scope, MINE)
+            for number in range(300):
+                store.upsert_item(
+                    scope, "files", f"big:{number}", "fp",
+                    {"title": "x" * 2000}, now=1,
+                )
+            store.commit()
+        before = default_cache_path().stat().st_size
+
+        code, result = _run_json(["purge", "--cache", "--yes"], capsys)
+
+        assert code == 0
+        target = _target(result, "cache")
+        assert target["status"] == "purged"
+        vacuum = next(a for a in target["actions"] if "vacuum" in a)
+        assert vacuum["result"] == "done"
+        assert "not secure erasure" in vacuum["what"]
+        assert default_cache_path().stat().st_size < before / 4
+
+    def test_a_rebuild_that_fails_is_said_and_is_not_a_failed_purge(
+        self, monkeypatch, capsys,
+    ):
+        mine = _fill_cache(SITE, MINE, 2)
+        theirs = _fill_cache(SITE, THEIRS, 1)
+
+        def vacuum(self):
+            raise sqlite3.OperationalError("database or disk is full")
+
+        monkeypatch.setattr(CacheStore, "vacuum", vacuum)
+
+        code, out, _ = _run(["purge", "--cache", "--yes"], capsys)
+
+        assert code == 0
+        assert _cache_rows() == {theirs: 1}
+        assert mine not in _cache_rows()
+        assert "could not rebuild the file" in out
+        assert "the rows are gone" in out
+
+    def test_help_says_what_all_includes(self, capsys):
+        code, out, _ = _run(["purge", "--help"], capsys)
+
+        assert code == 0
+        text = " ".join(out.split())
+        assert "--all selects --cache, --index, --downloads and --state" in text
+        assert "never includes the stored token" in text
+        assert "not secure erasure" in text
+        assert "-journal, -wal, -shm" in text
+
+
+# ── Failure behaviour ─────────────────────────────────────────────
+
+
+def _sharing_violation():
+    """What Windows raises for a file another process has open."""
+    error = PermissionError(
+        errno.EACCES,
+        "The process cannot access the file because it is being used by "
+        "another process",
+    )
+    error.winerror = 32
+    return error
+
+
+def _refuse_unlink(monkeypatch, victim, make_error):
+    real_unlink = os.unlink
+
+    def unlink(path, *args, **kwargs):
+        if Path(path) == Path(victim):
+            raise make_error()
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(purge.os, "unlink", unlink)
+
+
+class TestAFileThatWillNotGo:
+    def test_an_open_database_is_reported_and_nothing_of_it_is_removed(
+        self, monkeypatch, capsys,
+    ):
+        """Windows behaviour, simulated so it is exercised everywhere."""
+        _fill_cache(SITE, MINE, 1)
+        cache = default_cache_path()
+        journal = cache.with_name(cache.name + "-journal")
+        journal.write_bytes(b"")
+        _refuse_unlink(monkeypatch, cache, _sharing_violation)
+        monkeypatch.setattr(purge, "_ON_WINDOWS", True)
+
+        code, out, err = _run(
+            ["purge", "--cache", "--all-accounts", "--yes"], capsys,
+        )
+
+        assert code == 1
+        assert cache.exists()
+        assert journal.exists(), "a sidecar went though its database did not"
+        assert "NOT REMOVED" in out
+        assert "in use by another program" in out
+        assert "Nothing of it was removed" in out
+        assert "Traceback" not in out + err
+        assert "could not be removed" in err
+
+    def test_a_directory_that_refuses_is_reported_in_its_own_words(
+        self, monkeypatch, capsys,
+    ):
+        """POSIX behaviour: deletion is the directory's permission to give."""
+        _fill_cache(SITE, MINE, 1)
+        cache = default_cache_path()
+        _refuse_unlink(
+            monkeypatch, cache,
+            lambda: PermissionError(errno.EACCES, "Permission denied"),
+        )
+        monkeypatch.setattr(purge, "_ON_WINDOWS", False)
+
+        code, result = _run_json(
+            ["purge", "--cache", "--all-accounts", "--yes"], capsys,
+        )
+
+        assert code == 1
+        target = _target(result, "cache")
+        assert target["status"] == "failed"
+        assert "permission denied" in target["error"]
+        assert "is its directory writable" in target["error"]
+        assert cache.exists()
+
+    def test_one_stuck_store_does_not_stop_the_others(
+        self, monkeypatch, capsys,
+    ):
+        _fill_cache(SITE, MINE, 1)
+        _fill_index(SITE, MINE, 1)
+        _refuse_unlink(monkeypatch, default_cache_path(), _sharing_violation)
+
+        code, result = _run_json(["purge", "--all", "--yes"], capsys)
+
+        assert code == 1
+        assert result["ok"] is False
+        assert _target(result, "cache")["status"] == "failed"
+        assert _target(result, "index")["status"] == "deleted"
+        assert default_cache_path().exists()
+        assert not default_index_path().exists()
+
+    def test_a_sidecar_left_behind_is_named(self, monkeypatch, capsys):
+        _fill_cache(SITE, MINE, 1)
+        cache = default_cache_path()
+        journal = cache.with_name(cache.name + "-journal")
+        journal.write_bytes(b"")
+        _refuse_unlink(monkeypatch, journal, _sharing_violation)
+
+        code, result = _run_json(
+            ["purge", "--cache", "--all-accounts", "--yes"], capsys,
+        )
+
+        assert code == 1
+        target = _target(result, "cache")
+        assert target["status"] == "failed"
+        assert str(journal) in target["error"]
+        assert "1 file(s) beside it had already been removed" in target["error"]
+        assert not cache.exists()
+
+    @pytest.mark.skipif(
+        sys.platform != "win32", reason="needs Windows file sharing rules",
+    )
+    def test_windows_will_not_delete_a_database_somebody_has_open(self, capsys):
+        _fill_cache(SITE, MINE, 1)
+        cache = default_cache_path()
+        holder = sqlite3.connect(cache)
+        try:
+            holder.execute("SELECT COUNT(*) FROM meta").fetchone()
+            code, out, _ = _run(
+                ["purge", "--cache", "--all-accounts", "--yes"], capsys,
+            )
+        finally:
+            holder.close()
+
+        assert code == 1
+        assert cache.exists()
+        assert "in use by another program" in out
+
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="needs POSIX unlink semantics",
+    )
+    def test_posix_deletes_a_database_an_idle_connection_has_open(self, capsys):
+        _fill_cache(SITE, MINE, 1)
+        cache = default_cache_path()
+        holder = sqlite3.connect(cache)
+        try:
+            holder.execute("SELECT COUNT(*) FROM meta").fetchone()
+            code, _, _ = _run(
+                ["purge", "--cache", "--all-accounts", "--yes"], capsys,
+            )
+        finally:
+            holder.close()
+
+        assert code == 0
+        assert not cache.exists()
+
+    def test_a_database_in_the_middle_of_a_write_is_busy(
+        self, monkeypatch, capsys,
+    ):
+        """On every platform: nothing is unlinked from under a writer."""
+        monkeypatch.setattr(purge, "_PROBE_TIMEOUT_SECONDS", 0.2)
+        _fill_index(SITE, MINE, 1)
+        index = default_index_path()
+        writer = sqlite3.connect(index, isolation_level=None)
+        try:
+            writer.execute("BEGIN IMMEDIATE")
+            code, result = _run_json(
+                ["purge", "--index", "--all-accounts", "--yes"], capsys,
+            )
+        finally:
+            writer.close()
+
+        assert code == 1
+        target = _target(result, "index")
+        assert target["status"] == "busy"
+        assert "reading or writing it right now" in target["error"]
+        assert index.exists()
+
+    def test_rows_are_not_purged_from_under_a_writer(self, monkeypatch, capsys):
+        monkeypatch.setattr(cache_module, "_BUSY_TIMEOUT_MS", 200)
+        mine = _fill_cache(SITE, MINE, 2)
+        theirs = _fill_cache(SITE, THEIRS, 1)
+        writer = sqlite3.connect(default_cache_path(), isolation_level=None)
+        try:
+            writer.execute("BEGIN IMMEDIATE")
+            code, result = _run_json(["purge", "--cache", "--yes"], capsys)
+        finally:
+            writer.close()
+
+        assert code == 1
+        target = _target(result, "cache")
+        assert target["status"] == "busy"
+        assert "Nothing in it was touched" in target["error"]
+        assert _cache_rows() == {mine: 2, theirs: 1}
+
+
+class TestTheSyncLock:
+    def test_a_running_sync_holds_the_purge_off(self, capsys):
+        mine = _fill_cache(SITE, MINE, 2)
+        sync = SyncLock(SITE, default_cache_path())
+        assert sync.acquire()
+        try:
+            code, result = _run_json(["purge", "--cache", "--yes"], capsys)
+        finally:
+            sync.release()
+
+        assert code == 1
+        target = _target(result, "cache")
+        assert target["status"] == "busy"
+        assert "another Worsaga sync is already running" in target["error"]
+        assert _cache_rows() == {mine: 2}
+
+    def test_a_sync_of_another_site_holds_off_a_whole_file_purge(self, capsys):
+        _fill_cache(SITE, MINE, 1)
+        sync = SyncLock("https://other.test.invalid", default_cache_path())
+        assert sync.acquire()
+        try:
+            code, _, _ = _run(
+                ["purge", "--cache", "--all-accounts", "--yes"], capsys,
+            )
+        finally:
+            sync.release()
+
+        assert code == 1
+        assert default_cache_path().exists()
+
+    def test_a_sync_cannot_start_while_the_cache_is_being_purged(
+        self, monkeypatch,
+    ):
+        _fill_cache(SITE, MINE, 1)
+        _fill_cache(SITE, THEIRS, 1)
+        seen = {}
+        real_vacuum = CacheStore.vacuum
+
+        def vacuum(self):
+            # The purge is mid-flight here: a sync starting now must find
+            # the lock taken.
+            contender = SyncLock(SITE, default_cache_path())
+            seen["sync_could_start"] = contender.acquire()
+            if seen["sync_could_start"]:
+                contender.release()
+            return real_vacuum(self)
+
+        monkeypatch.setattr(CacheStore, "vacuum", vacuum)
+        preview = purge.preview_purge(
+            ["cache"], account={"site": SITE, "user_id": MINE},
+        )
+
+        result = purge.run_purge(preview)
+
+        assert result["ok"] is True
+        assert seen == {"sync_could_start": False}
+
+    def test_the_lock_is_given_back(self, capsys):
+        _fill_cache(SITE, MINE, 1)
+        _fill_cache(SITE, THEIRS, 1)
+
+        _run(["purge", "--cache", "--yes"], capsys)
+
+        assert list(default_cache_path().parent.glob("*.lock")) == []
+        again = SyncLock(SITE, default_cache_path())
+        assert again.acquire()
+        again.release()
+
+
+class TestStoresThisBuildCannotRead:
+    def test_a_newer_store_is_refused_and_left_alone(self, capsys):
+        _fill_cache(SITE, MINE, 2)
+        _mark_newer(default_cache_path())
+        before = default_cache_path().read_bytes()
+
+        code, out, _ = _run(["purge", "--cache", "--yes"], capsys)
+
+        assert code == 1
+        assert default_cache_path().read_bytes() == before
+        assert "written by a newer Worsaga" in out
+        assert "--all-accounts" in out
+
+    def test_all_accounts_removes_a_newer_store_as_a_file(self, capsys):
+        _fill_cache(SITE, MINE, 2)
+        _mark_newer(default_cache_path())
+
+        code, _, _ = _run(["purge", "--cache", "--all-accounts", "--yes"], capsys)
+
+        assert code == 0
+        assert not default_cache_path().exists()
+
+    def test_a_file_that_is_not_a_database_is_refused_by_default(self, capsys):
+        default_index_path().write_bytes(b"this is not a database" * 100)
+        before = default_index_path().read_bytes()
+
+        code, out, _ = _run(["purge", "--index", "--yes"], capsys)
+
+        assert code == 1
+        assert default_index_path().read_bytes() == before
+        assert "could not be read" in out
+
+    def test_all_accounts_removes_a_file_that_is_not_a_database(self, capsys):
+        default_index_path().write_bytes(b"this is not a database" * 100)
+
+        code, _, _ = _run(["purge", "--index", "--all-accounts", "--yes"], capsys)
+
+        assert code == 0
+        assert not default_index_path().exists()
+
+
+# ── Auto-sync ─────────────────────────────────────────────────────
+
+
+class TestAScheduledSyncIsReportedNotRemoved:
+    def test_an_installed_auto_sync_is_named_with_its_remedy(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        record = tmp_path / "autosync.json"
+        record.write_text(json.dumps({"interval_minutes": 30}))
+        monkeypatch.setattr(
+            autosync, "autosync_status", lambda: {"state": "installed"},
+        )
+        _fill_cache(SITE, MINE, 1)
+
+        code, out, err = _run(["purge", "--all", "--yes"], capsys)
+
+        assert code == 0
+        assert "a scheduled auto-sync is installed" in err
+        assert "worsaga auto-sync remove" in err
+        assert record.exists(), "the purge removed the auto-sync record"
+
+    def test_it_is_in_the_structured_result(self, monkeypatch, capsys):
+        monkeypatch.setattr(
+            autosync, "autosync_status", lambda: {"state": "installed"},
+        )
+
+        _, result = _run_json(["purge"], capsys)
+
+        assert result["autosync"]["installed"] is True
+        assert result["autosync"]["remove_with"] == "worsaga auto-sync remove"
+        assert any("auto-sync" in warning for warning in result["warnings"])
+
+    def test_a_scheduler_that_cannot_be_asked_is_not_read_as_absent(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        (tmp_path / "autosync.json").write_text("{}")
+
+        def status():
+            raise RuntimeError("scheduler unavailable")
+
+        monkeypatch.setattr(autosync, "autosync_status", status)
+
+        code, _, err = _run(["purge", "--cache"], capsys)
+
+        assert code == 0
+        assert "could not be asked" in err
+        assert "worsaga auto-sync status" in err
+
+    def test_nothing_is_said_when_none_is_installed(self, capsys):
+        _, _, err = _run(["purge", "--all"], capsys)
+
+        assert "auto-sync" not in err
+
+    def test_it_is_not_mentioned_for_a_selection_it_cannot_refill(
+        self, monkeypatch, capsys,
+    ):
+        monkeypatch.setattr(
+            autosync, "autosync_status", lambda: {"state": "installed"},
+        )
+
+        _, _, err = _run(["purge", "--downloads", "--index"], capsys)
+
+        assert "auto-sync" not in err
+
+
+# ── Demo mode ─────────────────────────────────────────────────────
+
+
+class TestDemoMode:
+    def _demo_stores(self):
+        cache = cache_module.demo_cache_path()
+        from worsaga.textindex import demo_index_path
+
+        _fill_cache(DEMO_BASE_URL, DEMO_USERID, 2, path=cache)
+        _fill_index(DEMO_BASE_URL, DEMO_USERID, 1, path=demo_index_path())
+        return cache, demo_index_path()
+
+    def test_a_real_purge_takes_the_demo_siblings_with_it(self, capsys):
+        demo_cache, demo_index = self._demo_stores()
+        _fill_cache(SITE, MINE, 1)
+
+        code, out, _ = _run(["purge", "--cache", "--index", "--yes"], capsys)
+
+        assert code == 0
+        assert not demo_cache.exists()
+        assert not demo_index.exists()
+        assert str(demo_cache) in out
+
+    def test_a_demo_purge_reaches_only_demos_own_stores(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        from worsaga import config
+
+        demo_cache, demo_index = self._demo_stores()
+        mine = _fill_cache(SITE, MINE, 2)
+        docs = _fill_index(SITE, MINE, 1)
+        downloads = _seed_downloads()
+        state = _seed_state()
+        monkeypatch.delenv("WORSAGA_TOKEN")
+        stored = Path(config.DEFAULT_CONFIG_PATH)
+        stored.parent.mkdir(parents=True)
+        stored.write_text(json.dumps({"url": SITE, "token": "stored-token"}))
+
+        code, result = _run_json(
+            ["--demo", "purge", "--all", "--config", "--all-accounts", "--yes"],
+            capsys,
+        )
+
+        assert code == 0
+        assert not demo_cache.exists()
+        assert not demo_index.exists()
+        assert _cache_rows() == {mine: 2}
+        assert _index_rows() == {docs: 1}
+        assert (downloads / "ECON101-week3-pack.md").exists()
+        assert all(path.exists() for path in state)
+        assert json.loads(stored.read_text())["token"] == "stored-token"
+        assert {t["name"]: t["status"] for t in result["targets"]} == {
+            "cache_demo": "deleted", "index_demo": "deleted",
+            "downloads": "skipped", "state": "skipped", "config": "skipped",
+        }

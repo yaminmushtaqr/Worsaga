@@ -70,6 +70,7 @@ from worsaga.cache import (
     StoreUnreadableError,
     _abandon,
     _attributable_legacy_keys,
+    _count_read_only,
     _is_missing_schema,
     _mutates,
     _offline_candidates,
@@ -833,6 +834,70 @@ class TextIndexStore:
             raise
         return int(removed)
 
+    @_reads
+    def row_counts(self) -> list[dict[str, Any]]:
+        """Count what this index holds for each account.
+
+        See :func:`_document_counts` for the entries.
+        """
+        return _document_counts(self._conn)
+
+    @_mutates
+    def purge_unattributable(self) -> int:
+        """Delete the documents under every key no stamp gives to anybody.
+
+        Returns how many documents went; their pages go with them, inside
+        the same transaction and through the same subquery
+        :meth:`purge_scope` uses, for the reason given there. The index's
+        :meth:`worsaga.cache.CacheStore.purge_unattributable`: a legacy
+        key that carries a stamp is that account's older documents, and
+        is left for :meth:`purge_scope` on that account.
+        """
+        removed = 0
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            stamps = _principal_stamps(self._conn)
+            keys = {
+                str(row[0]) for row in self._conn.execute(
+                    "SELECT DISTINCT site FROM documents"
+                ).fetchall()
+            } | set(stamps)
+            for key in sorted(keys):
+                if is_scoped_key(key) or stamps.get(key) is not None:
+                    continue
+                removed += self._conn.execute(
+                    "SELECT COUNT(*) FROM documents WHERE site = ?", (key,),
+                ).fetchone()[0]
+                self._conn.execute(
+                    "DELETE FROM pages WHERE doc_id IN"
+                    " (SELECT id FROM documents WHERE site = ?)", (key,),
+                )
+                self._conn.execute(
+                    "DELETE FROM documents WHERE site = ?", (key,),
+                )
+                self._conn.execute(
+                    "DELETE FROM meta WHERE key IN (?, ?)",
+                    (
+                        principal_meta_key(key),
+                        f"{REBUILT_COURSES_META_PREFIX}{key}",
+                    ),
+                )
+            self._conn.execute("COMMIT")
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+        return int(removed)
+
+    @_mutates
+    def vacuum(self) -> None:
+        """Rebuild the file so pages a purge freed are given back.
+
+        Best-effort space reclamation, never secure erasure; see
+        :meth:`worsaga.cache.CacheStore.vacuum`. Raises ``sqlite3.Error``
+        when the rebuild cannot run.
+        """
+        self._conn.execute("VACUUM")
+
     @_mutates
     def scrub_keys(self, scope: str) -> int:
         """Move the documents under *scope* to the key they are written by now.
@@ -1230,6 +1295,55 @@ def _coverage(conn: sqlite3.Connection, scope: str | None) -> dict[str, Any]:
         "courses": int(courses),
         "last_indexed_at": int(last) if last is not None else None,
     }
+
+
+def _document_counts(
+    conn: sqlite3.Connection, tables: tuple[str, ...] = ("documents",),
+) -> list[dict[str, Any]]:
+    """Count the documents and pages indexed under each key.
+
+    One entry per key that holds documents or carries an account stamp,
+    sorted by key: ``key``, ``rows`` (documents), ``pages``, and
+    ``principal`` — the user id the index's own stamp records for that
+    key, or ``None`` when no stamp names anybody. The index's
+    :func:`worsaga.cache._row_counts`, which is where the shape comes
+    from.
+    """
+    own = not conn.in_transaction
+    if own:
+        conn.execute("BEGIN")
+    try:
+        stamps = _principal_stamps(conn)
+        counts: dict[str, tuple[int, int]] = {key: (0, 0) for key in stamps}
+        for key, documents, pages in conn.execute(
+            "SELECT site, COUNT(*), COALESCE(SUM(page_count), 0)"
+            " FROM documents GROUP BY site"
+        ).fetchall():
+            counts[str(key)] = (int(documents), int(pages))
+    finally:
+        if own and conn.in_transaction:
+            conn.execute("COMMIT")
+    return [
+        {
+            "key": key, "rows": counts[key][0], "pages": counts[key][1],
+            "principal": stamps.get(key),
+        }
+        for key in sorted(counts)
+    ]
+
+
+def stored_row_counts(
+    path: str | Path | None = None,
+) -> list[dict[str, Any]] | None:
+    """Count what the index at *path* holds for each account, read-only.
+
+    Nothing is created, migrated or re-permissioned. ``None`` when there
+    is no index there; raises
+    :class:`worsaga.cache.StoreUnreadableError` when there is one and it
+    cannot be counted. See :func:`worsaga.cache.stored_row_counts`.
+    """
+    target = Path(path) if path else default_index_path()
+    return _count_read_only(target, ("documents",), _document_counts)
 
 
 def _coverage_without_opening(
@@ -1733,5 +1847,6 @@ __all__ = [
     "fts_match_expression",
     "material_fingerprint",
     "search_text_index",
+    "stored_row_counts",
     "write_refusal",
 ]
