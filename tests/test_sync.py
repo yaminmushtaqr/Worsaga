@@ -868,14 +868,29 @@ class TestKeysBuiltFromServerText:
     def test_fingerprints_are_still_taken_from_what_moodle_sent(
         self, cache_path,
     ):
-        """Sanitizing the result must not reach back into the comparison."""
+        """Sanitizing the result must not reach back into the comparison.
+
+        In either direction. What did not change is not a change, and two
+        module names that read the same once redacted are still two
+        names: fingerprinted after sanitizing, the edit between them
+        would have gone unreported.
+        """
         remember_secret(CREDENTIAL)
         client = _TokenInNameClient()
+        module = client.contents[0]["modules"][0]
+        module["name"] = "Slides wstoken=first"
         run_sync(client, cache_path=cache_path)
         for _ in range(2):
             again = run_sync(client, cache_path=cache_path)
             assert again["changes"] == []
             assert again["categories"]["files"]["updated"] == 0
+
+        module["name"] = "Slides wstoken=second"
+        edited = run_sync(client, cache_path=cache_path)
+        assert [c["kind"] for c in edited["changes"]] == ["file_updated"]
+        assert edited["categories"]["files"]["updated"] == 1
+        shown = json.dumps(edited)
+        assert "first" not in shown and "second" not in shown
 
     def test_the_item_is_found_again_under_its_scrubbed_key(self, cache_path):
         """Looked up raw, it would be missed and reported as new every run."""
