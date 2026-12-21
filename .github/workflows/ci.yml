@@ -294,7 +294,11 @@ jobs:
       # to, would install the locked versions here all the same and pass,
       # while an ordinary install of it resolved something else. So what
       # each installed package declares -- every requirement, its bounds,
-      # and the extra it comes with -- is compared with pyproject.toml.
+      # and the whole of the condition it comes with: its extra, and any
+      # Python version or platform it is limited to -- is compared with
+      # pyproject.toml. A condition is compared as written, not evaluated
+      # here: on this job's Python 3.12 a requirement that has become
+      # "only on 3.12 and later" would look the same as one with no limit.
       # The comparison runs on the interpreter that built the artifacts,
       # which has `packaging` because build needs it; the environments
       # under test hold only what they installed.
@@ -308,6 +312,7 @@ jobs:
           import tomllib
           from importlib.metadata import distributions
 
+          from packaging.markers import Marker
           from packaging.requirements import Requirement
           from packaging.utils import canonicalize_name
 
@@ -321,30 +326,41 @@ jobs:
           ]
 
 
-          def asked_for(requirements, extra):
-              """What *requirements* ask for when *extra* is asked for, one form each."""
-              held = set()
-              for text in requirements:
-                  requirement = Requirement(text)
-                  if requirement.marker is None or requirement.marker.evaluate({"extra": extra}):
-                      held.add((
-                          canonicalize_name(requirement.name),
-                          ",".join(sorted(requirement.extras)),
-                          str(requirement.specifier),
-                      ))
-              return held
+          def whole(requirement):
+              """A requirement in one form, however its parts were spelt or ordered."""
+              return (
+                  canonicalize_name(requirement.name),
+                  ",".join(sorted(requirement.extras)),
+                  str(requirement.specifier),
+                  str(requirement.marker or ""),
+              )
+
+
+          def declared():
+              """pyproject.toml's requirements, each with the condition the build gives it.
+
+              One that belongs to an extra is asked for only with that extra,
+              on top of any condition of its own: (own) and extra == "name".
+              """
+              for text in project["dependencies"]:
+                  yield Requirement(text)
+              for extra, texts in optional.items():
+                  for text in texts:
+                      requirement = Requirement(text)
+                      own = f"({requirement.marker}) and " if requirement.marker else ""
+                      requirement.marker = Marker(f'{own}extra == "{extra}"')
+                      yield requirement
 
 
           differences = []
           provided = {canonicalize_name(name) for name in installed.metadata.get_all("Provides-Extra") or []}
           if provided != {canonicalize_name(name) for name in optional}:
               differences.append(f"extras: installed {sorted(provided)}, declared {sorted(optional)}")
-          for extra in ["", *optional]:
-              built = asked_for(installed.requires or [], extra)
-              declared = asked_for(project["dependencies"] + optional.get(extra, []), extra)
-              for item in sorted(built ^ declared):
-                  where = "installed package" if item in built else "pyproject.toml"
-                  differences.append(f"[{extra}] {item} only in the {where}")
+          built = {whole(Requirement(text)) for text in installed.requires or []}
+          wanted = {whole(requirement) for requirement in declared()}
+          for item in sorted(built ^ wanted):
+              where = "installed package" if item in built else "pyproject.toml"
+              differences.append(f"{item} only in the {where}")
           if differences:
               differences.append(f"{installed.metadata['Name']} in {site} does not declare what pyproject.toml does")
               sys.exit("\n".join(differences))

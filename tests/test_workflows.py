@@ -2316,11 +2316,14 @@ class TestThePackageSmoke:
         ("change", "passes"),
         [
             pytest.param(None, True, id="as-declared"),
+            pytest.param("written-otherwise", True, id="the-same-written-otherwise"),
             pytest.param("mcp-bound-lost", False, id="mcp-bound-lost"),
             pytest.param("mcp-extra-lost", False, id="mcp-extra-lost"),
             pytest.param("yaml-under-mcp", False, id="yaml-under-another-extra"),
             pytest.param("one-more", False, id="a-requirement-never-declared"),
             pytest.param("secure-not-provided", False, id="an-extra-not-provided"),
+            pytest.param("mcp-from-3.12", False, id="mcp-only-from-python-3.12"),
+            pytest.param("mcp-on-this-platform", False, id="mcp-only-on-this-platform"),
         ],
     )
     def test_an_artifact_that_declares_something_else_is_caught(
@@ -2329,15 +2332,42 @@ class TestThePackageSmoke:
         """The comparison is run, against installed metadata made to differ.
 
         Each one of these installs the right versions under the lock's
-        constraints and passes every smoke above.
+        constraints and passes every smoke above. A condition added to a
+        requirement is caught whether or not it holds where the comparison
+        runs: the last one holds on every machine that runs this test, and
+        users anywhere else would get no mcp with [mcp].
+        """
+        self._metadata(tmp_path / "site", change)
+
+        result = subprocess.run(
+            [sys.executable, "-", str(tmp_path / "site")],
+            input=self._declared_check(), capture_output=True, text=True,
+            cwd=PYPROJECT.parent,
+        )
+
+        assert (result.returncode == 0) is passes, result.stderr
+        if not passes:
+            assert "does not declare what pyproject.toml does" in result.stderr
+
+    @staticmethod
+    def _metadata(site: Path, change: str | None = None) -> None:
+        """Write the metadata an install of the project leaves in *site*.
+
+        Written the way the build writes it -- bounds reordered, each
+        optional requirement marked with the extra it comes with -- and
+        then, if *change* says so, made to differ from pyproject.toml.
         """
         tomllib = pytest.importorskip("tomllib")
         requirements = pytest.importorskip("packaging.requirements")
         specifiers = pytest.importorskip("packaging.specifiers")
         project = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["project"]
         provided = list(project["optional-dependencies"])
-        # Written the way the build writes them: bounds reordered, each
-        # optional requirement marked with the extra it comes with.
+        # A condition added to mcp's own, which the build would write after
+        # the extra's.
+        limited = {
+            "mcp-from-3.12": 'python_version >= "3.12"',
+            "mcp-on-this-platform": f'sys_platform == "{sys.platform}"',
+        }
         requires = [str(requirements.Requirement(text)) for text in project["dependencies"]]
         for extra, texts in project["optional-dependencies"].items():
             for text in texts:
@@ -2354,12 +2384,22 @@ class TestThePackageSmoke:
                     continue
                 if change == "yaml-under-mcp" and extra == "yaml":
                     extra = "mcp"
-                requires.append(f'{requirement}; extra == "{extra}"')
+                condition = f'extra == "{extra}"'
+                if change in limited and requirement.name == "mcp":
+                    condition += f" and {limited[change]}"
+                if change == "written-otherwise":
+                    # Another spelling of the same name, bounds spaced out
+                    # and in another order, the condition single-quoted.
+                    specs = sorted((str(spec) for spec in requirement.specifier), reverse=True)
+                    requires.append(
+                        f"{requirement.name.upper()} {' , '.join(specs)} ; extra == '{extra}'"
+                    )
+                    continue
+                requires.append(f"{requirement}; {condition}")
         if change == "one-more":
             requires.append("requests>=2")
         if change == "secure-not-provided":
             provided.remove("secure")
-        site = tmp_path / "site"
         info = site / f"{project['name']}-{project['version']}.dist-info"
         info.mkdir(parents=True)
         (info / "METADATA").write_text(
@@ -2372,16 +2412,6 @@ class TestThePackageSmoke:
             ]) + "\n",
             encoding="utf-8",
         )
-
-        result = subprocess.run(
-            [sys.executable, "-", str(site)],
-            input=self._declared_check(), capture_output=True, text=True,
-            cwd=PYPROJECT.parent,
-        )
-
-        assert (result.returncode == 0) is passes, result.stderr
-        if not passes:
-            assert "does not declare what pyproject.toml does" in result.stderr
 
     def test_the_constraints_are_the_whole_lock_and_nothing_else(self):
         """Every package the lock holds, mcp and the other extras included.
