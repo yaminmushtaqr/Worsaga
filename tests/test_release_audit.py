@@ -174,13 +174,19 @@ def _binary(payload: str = "") -> bytes:
     return b"\x89BLOB\r\n\x00\x00" + payload.encode() + b"\x00\xff\xfe"
 
 
-def _run(worktree: Path, *args: str):
+def _run(worktree: Path, *args: str, env: dict[str, str] | None = None):
     return subprocess.run(
         [str(BASH), SCRIPT.as_posix(), *args],
         cwd=worktree,
         capture_output=True,
         text=True,
+        env={**os.environ, **env} if env else None,
     )
+
+
+def _printed(result) -> str:
+    """Everything a run wrote, which is everything a CI log would hold."""
+    return result.stdout + result.stderr
 
 
 def _dist(worktree: Path) -> Path:
@@ -468,7 +474,8 @@ class TestWideEncodings:
         assert result.returncode == 1
         assert "credential-shaped string in a wide-encoded tracked file" \
             in result.stderr
-        assert CREDENTIAL in result.stderr
+        assert "     notes.txt:1" in result.stderr.splitlines()
+        assert CREDENTIAL not in _printed(result)
         assert "decoded as wide text" in result.stdout
         assert "notes.txt" in result.stdout
         assert PASSED not in result.stdout
@@ -543,7 +550,11 @@ class TestNamesAndLinks:
         assert result.returncode == 1
         assert "credential-shaped string in a tracked name or link target" \
             in result.stderr
-        assert "alias.txt -> " in result.stderr
+        # The target is the match, so the link is given by its position
+        # in git's listing and its line is withheld from the list of links.
+        assert "tracked name 1 " in result.stderr
+        assert "alias.txt -> " not in _printed(result)
+        assert CREDENTIAL not in _printed(result)
         assert PASSED not in result.stdout
 
     def test_a_credential_in_an_artifact_member_name_is_caught(self, tmp_path):
@@ -597,6 +608,178 @@ class TestNamesAndLinks:
         assert "credential-shaped string in a binary file" in result.stderr
         assert "blob.bin" in result.stderr
         assert PASSED not in result.stdout
+
+
+def _leak_in_tracked_text(worktree: Path) -> None:
+    _track(
+        worktree, "notes.txt",
+        f"an ordinary line\nLEFTWORDS {CREDENTIAL_LINE.strip()} RIGHTWORDS\n".encode(),
+    )
+
+
+def _leak_in_tracked_binary(worktree: Path) -> None:
+    _track(worktree, "blob.bin", _binary(CREDENTIAL_LINE))
+
+
+def _leak_in_tracked_wide_text(worktree: Path) -> None:
+    _track(worktree, "notes.txt", CREDENTIAL_LINE.encode("utf-16"))
+
+
+def _leak_as_tracked_name(worktree: Path) -> None:
+    _track(worktree, f"{CREDENTIAL}.py", b"nothing to see here\n")
+
+
+def _leak_as_name_of_an_unreadable_file(worktree: Path) -> None:
+    _track(worktree, f"{CREDENTIAL}.txt", b"ordinary\n").unlink()
+
+
+def _leak_in_a_private_file_name(worktree: Path) -> None:
+    _track(worktree, f"{CREDENTIAL}.secret", b"ordinary\n")
+
+
+def _leak_in_sdist_member(worktree: Path) -> None:
+    dist = _dist(worktree)
+    _sdist(dist, extra=("demo-1.0/notes.txt", CREDENTIAL_LINE.encode()))
+    _wheel(dist)
+
+
+def _leak_in_binary_wheel_member(worktree: Path) -> None:
+    dist = _dist(worktree)
+    _sdist(dist)
+    _wheel(dist, extra=("demo/blob.bin", _binary(CREDENTIAL_LINE)))
+
+
+def _leak_as_wheel_member_name(worktree: Path) -> None:
+    dist = _dist(worktree)
+    _sdist(dist)
+    _wheel(dist, extra=(f"demo/{CREDENTIAL}.py", b"nothing to see here\n"))
+
+
+def _leak_as_stray_dist_entry(worktree: Path) -> None:
+    dist = _dist(worktree)
+    _sdist(dist)
+    _wheel(dist)
+    (dist / f"{CREDENTIAL}.zip").write_bytes(b"not an archive\n")
+
+
+class TestFindingsDoNotRepeatWhatTheyFound:
+    """A finding says where and which pattern, never what the text was.
+
+    The patterns look for a credential, a hostname and a home directory,
+    so the matched text is the thing that must not be published -- and the
+    audit's output is a CI log on a public repository. It used to print
+    the matching line, the matching bytes and the matching name, which
+    leaks the secret in the act of catching it.
+    """
+
+    @pytest.mark.parametrize(
+        ("plant", "mode", "label", "place"),
+        [
+            pytest.param(
+                _leak_in_tracked_text, "--no-build",
+                "credential-shaped string in tracked files",
+                "     notes.txt:2",
+                id="tracked-text",
+            ),
+            pytest.param(
+                _leak_in_tracked_binary, "--no-build",
+                "credential-shaped string in a tracked binary file",
+                "     blob.bin",
+                id="tracked-binary",
+            ),
+            pytest.param(
+                _leak_in_tracked_wide_text, "--no-build",
+                "credential-shaped string in a wide-encoded tracked file",
+                "     notes.txt:1",
+                id="tracked-wide-text",
+            ),
+            pytest.param(
+                _leak_as_tracked_name, "--no-build",
+                "credential-shaped string in a tracked name or link target",
+                "     tracked name 1 (not shown: the name is the match; "
+                "see it with: git ls-files | sed -n '1p')",
+                id="tracked-name",
+            ),
+            pytest.param(
+                _leak_as_name_of_an_unreadable_file, "--no-build",
+                "could not read every tracked file",
+                "     (not shown: this line holds one of the shapes being "
+                "scanned for)",
+                id="name-in-an-error",
+            ),
+            pytest.param(
+                _leak_in_a_private_file_name, "--no-build",
+                "private/local file tracked in git",
+                "     (not shown: this line holds one of the shapes being "
+                "scanned for)",
+                id="name-in-a-list-of-names",
+            ),
+            pytest.param(
+                _leak_in_sdist_member, "--dist-only",
+                "credential-shaped string in built artifact",
+                "     sdist/demo-1.0/notes.txt:1",
+                id="artifact-text",
+            ),
+            pytest.param(
+                _leak_in_binary_wheel_member, "--dist-only",
+                "credential-shaped string in a binary file inside the built "
+                "artifact",
+                "     wheel/demo/blob.bin",
+                id="artifact-binary",
+            ),
+            pytest.param(
+                _leak_as_wheel_member_name, "--dist-only",
+                "credential-shaped string in a name or link target inside "
+                "the built artifact",
+                "     a name inside the wheel (not shown: the name is the "
+                "match)",
+                id="artifact-name",
+            ),
+            pytest.param(
+                _leak_as_stray_dist_entry, "--dist-only",
+                "expected exactly one sdist and one wheel in dist/",
+                "     (not shown: this line holds one of the shapes being "
+                "scanned for)",
+                id="dist-entry-name",
+            ),
+        ],
+    )
+    def test_the_place_is_printed_and_the_secret_is_not(
+        self, tmp_path, plant, mode, label, place,
+    ):
+        worktree = _worktree(tmp_path)
+        plant(worktree)
+
+        result = _run(worktree, mode)
+
+        assert result.returncode == 1
+        assert label in result.stderr
+        assert place in result.stderr.splitlines()
+        assert CREDENTIAL not in _printed(result)
+        # Nor the rest of the line it sat on.
+        assert "RIGHTWORDS" not in _printed(result)
+        assert PASSED not in result.stdout
+
+    @pytest.mark.skipif(
+        os.name == "nt", reason="a file name cannot hold a colon on Windows",
+    )
+    def test_a_colon_in_the_file_name_does_not_let_the_line_through(
+        self, tmp_path,
+    ):
+        """grep prints file:line:text, and a colon in the name blurs that.
+
+        A line that will not come apart cleanly is counted and not shown;
+        printing it whole would print the text after the name.
+        """
+        worktree = _worktree(tmp_path)
+        _track(worktree, "odd:name.txt", CREDENTIAL_LINE.encode())
+
+        result = _run(worktree, "--no-build")
+
+        assert result.returncode == 1
+        assert "credential-shaped string in tracked files" in result.stderr
+        assert "(and 1 more, in a file whose name" in result.stderr
+        assert CREDENTIAL not in _printed(result)
 
 
 def _plant_alternate_archive(dist: Path) -> None:

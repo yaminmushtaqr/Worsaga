@@ -175,6 +175,10 @@ PAT_CREDENTIALS='\b[a-f0-9]{32,}\b|BEGIN (RSA|OPENSSH|EC|DSA) PRIVATE KEY|(api|a
 # Files where long hashes are expected and not credentials, plus GitHub
 # Actions pinned by full commit SHA ("uses: owner/repo@<40-hex>").
 HASH_FILE_ALLOW='(^|/)(uv[.]lock|poetry[.]lock|package-lock[.]json|.*[.]dist-info/RECORD)([:,]|$)|uses:[[:space:]]+[^[:space:]]+@[a-f0-9]{40}'
+# Every shape whose match is itself the thing that must not be published.
+# The two prose patterns are not here: a phrase about licensing is not a
+# secret, and it is not what a file name is made of.
+PAT_LEAK_SHAPES="$PAT_MOODLE_HOST|$PAT_LOCAL_PATH|$PAT_CREDENTIALS"
 # Private planning / local-agent / secret files that must not be tracked
 # or shipped (checked against file NAMES, not contents).
 PRIVATE_FILE_NAMES='newplan[.]md|oldplan[.]md|plan-private[.]md|notes-private|settings[.]local[.]json|(^|/)[.]env($|[.])|[.]token$|[.]secret$|worsaga-creds[.]json'
@@ -235,6 +239,20 @@ PRIVATE_FILE_NAMES='newplan[.]md|oldplan[.]md|plan-private[.]md|notes-private|se
 # targets scanned; they are not followed. Anything in an artifact that is
 # not a regular file is a finding rather than a silent skip, which is what
 # `find -type f` used to make it.
+#
+# A finding says where, and which pattern: the file, the line number, and
+# the label of the scan that found it. It never prints the text that
+# matched, nor the line that text was on. These patterns look for a
+# credential, a real hostname and somebody's home directory, so what they
+# match is precisely what must not be published -- and the log of a CI run
+# on a public repository is published. An audit that prints the secret it
+# found has leaked it in the act of catching it.
+#
+# The same holds for names, with one more step. A name is printed wherever
+# it helps -- as the place of a finding, in the list of binary files, in an
+# error -- so every such line goes through show_safely, which withholds any
+# line that holds one of the leak shapes. A name that is itself the match
+# is never printed at all; it is given by its position instead.
 
 # Sort a NUL-delimited list of paths -- read from stdin, relative to
 # <root> -- into the lists the scans below run over. Writes, all named
@@ -244,16 +262,19 @@ PRIVATE_FILE_NAMES='newplan[.]md|oldplan[.]md|plan-private[.]md|notes-private|se
 #   .binary   NUL list of files that are opaque bytes, for the leak shapes
 #   .decoded  NUL list of UTF-16/32 files decoded into .decoded.d/, which
 #             get the full pattern set because they are text
-#   .paths    one line per entry: the relative path, or "path -> target"
-#             for a symbolic link, for scanning names and link targets
+#   .paths    one line per entry, in the order given: the path, or
+#             "path -> target" for a symbolic link, for scanning names and
+#             link targets
 #   .wide     one line per decoded file, naming the encoding found
 #   .links    one line per symbolic link, as "path -> target": the
 #             target is scanned, the link is never followed
 #
-# The path lists hold paths usable from the current directory; .paths holds
-# relative ones, because the absolute form of a temporary directory on a
-# Windows runner contains a home-directory path and would match one of the
-# patterns being scanned for.
+# Every path in every list is relative: to <root>, or to .decoded.d/ for
+# the decoded copies. The scans change into that directory to read them.
+# An absolute path would be printed as the place of a finding, and the
+# absolute form of a temporary directory is a home-directory path on a
+# Windows runner -- one of the shapes being scanned for, so it would be
+# withheld from the very message it was meant to locate.
 #
 # Every regular file is read in full; a file that cannot be read is
 # reported and makes this exit non-zero, so it fails the audit instead of
@@ -349,7 +370,6 @@ for entry in entries:
     relative = os.fsdecode(entry)
     if relative.startswith("./"):
         relative = relative[2:]
-    usable = relative if root == "." else f"{root}/{relative}"
 
     # A link is its target, and the target string is the whole of what git
     # stores and what an archive ships. Reading through it would scan some
@@ -359,6 +379,9 @@ for entry in entries:
             target = os.readlink(relative)
         except OSError as error:
             errors.append(f"cannot read the link {relative}: {error}")
+            # Still one line, so a position in .paths stays a position in
+            # the list that was handed in.
+            paths.append(relative)
             continue
         paths.append(f"{relative} -> {target}")
         links.append(f"{relative} -> {target}")
@@ -376,9 +399,9 @@ for entry in entries:
         errors.append(f"cannot read {relative}: {error}")
         continue
     if b"\0" not in blob:
-        text.append(os.fsencode(usable))
+        text.append(os.fsencode(relative))
         continue
-    binary.append(os.fsencode(usable))
+    binary.append(os.fsencode(relative))
     found = wide_text(blob)
     if found is None:
         continue
@@ -387,7 +410,7 @@ for entry in entries:
     os.makedirs(os.path.dirname(copy) or ".", exist_ok=True)
     with open(copy, "w", encoding="utf-8", newline="") as handle:
         handle.write(content)
-    decoded_files.append(os.fsencode(copy))
+    decoded_files.append(os.fsencode(relative))
     wide.append(f"{relative} ({codec})")
 
 for name, group in (
@@ -402,17 +425,52 @@ for name, lines in (
     with open(f"{prefix}.{name}", "w", encoding="utf-8", newline="\n") as handle:
         for line in lines:
             handle.write(line + "\n")
-# The name scan greps .paths, and scan_list takes a list of files to grep.
-with open(f"{prefix}.pathlist", "wb") as handle:
-    handle.write(os.fsencode(f"{prefix}.paths") + b"\0")
-
 for message in errors:
     print(message, file=sys.stderr)
 sys.exit(1 if errors else 0)
 PY
 
+# Print the lines on stdin, indented, withholding any that would reveal
+# what the audit exists to keep out of a log.
+#
+# Everything the audit prints about a file goes through here: the place of
+# a finding, a list of names, another tool's complaint about a path. A line
+# with one of the leak shapes in it is replaced whole rather than trimmed.
+# Cutting out just the matched part leaves whatever the pattern did not
+# reach -- the rest of a token that has a hyphen in it, say -- and the part
+# of a secret a pattern happens not to match is still part of the secret.
+show_safely() {
+    local hits number line status
+    cat > "$WORK/show.in"
+    [ -s "$WORK/show.in" ] || return 0
+    grep -naE -- "$PAT_LEAK_SHAPES" "$WORK/show.in" > "$WORK/show.hit" 2> /dev/null
+    status=$?
+    if [ "$status" -gt 1 ]; then
+        echo "     (not shown: these lines could not be checked for what they hold)"
+        return 0
+    fi
+    hits=" $(cut -d: -f1 "$WORK/show.hit" | tr '\n' ' ')"
+    number=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        number=$((number + 1))
+        case "$hits" in
+            *" $number "*)
+                echo "     (not shown: this line holds one of the shapes being scanned for)"
+                ;;
+            *)
+                printf '     %s\n' "$line"
+                ;;
+        esac
+    done < "$WORK/show.in"
+}
+
 classify_paths() {
-    python "$WORK/classify.py" "$1" "$2"
+    local status
+    python "$WORK/classify.py" "$1" "$2" 2> "$WORK/classify.err"
+    status=$?
+    # Its complaints name files, so they are shown the same careful way.
+    show_safely < "$WORK/classify.err" >&2
+    return "$status"
 }
 
 # Fill LIST_PATHS from the NUL-delimited list file "$1".
@@ -423,14 +481,43 @@ read_list() {
     done < "$1"
 }
 
+# Reduce the matches in "$WORK/scan.out" to the ones the allow-list does
+# not excuse, in "$WORK/scan.hit". The allow-list reads the whole matching
+# line, exactly as grep printed it; that line is filtered and counted here
+# and goes no further.
+# Args: <label> <allow-regex, or empty>
+keep_unallowed() {
+    local status
+    if [ -z "$2" ]; then
+        cp "$WORK/scan.out" "$WORK/scan.hit"
+        return 0
+    fi
+    grep -vaE -- "$2" "$WORK/scan.out" > "$WORK/scan.hit" 2> "$WORK/scan.err"
+    status=$?
+    if [ "$status" -gt 1 ] || [ -s "$WORK/scan.err" ]; then
+        : > "$WORK/scan.hit"
+        fail "could not apply the allow-list for: $1"
+    fi
+}
+
 # Grep helper over a classified list.
-# Args: <grep-flags> <list-file> <label> <extended-regex> [<allow-regex>]
+# Args: <root> <lines|bytes> <list-file> <label> <extended-regex> [<allow-regex>]
+#
+# "lines" is for text: a finding is reported as file:line. "bytes" is for
+# files that carry a NUL byte, where a line means nothing; -o holds each
+# match to the bytes that matched, so the allow-list judges those and not
+# whatever else lies between two newlines of a blob, and a finding is
+# reported as the file.
 scan_list() {
-    grep_flags="$1"
-    list="$2"
-    label="$3"
-    pattern="$4"
-    allow="${5:-}"
+    local root="$1" shape="$2" list="$3" label="$4" pattern="$5" allow="${6:-}"
+    local flags where total offset status hidden
+    if [ "$shape" = lines ]; then
+        flags=-nHEa
+        where='s/^([^:]+:[0-9]+):.*$/\1/p'
+    else
+        flags=-oHEa
+        where='s/^([^:]+):.*$/\1/p'
+    fi
     read_list "$list"
     total=${#LIST_PATHS[@]}
     [ "$total" -gt 0 ] || return 0
@@ -444,7 +531,7 @@ scan_list() {
     offset=0
     while [ "$offset" -lt "$total" ]; do
         batch=("${LIST_PATHS[@]:offset:100}")
-        grep "$grep_flags" -- "$pattern" "${batch[@]}" \
+        (cd "$root" && grep "$flags" -- "$pattern" "${batch[@]}") \
             >> "$WORK/scan.out" 2> "$WORK/scan.err"
         status=$?
         # grep exits 0 on a match and 1 on none. Anything else, or
@@ -452,55 +539,95 @@ scan_list() {
         # and a scan that did not happen must not read as a scan that
         # found nothing.
         if [ "$status" -gt 1 ] || [ -s "$WORK/scan.err" ]; then
-            cat "$WORK/scan.err" >&2
+            show_safely < "$WORK/scan.err" >&2
             fail "could not scan every file for: $label"
             return 0
         fi
         offset=$((offset + 100))
     done
-    matches=$(cat "$WORK/scan.out")
-    if [ -n "$allow" ] && [ -n "$matches" ]; then
-        matches=$(echo "$matches" | grep -vE -- "$allow" || true)
+    keep_unallowed "$label" "$allow"
+    [ -s "$WORK/scan.hit" ] || return 0
+    # The place only. A line that does not come apart as file:line prints
+    # nothing rather than itself: the one way to get such a line is a
+    # colon in the file name, and printing it whole would print the text
+    # after it.
+    sed -n -E "$where" "$WORK/scan.hit" > "$WORK/scan.where"
+    hidden=$(($(wc -l < "$WORK/scan.hit") - $(wc -l < "$WORK/scan.where")))
+    uniq "$WORK/scan.where" | show_safely >&2
+    if [ "$hidden" -gt 0 ]; then
+        echo "     (and $hidden more, in a file whose name cannot be told" \
+            "apart from the text after it)" >&2
     fi
-    if [ -n "$matches" ]; then
-        echo "$matches" >&2
-        fail "$label"
+    fail "$label"
+}
+
+# The same patterns over the names themselves, and over link targets.
+# Args: <list-prefix> <tracked|artifact> <label> <extended-regex> [<allow-regex>]
+#
+# A name that matches is the match, so it is not printed. It is given by
+# where it is instead: for a tracked file its position in git's own
+# listing, which anybody with the checkout can turn back into the name,
+# and for an artifact member the archive it came out of.
+scan_names() {
+    local prefix="$1" kind="$2" label="$3" pattern="$4" allow="${5:-}"
+    local status hit name
+    grep -naE -- "$pattern" "$prefix.paths" > "$WORK/scan.out" 2> "$WORK/scan.err"
+    status=$?
+    if [ "$status" -gt 1 ] || [ -s "$WORK/scan.err" ]; then
+        show_safely < "$WORK/scan.err" >&2
+        fail "could not scan every name for: $label"
+        return 0
+    fi
+    keep_unallowed "$label" "$allow"
+    [ -s "$WORK/scan.hit" ] || return 0
+    while IFS= read -r hit; do
+        if [ "$kind" = tracked ]; then
+            echo "     tracked name ${hit%%:*} (not shown: the name is the match;" \
+                "see it with: git ls-files | sed -n '${hit%%:*}p')" >&2
+        else
+            name=${hit#*:}
+            case "$name" in
+                sdist/*) name="the sdist" ;;
+                wheel/*) name="the wheel" ;;
+                *) name="an artifact" ;;
+            esac
+            echo "     a name inside $name (not shown: the name is the match)" >&2
+        fi
+    done < "$WORK/scan.hit"
+    fail "$label"
+}
+
+# Fail if any name the audit read matches a pattern that is about names
+# alone. These are names that must not be there, not secrets, so they are
+# printed -- through show_safely, like every other name.
+# Args: <list-prefix> <extended-regex> <label>
+refuse_names() {
+    local status
+    grep -aE -- "$2" "$1.paths" > "$WORK/names.hit" 2> "$WORK/scan.err"
+    status=$?
+    if [ "$status" -gt 1 ] || [ -s "$WORK/scan.err" ]; then
+        show_safely < "$WORK/scan.err" >&2
+        fail "could not check every name for: $3"
+        return 0
+    fi
+    if [ -s "$WORK/names.hit" ]; then
+        show_safely < "$WORK/names.hit" >&2
+        fail "$3"
     fi
 }
 
-# Full pattern set, over the files that are text.
-scan_text() { scan_list -nHEa "$@"; }
-# Leak shapes only, over the files that carry a NUL byte. -o keeps the
-# report to the match itself; printing the "line" a match sits on would
-# spray the raw bytes around it through the log.
-scan_bytes() { scan_list -oHEa "$@"; }
-
-# Run every scan over one classified list pair. The name checks read the
-# same lists as the content scans, so a single enumeration feeds both and
-# a file that could not be read has already failed the audit by the time
-# either of them runs.
 # The full pattern set over one list of text files.
-# Args: <list-file> <where, for labels>
+# Args: <root> <list-file> <where, for labels>
 scan_full() {
-    scan_text "$1" "non-public distribution language in $2" "$PAT_PRIVATE_DIST"
-    scan_text "$1" "closed licence language in $2" "$PAT_CLOSED" "$ALLOW_MARKED"
-    scan_text "$1" "non-example Moodle hostname in $2" \
+    scan_list "$1" lines "$2" "non-public distribution language in $3" \
+        "$PAT_PRIVATE_DIST"
+    scan_list "$1" lines "$2" "closed licence language in $3" \
+        "$PAT_CLOSED" "$ALLOW_MARKED"
+    scan_list "$1" lines "$2" "non-example Moodle hostname in $3" \
         "$PAT_MOODLE_HOST" "$ALLOW_EXAMPLE_HOST"
-    scan_text "$1" "local absolute path in $2" \
+    scan_list "$1" lines "$2" "local absolute path in $3" \
         "$PAT_LOCAL_PATH" "$ALLOW_PLACEHOLDER_PATH"
-    scan_text "$1" "credential-shaped string in $2" \
-        "$PAT_CREDENTIALS" "$HASH_FILE_ALLOW"
-}
-
-# The leak shapes only: what is applied to opaque bytes, and to the names
-# and link targets. No prose, because neither is prose.
-# Args: <scanner> <list-file> <where, for labels>
-scan_leaks() {
-    "$1" "$2" "non-example Moodle hostname in $3" \
-        "$PAT_MOODLE_HOST" "$ALLOW_EXAMPLE_HOST"
-    "$1" "$2" "local absolute path in $3" \
-        "$PAT_LOCAL_PATH" "$ALLOW_PLACEHOLDER_PATH"
-    "$1" "$2" "credential-shaped string in $3" \
+    scan_list "$1" lines "$2" "credential-shaped string in $3" \
         "$PAT_CREDENTIALS" "$HASH_FILE_ALLOW"
 }
 
@@ -508,32 +635,40 @@ scan_leaks() {
 # lists as the content scans, so a single enumeration feeds both and a file
 # that could not be read has already failed the audit by the time either of
 # them runs.
-# Args: <list-prefix> <where> <where, binary> <where, decoded> <where, names>
+# Args: <list-prefix> <root> <tracked|artifact> <where> <where, binary>
+#       <where, decoded> <where, names>
 scan_classified() {
-    prefix="$1"
-    scan_full "$prefix.text" "$2"
+    local prefix="$1" root="$2" kind="$3"
+    scan_full "$root" "$prefix.text" "$4"
 
-    binary_names=$(tr '\0' '\n' < "$prefix.binary")
-    if [ -n "$binary_names" ]; then
-        echo "-- read as binary in $2 (leak shapes only):"
-        echo "$binary_names" | sed 's/^/     /'
+    # The leak shapes only: what is applied to opaque bytes, and below to
+    # the names and link targets. No prose, because neither is prose.
+    if [ -s "$prefix.binary" ]; then
+        echo "-- read as binary in $4 (leak shapes only):"
+        tr '\0' '\n' < "$prefix.binary" | show_safely
     fi
-    scan_leaks scan_bytes "$prefix.binary" "$3"
+    scan_list "$root" bytes "$prefix.binary" \
+        "non-example Moodle hostname in $5" \
+        "$PAT_MOODLE_HOST" "$ALLOW_EXAMPLE_HOST"
+    scan_list "$root" bytes "$prefix.binary" "local absolute path in $5" \
+        "$PAT_LOCAL_PATH" "$ALLOW_PLACEHOLDER_PATH"
+    scan_list "$root" bytes "$prefix.binary" "credential-shaped string in $5" \
+        "$PAT_CREDENTIALS" "$HASH_FILE_ALLOW"
 
     if [ -s "$prefix.wide" ]; then
-        echo "-- decoded as wide text and scanned in full in $2:"
-        sed 's/^/     /' "$prefix.wide"
+        echo "-- decoded as wide text and scanned in full in $4:"
+        show_safely < "$prefix.wide"
     fi
-    scan_full "$prefix.decoded" "$4"
+    scan_full "$prefix.decoded.d" "$prefix.decoded" "$6"
 
-    # Names and link targets. Leak shapes only: a path is not prose, and
-    # the two prose patterns would fire on an ordinary word in a filename.
-    scan_leaks scan_text "$prefix.pathlist" "$5"
-}
-
-# Every name the audit read, one per line, for the name-only checks.
-list_names() {
-    cat "$1.paths"
+    # Names and link targets: a path is not prose, and the two prose
+    # patterns would fire on an ordinary word in a filename.
+    scan_names "$prefix" "$kind" "non-example Moodle hostname in $7" \
+        "$PAT_MOODLE_HOST" "$ALLOW_EXAMPLE_HOST"
+    scan_names "$prefix" "$kind" "local absolute path in $7" \
+        "$PAT_LOCAL_PATH" "$ALLOW_PLACEHOLDER_PATH"
+    scan_names "$prefix" "$kind" "credential-shaped string in $7" \
+        "$PAT_CREDENTIALS" "$HASH_FILE_ALLOW"
 }
 
 # Print the sha256 of every file in a directory, in sha256sum's format, so
@@ -582,22 +717,20 @@ if ! classify_paths . "$WORK/tracked" < "$WORK/tracked.raw"; then
     fail "could not read every tracked file"
 fi
 
-scan_classified "$WORK/tracked" "tracked files" "a tracked binary file" \
-    "a wide-encoded tracked file" "a tracked name or link target"
+scan_classified "$WORK/tracked" . tracked "tracked files" \
+    "a tracked binary file" "a wide-encoded tracked file" \
+    "a tracked name or link target"
 
 # Tracked links are reported, not refused. A repository may legitimately
 # track one; what matters is that its target string was scanned above
 # rather than followed to some other file.
 if [ -s "$WORK/tracked.links" ]; then
     echo "-- tracked links, scanned as their target text and not followed:"
-    sed 's/^/     /' "$WORK/tracked.links"
+    show_safely < "$WORK/tracked.links"
 fi
 
-bad_tracked=$(list_names "$WORK/tracked" | grep -E "$PRIVATE_FILE_NAMES" || true)
-if [ -n "$bad_tracked" ]; then
-    echo "$bad_tracked" >&2
-    fail "private/local file tracked in git"
-fi
+refuse_names "$WORK/tracked" "$PRIVATE_FILE_NAMES" \
+    "private/local file tracked in git"
 
 # ── Artifact scan ───────────────────────────────────────────────────
 if [ "$ARTIFACT_MODE" != "none" ]; then
@@ -656,14 +789,14 @@ if [ "$ARTIFACT_MODE" != "none" ]; then
                 esac
             fi
             other_count=$((other_count + 1))
-            others="$others  $entry"$'\n'
+            others="$others$entry"$'\n'
         done < <(find dist -mindepth 1 -maxdepth 1 -print0)
         if [ "$sdist_count" -ne 1 ] || [ "$wheel_count" -ne 1 ] \
             || [ "$other_count" -ne 0 ]; then
             echo "dist/ holds $sdist_count sdist(s) and $wheel_count wheel(s)," \
                 "and $other_count entr(ies) that are neither" >&2
             if [ -n "$others" ]; then
-                printf '%s' "$others" >&2
+                printf '%s' "$others" | show_safely >&2
             fi
             fail "expected exactly one sdist and one wheel in dist/, and nothing else"
             artifacts_ready=0
@@ -715,23 +848,18 @@ if [ "$ARTIFACT_MODE" != "none" ]; then
         # link, or anything else that cannot simply be read, is a member
         # the content scans above did not open.
         if [ -s "$WORK/artifact.links" ]; then
-            cat "$WORK/artifact.links" >&2
+            show_safely < "$WORK/artifact.links" >&2
             fail "symbolic link inside built artifact, which is not a regular file"
         fi
 
-        bad_names=$(list_names "$WORK/artifact" | grep -E "$PRIVATE_FILE_NAMES" || true)
-        if [ -n "$bad_names" ]; then
-            echo "$bad_names" >&2
-            fail "private/local file shipped inside built artifact"
-        fi
+        refuse_names "$WORK/artifact" "$PRIVATE_FILE_NAMES" \
+            "private/local file shipped inside built artifact"
         # Shell scripts (like this audit) must not ship in artifacts.
-        shipped_scripts=$(list_names "$WORK/artifact" | grep -E '[.]sh$' || true)
-        if [ -n "$shipped_scripts" ]; then
-            echo "$shipped_scripts" >&2
-            fail "shell script shipped inside built artifact"
-        fi
+        refuse_names "$WORK/artifact" '[.]sh$' \
+            "shell script shipped inside built artifact"
 
-        scan_classified "$WORK/artifact" "built artifact" \
+        scan_classified "$WORK/artifact" "$ARTIFACT_DIR" artifact \
+            "built artifact" \
             "a binary file inside the built artifact" \
             "a wide-encoded file inside the built artifact" \
             "a name or link target inside the built artifact"

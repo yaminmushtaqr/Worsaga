@@ -103,6 +103,18 @@ reading through a link scans some other file and leaves the link itself
 unexamined. A link inside a built artifact fails the audit outright, since
 a member that is not a regular file is a member nothing opened.
 
+A finding says where and which pattern, and never what the text was. It
+prints the file and the line number — just the file, for one read as binary
+— under the name of the scan that found it, and neither the matching text
+nor the line it sat on: what these patterns match is a credential, a real
+hostname or a home directory, and the log of a CI run on a public
+repository is published. The same care is taken with names. Any line the
+audit would print that holds one of those shapes is withheld, and a name
+that is itself the match is given by position instead: `tracked name 17`
+is line 17 of `git ls-files`, so `git ls-files | sed -n '17p'` shows it in
+a local checkout, and a member of an artifact is reported as being inside
+the sdist or the wheel.
+
 ## Repository hygiene
 
 If a private repository previously contained personal planning or private
