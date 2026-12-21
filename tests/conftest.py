@@ -52,6 +52,7 @@ the name any *other* module (or a future one) would reach for.
 import sys
 import types
 import urllib.request
+from pathlib import Path
 
 import pytest
 
@@ -205,25 +206,47 @@ def memory_vault():
 REAL_FIND_BACKEND = credstore_module._find_backend
 
 #: Every credential store Worsaga asked anything, all run long, that no
-#: test put there. The canary at the end of the token-storage tests reads
-#: it, so a test that reached a real store fails there even if it passed.
+#: test put there. Checked once the whole run is over, so a test that
+#: reached a real store fails the run even if it passed, and whichever
+#: test came first.
 REAL_STORE_CALLS: list[str] = []
+
+#: The directory the tests are in. A class defined in a module from here
+#: is one the tests made.
+_TESTS_DIR = Path(__file__).resolve().parent
+
+#: The ``keyring`` package's Windows backend, which the tests run over an
+#: in-memory API of their own (:class:`MemoryWindowsVault`).
+_WINDOWS_BACKEND = "keyring.backends.Windows.WinVaultKeyring"
+
+
+def _made_by_the_tests(kind: type) -> bool:
+    """Whether the class *kind* is defined in a module of this directory."""
+    module = sys.modules.get(getattr(kind, "__module__", None) or "")
+    origin = getattr(module, "__file__", None)
+    if not origin:
+        return False
+    try:
+        return Path(origin).resolve().is_relative_to(_TESTS_DIR)
+    except (OSError, ValueError):
+        return False
 
 
 def _a_test_double(backend: object) -> bool:
     """Whether *backend* is a store the tests made, not one a machine has.
 
-    Any class the tests define, and the ``keyring`` package's own Windows
-    backend while a test has put an in-memory API where the Windows one
-    would be (:class:`MemoryWindowsVault`). Every other backend of the
-    package, its null one included, is a store the tests did not make.
+    Named, not guessed: a class the tests define (here or in a test
+    module), and the ``keyring`` package's own Windows backend while the
+    Windows API it calls is one the tests define. Every other backend, the
+    package's null one and any other package's included, is a store the
+    tests did not make.
     """
     kind = type(backend)
-    if not kind.__module__.startswith("keyring"):
+    if _made_by_the_tests(kind):
         return True
-    if kind.__module__ == "keyring.backends.Windows":
+    if f"{kind.__module__}.{kind.__qualname__}" == _WINDOWS_BACKEND:
         api = getattr(sys.modules[kind.__module__], "win32cred", None)
-        return api is not None and not isinstance(api, types.ModuleType)
+        return isinstance(api, type) and _made_by_the_tests(api)
     return False
 
 
@@ -235,7 +258,8 @@ def refuse_and_record_real_credential_stores():
     ``credstore._ask``, so this sees all of them, whichever test made
     them and whatever that test had patched. The isolation below is what
     keeps the real store out of reach; this is how a gap in it would be
-    noticed, by the canary, rather than only by the store's owner.
+    noticed rather than only by the store's owner. A refusal a test
+    caught and went past is still noted, and the run fails when it ends.
     """
     asked = credstore_module._ask
 
@@ -250,6 +274,10 @@ def refuse_and_record_real_credential_stores():
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(credstore_module, "_ask", guarded)
         yield
+    assert not REAL_STORE_CALLS, (
+        "tests reached a real credential store: "
+        + ", ".join(sorted(set(REAL_STORE_CALLS)))
+    )
 
 
 class ReadOnlyStore:

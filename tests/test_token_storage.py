@@ -10,6 +10,7 @@ import contextlib
 import io
 import json
 import os
+import sys
 import types
 from pathlib import Path
 from unittest.mock import patch
@@ -2252,6 +2253,111 @@ def test_a_store_no_test_made_is_refused_and_recorded():
         credstore._ask(null.Keyring().get_password, SERVICE, USER)
     assert REAL_STORE_CALLS[before:] == ["keyring.backends.null.Keyring"]
     del REAL_STORE_CALLS[before:]
+
+
+def _class_from_elsewhere(tmp_path, source, name):
+    """A class defined in a module of its own outside the tests, as an
+    installed package's is."""
+    import importlib.util
+
+    module_name = f"elsewhere_{tmp_path.name}"
+    path = tmp_path / f"{module_name}.py"
+    path.write_text(source, encoding="utf-8")
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        del sys.modules[module_name]
+        raise
+    return getattr(module, name), module_name
+
+
+class TestTheGuardKnowsTheTestsOwnStores:
+    """A store the tests made is one defined in the tests; every other
+    one, from whatever package, is a machine's."""
+
+    def test_a_backend_from_another_package_is_refused(self, tmp_path):
+        from conftest import REAL_STORE_CALLS
+
+        backend, module_name = _class_from_elsewhere(tmp_path, (
+            "class VaultKeyring:\n"
+            "    priority = 5\n"
+            "    def get_password(self, service, username):\n"
+            "        return None\n"
+        ), "VaultKeyring")
+        before = len(REAL_STORE_CALLS)
+        try:
+            with pytest.raises(AssertionError, match="real credential store"):
+                credstore._ask(backend().get_password, SERVICE, USER)
+            assert REAL_STORE_CALLS[before:] == [f"{module_name}.VaultKeyring"]
+        finally:
+            del REAL_STORE_CALLS[before:]
+            sys.modules.pop(module_name, None)
+
+    def test_the_windows_backend_only_over_an_api_the_tests_made(
+        self, tmp_path, monkeypatch, memory_vault,
+    ):
+        from conftest import REAL_STORE_CALLS
+
+        backend = memory_vault.backend(monkeypatch)
+        assert credstore._ask(backend.get_password, SERVICE, USER) is None
+
+        windows = sys.modules[type(backend).__module__]
+        api, module_name = _class_from_elsewhere(tmp_path, (
+            "class CredentialApi:\n"
+            "    @staticmethod\n"
+            "    def CredRead(Type, TargetName):\n"
+            "        raise AssertionError('the API from elsewhere was reached')\n"
+        ), "CredentialApi")
+        monkeypatch.setattr(windows, "win32cred", api)
+        before = len(REAL_STORE_CALLS)
+        try:
+            with pytest.raises(AssertionError, match="real credential store"):
+                credstore._ask(backend.get_password, SERVICE, USER)
+            assert REAL_STORE_CALLS[before:] == [
+                "keyring.backends.Windows.WinVaultKeyring",
+            ]
+        finally:
+            del REAL_STORE_CALLS[before:]
+            sys.modules.pop(module_name, None)
+
+    def test_a_refusal_a_test_handled_still_fails_the_run(self, tmp_path):
+        """Checked when the whole run is over, not by a test that may have
+        run before the call it was meant to catch."""
+        import subprocess
+
+        pytest.importorskip("keyring.backends.null")
+        tests = Path(__file__).resolve().parent
+        source = tests.parent / "src"
+        (tmp_path / "test_handled.py").write_text(
+            "from keyring.backends import null\n"
+            "from worsaga import credstore\n"
+            "\n"
+            "def test_handles_the_refusal():\n"
+            "    try:\n"
+            "        credstore._ask(null.Keyring().get_password, 'svc', 'user')\n"
+            "    except AssertionError:\n"
+            "        pass\n",
+            encoding="utf-8",
+        )
+        env = {
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join([str(source), str(tests)]),
+        }
+
+        run = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+             "-p", "conftest", "--basetemp", str(tmp_path / "inner"),
+             "--rootdir", str(tmp_path), str(tmp_path / "test_handled.py")],
+            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=300,
+        )
+
+        said = run.stdout + run.stderr
+        assert run.returncode != 0, said
+        assert "1 passed" in said and "1 error" in said, said
+        assert "keyring.backends.null.Keyring" in said, said
 
 
 def test_no_test_here_touched_the_real_store():
