@@ -344,7 +344,15 @@ class TestTheUserIdComesBeforeTheNotice:
                 return _Reply(site_answers)
             return _Reply({"notifications": [], "messages": []})
 
-        client = MoodleClient(config=MoodleConfig(
+        class _CoursesKnownWithoutAsking(MoodleClient):
+            # Listing the courses asks by user id too, which would settle
+            # the account before the digest's own lookup and hide whether
+            # that lookup comes before the notice. A list had without
+            # asking leaves the account for the digest to settle.
+            def _fetch_courses(self):
+                return []
+
+        client = _CoursesKnownWithoutAsking(config=MoodleConfig(
             url="https://moodle.example.com", token="fake", userid=1,
         ))
         with patch("worsaga.client._open_url", side_effect=_transport):
@@ -371,6 +379,10 @@ class TestTheUserIdComesBeforeTheNotice:
     def test_once_it_has_said_the_caller_is_told_just_before_each_request(self):
         _, asked, told = self._digest(site_answers={"userid": 1})
 
+        # Nothing before the notifications asked who this is.
+        assert asked.index("core_webservice_get_site_info") == (
+            asked.index("message_popup_get_popup_notifications") - 1
+        )
         reads = [
             asked.index("message_popup_get_popup_notifications"),
             asked.index("core_message_get_messages"),
