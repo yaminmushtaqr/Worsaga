@@ -142,6 +142,7 @@ from worsaga.purge import (
     storage_locations,
 )
 from worsaga.purge import logout as remove_stored_credentials
+from worsaga.purge import shown as shown_purge
 from worsaga.redact import (
     LogRedaction,
     RedactingStream,
@@ -4258,7 +4259,11 @@ def _print_purge(result: dict) -> None:
                 " (not configured: the one account the stores hold for "
                 "this site)"
             )
-        print(f"Current account: {account['site']}, {user}.")
+        site = account.get("site") or (
+            "site address not shown (it holds the token, or a token that "
+            "could not be read may be in it)"
+        )
+        print(f"Current account: {site}, {user}.")
 
     for flag in _PURGE_FLAGS:
         targets = [t for t in result["targets"] if t["flag"] == flag]
@@ -4480,6 +4485,9 @@ def cmd_purge(args: argparse.Namespace) -> None:
     )
     if args.yes:
         result = run_purge(result)
+    # What the run went by is kept whole in *result*; what leaves is the
+    # copy with any address that holds the token, or may, withheld.
+    result = shown_purge(result)
 
     if _emit_data(args, result):
         if not result["ok"]:

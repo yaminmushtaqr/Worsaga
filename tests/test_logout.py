@@ -18,7 +18,7 @@ from worsaga.cache import CacheStore, default_cache_path
 from worsaga.cli import main
 from worsaga.config import default_downloads_dir
 from worsaga.principal import scope_key
-from worsaga.redact import REDACTED
+from worsaga.redact import REDACTED, decoded_readings
 
 SITE = "https://moodle.test.invalid"
 STORED_TOKEN = "stored-token-for-logout-tests"
@@ -630,7 +630,10 @@ class TestTheTokenInTheCredentialStore:
         assert path.read_bytes() == before
         assert "cannot be reached" in " ".join((out + err).split())
         assert "still works on the server" in out
-        assert TOKEN_PAGE in out
+        # The store's token could not be read, so nothing says the address
+        # beside it does not hold it: the page is described, not linked.
+        assert TOKEN_PAGE not in out
+        assert "profile menu > Preferences > Security keys" in out
 
     def test_a_token_only_the_store_holds_is_never_printed(
         self, memory_store, monkeypatch, capsys,
@@ -651,9 +654,10 @@ class TestTheTokenInTheCredentialStore:
 
         assert "Current account:" in shown[0]
         assert all(self.TOKEN not in text for text in shown)
-        # The address the token is pasted into is printed, struck out.
-        assert f"{SITE}/{REDACTED}/user/managetoken.php" in shown[1]
-        assert f"{SITE}/{REDACTED}/user/managetoken.php" in shown[2]
+        # The address the token is pasted into is withheld whole, not
+        # printed with the token struck out of it.
+        assert "managetoken.php" not in shown[1] + shown[2]
+        assert "profile menu > Preferences > Security keys" in shown[2]
 
 
 class TestNoCopyIsLeftBehind:
@@ -736,6 +740,164 @@ class TestNoCopyIsLeftBehind:
         assert json.loads(path.read_text()) == {
             "url": SITE, "userid": 42, "note": "set up for the spring term",
         }
+
+
+def _as_read(text):
+    """*text* every way somebody reading it could take it.
+
+    As printed, under every percent-decoding, in any letter case: the
+    readings the check for a copy left behind takes, and so the ones in
+    which nothing it found may be shown.
+    """
+    readings, _ = decoded_readings(text)
+    return "\n".join(readings).casefold()
+
+
+class TestWhatTheChecksFindIsNotPrinted:
+    """An address that holds the token, or may, is withheld, not shown.
+
+    The check for a copy left behind reads an address under every
+    percent-decoding and in any letter case, and refuses the logout. The
+    redactor strikes the spellings a token is written in, so an address
+    with one of its characters escaped, or its letters changed, was then
+    printed whole: as the site, as the page to revoke the token on, and as
+    the current account. And a token the credential store could not hand
+    over was never registered at all, so an address holding it went out
+    as it was given.
+    """
+
+    TOKEN = "0123456789abcdef" * 2
+
+    def _owned(self, monkeypatch, content):
+        """Worsaga's own config file, and nothing in the environment."""
+        for name in ("WORSAGA_TOKEN", "WORSAGA_URL", "WORSAGA_USERID"):
+            monkeypatch.delenv(name)
+        path = Path(config.DEFAULT_CONFIG_PATH)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(content, indent=2))
+        return path
+
+    @pytest.mark.parametrize(
+        "address",
+        [
+            # An interior letter escaped: no run of the address as written
+            # is the token, and it decodes to exactly the token.
+            f"{SITE}/{TOKEN[:10]}%61{TOKEN[11:]}",
+            f"{SITE}/{TOKEN.upper()}",
+        ],
+        ids=["interior-escape", "upper-case"],
+    )
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["logout"], ["--json", "logout"], ["purge", "--config", "--yes"],
+            ["--json", "purge", "--config", "--yes"], ["--json", "purge"],
+            ["purge", "--cache"],
+        ],
+    )
+    def test_an_address_holding_the_token_is_withheld(
+        self, monkeypatch, capsys, argv, address,
+    ):
+        path = self._owned(
+            monkeypatch, {"url": address, "token": self.TOKEN, "userid": 42},
+        )
+        before = path.read_bytes()
+
+        _, out, err = _run(argv, capsys)
+
+        assert self.TOKEN not in _as_read(out + err)
+        assert path.read_bytes() == before
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["purge", "--config"], ["--json", "purge", "--config"],
+            ["--json", "purge", "--cache"], ["purge", "--cache"], ["logout"],
+            ["--json", "logout"],
+        ],
+    )
+    def test_an_address_that_could_not_be_checked_is_withheld(
+        self, unusable_store, monkeypatch, capsys, argv,
+    ):
+        """With the store out of reach its token is not known, and nor is
+        whether an address given beside it holds it."""
+        path = self._owned(
+            monkeypatch, {"url": SITE, "userid": 42, "token_store": "keyring"},
+        )
+        before = path.read_bytes()
+
+        _, out, err = _run(["--url", f"{SITE}/{self.TOKEN}", *argv], capsys)
+
+        assert self.TOKEN not in _as_read(out + err)
+        assert path.read_bytes() == before
+
+    def test_a_withheld_site_still_leaves_the_account_and_the_advice(
+        self, unusable_store, monkeypatch, capsys,
+    ):
+        """Guards the guard: what is withheld is the address, and only that."""
+        self._owned(
+            monkeypatch, {"url": SITE, "userid": 42, "token_store": "keyring"},
+        )
+
+        _, out, _ = _run(["purge", "--cache", "--config", "--yes"], capsys)
+
+        assert "Current account:" in out
+        assert "user id 42" in out
+        assert SITE not in out
+        assert "profile menu > Preferences > Security keys" in out
+
+    def test_a_clean_address_is_shown_when_the_store_answers(
+        self, memory_store, monkeypatch, capsys,
+    ):
+        """Guards the guard: an address that was checked is shown as ever."""
+        self._owned(
+            monkeypatch, {"url": SITE, "userid": 42, "token_store": "keyring"},
+        )
+        memory_store.entries[credstore.entry_name(SITE, 42)] = self.TOKEN
+
+        _, out, _ = _run(["purge", "--cache", "--config", "--yes"], capsys)
+
+        assert f"Current account: {SITE}, user id 42." in out
+        assert TOKEN_PAGE in out
+
+    def test_a_copy_is_found_with_the_token_the_preview_read(
+        self, memory_store, monkeypatch, capsys,
+    ):
+        """The look for a copy left behind does not ask the store again.
+
+        It asked, and a failure was taken for "nothing to compare with":
+        a store that answered the first looks and then failed let the
+        logout remove the store's token and keep the copy in the file.
+        """
+        service, user = credstore.entry_name(SITE, 42)
+        path = self._owned(monkeypatch, {
+            "url": SITE, "userid": 42, "token_store": "keyring",
+            "token_entry": {"service": service, "username": user},
+            "token_backup": self.TOKEN,
+        })
+        memory_store.entries[(service, user)] = self.TOKEN
+        before = path.read_bytes()
+        answered = []
+        real_get = memory_store.get_password
+
+        def answers_twice(service, username):
+            answered.append(username)
+            if len(answered) > 2:
+                raise RuntimeError("the store went away")
+            return real_get(service, username)
+
+        monkeypatch.setattr(memory_store, "get_password", answers_twice)
+
+        code, out, err = _run(["--json", "logout"], capsys)
+
+        assert code != 0
+        result = json.loads(out)
+        assert result["logged_out"] is False
+        assert result["refused"] is True
+        assert '"token_backup"' in result["error"]
+        assert memory_store.entries == {(service, user): self.TOKEN}
+        assert path.read_bytes() == before
+        assert self.TOKEN not in out + err
 
 
 class TestDemoMode:

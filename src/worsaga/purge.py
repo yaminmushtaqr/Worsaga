@@ -102,7 +102,7 @@ from worsaga.principal import (
     scope_origin,
     scope_principal,
 )
-from worsaga.redact import remember_secret
+from worsaga.redact import known_secrets, remember_secret
 from worsaga.synclock import SKIPPED_UNAVAILABLE, SyncLock, lock_path
 
 #: What ``--all`` selects, in the order it is listed and carried out.
@@ -391,9 +391,29 @@ def _read_stored(path: Path) -> dict[str, Any] | None:
 _TOKEN_FIELD_RE = re.compile(r'"token"\s*:\s*"([^"\\\r\n]+)"')
 
 
+class _Reach:
+    """The tokens a command found within reach, and whether one escaped it.
+
+    *tokens* is every token read: the environment's and each credentials
+    file's, from the file or the credential store. *unread* is set when a
+    file keeps its token in the store and the store could not hand it
+    over - no entry to find it by, a store that cannot be reached, one
+    that refused - so that nothing can say whether an address holds it
+    (:func:`_withheld`).
+    """
+
+    def __init__(self) -> None:
+        self.tokens: list[str] = []
+        self.unread = False
+
+    def add(self, token: object) -> None:
+        if isinstance(token, str) and token.strip():
+            self.tokens.append(token)
+
+
 def _remember_stored_tokens(
     creds_path: str | Path | None = None, *, look_in_store: bool = False,
-) -> None:
+) -> _Reach:
     """Register every token a credentials file within reach holds.
 
     Before anything is listed or printed. A token reaches the output
@@ -413,7 +433,14 @@ def _remember_stored_tokens(
     A credentials file that cannot even be looked at is passed over
     here: the listing says so on that file's own entry, and a purge or a
     logout refuses on it.
+
+    Returns what was found (:class:`_Reach`), for a command that is about
+    to print an address to check it against: registering a token makes
+    the redactor strike the spellings it is written in, and an address
+    can hold it in others.
     """
+    reach = _Reach()
+    reach.add(os.environ.get("WORSAGA_TOKEN", ""))
     try:
         external = _external_credentials_file(creds_path)
     except OSError:
@@ -424,8 +451,9 @@ def _remember_stored_tokens(
         stored = _read_stored(path)
         if stored is not None:
             remember_secret(stored.get("token"))
+            reach.add(stored.get("token"))
             if look_in_store:
-                _remember_store_token(stored)
+                _remember_store_token(stored, reach)
             continue
         try:
             text = Path(path).read_text(encoding="utf-8", errors="replace")
@@ -433,6 +461,8 @@ def _remember_stored_tokens(
             continue
         for found in _TOKEN_FIELD_RE.findall(text[:1_000_000]):
             remember_secret(found)
+            reach.add(found)
+    return reach
 
 
 def remember_stored_tokens(creds_path: str | Path | None = None) -> None:
@@ -473,20 +503,48 @@ def _read_problem(path: Path) -> str | None:
     return None
 
 
-def _remember_store_token(stored: dict[str, Any]) -> None:
-    """Register the token *stored* keeps in the credential store, if it can be read."""
+def _remember_store_token(stored: dict[str, Any], reach: _Reach) -> None:
+    """Register the token *stored* keeps in the credential store, if it can be read.
+
+    Added to *reach* when it is; *reach* is marked unread when the file
+    keeps its token there and it could not be had. A store that answers
+    with no entry has said there is nothing, which is not unread.
+    """
     if not config.points_to_store(stored):
         return
     try:
         entry = config.token_entry(stored)
     except ValueError:
+        reach.unread = True
         return
     if not credstore.status().ready:
+        reach.unread = True
         return
     try:
-        remember_secret(credstore.read_token(*entry))
+        token = credstore.read_token(*entry)
     except credstore.CredentialStoreError:
-        pass
+        reach.unread = True
+        return
+    remember_secret(token)
+    reach.add(token)
+
+
+def _withheld(address: object, reach: _Reach) -> bool:
+    """Whether *address* must not be shown: it holds a token, or may.
+
+    Read the way the look for a copy left in the config file reads it
+    (:func:`worsaga.config.text_holds_token`): as written, under every
+    percent-decoding and in any letter case, against every token in
+    *reach* and every secret this process has registered. And withheld
+    unread when a token in reach could not be read, since nothing can then
+    say whether the address holds it. Only an address is withheld; the
+    account and everything else about it are still said.
+    """
+    if not isinstance(address, str) or not address.strip():
+        return False
+    if reach.unread:
+        return True
+    return config.text_holds_token(address, [*reach.tokens, *known_secrets()])
 
 
 # ── Inventory ─────────────────────────────────────────────────────
@@ -2281,15 +2339,23 @@ def _store_entry_of(stored: dict[str, Any] | None) -> tuple[str, str] | None:
 
 def _store_preview(
     stored: dict[str, Any] | None,
-) -> tuple[dict[str, Any] | None, str | None]:
+) -> tuple[dict[str, Any] | None, str | None, str | None]:
     """Say what a logout would do in the credential store, changing nothing.
 
-    ``(action, problem)``: the action when there is something to remove
-    there, the reason when the configuration keeps its token there and
-    the store cannot be reached. A file that does not point to the store
-    is checked for an entry all the same, because a logout removes one
-    from wherever Worsaga put it. A token read on the way is registered
-    with the output redactor before anything can print it.
+    ``(action, problem, token)``: the action when there is something to
+    remove there, the reason when the configuration keeps its token there
+    and the store cannot be reached, and the token the action would
+    remove. A file that does not point to the store is checked for an
+    entry all the same, because a logout removes one from wherever
+    Worsaga put it. A token read on the way is registered with the
+    output redactor before anything can print it.
+
+    The token is returned for the look for a copy left in the file
+    (:func:`_copy_left_behind`), which compares with this value rather
+    than asking the store again: a second read that failed was taken for
+    "nothing to compare with", and the store's token went while the copy
+    stayed. It is for that look only, and goes into nothing the decision
+    returns.
     """
     entry = _store_entry_of(stored)
     pointed = config.points_to_store(stored)
@@ -2299,8 +2365,8 @@ def _store_preview(
                 "the config file keeps its token in the operating system's "
                 "credential store but names no entry, site or user id to "
                 "find it by"
-            )
-        return None, None
+            ), None
+        return None, None, None
     service, user = entry
     status = credstore.status()
     if not status.ready:
@@ -2309,8 +2375,8 @@ def _store_preview(
                 "the token is in the operating system's credential store as "
                 f"'{service}' for '{user}', which cannot be reached here: "
                 f"{status.reason}"
-            )
-        return None, None
+            ), None
+        return None, None, None
     failure = None
     try:
         found = credstore.read_token(*entry)
@@ -2318,7 +2384,7 @@ def _store_preview(
         found, failure = None, str(exc)
     remember_secret(found)
     if not pointed and found is None:
-        return None, None
+        return None, None, None
     if found is None:
         # Said, not taken for "already clear": a store that answers for
         # another backend, or an entry removed by hand, looks the same,
@@ -2331,11 +2397,11 @@ def _store_preview(
             + ". Nothing is removed from the store, and the config file "
             "keeps saying where the token was. If it was removed already, "
             "run 'worsaga setup' again, or delete the config file"
-        )
+        ), None
     return {
         "remove_token": f"{_store_label(status.backend)} as '{service}' for '{user}'",
         "what": "the stored token, kept in the operating system's credential store",
-    }, None
+    }, None, found
 
 
 def _feedback_key_actions(
@@ -2584,7 +2650,7 @@ def _revocation_site(
 
 
 def _copy_left_behind(
-    stored: dict[str, Any], store_action: dict[str, Any] | None,
+    stored: dict[str, Any], store_token: str | None,
 ) -> str | None:
     """Why taking the token out would leave a copy of it in the file, or None.
 
@@ -2593,15 +2659,10 @@ def _copy_left_behind(
     them (the site address, a field added by hand) would be reported
     removed and printed by the next command. The tokens are the file's
     own and, when the store holds one for this configuration, the
-    store's. Names the field, not the file.
+    store's, as :func:`_store_preview` read it. Names the field, not the
+    file.
     """
-    tokens: list[object] = [stored.get("token")]
-    entry = _store_entry_of(stored)
-    if store_action is not None and entry is not None:
-        try:
-            tokens.append(credstore.read_token(*entry))
-        except credstore.CredentialStoreError:
-            pass
+    tokens: list[object] = [stored.get("token"), store_token]
     named = config.fields_holding_token(stored, tokens)
     if not named:
         return None
@@ -2615,6 +2676,7 @@ def _copy_left_behind(
 
 def _logout_decision(
     *, url: str | None = None, creds_path: str | Path | None = None,
+    reach: _Reach | None = None,
 ) -> dict[str, Any]:
     """Work out what a logout would do, changing nothing.
 
@@ -2624,7 +2686,16 @@ def _logout_decision(
     is nothing this request can do and a token is still stored or in use
     somewhere; ``remove_token`` and ``leftovers`` are what it would do
     otherwise.
+
+    *reach* is what the command found when it registered the tokens in
+    reach (:func:`_remember_stored_tokens`), looked for here when it is
+    not given. The site and the page to revoke the token on are left
+    empty when the address holds a token, or a token that could not be
+    read may be in it (:func:`_withheld`): the advice then describes the
+    page instead, as it does for a site that cannot be named.
     """
+    if reach is None:
+        reach = _remember_stored_tokens(creds_path, look_in_store=True)
     owned = _owned_config_path()
     decision: dict[str, Any] = {
         "config_path": str(owned),
@@ -2659,6 +2730,8 @@ def _logout_decision(
         url=url, external=external, owned=owned if owned_in_use else None,
         shadowed=owned,
     )
+    if _withheld(site, reach):
+        site = ""
     decision["revoke_url"] = token_page_url(site) if site else ""
     decision["site"] = (
         decision["revoke_url"][: -len(MOODLE_TOKEN_PAGE)] if decision["revoke_url"] else ""
@@ -2705,8 +2778,8 @@ def _logout_decision(
         return decision
     stored = _read_stored(owned) or {}
     holds = bool(stored.get("token"))
-    store_action, store_problem = _store_preview(stored)
-    left_behind = _copy_left_behind(stored, store_action)
+    store_action, store_problem, store_token = _store_preview(stored)
+    left_behind = _copy_left_behind(stored, store_token)
     if left_behind is not None:
         decision.update(refusal=left_behind, token_stored=True)
         return decision
@@ -2801,6 +2874,7 @@ def _action_text(action: dict[str, Any]) -> str:
 
 def _config_target(
     creds_path: str | Path | None = None, url: str | None = None,
+    reach: _Reach | None = None,
 ) -> dict[str, Any]:
     owned = _owned_config_path()
     try:
@@ -2819,7 +2893,7 @@ def _config_target(
         "status": "planned",
         "note": "the same operation as 'worsaga logout'; never part of --all",
     }
-    decision = _logout_decision(url=url, creds_path=creds_path)
+    decision = _logout_decision(url=url, creds_path=creds_path, reach=reach)
     # Kept with the target, so that a run that does nothing — the preview
     # refused, or found nothing — still says where the token is revoked.
     target.update(
@@ -3067,11 +3141,12 @@ def preview_purge(
     chosen = tuple(name for name in SELECTIONS if name in requested)
     covered = chosen or SELECTIONS
     conflict = None
+    reach = None
     if demo:
         # Demo mode reads no credentials, so it has none to carry.
         creds_path = url = None
     else:
-        _remember_stored_tokens(creds_path, look_in_store=True)
+        reach = _remember_stored_tokens(creds_path, look_in_store=True)
         if not account_error:
             account, conflict = _one_account(account, covered)
     options = {
@@ -3106,7 +3181,7 @@ def preview_purge(
         if "state" in covered:
             targets.append(_with_clash(_state_target(), clashes))
         if CONFIG_SELECTION in covered:
-            targets.append(_config_target(creds_path, url))
+            targets.append(_config_target(creds_path, url, reach))
         for target in targets:
             if target["name"] == "state":
                 _state_dir_action(target, targets)
@@ -3146,7 +3221,38 @@ def preview_purge(
         preview["account_conflict"] = conflict
     if summary is not None:
         preview["autosync"] = summary
+    if reach is not None:
+        withheld = [
+            name for name, address in (
+                ("account.site", (account or {}).get("site")), ("url", url),
+            )
+            if _withheld(address, reach)
+        ]
+        if withheld:
+            preview["withheld"] = withheld
     return preview
+
+
+def shown(result: dict[str, Any]) -> dict[str, Any]:
+    """*result* as it may be printed or handed on.
+
+    A purge's preview keeps the account and the site it was made for
+    exactly as they are, because the run goes by them and by nothing else
+    (:func:`run_purge`). One of them that holds a token, or may - a token
+    the credential store could not hand over is one nothing can rule out
+    (:func:`_withheld`) - is named in ``withheld``, and comes out here as
+    None. The account itself, its user id and everything else are said as
+    ever. *result* is not changed.
+    """
+    withheld = result.get("withheld") or ()
+    if not withheld:
+        return result
+    out = dict(result)
+    if "account.site" in withheld and isinstance(out.get("account"), dict):
+        out["account"] = {**out["account"], "site": None}
+    if "url" in withheld:
+        out["url"] = None
+    return out
 
 
 def _with_clash(target: dict[str, Any], clashes: dict[str, str]) -> dict[str, Any]:
@@ -4118,8 +4224,10 @@ def logout(
         )
         return result
 
-    _remember_stored_tokens(creds_path, look_in_store=True)
-    _carry_out_logout(_logout_decision(url=url, creds_path=creds_path), result)
+    reach = _remember_stored_tokens(creds_path, look_in_store=True)
+    _carry_out_logout(
+        _logout_decision(url=url, creds_path=creds_path, reach=reach), result,
+    )
     return result
 
 
@@ -4259,6 +4367,7 @@ __all__ = [
     "preview_purge",
     "remember_stored_tokens",
     "run_purge",
+    "shown",
     "storage_locations",
     "token_page_url",
 ]

@@ -932,6 +932,31 @@ class TestSetupMoveToken:
 
         assert json.loads(out)["moved"] is True
 
+    def test_a_moved_token_with_a_copy_left_in_the_file_is_not_called_moved(
+        self, memory_store, config_path, capsys,
+    ):
+        """No "token" field is not the same as no token.
+
+        The store gave the token back and the move was reported done, the
+        file said to hold none, while another field of it held a copy -
+        which logout then refused over.
+        """
+        _write(
+            config_path, url=SITE, userid=42, token_store="keyring",
+            token_entry=ENTRY, token_backup=STORE_TOKEN,
+        )
+        memory_store.entries[(SERVICE, USER)] = STORE_TOKEN
+        before = config_path.read_bytes()
+
+        code, out, err = _run(["setup", "--move-to-keyring"], capsys)
+
+        assert code == 1
+        assert "holds no token" not in out + err
+        assert '"token_backup"' in err
+        assert STORE_TOKEN not in out + err
+        assert config_path.read_bytes() == before
+        assert memory_store.entries == {(SERVICE, USER): STORE_TOKEN}
+
 
 # ── logout and purge --config ─────────────────────────────────────
 

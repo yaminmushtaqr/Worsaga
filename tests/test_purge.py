@@ -26,7 +26,6 @@ from worsaga.cli import main
 from worsaga.config import default_downloads_dir, default_state_dir
 from worsaga.demo import DEMO_BASE_URL, DEMO_USERID
 from worsaga.principal import principal_meta_key, scope_key
-from worsaga.redact import REDACTED
 from worsaga.synclock import SyncLock
 from worsaga.textindex import TextIndexStore, default_index_path
 
@@ -2813,7 +2812,10 @@ class TestNoTokenIsPrinted:
 
         assert "Current account:" in out
         assert TOKEN_LIKE not in out + err + as_json
-        assert REDACTED in out
+        # Withheld whole rather than printed with the token struck out: an
+        # address can hold it in spellings nothing strikes.
+        assert "site address not shown" in out
+        assert json.loads(as_json)["account"]["site"] is None
 
 
 # ── The selection ─────────────────────────────────────────────────

@@ -632,6 +632,32 @@ def refuse_token_in_url(url: object, token: object) -> None:
 _TOKEN_FIELDS = frozenset({"token", TOKEN_STORE_FIELD, TOKEN_ENTRY_FIELD})
 
 
+def text_holds_token(text: object, tokens: Iterable[object]) -> bool:
+    """Whether *text* holds one of *tokens*, read every way it can be.
+
+    As written and under every percent-decoding, in any letter case
+    (:func:`_carries`), and, for a site address, as it reads once parsed
+    too, which is how it is used. The one question behind the look for a
+    copy left in a config file (:func:`fields_holding_token`) and behind
+    withholding an address a command would otherwise print: the output
+    redactor strikes the spellings a token is written in, and an address
+    with one of its characters escaped, or its letters changed, is none
+    of those and still the token to anyone who reads it.
+    """
+    if not isinstance(text, str):
+        return False
+    secrets = [
+        token for token in tokens
+        if isinstance(token, str) and len(token.strip()) >= MIN_SECRET_LENGTH
+    ]
+    if not secrets:
+        return False
+    readings = [text]
+    if _usable_site(text):
+        readings.append(canonical_moodle_url(text))
+    return any(_carries(reading, token) for reading in readings for token in secrets)
+
+
 def fields_holding_token(stored: dict, tokens: Iterable[object]) -> list[str]:
     """Name each other field of a config file that holds one of *tokens*.
 
@@ -652,17 +678,9 @@ def fields_holding_token(stored: dict, tokens: Iterable[object]) -> list[str]:
     if not secrets:
         return []
 
-    def carries(text: str) -> bool:
-        readings = [text]
-        if _usable_site(text):
-            readings.append(canonical_moodle_url(text))
-        return any(
-            _carries(reading, token) for reading in readings for token in secrets
-        )
-
     def holds(value: object) -> bool:
         if isinstance(value, str):
-            return carries(value)
+            return text_holds_token(value, secrets)
         if isinstance(value, dict):
             return any(holds(key) or holds(item) for key, item in value.items())
         if isinstance(value, (list, tuple)):
@@ -1615,6 +1633,17 @@ def _already_moved(
             f"{dest} says the token is in {status.backend} as '{service}' for "
             f"'{user}', but there is no token there, so there is nothing to "
             "move. Run 'worsaga setup' again to store one."
+        )
+    # No "token" field is not the same as no token: a copy in another
+    # field is the plain-text copy the move was for, and the answer below
+    # says the file holds none.
+    left = fields_holding_token(stored, [held])
+    if left:
+        raise ValueError(
+            f"The token is in {status.backend}, but the config file also "
+            f"holds it in {described_fields(left)}, in plain text. Nothing was "
+            "changed. Take the token out of there yourself, then run "
+            "'worsaga setup --move-to-keyring' again."
         )
     result["already"] = True
     return result
