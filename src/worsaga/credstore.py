@@ -44,7 +44,7 @@ written or removed.
 
 **What is never lost.** Before an entry is replaced, what it holds is
 read and registered; when the write or the check that it reads back
-fails, that is put back (some backends delete before
+fails, or is interrupted, that is put back (some backends delete before
 they add) and the restore is checked. In Windows Credential Manager the
 persistence an entry has is read from the entry rather than assumed, a
 rewrite is checked for it, and what is put back keeps the persistence
@@ -741,8 +741,8 @@ def save_token(
     Raises :class:`CredentialStoreError` unless the entry afterwards holds
     exactly *token*: an entry that cannot be read back is no place to
     keep the only copy of anything. What the entry held before is read
-    first, and is what it holds again after any failure — never simply
-    deleted. Returns a :class:`SavedToken` for
+    first, and is what it holds again after any failure, an interruption
+    included — never simply deleted. Returns a :class:`SavedToken` for
     :func:`undo_save`. *what* names the secret in a message, as for
     :func:`read_token`.
 
@@ -768,9 +768,17 @@ def save_token(
             service, username, name, previous, changed=False,
             previous_persistence=persistence, store=backend,
         )
-    failure = _store_and_check(
-        backend, service, username, token, label=label, wanted=wanted,
-    )
+    try:
+        failure = _store_and_check(
+            backend, service, username, token, label=label, wanted=wanted,
+        )
+    except BaseException:
+        # Interrupted part-way (Ctrl+C): what was there goes back first.
+        _put_back(
+            backend, service, username, previous,
+            written=token, persistence=persistence, label=label,
+        )
+        raise
     if failure is None:
         note = _drop_displaced(
             backend, service, username, previous, whose=f"An earlier {label}",

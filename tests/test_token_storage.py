@@ -1450,6 +1450,68 @@ class TestAChainStoresOnlyWhereItWasChecked:
         assert config_path.read_bytes() == before
 
 
+class TestAnInterruptionBeforeTheFileIsWritten:
+    """Ctrl+C is not a crash: the store is put back, then it goes on."""
+
+    @staticmethod
+    def _interrupt(monkeypatch, *, once_written=False):
+        real = config.write_private_file
+
+        def write(path, data, **kwargs):
+            if once_written:
+                real(path, data, **kwargs)
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(config, "write_private_file", write)
+
+    def test_a_new_entry_is_taken_back_out(
+        self, memory_store, config_path, monkeypatch,
+    ):
+        self._interrupt(monkeypatch)
+
+        with pytest.raises(KeyboardInterrupt):
+            MoodleConfig.write_config(SITE, STORE_TOKEN, 42, token_storage="keyring")
+
+        assert memory_store.entries == {}
+
+    def test_a_replaced_entry_gets_its_token_back(
+        self, memory_store, config_path, monkeypatch,
+    ):
+        memory_store.entries[(SERVICE, USER)] = FILE_TOKEN
+        self._interrupt(monkeypatch)
+
+        with pytest.raises(KeyboardInterrupt):
+            MoodleConfig.write_config(SITE, STORE_TOKEN, 42, token_storage="keyring")
+
+        assert memory_store.entries == {(SERVICE, USER): FILE_TOKEN}
+
+    def test_a_move_leaves_everything_where_it_was(
+        self, memory_store, config_path, monkeypatch,
+    ):
+        _write(config_path, url=SITE, userid=42, token=FILE_TOKEN)
+        before = config_path.read_bytes()
+        self._interrupt(monkeypatch)
+
+        with pytest.raises(KeyboardInterrupt):
+            config.move_token_to_store()
+
+        assert memory_store.entries == {}
+        assert config_path.read_bytes() == before
+
+    def test_once_the_file_is_written_the_store_is_left_as_written(
+        self, memory_store, config_path, monkeypatch,
+    ):
+        """Taking it back out then would leave the token nowhere."""
+        _write(config_path, url=SITE, userid=42, token=FILE_TOKEN)
+        self._interrupt(monkeypatch, once_written=True)
+
+        with pytest.raises(KeyboardInterrupt):
+            config.move_token_to_store()
+
+        assert memory_store.entries == {(SERVICE, USER): FILE_TOKEN}
+        assert "token" not in json.loads(config_path.read_text())
+
+
 # ── logout removes the entry setup wrote ──────────────────────────
 
 

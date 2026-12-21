@@ -853,7 +853,8 @@ class MoodleConfig:
         destination is checked before the store is touched; if the store
         refuses, nothing is written and
         :class:`worsaga.credstore.CredentialStoreError` says why, and if
-        the file then cannot be written, the store is put back the way it
+        the file then cannot be written, or the write is interrupted
+        before the file is in place, the store is put back the way it
         was. Lines worth telling the user are appended to *notes*.
 
         The user id is made a whole number first (``"42"`` is 42), and a
@@ -882,10 +883,15 @@ class MoodleConfig:
             TOKEN_STORE_FIELD: KEYRING,
             TOKEN_ENTRY_FIELD: {"service": service, "username": username},
         }
+        text = json.dumps(payload, indent=2) + "\n"
         failure = None
         try:
-            written = write_private_file(dest, json.dumps(payload, indent=2) + "\n")
-        except OSError as exc:
+            written = write_private_file(dest, text)
+        except BaseException as exc:
+            # An interruption (Ctrl+C) as much as a refused write, unless
+            # the file was already in place: it names the entry then.
+            if _holds_text(dest, text):
+                raise
             failure = exc
         if failure is not None:
             # A token in the store that no config file names is one no
@@ -895,16 +901,43 @@ class MoodleConfig:
                 credstore.undo_save(saved, token)
             except credstore.CredentialStoreError as exc:
                 undone = str(exc)
-            if undone is not None:
+            if undone is not None and isinstance(failure, Exception):
                 raise OSError(
                     f"{dest} could not be written ({failure}), and the token "
                     f"just stored in {saved.backend} as '{service}' for "
                     f"'{username}' could not be taken back out: {undone}"
                 )
+            if undone is not None:
+                _warn_interrupted(
+                    f"the token just stored in {saved.backend} as "
+                    f"'{service}' for '{username}' could not be taken back "
+                    f"out: {undone}"
+                )
             raise failure
         if notes is not None:
             notes.extend(saved.notes)
         return written
+
+
+def _holds_text(path: Path, text: str) -> bool:
+    """Whether *path* now holds exactly *text*: a write that went through."""
+    try:
+        return path.read_bytes() == text.encode("utf-8")
+    except OSError:
+        return False
+
+
+def _warn_interrupted(problem: str) -> None:
+    """Say on stderr what an interrupted write left behind.
+
+    The interruption itself goes on up, and a handler that reports one
+    says nothing about the credential store.
+    """
+    print(
+        f"Warning: interrupted before the config file was written, and "
+        f"{problem}",
+        file=sys.stderr,
+    )
 
 
 def remove_stored_token(
@@ -1215,6 +1248,8 @@ def move_token_to_store(path: Path | None = None) -> dict:
     forget its entries at sign-out among them — with the file untouched,
     and ``OSError`` when the file could not be rewritten: the store is
     then put back the way it was, and the error says if it could not be.
+    An interruption (Ctrl+C) before the rewritten file is in place puts
+    the store back the same way and then goes on up.
     """
     dest = Path(path or DEFAULT_CONFIG_PATH)
     if not dest.is_file():
@@ -1269,11 +1304,32 @@ def move_token_to_store(path: Path | None = None) -> dict:
     kept = {key: value for key, value in stored.items() if key != "token"}
     kept[TOKEN_STORE_FIELD] = KEYRING
     kept[TOKEN_ENTRY_FIELD] = {"service": service, "username": user}
+    text = json.dumps(kept, indent=2) + "\n"
     failure = None
+    interrupted = None
     try:
-        write_private_file(dest, json.dumps(kept, indent=2) + "\n")
-    except OSError as exc:
-        failure = str(exc)
+        write_private_file(dest, text)
+    except BaseException as exc:
+        # An interruption (Ctrl+C) is put back like any failure, unless
+        # the file without the token is already in place, when the
+        # store's copy is the only one there is.
+        if _holds_text(dest, text):
+            raise
+        if isinstance(exc, Exception):
+            failure = str(exc)
+        else:
+            interrupted = exc
+    if interrupted is not None:
+        undone = None
+        try:
+            credstore.undo_save(saved, token)
+        except credstore.CredentialStoreError as exc:
+            undone = str(exc)
+        if undone is not None:
+            _warn_interrupted(
+                f"the token is in both {status.backend} and {dest}: {undone}"
+            )
+        raise interrupted
     if failure is not None:
         undone = None
         try:

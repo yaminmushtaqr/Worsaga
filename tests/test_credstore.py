@@ -627,6 +627,47 @@ class TestAChainIsWrittenOnlyWhereItWasChecked:
         assert "cannot be told" in status.reason
 
 
+class TestAnInterruptedWrite:
+    def test_what_was_there_is_put_back_before_it_goes_on(
+        self, memory_store, monkeypatch,
+    ):
+        """Ctrl+C after a backend that deletes before it adds has deleted."""
+        memory_store.entries[(SERVICE, USER)] = OLD_TOKEN
+        real_set = memory_store.set_password
+        attempts = []
+
+        def delete_then_interrupt(service, username, password):
+            attempts.append(password)
+            if len(attempts) == 1:
+                memory_store.entries.pop((service, username), None)
+                raise KeyboardInterrupt
+            real_set(service, username, password)
+
+        monkeypatch.setattr(memory_store, "set_password", delete_then_interrupt)
+
+        with pytest.raises(KeyboardInterrupt):
+            credstore.save_token(SERVICE, USER, TOKEN)
+
+        assert memory_store.entries == {(SERVICE, USER): OLD_TOKEN}
+
+    def test_a_new_entry_is_taken_back_out(self, memory_store, monkeypatch):
+        real_get = memory_store.get_password
+        reads = []
+
+        def interrupt_the_read_back(service, username):
+            reads.append(1)
+            if len(reads) == 2:
+                raise KeyboardInterrupt
+            return real_get(service, username)
+
+        monkeypatch.setattr(memory_store, "get_password", interrupt_the_read_back)
+
+        with pytest.raises(KeyboardInterrupt):
+            credstore.save_token(SERVICE, USER, TOKEN)
+
+        assert memory_store.entries == {}
+
+
 class TestABackendsErrorNeverCarriesTheToken:
     """A backend is third-party code, and its exceptions say what they like."""
 
