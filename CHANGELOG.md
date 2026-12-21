@@ -81,7 +81,8 @@ changes what a script or an MCP host sees.
   forum notifications are left out by the capability profile. `sync_now`,
   `build_search_index` and `search_text` no longer return `cache_path` /
   `index_path`, and no MCP error carries a local path or another account's
-  id (`download_material` and `export_study_pack` still return the path of
+  id, and the server's own log lines about stores name none either
+  (`download_material` and `export_study_pack` still return the path of
   the file they saved, which is what they are for); a destination that
   cannot be used answers `error_code: "destination_unavailable"`, and an
   absolute `output_dir` is refused even inside the downloads directory.
@@ -119,11 +120,13 @@ changes what a script or an MCP host sees.
   scheduled sync and MCP `sync_now` make no request and say how to fix it
   (or `worsaga purge --state --yes`); MCP `sync_now` answers
   `error_code: "sync_paused"`. A sync you start yourself warns and runs.
-  The same goes for a `WORSAGA_STATE_DIR` that is a file. A file sitting
+  The same goes for a `WORSAGA_STATE_DIR` that is a file, and a
+  `syncstate.json` that is a symbolic link. A file sitting
   where a lock goes that is not a Worsaga lock is never deleted:
   unattended syncs skip until it is moved.
-- `setup` refuses a negative user id, or one written in digits other than
-  0-9, before it contacts the site.
+- `setup` refuses a `--userid` (before or after `setup`, in guided setup
+  too) that is negative, has an underscore, or uses digits other than
+  0-9, before it prompts or contacts the site.
 - **Typed tokens are never echoed.** `--token-stdin` and interactive
   `setup` read a token typed at a terminal with echo off, and where echo
   cannot be turned off they read nothing and say to pipe the token in.
@@ -151,7 +154,9 @@ changes what a script or an MCP host sees.
   the credential store and/or the config file, and the feedback key kept
   with it; keeps the site address; and prints where to revoke the token on
   the site itself (an address that would show the token is described
-  instead of printed). It refuses rather than deletes a config that is a
+  instead of printed, and a token found only in the credential store is
+  revoked on the site its entry was made for). It refuses rather than
+  deletes a config that is a
   link or does not parse, reports a credential-store entry it could not
   find or remove instead of claiming success, and refuses when a copy of
   the token would stay in another field of the config. Feedback text you
@@ -271,7 +276,8 @@ changes what a script or an MCP host sees.
 - **Downloads.** A download that ends before its announced length is fetched
   again; files with very long names download on Windows; file URLs with a
   space in a query value download again; `--match` finds a file by the name
-  shown on the course page.
+  shown on the course page; a file whose name is blank or only spaces is
+  named after its module.
 - **Streams.** The CLI and the MCP server run when started without a
   standard error stream (for example under `pythonw.exe`), and nothing meant
   for stderr lands in stdout (a `--json` answer, or the MCP protocol).
