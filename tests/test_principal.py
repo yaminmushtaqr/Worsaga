@@ -1991,6 +1991,57 @@ class TestAutosyncRecordGuard:
         assert self._record()["principal_userid"] == 77
         assert self._record()["site"] == OTHER_SITE
 
+    @pytest.mark.parametrize("respelled", [
+        SITE + "/",
+        "https://MOODLE.example.edu",
+        "https://moodle.example.edu:443",
+    ])
+    def test_one_moodle_spelled_two_ways_is_still_a_conflict(
+        self, monkeypatch, respelled,
+    ):
+        """The record keeps the site as it was typed when it was written.
+
+        Compared as raw strings, a trailing slash made the same Moodle
+        look like another one, the binding was dropped as stale, and a
+        second account took over the registration unchallenged.
+        """
+        monkeypatch.setattr(autosync.sys, "platform", "win32")
+        monkeypatch.setattr(autosync.shutil, "which", lambda name: None)
+        with patch.object(
+            autosync, "_run",
+            return_value=self._ok(f'"\\{autosync.WINDOWS_TASK_NAME}"'),
+        ):
+            install_autosync(30, principal=41, site=respelled)
+
+        def _explode(args):
+            raise AssertionError("the scheduler must not be touched")
+
+        with patch.object(autosync, "_run", _explode):
+            result = install_autosync(45, principal=77, site=SITE)
+        assert result["installed"] is False
+        assert "41" in result["error"] and "77" in result["error"]
+        assert self._record()["interval_minutes"] == 30
+
+    @pytest.mark.parametrize("respelled", [
+        SITE + "/", "https://MOODLE.example.edu",
+    ])
+    def test_a_respelled_site_keeps_its_binding_through_an_offline_install(
+        self, monkeypatch, respelled,
+    ):
+        monkeypatch.setattr(autosync.sys, "platform", "win32")
+        monkeypatch.setattr(autosync.shutil, "which", lambda name: None)
+        with patch.object(
+            autosync, "_run",
+            return_value=self._ok(f'"\\{autosync.WINDOWS_TASK_NAME}"'),
+        ):
+            install_autosync(30, principal=41, site=respelled)
+            monkeypatch.setattr(
+                autosync, "_local_binding", lambda: (None, SITE),
+            )
+            result = install_autosync(45)
+        assert result["installed"] is True
+        assert self._record()["principal_userid"] == 41
+
     def test_site_change_drops_a_stale_binding(self, monkeypatch):
         """Moving to another Moodle must not carry the old user id over."""
         monkeypatch.setattr(autosync.sys, "platform", "win32")

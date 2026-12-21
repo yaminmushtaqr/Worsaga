@@ -303,7 +303,17 @@ def _record_binding(principal: int | None, site: str) -> dict[str, Any]:
     # A record written against another Moodle describes an account this
     # install has nothing to do with: stale, not a conflict. A record with
     # no site at all predates site-stamping and is treated as this site's.
-    if stored_site and site and stored_site != site:
+    #
+    # "Another Moodle" is decided on the canonical origin, as it is for
+    # every store. The record holds the site as it was typed at the time,
+    # so a trailing slash, an explicit default port, or a capital letter
+    # used to make one Moodle look like two — and the binding was dropped
+    # as stale exactly when it was needed, letting a second account on
+    # the same site take over the registration unchallenged.
+    if (
+        stored_site and site
+        and canonical_origin(stored_site) != canonical_origin(site)
+    ):
         stored = None
     if principal is None:
         return _binding_fields(stored, site or stored_site)
