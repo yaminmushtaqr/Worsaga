@@ -58,6 +58,17 @@ def as_bool(value: Any, default: bool | None = None) -> bool | None:
 # an unmatched one is given up at the next and never rescans the rest of
 # the string: a name made of nothing but "<" costs one pass, not one pass
 # per character.
+#
+# An attribute value in quotes may hold either bracket, and is read the
+# way HTML reads one: a quote opens a value only straight after "=", and
+# runs to the matching quote, so `<a title="x < y">` is one tag. Each
+# character of a body can be read only one way, and a quote is closed by
+# the next quote of its kind, so this is still one pass however the
+# brackets and quotes are arranged. A tag that does not read that way - a
+# quote nothing closes - is taken by the plain pattern after it.
+_QUOTED_TAG_RE = re.compile(
+    r"""<[/!?A-Za-z](?:[^<>"'=]|=\s*"[^"]*"|=\s*'[^']*'|=)*>"""
+)
 _TAG_RE = re.compile(r"<[/!?A-Za-z][^<>]*>")
 
 
@@ -100,7 +111,7 @@ def clean_text(value: Any, *, limit: int | None = None) -> str:
     (:func:`worsaga.redact.cut_to_leave`): a secret cut in half is one no
     later pass can recognise.
     """
-    text = _TAG_RE.sub(" ", str(value or ""))
+    text = _TAG_RE.sub(" ", _QUOTED_TAG_RE.sub(" ", str(value or "")))
     text = _without_controls(html.unescape(text))
     text = re.sub(r"\s+", " ", text).strip()
     if limit is not None and len(text) > limit:

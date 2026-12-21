@@ -27,10 +27,16 @@ def _parse_weight(item: dict[str, Any]) -> float | None:
     return None
 
 
-def _range_text(item: dict[str, Any]) -> str:
+# The three helpers below pick a field as Moodle sent it. Each is cleaned
+# once, by the record factory (:func:`worsaga.models.grade_record`):
+# cleaning decodes entities, so a second pass reads a written "&lt;int&gt;"
+# - by then "<int>" - as a tag and drops it.
+
+
+def _range_text(item: dict[str, Any]) -> Any:
     direct = item.get("rangeformatted") or item.get("range")
     if direct:
-        return clean_text(direct)
+        return direct
     minimum = item.get("grademin")
     maximum = item.get("grademax")
     if minimum not in (None, "") or maximum not in (None, ""):
@@ -38,16 +44,16 @@ def _range_text(item: dict[str, Any]) -> str:
     return ""
 
 
-def _grade_display(item: dict[str, Any]) -> str:
+def _grade_display(item: dict[str, Any]) -> Any:
     for key in ("gradeformatted", "grade_display", "grade", "graderaw"):
         value = item.get(key)
         if value not in (None, ""):
-            return clean_text(value)
+            return value
     return ""
 
 
-def _grade_raw(item: dict[str, Any]) -> str:
-    return clean_text(item.get("graderaw", item.get("grade", "")))
+def _grade_raw(item: dict[str, Any]) -> Any:
+    return item.get("graderaw", item.get("grade", ""))
 
 
 def _graded_at(item: dict[str, Any]) -> int | None:
@@ -120,7 +126,10 @@ def normalize_grade_items(
                 item.get("hidden", item.get("gradeishidden", item.get("ishidden"))),
                 None,
             )
-            status, graded = _derive_status(item, grade_display, hidden)
+            # Judged on the grade as the record will show it.
+            status, graded = _derive_status(
+                item, clean_text(grade_display), hidden,
+            )
             contributes = as_bool(item.get("contributes_to_total"), None)
             if contributes is None and item.get("excluded") not in (None, ""):
                 contributes = not bool(as_bool(item.get("excluded"), False))

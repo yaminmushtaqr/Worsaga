@@ -438,6 +438,12 @@ def test_view_url_is_stripped_before_it_is_checked_for_a_credential():
         ("<!-- note -->kept", "kept"),
         ("&lt;script&gt;alert(1)&lt;/script&gt;", "<script>alert(1)</script>"),
         ("AT&amp;T &amp;amp; co", "AT&T &amp; co"),
+        # An attribute value may hold either bracket inside its quotes.
+        ('This is <a title="x < y">Link</a> here', "This is Link here"),
+        ("This is <a title='x > y'>Link</a> here", "This is Link here"),
+        ('<img alt="a > b" src="c">caption', "caption"),
+        # A quote nothing closes does not keep the tag.
+        ("<a href=x'y>Link</a> here", "Link here"),
     ],
 )
 def test_clean_text_drops_real_tags_and_keeps_written_angle_brackets(raw, expected):
@@ -459,6 +465,9 @@ def test_clean_text_still_removes_a_control_an_entity_spells():
         pytest.param(lambda: "<a" * 20_000, id="open-tags"),
         pytest.param(lambda: "< " * 20_000, id="spaced-brackets"),
         pytest.param(lambda: "<a href=" * 5_000 + ">", id="one-closer-at-the-end"),
+        pytest.param(lambda: '<a title="' * 10_000, id="open-quotes"),
+        pytest.param(lambda: "<a '" + '<a "' * 10_000, id="mixed-open-quotes"),
+        pytest.param(lambda: '<a title="x<a ' * 10_000 + '"', id="quoted-brackets"),
     ],
 )
 def test_clean_text_reads_unclosed_brackets_in_one_pass(build):

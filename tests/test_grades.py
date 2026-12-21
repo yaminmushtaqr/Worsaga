@@ -109,6 +109,39 @@ def test_normalize_grade_items_names_course_total():
     assert result[0]["item_name"] == "Course total"
 
 
+def test_grade_fields_are_cleaned_once():
+    # Cleaned in the normaliser and again in the record, a written "<int>"
+    # was decoded by the first pass and dropped as a tag by the second.
+    result = normalize_grade_items(
+        _payload({
+            "id": 1, "itemname": "Templates",
+            "gradeformatted": "std::vector&lt;int&gt;",
+            "graderaw": "a &lt;b&gt; c",
+            "rangeformatted": "&lt;0&gt;-&lt;100&gt;",
+        }),
+        course_id=1,
+        course_shortname="CS210",
+    )
+    record = result[0]
+    assert record["grade_display"] == "std::vector<int>"
+    assert record["grade_raw"] == "a <b> c"
+    assert record["range"] == "<0>-<100>"
+    # The status is read from the same text the record shows.
+    assert record["status"] == "graded"
+
+
+def test_a_grade_shown_only_after_cleaning_still_decides_the_status():
+    result = normalize_grade_items(
+        _payload(
+            {"id": 1, "itemname": "A", "gradeformatted": "<span>-</span>"},
+            {"id": 2, "itemname": "B", "gradeformatted": "<b>Hidden</b>"},
+        ),
+        course_id=1,
+        course_shortname="CS210",
+    )
+    assert [record["status"] for record in result] == ["missing", "unreleased"]
+
+
 def test_normalize_grade_items_empty_and_bad_shapes():
     assert normalize_grade_items({}, course_id=1) == []
     assert normalize_grade_items({"usergrades": {}}, course_id=1) == []
