@@ -2414,6 +2414,13 @@ def build_search_index(
         return _store_problem("index", "other_account")
     except TextIndexError as exc:
         return _index_problem(client, exc)
+    except StoreUnreadableError:
+        # The shared store layer's own exceptions, which the index wraps
+        # in its own on the way out. One that arrives unwrapped is still
+        # the index failing, and its text names the file.
+        return _store_problem("index", "unopenable")
+    except StoreRefusedError:
+        return _store_problem("index", "newer")
     except MoodleWriteAttemptError:
         # See sync_now: not a filesystem error in anything but ancestry.
         raise

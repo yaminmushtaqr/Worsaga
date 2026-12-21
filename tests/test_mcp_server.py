@@ -1679,6 +1679,40 @@ class TestUnreadableStores:
                 answer, tmp_path, code=code, says="could not be opened or created",
             )
 
+    @pytest.mark.parametrize("raised,problem", [
+        ("unreadable", "unopenable"), ("newer", "newer"),
+    ])
+    def test_a_store_error_the_index_did_not_wrap_is_still_answered(
+        self, raised, problem, tmp_path,
+    ):
+        """The index wraps the shared store layer's exceptions in its own.
+
+        One that came through unwrapped was a failed call whose text was
+        the store's sentence, path and all.
+        """
+        from worsaga.cache import StoreRefusedError, StoreUnreadableError
+
+        path = tmp_path / "search.db"
+        system = str(PermissionError(13, "Permission denied", str(path)))
+        exc = (
+            StoreUnreadableError(
+                f"the store at {path} could not be read: {system}",
+                reason=system,
+            )
+            if raised == "unreadable"
+            else StoreRefusedError(f"the store at {path} is a newer format")
+        )
+
+        def _raise(*args, **kwargs):
+            raise exc
+
+        with patch.object(mcp_server, "_build_text_index", _raise), \
+                patch.object(mcp_server, "_get_client", return_value=_demo()):
+            error = mcp_server.build_search_index(max_files=1)
+
+        assert error == mcp_server._store_problem("index", problem)
+        assert _names_no_local_path(error, tmp_path)
+
     @pytest.mark.parametrize("name,arguments,store,code", _STORE_WRITERS)
     def test_a_refused_write_to_moodle_is_never_reworded(
         self, name, arguments, store, code,
