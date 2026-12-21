@@ -83,11 +83,19 @@ def feedback_hash(feedback: Any) -> str:
     words produce the same value, so a feedback-only edit is still a
     detected grade change — without the words themselves ever reaching the
     cache, the change log, or a change event replayed to an agent.
+
+    Total over every string, which strict UTF-8 is not: JSON decodes an
+    escaped lone surrogate into a ``str`` that cannot be encoded, and a
+    hash that raised on one would abort whatever was hashing — a sync, or
+    the migration that scrubs stored feedback, which then retried and
+    failed on every open. ``surrogatepass`` encodes those code points
+    instead of refusing them, and is byte-for-byte strict UTF-8 for every
+    string that has none, so no stored hash changes.
     """
     text = str(feedback or "")
     if not text:
         return ""
-    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
     return digest[:FEEDBACK_HASH_CHARS]
 
 

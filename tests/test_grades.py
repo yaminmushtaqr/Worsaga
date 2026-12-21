@@ -239,3 +239,42 @@ def test_grade_summary_counts_statuses_and_totals():
     assert summary["status_counts"] == {"graded": 1, "missing": 1}
     assert summary["course_totals"][0]["item_name"] == "Course total"
     assert summary["warnings"] == []
+
+
+class TestFeedbackHashIsTotal:
+    """The stored stand-in for feedback text must exist for every string."""
+
+    def test_ordinary_text_hashes_exactly_as_it_always_did(self):
+        """Pinned: a different value here re-reports every graded item."""
+        import hashlib
+
+        from worsaga.grademeta import FEEDBACK_HASH_CHARS, feedback_hash
+
+        for text in ("Good work.", "Tr\u00e8s bien \u2014 \u4f18\u79c0", "\U0001f44d"):
+            assert feedback_hash(text) == hashlib.sha256(
+                text.encode("utf-8"),
+            ).hexdigest()[:FEEDBACK_HASH_CHARS]
+        assert feedback_hash("") == ""
+        assert feedback_hash(None) == ""
+
+    def test_a_string_strict_utf8_cannot_encode_still_hashes(self):
+        """JSON decodes an escaped lone surrogate into exactly such a string."""
+        import json
+
+        from worsaga.grademeta import feedback_hash, scrub_feedback
+
+        lone = json.loads('"half a pair \\ud83d"')
+        with pytest.raises(UnicodeEncodeError):
+            lone.encode("utf-8")
+
+        digest = feedback_hash(lone)
+        assert len(digest) == 16 and int(digest, 16) >= 0
+        # Stable, and still a function of the text.
+        assert feedback_hash(lone) == digest
+        assert feedback_hash(lone + "!") != digest
+        assert feedback_hash(json.loads('"half a pair \\ud83e"')) != digest
+
+        scrubbed = scrub_feedback({"item_id": 1, "feedback": lone})
+        assert scrubbed == {
+            "item_id": 1, "feedback_present": True, "feedback_hash": digest,
+        }
