@@ -37,6 +37,7 @@ import importlib.metadata
 import io
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -252,6 +253,18 @@ def _scalars(text: str):
     because GitHub evaluates an expression wherever it appears in a script
     -- a shell comment included.
     """
+    for node in _nodes(text):
+        if node[2] is not None:
+            yield node
+
+
+def _nodes(text: str):
+    """Yield every scalar as ``_scalars`` does, and every key as well.
+
+    A key is yielded as ``(path, line, None, "")`` where it is written,
+    whether or not anything is written under it: ``workflow_dispatch:``
+    holds nothing, and is an event all the same.
+    """
     stack: list[tuple[int, str]] = []
     block: tuple[int, tuple[str, ...], int, list[str]] | None = None
     for number, raw in enumerate(text.splitlines(), 1):
@@ -283,6 +296,7 @@ def _scalars(text: str):
         key = match.group("key")
         stack.append((indent, key.strip("\"'")))
         path = tuple(key for _, key in stack)
+        yield path, number, None, ""
         if key.startswith('"') and "\\" in key:
             # "\x69f" is an if, and nothing below would know it.
             yield path, number, key, "a double-quoted key with an escape in it"
@@ -891,6 +905,101 @@ class TestWhatCannotBeRead:
         assert problems[0].endswith("which this check cannot read")
 
 
+def _starting(on: str) -> str:
+    """A minimal workflow whose ``on`` is written as *on*."""
+    return "name: Example\n" + on + "jobs:\n  build:\n    runs-on: ubuntu-latest\n" + _STEPS
+
+
+class TestTheEventsAWorkflowStartsOn:
+    """The events that would hand a fork's code a token that can write are
+    refused by a test above, which is only as good as its reading of ``on``.
+    Each of these says pull_request_target, and the reading this replaced
+    found none of them."""
+
+    @pytest.mark.parametrize(
+        "on",
+        [
+            pytest.param('"on":\n  push:\n  "pull_request_target":\n', id="quoted-keys"),
+            pytest.param(
+                "on:\n    push:\n    pull_request_target:\n      types: [opened]\n",
+                id="indented-by-four",
+            ),
+            pytest.param(
+                "on:\n  push:\n    branches: [main]\n  pull_request_target :\n",
+                id="spaced-from-its-colon",
+            ),
+            pytest.param("on : [push, 'pull_request_target']\n", id="a-flow-list"),
+            pytest.param("on:\n  - push\n  - pull_request_target\n", id="a-block-list"),
+            pytest.param("'on': pull_request_target\n", id="one-event"),
+        ],
+    )
+    def test_an_event_is_found_however_on_is_written(self, on):
+        assert "pull_request_target" in _triggers(_starting(on))
+
+    @pytest.mark.parametrize(
+        "on",
+        [
+            pytest.param("on: {push: {}, pull_request_target: {}}\n", id="a-flow-mapping"),
+            pytest.param("? on\n: pull_request_target\n", id="a-complex-key"),
+            pytest.param("on: &events [push]\n", id="an-anchor"),
+            pytest.param('on: "\\x70ull_request_target"\n', id="an-escape"),
+            pytest.param("on:\n  *events:\n", id="an-alias-for-a-key"),
+        ],
+    )
+    def test_an_on_this_cannot_read_is_refused(self, on):
+        with pytest.raises(ValueError):
+            _triggers(_starting(on))
+
+
+class TestWhatAnOutsiderWrites:
+    """In a script, an expression is pasted in before the shell reads it."""
+
+    @pytest.mark.parametrize(
+        "expression",
+        [
+            "github.event.pull_request.title",
+            "github.event.pull_request.head.ref",
+            "github.event.head_commit.message",
+            "github.event.commits[0].author.name",
+            "github.head_ref",
+            "GitHub.Event.Comment.Body",
+            "github['event']['issue']['body']",
+            "github[format('{0}', 'event')]",
+            "toJSON(github)",
+            "env.TITLE",
+            "format('{0}', github . event . review . body)",
+        ],
+    )
+    def test_a_script_that_pastes_one_in_is_reported(self, expression):
+        text = _workflow(
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - run: |\n"
+            "          echo starting\n"
+            f'          echo "${{{{ {expression} }}}}"\n'
+        )
+
+        # A script is reported at the line its key is on.
+        assert _outsider_text(text) == [f"line 9: ${{{{ {expression} }}}}"]
+
+    def test_what_the_run_itself_decides_is_not(self):
+        """The other side, so that the check is not a blanket no: these are
+        set by the workflow, the runner or GitHub, and a value an outsider
+        chose reaches the script through env, as $NAME."""
+        text = _workflow(
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - env:\n"
+            "          TITLE: ${{ github.event.pull_request.title }}\n"
+            "        run: |\n"
+            '          echo "$TITLE" ${{ matrix.os }} ${{ runner.temp }}\n'
+            "          echo ${{ github.sha }} ${{ github.event_name }}\n"
+            "          echo ${{ github.ref_name }} ${{ format('{0}', 'event') }}\n"
+        )
+
+        assert _outsider_text(text) == []
+
+
 # ── What the workflows are relied on to do ───────────────────────────
 #
 # None of this can run a workflow. What it can do is ask of every workflow
@@ -906,6 +1015,20 @@ PYPROJECT = GITHUB.parent / "pyproject.toml"
 _ALL = sorted(path.name for path in WORKFLOWS.glob("*.y*ml"))
 
 _PINNED = re.compile(r"uses: [\w.-]+/[\w./-]+@[0-9a-f]{40} # v\d+(\.\d+){0,2}")
+
+# For each uv command whose options decide what gets installed, or read:
+# the options every use of it must be given, and all it may be given.
+_UV_OPTIONS = {
+    "sync": ({"--locked"}, {"--locked", "--all-extras", "--extra"}),
+    "export": (
+        {"--locked", "--all-extras"},
+        {"--locked", "--all-extras", "--no-emit-project", "--no-hashes", "--output-file"},
+    ),
+    "audit": ({"--locked"}, {"--locked", "--preview-features", "--ignore-until-fixed"}),
+    "run": ({"--no-sync"}, {"--no-sync"}),
+}
+# The ones among those that take the next word as their value.
+_UV_VALUES = {"--extra", "--output-file", "--preview-features", "--ignore-until-fixed"}
 
 
 def _read(name: str) -> str:
@@ -965,19 +1088,69 @@ def _commands(name: str, job: str) -> list[str]:
 
 
 def _triggers(text: str) -> set[str]:
-    """The events a workflow starts on, from an ``on:`` written as a block."""
+    """The events a workflow starts on, however its ``on`` is written.
+
+    ``on`` can name one event, list several, or map each to its filters,
+    and its keys can be quoted, spaced from their colons and indented as
+    the file likes: all of that is read the way the rest of the file is.
+    What this cannot read -- a value under ``on`` that ``_as_written``
+    gives up on, or a line at the top of the file that is not a key at
+    all, such as YAML's ``? on`` -- raises instead of being passed over,
+    because an event missed here is one nobody checked.
+    """
     events: set[str] = set()
-    inside = False
-    for raw in text.splitlines():
-        if raw.startswith("on:"):
-            inside = raw.strip() == "on:"
-        elif inside and raw[:1] not in ("", " ", "#"):
-            inside = False
-        elif inside:
-            match = re.match(r"  ([a-z_]+):", raw)
-            if match:
-                events.add(match.group(1))
+    for path, number, scalar, unread in _nodes(text):
+        if path == ():
+            raise ValueError(f"line {number}: {scalar!r} is not a key this can read")
+        if path[0] != "on":
+            continue
+        if unread:
+            raise ValueError(f"line {number}: {unread}, under on")
+        if scalar is None:
+            if len(path) == 2:
+                events.add(path[1])
+        elif path == ("on",):
+            items = _items(scalar[1:-1]) if scalar.startswith("[") else [scalar]
+            events.update(_as_written(item)[0] for item in items or [])
     return events
+
+
+# A property written as an index, github['event'], read as github.event.
+_INDEXED = re.compile(r"\[\s*'((?:[^']|'')*)'\s*\]")
+_CONTEXT_READ = re.compile(
+    r"(?<![\w.-])(github|env)\b\s*(\.\s*[\w-]+|\[)?", re.IGNORECASE,
+)
+
+
+def _outsider_text(text: str) -> list[str]:
+    """Each expression in a step's script that reads what an outsider wrote.
+
+    GitHub puts an expression's value into the script before the shell
+    reads it, so a value with a quote and a command in it runs as that
+    command. Under ``github.event`` is the whole of what started the run --
+    a pull request's title, body and branch name, commit messages, author
+    names -- most of it written by whoever opened the pull request;
+    ``github.head_ref`` is that branch's name; and the whole ``github``
+    context, or one indexed by something computed, holds all of it. ``env``
+    can hold any of those once a step has put it there. A script reads
+    such values from the environment, as ``$NAME``, where the shell treats
+    them as text; an expression that reads one inside a script is reported.
+    """
+    found = []
+    for path, number, scalar, _ in _scalars(text):
+        if path[:1] != ("jobs",) or path[2:] != ("steps", "run"):
+            continue
+        for expression in _expressions(path, scalar)[0]:
+            plain = _INDEXED.sub(
+                lambda index: "." + index.group(1).replace("''", "'"), expression,
+            )
+            for match in _CONTEXT_READ.finditer(_STRING.sub("''", plain)):
+                context = match.group(1).lower()
+                member = re.sub(r"[\s.]", "", match.group(2) or "").lower()
+                if context == "env" or member in ("", "[", "event", "head_ref"):
+                    found.append(f"line {number}: ${{{{{expression}}}}}")
+                    break
+    return found
 
 
 def _optional_dependencies() -> str:
@@ -1079,6 +1252,55 @@ class TestEveryWorkflowKeepsTheHouseRules:
         assert events
         assert events <= {"push", "pull_request", "schedule", "workflow_dispatch"}
 
+    @pytest.mark.parametrize("name", _ALL)
+    def test_no_script_reads_what_an_outsider_wrote(self, name):
+        """A pull request's title, branch name or commit message is text
+        its author chose, and in a script an expression is pasted in
+        before the shell reads it. Such values reach a script through env."""
+        assert _outsider_text(_read(name)) == []
+
+    def test_nothing_that_guards_a_change_is_optional_or_allowed_to_fail(self):
+        """A job or step with `if: false`, or `continue-on-error: true`, is
+        still listed, and still green. So no job or step in these files has
+        either, but one: the audit of the newest releases does not run on a
+        pull request, which does not change what upstream released (and
+        the audit of the lock does run). publish.yml is held by its own
+        tests above.
+
+        A step's shell is GitHub's own bash, or the platform's default:
+        both stop at the first command that fails, and one written out by
+        hand, such as `bash {0}`, need not.
+        """
+        names = sorted(set(_ALL) - {"publish.yml"})
+        guarded = {
+            (name, path)
+            for name in names
+            for path, _, _, _ in _nodes(_read(name))
+            if _is_condition(path)
+            or path[:1] == ("jobs",)
+            and path[2:] in (("continue-on-error",), ("steps", "continue-on-error"))
+        }
+        conditions = {
+            path: scalar
+            for path, _, scalar, _ in _scalars(_read("dependency-audit.yml"))
+            if _is_condition(path)
+        }
+        shells = {
+            scalar
+            for name in _ALL
+            for path, _, scalar, _ in _scalars(_read(name))
+            if path[-1:] == ("shell",)
+        }
+
+        assert guarded == {("dependency-audit.yml", ("jobs", "latest", "if"))}
+        assert conditions == {
+            ("jobs", "latest", "if"): "github.event_name != 'pull_request'",
+        }
+        assert shells == {"bash"}
+        assert not any(
+            "defaults" in path for name in _ALL for path, *_ in _nodes(_read(name))
+        )
+
     # publish.yml checks out with the default and is not held to this.
     @pytest.mark.parametrize("name", sorted(set(_ALL) - {"publish.yml"}))
     def test_a_checkout_does_not_leave_the_token_in_the_clone(self, name):
@@ -1136,13 +1358,41 @@ class TestWhatTheJobsInstall:
 
         And `uv run` re-syncs before it runs, so without --no-sync it
         would put back whatever the step before it had arranged.
+
+        uv lets a later option take back an earlier one -- --no-locked
+        undoes --locked -- and reads the same switches from UV_LOCKED,
+        UV_FROZEN and UV_NO_SYNC. So every option these commands are given
+        is one on a short list, the ones that matter are always there, and
+        no UV_ variable is set but the two that choose the interpreter.
         """
+        seen = set()
         for job in _jobs(name):
             for line in _commands(name, job):
-                if re.search(r"\buv (sync|export|audit)\b", line):
-                    assert "--locked" in line and "--frozen" not in line, line
-                if re.search(r"\buv run\b", line):
-                    assert "--no-sync" in line, line
+                if not re.search(r"(?:^|\s)uv\s", line):
+                    continue
+                words = shlex.split(line)
+                at = words.index("uv")
+                assert not any(word.startswith("UV_") for word in words[:at]), line
+                command, rest = words[at + 1], words[at + 2:]
+                if command not in _UV_OPTIONS:
+                    continue
+                options, index = set(), 0
+                while index < len(rest) and rest[index].startswith("-"):
+                    option = rest[index].split("=", 1)[0]
+                    options.add(option)
+                    takes = option in _UV_VALUES and "=" not in rest[index]
+                    index += 2 if takes else 1
+                required, allowed = _UV_OPTIONS[command]
+                assert required <= options <= allowed, line
+                # Nothing but options, except for the command uv runs.
+                assert command == "run" or index == len(rest), line
+                seen.add(command)
+
+        assert set(re.findall(r"\bUV_[A-Z_]+", _read(name))) <= {
+            "UV_PYTHON", "UV_PYTHON_DOWNLOADS",
+        }
+        if name in ("ci.yml", "dependency-audit.yml", "publish.yml"):
+            assert seen
 
     def test_one_job_and_only_one_resolves_afresh(self):
         """pip, pointed at the project or at what was built from it.
@@ -2085,12 +2335,21 @@ class TestThePackageSmoke:
             assert "does not declare what pyproject.toml does" in result.stderr
 
     def test_the_constraints_are_the_whole_lock_and_nothing_else(self):
+        """Every package the lock holds, mcp and the other extras included.
+
+        A constraint on a package the file leaves out is no constraint, and
+        that package is resolved afresh; so the export is held whole, and
+        an option that narrows it -- --no-extra mcp, --only-group,
+        --no-emit-package -- is a different command.
+        """
         (export,) = [
             line for line in _commands("ci.yml", "package-smoke") if "uv export" in line
         ]
 
-        assert "--all-extras" in export and "--no-emit-project" in export
-        assert '--output-file "$RUNNER_TEMP/constraints.txt"' in export
+        assert shlex.split(export) == [
+            "uv", "export", "--locked", "--all-extras", "--no-emit-project",
+            "--no-hashes", "--output-file", "$RUNNER_TEMP/constraints.txt",
+        ]
 
 
 class TestTheDependencyAudit:
