@@ -85,6 +85,7 @@ changes what a script or an MCP host sees.
   `build_search_index` and `search_text` no longer return `cache_path` /
   `index_path`, and no MCP error carries a local path or another account's
   id, and nothing Worsaga logs while the server runs names one either
+  (a record's source path is cut to its file name)
   (`download_material` and `export_study_pack` still return the path of
   the file they saved, which is what they are for); a destination that
   cannot be used answers `error_code: "destination_unavailable"`, and an
@@ -131,7 +132,9 @@ changes what a script or an MCP host sees.
 - `setup` refuses a `--userid` (before or after `setup`, in guided setup
   too) that is negative, has an underscore, or uses digits other than
   0-9, before it reads the token, prompts or contacts the site; guided
-  setup uses a valid `--userid` instead of asking for one.
+  setup uses a valid `--userid` (`0` included) instead of asking for
+  one, and `--move-to-keyring` refuses options it takes no part in before
+  reading anything.
 - **Typed tokens are never echoed.** `--token-stdin` and interactive
   `setup` read a token typed at a terminal with echo off, and where echo
   cannot be turned off they read nothing and say to pipe the token in.
@@ -141,8 +144,8 @@ changes what a script or an MCP host sees.
 - **`worsaga purge`.** Lists everything Worsaga keeps on this machine and
   deletes nothing by default. With a selection (`--cache`, `--index`,
   `--downloads`, `--state`, `--config`) and `--yes` it deletes what the
-  listing named: the current account's rows in the cache and index (`--all-
-  accounts` and `--quarantined` widen that), everything in Worsaga's
+  listing named: the current account's rows in the cache and index
+  (`--all-accounts` and `--quarantined` widen that), everything in Worsaga's
   downloads directory (including anything you saved into it with
   `--output`), and the state records. The token goes only with `--config`; a
   `--output` directory outside Worsaga's downloads directory and a scheduled
@@ -159,13 +162,16 @@ changes what a script or an MCP host sees.
   the credential store and/or the config file, and the feedback key kept
   with it; keeps the site address; and prints where to revoke the token on
   the site itself (an address that would show the token is described instead
-  of printed, and for a token found only in the credential store the page
-  named is on the site its entry was made for). It refuses rather than
-  deletes a config that is a link or does not parse, reports a credential-
-  store entry it could not find or remove instead of claiming success, and
-  refuses when a copy of the token would stay in another field of the
-  config. Feedback text you kept with `--store-feedback` is cache data:
-  logout leaves it, and `purge --cache --yes` removes it.
+  of printed; for a token found only in the credential store the page named
+  is on the site its entry was made for, and for a token supplied by
+  `WORSAGA_TOKEN` and `WORSAGA_URL`, on that site). When the credentials
+  file in use points to a store entry and also holds a copy, both places are
+  named; an entry the store has nothing in is called empty. It refuses
+  rather than deletes a config that is a link or does not parse, reports a
+  credential-store entry it could not find or remove instead of claiming
+  success, and refuses when a copy of the token would stay in another field
+  of the config. Feedback text you kept with `--store-feedback` is cache
+  data: logout leaves it, and `purge --cache --yes` removes it.
 - **Optional credential-store storage: the `secure` extra.** With
   `pip install "worsaga[secure]"` (or any `keyring` installed alongside),
   `worsaga setup` keeps the token in the operating system's credential
@@ -256,18 +262,21 @@ changes what a script or an MCP host sees.
   rebuild it, and `purge --index --yes` can remove it. Config files are read
   as UTF-8, including with a byte-order mark. Concurrent first syncs end
   with one feedback key (a `feedback.key.lock` beside it while it is made).
-- **Indexing.** A file none of whose pages could be read, or whose
-  extractor crashed, counts as failed, keeps its previous copy, and is not
-  downloaded again until the file or Worsaga changes; a file some of whose
-  pages could not be read is indexed with a warning naming it. A malformed
-  contents reply, or (when a whole course is indexed) a file entry
-  without a link, a type or a name (blank counts as missing), is a failed
-  course whose existing documents are kept. `search-text --course` decides whether a code is ambiguous over
-  the courses it would show. Names with invalid Unicode no longer abort;
-  searching an index already in the current format no longer writes to it
-  (an older one is upgraded once, as any open does); a file refused before
-  any request no longer uses up the download budget. `extract` no longer
-  downloads a file it cannot read.
+- **Indexing.** A file none of whose pages could be read, or whose extractor
+  crashed, counts as failed, keeps its previous copy, and is not downloaded
+  again until the file or Worsaga changes; a file some of whose pages could
+  not be read is indexed with a warning naming it. A malformed contents
+  reply, a file entry with no type or no name (a blank type counts as
+  missing), or a file of a type the index reads listed without a download
+  link is a failed course whose existing documents are kept, in week builds
+  as well as whole-course ones; when a whole course is indexed, so is a file
+  whose name is blank or only spaces. A file of a type the index does not
+  read is still counted as unsupported. `search-text --course` decides
+  whether a code is ambiguous over the courses it would show. Names with
+  invalid Unicode no longer abort; searching an index already in the current
+  format no longer writes to it (an older one is upgraded once, as any open
+  does); a file refused before any request no longer uses up the download
+  budget. `extract` no longer downloads a file it cannot read.
 - **Sync.** A malformed course list, forum listing or discussion reply fails
   its category instead of recording an empty one (and on a first sync,
   instead of setting an empty baseline), as does a course list with an
