@@ -171,7 +171,27 @@ def _build_material(
             f"{base_url}/mod/{modname}/view.php?id={module_id}"
         )
 
+    site_name = file_info.get("filename") if file_info else None
+    if isinstance(site_name, str) and site_name != file_name:
+        # The listing withheld the name the site gave the file; keep it
+        # beside the record for picking the file by, and nowhere else.
+        record = _Material(record)
+        record.site_names = (site_name,)
     return record
+
+
+class _Material(dict):
+    """A material record whose file goes by a name its listing withheld.
+
+    A plain record in everything that is seen: the name the site gave
+    the file is an attribute, not a key, so no listing, JSON output,
+    cache row or ``repr`` carries it, and a listing's copy of the record
+    (built key by key) does not keep it. :func:`select_material` reads
+    it, so that someone who saw the file on the course page can still
+    ask for it by that name.
+    """
+
+    __slots__ = ("site_names",)
 
 
 #: The parameters whose value is a Moodle credential: the two its file
@@ -806,29 +826,18 @@ def _withheld_names(material: dict) -> tuple[str, ...]:
 
     A name that hides a credential is replaced in every listing
     (:func:`listed_file_name`), and with it went the way a person picks
-    that file out: by the name they saw on the course page. The record
-    still holds that name in one place, the link the file is downloaded
-    from, because Moodle builds a file's link from its name: the last
-    segment of the path, percent-encoded once more. That segment is read
-    here for :func:`select_material` to compare against and for nothing
-    else; it is never returned, quoted or kept. Decoded once, and also as
-    written, because not everything that builds such a link encodes it.
+    that file out: by the name they saw on the course page. That name is
+    kept from discovery, where the site gave it, beside the record and
+    out of its keys (:class:`_Material`), for :func:`select_material` to
+    compare against and for nothing else; it is never returned, quoted
+    or kept. Not read back out of the file's link: Moodle builds links
+    in more than one shape, and a link can carry a name that is not the
+    file's.
 
-    Only a name that hides a credential is offered, which is exactly a
-    name the listing replaced, so every other file is matched by its
-    listed names alone, as it always was.
+    Only a name the listing replaced is offered, so every other file is
+    matched by its listed names alone, as it always was.
     """
-    url = material.get("file_url")
-    if not isinstance(url, str) or not url:
-        return ()
-    try:
-        segment = urllib.parse.urlsplit(url).path.rpartition("/")[2]
-    except ValueError:
-        return ()
-    return tuple(
-        name for name in (segment, urllib.parse.unquote(segment))
-        if _hides_a_credential(name)
-    )
+    return getattr(material, "site_names", ())
 
 
 def select_material(

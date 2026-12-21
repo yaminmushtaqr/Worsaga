@@ -25,6 +25,7 @@ from worsaga.materials import (
     material_display_name,
     sections_matching_week,
     select_material,
+    strip_file_urls,
 )
 
 
@@ -990,6 +991,42 @@ class TestAFileIsStillFoundByTheNameTheSiteGaveIt:
         )
         with pytest.raises(MaterialSelectionError):
             select_material(materials, match="elsewhere")
+
+    def test_a_link_naming_the_file_in_its_query_still_picks_it(self):
+        """Moodle's other link form puts the path in ``?file=``, so the
+        link's last path segment is ``pluginfile.php``."""
+        name = f"answers-{_escaped(NAME_TOKEN, 2)}.txt"
+        address = (
+            "https://moodle.example.com/webservice/pluginfile.php?file="
+            f"/13/mod_resource/content/1/{urllib.parse.quote(name)}"
+        )
+        materials = self._materials(name, address)
+
+        assert select_material(materials, match=name)["module_id"] == 13
+        assert select_material(materials, match="answers-")["module_id"] == 13
+
+    def test_an_ordinary_file_is_not_picked_by_a_hidden_name_in_its_link(self):
+        """Only the name the site gave the file, never one in its link."""
+        hidden = f"answers-{_escaped(NAME_TOKEN, 2)}.txt"
+        materials = self._materials(
+            "handout.txt",
+            f"https://moodle.example.com/pluginfile.php/0/{urllib.parse.quote(hidden)}",
+        )
+
+        with pytest.raises(MaterialSelectionError):
+            select_material(materials, match="answers-")
+
+    def test_the_name_kept_for_picking_is_never_shown_or_stored(self):
+        name = f"answers-{_escaped(NAME_TOKEN, 2)}.txt"
+        record = self._materials(name, _moodle_file_url("x.txt"))[0]
+
+        for surface in (
+            json.dumps(record), repr(record), str(record),
+            json.dumps(strip_file_urls([record])), repr(dict(record)),
+        ):
+            assert name not in surface
+            assert not _gives_up(surface, NAME_TOKEN), surface
+        assert record == dict(record)
 
     @pytest.mark.parametrize("depth", [1, 2, 5])
     def test_a_name_that_matches_nothing_is_not_quoted_back(self, depth):
