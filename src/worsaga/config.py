@@ -284,7 +284,7 @@ def file_site_and_userid(creds: dict) -> tuple[str, int]:
             "credential store, but names no Moodle site to find it by. "
             "Run 'worsaga setup' again."
         )
-    canonical = canonical_moodle_url(site)
+    canonical = _require_site(site, "The config file's site address")
     try:
         userid = whole_userid(creds.get("userid", 0))
     except ValueError:
@@ -347,8 +347,11 @@ def _entry_to_read(creds: dict) -> tuple[str, str]:
     return derived
 
 
-def _stored_token(creds: dict, file_token: object) -> object:
+def _stored_token(creds: dict, file_token: object) -> tuple[object, bool]:
     """Return the token a config file stands for: the store's, else its own.
+
+    With it, whether it came from the store: until a token kept there has
+    been read, nothing has registered it with the redactor.
 
     The credential store is asked only when the file says the token is
     there. A file that says nothing about it has never had a token put in
@@ -363,7 +366,7 @@ def _stored_token(creds: dict, file_token: object) -> object:
     copy is used only if the store cannot answer.
     """
     if not points_to_store(creds):
-        return file_token
+        return file_token, False
     service, user = _entry_to_read(creds)
     failure = None
     found = None
@@ -372,9 +375,9 @@ def _stored_token(creds: dict, file_token: object) -> object:
     except credstore.CredentialStoreError as exc:
         failure = str(exc)
     if found:
-        return found
+        return found, True
     if file_token:
-        return file_token
+        return file_token, False
     if failure is not None:
         raise ValueError(
             "The config file keeps the token in the operating system's "
@@ -530,6 +533,38 @@ def _validate_moodle_url(url: str) -> None:
     canonical_moodle_url(url)
 
 
+def _usable_site(url: str) -> bool:
+    """Whether *url* is an acceptable Moodle base URL; says nothing more."""
+    try:
+        canonical_moodle_url(url)
+    except ValueError:
+        return False
+    return True
+
+
+def _require_site(url: str, source: str) -> str:
+    """Return *url*'s canonical form, or refuse it without quoting any of it.
+
+    For a site address judged while a token kept in the credential store
+    is still unread: nothing has registered that token with the
+    redactor, and a token pasted into the wrong place is the usual
+    reason an address is refused, so the refusal :func:`canonical_moodle_url`
+    makes, which quotes the address, could print it. *source* says which
+    address is meant. The refusal is raised once the parser's own
+    handler has finished, so it carries no trace of the first one.
+    """
+    if _usable_site(url):
+        return canonical_moodle_url(url)
+    raise ValueError(
+        f"{source} is not a usable Moodle site address. It is not repeated "
+        "here: a token pasted into the wrong place is the usual reason an "
+        "address is refused, and the stored token has not been read yet, so "
+        "nothing could strike it out. Use the address you open Moodle at in "
+        "a browser, for example https://moodle.example.edu, and give the "
+        "token separately."
+    )
+
+
 def _carries(url: str, token: str) -> bool:
     """Whether *url* holds *token*, as written or under any percent-decoding.
 
@@ -551,8 +586,18 @@ def refuse_token_in_url(url: object, token: object) -> None:
     meant to hold no token once the token is in the credential store,
     and it is printed and sent where the token never is. Nothing is
     saved or moved for such an address, and the refusal never quotes it.
+
+    Looked for in the address as written and as it reads once parsed
+    (:func:`canonical_moodle_url`), which is the form that is stored and
+    sent: parsing drops tabs and line breaks, so a token split by one
+    passes the first look and is whole again in the second.
     """
-    if isinstance(url, str) and isinstance(token, str) and _carries(url, token):
+    if not isinstance(url, str) or not isinstance(token, str):
+        return
+    readings = [url]
+    if _usable_site(url):
+        readings.append(canonical_moodle_url(url))
+    if any(_carries(reading, token) for reading in readings):
         raise ValueError(
             "The Moodle site address contains the token itself, so nothing "
             "was saved. Use just the address you open Moodle at, for "
@@ -577,26 +622,45 @@ def _refuse_another_site(
     not get it. The same site spelled differently is the same site. A
     file that names no site stored its token for none, and is left to
     the address given.
+
+    For a file that keeps its token in the credential store, neither
+    refusal quotes the address given: this runs before the store is
+    read, so its token is not yet one the redactor knows, and the
+    address may be where it was pasted. A token in the file itself has
+    been registered by now, and is struck out of the address shown.
     """
     if not _holds_stored_token(creds):
         return
     stored = creds.get("url")
     if stored is None or (isinstance(stored, str) and not stored.strip()):
         return
-    target = canonical_moodle_url(given)
-    try:
-        same = isinstance(stored, str) and canonical_moodle_url(stored) == target
-    except ValueError:
-        same = False
+    source = _site_source(from_environment)
+    unread = points_to_store(creds)
+    target = (
+        _require_site(given, source) if unread else canonical_moodle_url(given)
+    )
+    same = (
+        isinstance(stored, str) and _usable_site(stored)
+        and canonical_moodle_url(stored) == target
+    )
     if same:
         return
-    source = "WORSAGA_URL" if from_environment else "The site address given"
-    raise ValueError(
-        f"{source} names {_quotable(target)}, but the token stored in "
-        f"{path} is for another site, and a stored token is only sent to "
-        "the site it was stored for. Give the token for this site in "
-        "WORSAGA_TOKEN (or with --token-stdin), or run 'worsaga setup' for it."
+    named = (
+        f"a site other than the one the token stored in {path} is for, and"
+        if unread else
+        f"{_quotable(target)}, but the token stored in {path} is for another "
+        "site, and"
     )
+    raise ValueError(
+        f"{source} names {named} a stored token is only sent to the site it "
+        "was stored for. Give the token for this site in WORSAGA_TOKEN (or "
+        "with --token-stdin), or run 'worsaga setup' for it."
+    )
+
+
+def _site_source(from_environment: bool) -> str:
+    """How a message names a site address given for this run."""
+    return "WORSAGA_URL" if from_environment else "The site address given"
 
 
 @dataclass(frozen=True)
@@ -684,8 +748,13 @@ class MoodleConfig:
         need_file_url = not resolved_url
         need_file_token = not resolved_token
         need_file_userid = resolved_userid is None
+        # Whether a token kept in the credential store is still unread,
+        # and so unknown to the redactor; None until the config file has
+        # been looked at.
+        store_unread: bool | None = None
         if need_file_url or need_file_token or need_file_userid:
             path = _find_config_file(creds_path)
+            store_unread = False
             if path is not None:
                 try:
                     creds = _load_config_file(path)
@@ -696,6 +765,7 @@ class MoodleConfig:
                         raise
                     creds = {}
 
+                store_unread = points_to_store(creds)
                 if need_file_url:
                     resolved_url = creds.get("url", "")
                 if need_file_token:
@@ -708,7 +778,8 @@ class MoodleConfig:
                             resolved_url, creds, path,
                             from_environment=not url,
                         )
-                    resolved_token = _stored_token(creds, file_token)
+                    resolved_token, from_store = _stored_token(creds, file_token)
+                    store_unread = store_unread and not from_store
                 if need_file_userid:
                     try:
                         resolved_userid = int(creds.get("userid", 0) or 0)
@@ -731,6 +802,20 @@ class MoodleConfig:
                 "pass token= to MoodleConfig.load(), or provide a creds file.\n"
                 "Run 'worsaga setup' for guided configuration."
             )
+        if not _usable_site(resolved_url):
+            # Refused below with the address quoted back, which is safe
+            # only once every stored token is one the redactor knows.
+            if store_unread is None:
+                found = _find_config_file(creds_path)
+                store_unread = found is not None and points_to_store(
+                    read_config_quietly(found),
+                )
+            if store_unread:
+                _require_site(
+                    resolved_url,
+                    "The config file's site address" if need_file_url
+                    else _site_source(not url),
+                )
 
         return cls(
             url=resolved_url.rstrip("/"),

@@ -16,7 +16,7 @@ import pytest
 from worsaga import config, credstore, purge
 from worsaga.cli import main
 from worsaga.config import MoodleConfig
-from worsaga.redact import known_secrets
+from worsaga.redact import decoded_readings, known_secrets
 
 SITE = "https://moodle.test.invalid"
 OTHER_SITE = "https://other.test.invalid"
@@ -1121,6 +1121,110 @@ class TestASiteAddressHoldingTheToken:
 
         assert code == 0
         assert STORE_TOKEN not in out + err + json_out
+
+    @pytest.mark.parametrize("storage", ["keyring", "file"])
+    def test_a_token_rebuilt_by_reading_the_address_is_refused(
+        self, memory_store, config_path, storage,
+    ):
+        """Reading an address drops tabs and line breaks from it, so a
+        token split by one passes a look at the address as written."""
+        split = f"{SITE}/{STORE_TOKEN[:6]}\t{STORE_TOKEN[6:]}"
+
+        with pytest.raises(ValueError, match="contains the token") as caught:
+            MoodleConfig.write_config(split, STORE_TOKEN, 42, token_storage=storage)
+
+        assert not _gives_away(str(caught.value), STORE_TOKEN)
+        assert not config_path.exists()
+        assert memory_store.calls == []
+
+    def test_setup_refuses_a_split_one_before_anything_is_sent(
+        self, memory_store, site_answers, config_path, capsys,
+    ):
+        split = f"{SITE}/{FILE_TOKEN[:6]}\n{FILE_TOKEN[6:]}"
+
+        code, _, err = _run(["setup", "--url", split, "--token", FILE_TOKEN], capsys)
+
+        assert code == 1
+        assert "contains the token" in err
+        site_answers.assert_not_called()
+        assert not config_path.exists()
+
+
+def _gives_away(text, secret):
+    """Whether *text* holds *secret*, as written or under any decoding."""
+    readings, settled = decoded_readings(text)
+    return not settled or any(secret.lower() in r.lower() for r in readings)
+
+
+class TestATokenPastedWhereTheSiteGoes:
+    """With the token in the credential store, nothing has read it when
+    the site address is first judged, so nothing can strike it out of a
+    message that quotes the address back."""
+
+    @pytest.fixture
+    def stored(self, memory_store, no_env_token, config_path):
+        _write(config_path, url=SITE, userid=42, token_store="keyring")
+        memory_store.entries[(SERVICE, USER)] = STORE_TOKEN
+        return memory_store
+
+    def test_as_the_site_address(self, stored, capsys):
+        code, out, err = _run(["--url", STORE_TOKEN, "courses"], capsys)
+
+        assert code == 1
+        assert "not a usable Moodle site address" in err
+        assert not _gives_away(out + err, STORE_TOKEN)
+        assert stored.calls == []
+
+    def test_inside_the_address_of_another_site(self, stored, capsys):
+        escaped = "".join(f"%{ord(c):02X}" for c in STORE_TOKEN)
+
+        code, out, err = _run(
+            ["--url", f"{OTHER_SITE}/{escaped}", "courses"], capsys,
+        )
+
+        assert code == 1
+        assert "only sent to the site it was stored for" in err
+        assert not _gives_away(out + err, STORE_TOKEN)
+        assert stored.calls == []
+
+    def test_while_the_token_in_use_comes_from_the_environment(
+        self, stored, monkeypatch, capsys,
+    ):
+        """The store is never read in such a run, so never registered."""
+        monkeypatch.setenv("WORSAGA_TOKEN", FILE_TOKEN)
+
+        code, out, err = _run(["--url", STORE_TOKEN, "courses"], capsys)
+
+        assert code == 1
+        assert not _gives_away(out + err, STORE_TOKEN)
+
+    def test_an_ordinary_mistake_is_still_quoted_back(
+        self, no_env_token, config_path, capsys,
+    ):
+        """Nothing stored and unread: the address can be shown."""
+        _write(config_path, url=SITE, userid=42, token=FILE_TOKEN)
+
+        code, _, err = _run(["--url", "moodle.test.invalid", "courses"], capsys)
+
+        assert code == 1
+        assert "moodle.test.invalid" in err
+
+    @pytest.mark.parametrize("command", [
+        ["courses"], ["config"], ["--json", "config"], ["doctor"],
+    ])
+    def test_as_user_info_in_a_hand_edited_file(
+        self, memory_store, no_env_token, config_path, capsys, command,
+    ):
+        _write(
+            config_path, url=f"https://{STORE_TOKEN}@moodle.test.invalid",
+            userid=42, token_store="keyring",
+        )
+        memory_store.entries[(SERVICE, USER)] = STORE_TOKEN
+
+        _, out, err = _run(command, capsys)
+
+        assert not _gives_away(out + err, STORE_TOKEN)
+        assert memory_store.calls == []
 
 
 # ── setup never removes what it has just written ──────────────────
