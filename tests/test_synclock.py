@@ -188,6 +188,34 @@ class TestStaleRecovery:
         assert lock.acquire() is True
         lock.release()
 
+    @pytest.mark.parametrize("required", [False, True])
+    def test_an_empty_record_past_the_ttl_is_recovered(self, cache, required):
+        # "{}" parses, and says nothing: not who holds the lock, nor when
+        # it was taken. It used to read as a lock that had just vanished,
+        # so recovery deleted nothing, creation failed again, and every
+        # run, by hand or scheduled, was skipped for good.
+        path = lock_path(SITE, cache)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}", encoding="utf-8")
+        old = int(time.time()) - LOCK_TTL_SECONDS - 60
+        os.utime(path, (old, old))
+        lock = SyncLock(SITE, cache, required=required)
+        assert lock.acquire() is True
+        assert json.loads(path.read_text(encoding="utf-8"))["pid"] == os.getpid()
+        lock.release()
+        assert not path.exists()
+
+    def test_an_empty_record_within_the_ttl_still_blocks(self, cache):
+        # Judged by its file's age like any other lock nobody can read.
+        path = lock_path(SITE, cache)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}", encoding="utf-8")
+        lock = SyncLock(SITE, cache)
+        assert lock.acquire() is False
+        assert lock.skipped_reason == SKIPPED_BUSY
+        assert "unreadable" in lock.busy_message()
+        assert path.read_text(encoding="utf-8") == "{}"
+
 
 class TestOwnershipToken:
     def test_the_lock_records_a_token(self, cache):

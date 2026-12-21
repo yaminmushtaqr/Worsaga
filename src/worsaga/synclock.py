@@ -474,6 +474,13 @@ class SyncLock:
         return "removed"
 
     def _read_holder(self) -> dict[str, Any]:
+        """Return the lock file's record; ``{}`` only when there is no file.
+
+        An empty record is as unreadable as a corrupt one: it names no
+        owner and no time, and read as ``{}`` it was taken for a file that
+        had vanished, so nothing ever removed it and every run was
+        skipped. Like any unreadable lock it is judged by the file's age.
+        """
         try:
             with open(self.path, encoding="utf-8") as handle:
                 record = json.load(handle)
@@ -481,7 +488,7 @@ class SyncLock:
             return {}
         except (OSError, ValueError):
             return {"unreadable": True, "mtime": self._mtime()}
-        if not isinstance(record, dict):
+        if not isinstance(record, dict) or not record:
             return {"unreadable": True, "mtime": self._mtime()}
         return record
 
