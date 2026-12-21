@@ -2093,6 +2093,67 @@ class TestTokenSource:
         assert exc.value.code == 1
         assert "no token" in capsys.readouterr().err
 
+    def _a_terminal(self, monkeypatch, typed):
+        """stdin as a person typing at a terminal: what is typed shows."""
+        import io
+
+        from worsaga import cli
+
+        class _Terminal(io.StringIO):
+            def isatty(self):
+                return True
+
+        monkeypatch.setattr(sys, "stdin", _Terminal(typed))
+        # On Windows a terminal is also asked for its console mode, which
+        # this stand-in has none of; a real console does.
+        monkeypatch.setattr(cli, "_reads_a_console", lambda: True, raising=False)
+        hidden = []
+        monkeypatch.setattr(
+            "getpass.getpass",
+            lambda prompt="", stream=None: hidden.append(prompt) or self.TOKEN,
+        )
+        return hidden
+
+    def test_typed_at_a_terminal_it_is_read_without_echo(self, monkeypatch):
+        from worsaga import cli
+
+        hidden = self._a_terminal(monkeypatch, "echoed-token\n")
+        assert cli._read_token_from_stdin() == self.TOKEN
+        assert len(hidden) == 1 and self.TOKEN not in hidden[0]
+
+    @patch("worsaga.cli.test_connection")
+    def test_and_the_command_uses_it(self, mock_conn, monkeypatch):
+        mock_conn.return_value = {"userid": 5, "username": "u", "sitename": "s"}
+        self._a_terminal(monkeypatch, "echoed-token\n")
+        main(["--token-stdin", "doctor"])
+        assert mock_conn.call_args[0][0].token == self.TOKEN
+
+    def test_piped_it_is_read_as_a_line_as_before(self, monkeypatch):
+        from worsaga import cli
+
+        self._stdin(monkeypatch, f"{self.TOKEN}\n")
+        monkeypatch.setattr(
+            "getpass.getpass",
+            lambda *a, **k: pytest.fail("a pipe was read as a terminal"),
+        )
+        assert cli._read_token_from_stdin() == self.TOKEN
+
+    def test_on_windows_the_nul_device_is_not_a_terminal(self, monkeypatch):
+        # It says it is one, and getpass would wait at the console for a
+        # keyboard instead of reading the empty input that was given.
+        import io
+
+        from worsaga import cli
+
+        class _Nul(io.StringIO):
+            def isatty(self):
+                return True
+
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(sys, "stdin", _Nul(""))
+        monkeypatch.setattr(cli, "_reads_a_console", lambda: False)
+        assert cli._token_typed_at_a_terminal() is False
+
     @patch("worsaga.cli.MoodleConfig.write_config")
     def test_setup_token_stdin_needs_a_url(
         self, mock_write, monkeypatch, capsys,

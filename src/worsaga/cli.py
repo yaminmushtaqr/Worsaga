@@ -1082,15 +1082,51 @@ def _demo_mode(args: argparse.Namespace) -> bool:
     return getattr(args, "demo", False) or demo_mode_enabled()
 
 
+def _reads_a_console() -> bool:
+    """Whether stdin is a Windows console, which is what a person types into.
+
+    Only a console has a console mode. The NUL device answers ``isatty``
+    with yes as well, and :func:`getpass.getpass` reads the console and
+    not stdin, so taken at its word it would wait at the keyboard for a
+    token that was meant to come from NUL.
+    """
+    try:
+        import ctypes
+        import msvcrt
+
+        mode = ctypes.c_uint32()
+        handle = msvcrt.get_osfhandle(sys.stdin.fileno())
+        return bool(
+            ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(mode))
+        )
+    except (AttributeError, ImportError, OSError, ValueError):
+        return False
+
+
+def _token_typed_at_a_terminal() -> bool:
+    """Whether ``--token-stdin`` is reading what a person types, not a pipe."""
+    if not _stdin_is_interactive():
+        return False
+    return sys.platform != "win32" or _reads_a_console()
+
+
 def _read_token_from_stdin() -> str:
     """Return the first line of stdin as the API token.
 
     Works piped (``pass show moodle | worsaga setup --url ... --token-stdin``)
     and typed at a terminal. Nothing is ever echoed, printed, or placed in
-    the process command line.
+    the process command line: typed at a terminal it is read with
+    :func:`getpass.getpass`, which turns the terminal's echo off. A line
+    read from a terminal was shown on the screen as it was typed.
     """
     try:
-        line = sys.stdin.readline()
+        if _token_typed_at_a_terminal():
+            try:
+                line = getpass.getpass("Moodle API token (not shown): ")
+            except EOFError:
+                line = ""
+        else:
+            line = sys.stdin.readline()
     except (OSError, ValueError) as exc:
         print(
             f"Error: could not read the token from standard input: {exc}",
