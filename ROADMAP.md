@@ -63,9 +63,9 @@ Security and data handling; see the 0.9.0 entry in `CHANGELOG.md`.
 - Local stores kept per account, with retention limits for recorded
   changes, disappeared items and courses no longer enrolled in.
 - Keyed feedback digests, private file permissions on Windows from
-  creation, and the token, other people's text and terminal control
-  sequences kept out of everything Worsaga prints, stores or returns to an
-  agent.
+  creation, the token and terminal control sequences kept out of what
+  Worsaga prints, stores and returns to an agent, and less of other
+  people's writing kept on the machine.
 - An MCP capability rule applied to every tool, and course files that act
   when opened refused to an agent unless the user allows them.
 

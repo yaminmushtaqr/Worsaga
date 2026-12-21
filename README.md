@@ -141,7 +141,9 @@ worsaga --demo materials ECON101 --week 3
 worsaga --demo summary ECON101 --week 3
 ```
 
-Every command works with `--demo`, including `--json` output. Alternatively set
+Every command that reads works with `--demo`, including `--json` output;
+the ones that would change your own setup (`setup`, `auto-sync install` and
+`auto-sync remove`) are refused in demo mode. Alternatively set
 the `WORSAGA_DEMO=1` environment variable, which also puts the MCP server into
 demo mode (see below). Demo mode never contacts any Moodle site.
 
@@ -605,7 +607,8 @@ type the site declares for it, and either is enough. `download_material`
 answers `error_code: "download_refused"` with the kind in `reason`, and
 `extract_material` refuses such a file the same way when it would otherwise
 read it. `get_weekly_summary`, `export_study_pack` and `build_search_index`
-read a week's files too: they leave such a file unfetched, and a warning in
+read a week's files too: a file of a type they read (a PDF or a text file
+declared as a program, say) is left unfetched, and a warning in
 the result names it. To allow them, set
 `WORSAGA_MCP_RISKY_DOWNLOADS=allow` in the server's `env`, next to
 `WORSAGA_MCP_CAPABILITIES`; no tool argument can.
@@ -1213,7 +1216,7 @@ platform-native data directory and `CONFIG` for the config directory:
 |---|---|---|---|---|
 | Credentials | `CONFIG/config.json` | Moodle URL, user id, and the **web-service token** unless it is in the credential store | JSON, owner-only (`0600`; on Windows its own access list); the token in plain text when the `secure` extra is not installed | `worsaga logout` removes the token and keeps the URL; also reset the token in Moodle |
 | Token, with the `secure` extra | The operating system's credential store: service `worsaga:` plus sixteen hex characters from the site address, user `user id <n>` (`worsaga config` prints both) | The **web-service token** | Only when setup stored it there | `worsaga logout` (or `purge --config --yes`) |
-| Feedback key | `CONFIG/feedback.key`, or the credential store beside the token when the token is kept there (`worsaga config` says which) | The random key the sync cache's feedback digests are made with; never the digests | Owner-only, like `config.json`; made by the first sync that collects grades, and by nothing that only reads | `worsaga logout` (or `purge --config --yes`); `--all` leaves it, as it leaves the configuration |
+| Feedback key | `CONFIG/feedback.key`, or the credential store beside the token when the token is kept there (`worsaga config` says which) | The random key the sync cache's feedback digests are made with; never the digests | Owner-only, like `config.json`; made by the first sync that collects grades, and by nothing that only reads. While a key is being made or repaired, a `feedback.key.lock` beside it (no secret in it) keeps two syncs from making two keys | `worsaga logout` (or `purge --config --yes`); `--all` leaves it, as it leaves the configuration. A `feedback.key.lock` left by a crash holds nothing and is not listed; the next sync takes it over once its process is gone (on Windows, once it is a minute old), or delete it by hand |
 | Sync cache | `DATA/cache.db` (`WORSAGA_CACHE_PATH`) | Deadlines, file metadata, grades, forum discussion metadata, recorded change events, the courses you are no longer enrolled in, and a short digest of each item retention removed in the last window | Forums excluded from unattended syncs; instructor feedback stored as presence + a digest keyed with the feedback key, never text, unless `--store-feedback`; pruned after each sync (see [How long it is kept](#how-long-it-is-kept)) | `worsaga purge --cache --yes` |
 | Demo sync cache | `DATA/cache-demo.db` (always beside the sync cache) | Fabricated demo-mode rows only | Created, empty, by the first demo-mode command that reads the cache (a `--demo changes`, say), and filled by a `--demo` sync | `worsaga purge --cache --yes` |
 | Search index | `DATA/search.db` (`WORSAGA_INDEX_PATH`) | Extracted page text of your course materials (SQLite FTS5), each file's name and place in the course, the name and place of each file whose text could not be extracted, and the courses you are no longer enrolled in | Built only when you run `worsaga index`; a course you left is deleted from it after the disappeared-item window | `worsaga purge --index --yes` |

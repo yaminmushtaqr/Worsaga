@@ -1107,8 +1107,8 @@ def sync_outcome(categories: dict[str, Any]) -> str:
     Only *selected* categories count. A category the run deliberately did
     not collect is not evidence about whether the site was reachable, so
     counting it would turn every minimised run into a permanent
-    ``partial`` — and a permanent ``partial`` is a non-zero exit code, a
-    failed scheduled task, and eventually an ignored one. Entries without
+    ``partial`` — a warning on every run, an outcome nobody can act on,
+    and eventually one that is ignored. Entries without
     a ``selected`` key are treated as selected, so a category map from an
     older Worsaga (or a hand-built one in a test) reads exactly as before.
     """

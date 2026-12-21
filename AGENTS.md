@@ -97,7 +97,9 @@ the user has to enable; do not look for another route to the same data.
 Course files that act when opened (programs, installers, scripts,
 shortcuts, macro-enabled Office files, disk images) are refused to an
 agent: `download_material` and `extract_material` refuse them, and the
-summary, study-pack and index tools skip them with a warning. Only the
+summary, study-pack and index tools skip the ones they would otherwise
+read with a warning (a file of a type they never read is skipped as
+unsupported, without one). Only the
 user can allow them, with `WORSAGA_MCP_RISKY_DOWNLOADS=allow` in the
 server's environment; no tool argument can. Report the refusal; do not
 look for another way to fetch the file.
