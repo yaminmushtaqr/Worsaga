@@ -84,7 +84,7 @@ changes what a script or an MCP host sees.
   forum notifications are left out by the capability profile. `sync_now`,
   `build_search_index` and `search_text` no longer return `cache_path` /
   `index_path`, and no MCP error carries a local path or another account's
-  id, and the server's own log lines about stores name none either
+  id, and nothing Worsaga logs while the server runs names one either
   (`download_material` and `export_study_pack` still return the path of
   the file they saved, which is what they are for); a destination that
   cannot be used answers `error_code: "destination_unavailable"`, and an
@@ -124,12 +124,14 @@ changes what a script or an MCP host sees.
   (or `worsaga purge --state --yes`); MCP `sync_now` answers
   `error_code: "sync_paused"`. A sync you start yourself warns and runs.
   The same goes for a `WORSAGA_STATE_DIR` that is a file, and a
-  `syncstate.json` that is a symbolic link. A file sitting
+  `syncstate.json` that is a symbolic link or anything but a regular file
+  (which is never opened). A file sitting
   where a lock goes that is not a Worsaga lock is never deleted:
   unattended syncs skip until it is moved.
 - `setup` refuses a `--userid` (before or after `setup`, in guided setup
   too) that is negative, has an underscore, or uses digits other than
-  0-9, before it prompts or contacts the site.
+  0-9, before it reads the token, prompts or contacts the site; guided
+  setup uses a valid `--userid` instead of asking for one.
 - **Typed tokens are never echoed.** `--token-stdin` and interactive
   `setup` read a token typed at a terminal with echo off, and where echo
   cannot be turned off they read nothing and say to pipe the token in.
