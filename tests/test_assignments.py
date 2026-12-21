@@ -173,6 +173,66 @@ def test_assignment_outside_the_course_never_reaches_submission_status():
     assert seen == [10]  # the course's own assignment, and nothing else
 
 
+class TestOnlyTheListingsOwnAssignmentsAreAskedAbout:
+    """An assignment id goes to Moodle on trust; the listing vouches for it.
+
+    The listing was asked for the requested courses only, so it can only
+    vouch for an assignment it puts in one of them, with an id that can
+    name one. A server that answers with anything else is inconsistent,
+    and nothing it said about that entry is asked about in turn.
+    """
+
+    def _asked(self, payload):
+        client = FakeAssignmentClient()
+        client.payload = payload
+        asked = []
+        client._get_assignment_submission_status = lambda aid: (
+            asked.append(aid) or client.statuses.get(aid, {})
+        )
+        get_assignments(client, course_id=1, now=NOW)
+        return asked
+
+    def test_one_listed_under_a_course_nobody_asked_about(self):
+        asked = self._asked({"courses": [
+            {"id": 1, "assignments": [_assignment()]},
+            {"id": 77, "assignments": [_assignment(id=31)]},
+        ]})
+        assert asked == [10]
+
+    def test_one_that_says_it_belongs_to_another_course(self):
+        asked = self._asked({"courses": [{"id": 1, "assignments": [
+            _assignment(course=1),
+            _assignment(id=31, course=77),
+        ]}]})
+        assert asked == [10]
+
+    @pytest.mark.parametrize("child_id", [0, -5, None, "x", True, 3.5, "12a"])
+    def test_one_whose_id_names_nothing(self, child_id):
+        bad = _assignment()
+        if child_id is None:
+            del bad["id"]
+        else:
+            bad["id"] = child_id
+        asked = self._asked({"courses": [{"id": 1, "assignments": [
+            bad, _assignment(id=31),
+        ]}]})
+        assert asked == [31]
+
+    def test_a_listing_without_a_course_id_vouches_for_nothing(self):
+        asked = self._asked({"courses": [
+            {"assignments": [_assignment()]},
+            "not a course",
+            {"id": 1, "assignments": ["not an assignment", _assignment(id=31)]},
+        ]})
+        assert asked == [31]
+
+    def test_an_id_given_as_digits_is_still_one(self):
+        asked = self._asked({"courses": [{"id": "1", "assignments": [
+            _assignment(id="31", course="1"),
+        ]}]})
+        assert asked == [31]
+
+
 def test_include_feedback_is_a_noop_without_broad_grade_fetch():
     """include_feedback must not require (or trigger) mod_assign_get_grades.
 

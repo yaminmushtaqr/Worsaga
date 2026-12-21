@@ -114,6 +114,66 @@ def test_get_latest_updates_filters_by_since_days():
     assert updates[0]["course_shortname"] == "ECON101"
 
 
+class TestOnlyTheListingsOwnForumsAreAskedAbout:
+    """A forum id goes to Moodle on trust; the course's listing vouches for it.
+
+    The listing was asked for the requested courses only. A forum it puts
+    in any other course, or one without an id that can name a forum, is
+    an inconsistent answer, and its discussions are not asked for.
+    """
+
+    FORUMS = [
+        {"id": 5, "course": 1, "name": "Announcements"},
+        {"id": 6, "course": 77, "name": "Elsewhere"},
+        {"course": 1, "name": "No id"},
+        {"id": 0, "course": 1, "name": "Zero"},
+        {"id": -3, "course": 1, "name": "Negative"},
+    ]
+
+    def _client(self, forums):
+        client = FakeForumClient()
+        client.get_forums_by_courses = lambda course_ids: {"forums": forums}
+        asked = []
+
+        def discussions(forum_id):
+            asked.append(forum_id)
+            return {"discussions": []}
+
+        client._get_forum_discussions = discussions
+        return client, asked
+
+    def test_one_course_s_discussions(self):
+        client, asked = self._client(self.FORUMS)
+        get_forum_discussions(client, 1)
+        assert asked == [5]
+
+    def test_a_forum_the_course_does_not_hold_is_not_found(self):
+        client, asked = self._client(self.FORUMS)
+        with pytest.raises(ForumNotFoundError):
+            get_forum_discussions(client, 1, forum_id=6)
+        assert asked == []
+
+    def test_recent_updates(self):
+        client, asked = self._client(self.FORUMS)
+        with patch("time.time", return_value=1000 + 86400):
+            get_latest_updates(client, since_days=1)
+        assert asked == [5]
+
+    def test_a_batched_listing_must_say_which_course(self):
+        # Asked about two courses at once, a forum that does not say
+        # which one it is in is vouched for by neither.
+        client, asked = self._client([
+            {"id": 5, "course": 1, "name": "Announcements"},
+            {"id": 8, "name": "Somewhere"},
+        ])
+        client.courses = [
+            {"id": 1, "shortname": "ECON101"}, {"id": 2, "shortname": "STAT120"},
+        ]
+        with patch("time.time", return_value=1000 + 86400):
+            get_latest_updates(client, since_days=1)
+        assert asked == [5]
+
+
 def test_get_latest_updates_batches_forum_discovery():
     client = FakeForumClient()
     client.courses = [{"id": 1, "shortname": "ECON101"}, {"id": 2, "shortname": "STAT120"}]

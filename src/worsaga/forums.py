@@ -105,6 +105,36 @@ def normalize_forum_discussions(
     return records
 
 
+def _vouched_for(
+    forums: list[dict[str, Any]], course_ids: Any,
+) -> list[dict[str, Any]]:
+    """Return the forums a listing vouches for, to ask their discussions.
+
+    The discussions request takes a forum id on trust, so the listing
+    asked for *course_ids* is the only thing that vouches for one, and
+    only for a forum it puts in one of those courses with an id that can
+    name it. A forum listed in any other course, or without such an id,
+    is an inconsistent answer, and its discussions are not asked for.
+    """
+    requested = set(course_ids)
+    vouched: list[dict[str, Any]] = []
+    for forum in forums:
+        forum_id = forum.get("forum_id")
+        if (
+            isinstance(forum_id, int) and not isinstance(forum_id, bool)
+            and forum_id > 0 and forum.get("course_id") in requested
+        ):
+            vouched.append(forum)
+            continue
+        logger.warning(
+            "Moodle listed forum %r under course %r, which this request "
+            "did not ask about or which names no forum; its discussions "
+            "were not requested",
+            forum_id, forum.get("course_id"),
+        )
+    return vouched
+
+
 def get_course_forums(client: MoodleClient, course_id: int) -> list[dict[str, Any]]:
     """Return forum containers for a course."""
     payload = client.get_forums_by_courses([course_id])
@@ -123,7 +153,7 @@ def get_forum_discussions(
     fetched here, so the check is free — and an unknown id is no longer
     fabricated into a placeholder forum whose id was then handed to Moodle.
     """
-    forums = get_course_forums(client, course_id)
+    forums = _vouched_for(get_course_forums(client, course_id), [course_id])
     if forum_id is not None:
         forums = [forum for forum in forums if forum["forum_id"] == forum_id]
         if not forums:
@@ -218,6 +248,7 @@ def get_latest_updates(
                     cid,
                     course_exc,
                 )
+    forums = _vouched_for(forums, course_ids)
 
     def _fetch_forum(forum: dict[str, Any]) -> list[dict[str, Any]]:
         cid = as_int(forum.get("course_id"), 0) or 0

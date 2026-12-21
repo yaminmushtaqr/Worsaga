@@ -46,6 +46,64 @@ def _course_targets(
     raise CourseNotFoundError(course_id)
 
 
+def _child_id(value: Any) -> int | None:
+    """Return *value* as the id of a Moodle object, or None if it is not one.
+
+    A positive whole number, as JSON carries it or as digits in a string.
+    Zero, a negative, a fraction, a bool and anything missing name no
+    object, and a request made with one would ask about something nobody
+    chose.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str) and value.isascii() and value.isdigit():
+        return int(value) or None
+    return None
+
+
+def _listed_assignments(
+    payload: Any, *, requested: set[int],
+) -> list[dict[str, Any]]:
+    """Return the assignments a listing vouches for, to ask their status.
+
+    The status request takes an assignment id on trust, so the listing
+    asked for the *requested* courses is the only thing that vouches for
+    one, and only for an assignment it puts in one of those courses with
+    an id that can name it. Every course the listing names for an entry
+    (the course it is listed under, and its own ``course`` field when it
+    has one) must be a requested course. A server that answers with
+    anything else is inconsistent, and that entry is not asked about.
+    """
+    listed: list[dict[str, Any]] = []
+    courses = payload.get("courses", []) if isinstance(payload, dict) else []
+    for course in courses if isinstance(courses, list) else []:
+        if not isinstance(course, dict):
+            continue
+        under = _child_id(course.get("id"))
+        assignments = course.get("assignments")
+        for assignment in assignments if isinstance(assignments, list) else []:
+            if not isinstance(assignment, dict):
+                continue
+            parents = {under}
+            if "course" in assignment:
+                parents.add(_child_id(assignment.get("course")))
+            if (
+                _child_id(assignment.get("id")) is None
+                or not parents <= requested
+            ):
+                logger.warning(
+                    "Moodle listed assignment %r under course %r, which "
+                    "this request did not ask about or which names no "
+                    "assignment; its submission status was not requested",
+                    assignment.get("id"), course.get("id"),
+                )
+                continue
+            listed.append(assignment)
+    return listed
+
+
 def _submission_from_status(status_payload: dict[str, Any] | None) -> dict[str, Any]:
     empty = {"submission": {}, "last_attempt": {}, "feedback": {}, "raw": {}}
     if not isinstance(status_payload, dict):
@@ -250,17 +308,15 @@ def get_assignments(
         logger.warning("Moodle assignment fetch failed: %s", exc)
         raise
 
-    assignments = []
-    for course in payload.get("courses", []) if isinstance(payload, dict) else []:
-        assignments.extend(course.get("assignments", []) if isinstance(course, dict) else [])
-
-    with_ids = [a for a in assignments if (as_int(a.get("id"), 0) or 0)]
+    with_ids = _listed_assignments(
+        payload, requested={cid for cid in course_ids if cid},
+    )
 
     def _fetch_status(assignment: dict[str, Any]) -> tuple[int, dict[str, Any] | None]:
-        assignment_id = as_int(assignment.get("id"), 0) or 0
+        assignment_id = _child_id(assignment.get("id")) or 0
         try:
-            # An id from the course-scoped listing above, never a caller's:
-            # the client takes this one on trust.
+            # An id from the course-scoped listing above, never a caller's,
+            # and one it vouched for: the client takes this one on trust.
             return assignment_id, client._get_assignment_submission_status(
                 assignment_id,
             )
