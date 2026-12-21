@@ -382,7 +382,7 @@ class _PackClient:
 
     base_url = "https://moodle.example.com"
 
-    def __init__(self, files, *, shortname="T101", fullname="Testing 101",
+    def __init__(self, files, *, shortname="AA101", fullname="Testing 101",
                  section_name="Week 1"):
         self.files = list(files.items())
         self.shortname = shortname
@@ -696,7 +696,7 @@ class TestPackIsPassiveMarkdown:
         markdown = result["markdown"]
         assert _shape(markdown) == _ONE_FILE_SHAPE
         assert _headings(markdown) == [
-            ("h1", "T101: Week 1 - Week 1"),
+            ("h1", "AA101: Week 1 - Week 1"),
             ("h2", "Study notes"),
             ("h2", "Materials"),
             ("h2", "reading.txt"),
@@ -714,7 +714,7 @@ class TestPackIsPassiveMarkdown:
         elif slot == "section_name":
             result = self._build(section_name=f"Week 1 {hostile}")
         else:
-            result = self._build(**{slot: f"T101 {hostile}"})
+            result = self._build(**{slot: f"AA101 {hostile}"})
         markdown = result["markdown"]
         _assert_passive(markdown)
         assert _shape(markdown) == _ONE_FILE_SHAPE
@@ -873,7 +873,7 @@ class TestPackIsPassiveMarkdown:
                 b"Elasticity \x1b[8mmeasures\x1b[0m how demand responds.\n"
                 b"Demand is elastic when quantity\rchanges more than price.\n"
             )},
-            shortname=f"T101{esc}", fullname=f"Testing{esc} 101",
+            shortname=f"AA101{esc}", fullname=f"Testing{esc} 101",
             section_name=f"Week 1{esc}",
         )
 
@@ -892,11 +892,11 @@ class TestPackIsPassiveMarkdown:
                 assert not (ord(ch) < 0x20 and ch != "\n"), (text, ch)
                 assert not 0x7F <= ord(ch) <= 0x9F, (text, ch)
                 assert ch != "\u202e", text
-        assert result["course_shortname"] == "T101"
+        assert result["course_shortname"] == "AA101"
         assert result["section_name"] == "Week 1"
         assert result["files"][0]["file_name"] == "reading.txt"
-        assert result["suggested_filename"] == "T101-week-1-study-pack.md"
-        assert _headings(result["markdown"])[0] == ("h1", "T101: Week 1 - Week 1")
+        assert result["suggested_filename"] == "AA101-week-1-study-pack.md"
+        assert _headings(result["markdown"])[0] == ("h1", "AA101: Week 1 - Week 1")
 
     def test_progress_and_warnings_name_files_without_control_sequences(self):
         from worsaga.client import DownloadError
@@ -914,24 +914,24 @@ class TestPackIsPassiveMarkdown:
     def test_an_unmatched_week_lists_sections_without_control_sequences(self):
         client = _PackClient(
             {"reading.txt": _PLAIN_TEXT},
-            shortname="T101\x1b[31m", section_name="Week 1\x1b]0;owned\x07",
+            shortname="AA101\x1b[31m", section_name="Week 1\x1b]0;owned\x07",
         )
         with pytest.raises(WeekNotFoundError) as exc_info:
             build_study_pack(client, 1, "zzz_nonsense")
         assert exc_info.value.available_sections == ["Week 1"]
         assert "\x1b" not in str(exc_info.value)
-        assert "T101" in str(exc_info.value)
+        assert "AA101" in str(exc_info.value)
 
     def test_provenance_header_escapes_what_it_is_given(self):
         lines = studypack.provenance_header(
             site_url="https://moodle.example.com",
-            course_label="<b>T101</b>",
+            course_label="<b>AA101</b>",
             week="1\n\n# Injected heading",
             generated_at=0,
         )
         assert len(lines) == 4 and lines[3] == ""
         assert lines[1] == (
-            r"> Source: https://moodle.example.com - \<b\>T101\</b\>, "
+            r"> Source: https://moodle.example.com - \<b\>AA101\</b\>, "
             r"week 1 \# Injected heading."
         )
         markdown = "\n".join(lines)
