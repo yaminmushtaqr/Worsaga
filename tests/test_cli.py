@@ -337,8 +337,12 @@ class TestPolitenessPolicy:
         with pytest.raises(SystemExit):
             main(["watch", "--help"])
         text = " ".join(capsys.readouterr().out.split())
-        assert "each cycle re-reads them first" in text
-        assert "the watch must be restarted" in text
+        assert "Each cycle reads the saved credentials again" in text
+        # Fixing the file is not the whole way back: the circuit a
+        # rejection opened stays open until a manual sync succeeds.
+        assert "cycles make no request until a 'worsaga sync' you run" in text
+        assert "that watch must be restarted" in text
+        assert "is enough" not in text
 
     def test_watch_help_states_the_exit_status(self, capsys):
         with pytest.raises(SystemExit):

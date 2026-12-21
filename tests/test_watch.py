@@ -887,32 +887,51 @@ class TestCredentialsAreReadAgainAfterARejection:
         assert seen[1]["error"] == seen[2]["error"] == "Moodle token not configured"
         assert summary["failures"] == 3
 
-    def test_a_working_watch_never_reloads(self, tmp_path):
+    def test_a_working_watch_still_reads_the_credentials_before_each_cycle(
+        self, tmp_path,
+    ):
+        # Nothing it saw put them in question, but a rejection it never
+        # saw can have been met and fixed while it slept: another process
+        # was refused, the user corrected the file and synced by hand.
+        clients = [_OfflineClient() for _ in range(3)]
+        handed = iter(clients[1:])
+        asked = []
+
         def reload(previous):
-            raise AssertionError("nothing put the credentials in question")
+            asked.append(previous)
+            return next(handed)
 
         summary = run_watch(
-            _OfflineClient(), max_cycles=3, notify=False,
+            clients[0], max_cycles=3, notify=False,
             cache_path=tmp_path / "cache.db", sleep_fn=lambda s: None,
             reload_client=reload,
         )
         assert summary["succeeded"] == 3
+        assert asked == [None, None]
+        assert [c.course_fetches for c in clients] == [1, 1, 1]
 
-    def test_a_network_failure_does_not_reload(self, tmp_path):
+    def test_a_network_failure_does_not_put_the_credentials_in_question(
+        self, tmp_path,
+    ):
         class _Down(_OfflineClient):
             def get_courses(self):
                 self.course_fetches += 1
                 raise OSError("network down")
 
-        def reload(previous):
-            raise AssertionError("a timeout says nothing about the token")
-
+        asked = []
         client = _Down()
+
+        def reload(previous):
+            asked.append(previous)
+            return client
+
         run_watch(
             client, max_cycles=2, notify=False,
             cache_path=tmp_path / "cache.db", sleep_fn=lambda s: None,
             reload_client=reload,
         )
+        # A timeout says nothing about the token.
+        assert asked == [None]
         assert client.course_fetches == 2
 
     # ── through the command ──
@@ -999,6 +1018,66 @@ class TestCredentialsAreReadAgainAfterARejection:
         )
         assert status == 0
         assert (first.course_fetches, second.course_fetches) == (0, 1)
+
+    def test_a_rejection_this_watch_never_saw_does_not_reopen_the_circuit(
+        self, capsys, monkeypatch,
+    ):
+        # The watch syncs and sleeps. Meanwhile the scheduled job is told
+        # the token is no good, the user corrects the credentials file and
+        # runs 'worsaga sync' by hand, and the circuit closes again. The
+        # watch wakes to a closed circuit and a last cycle that worked:
+        # nothing it saw put its token in question, and that token is the
+        # one Moodle has just refused.
+        monkeypatch.delenv("WORSAGA_TOKEN", raising=False)
+        from worsaga.client import MoodleRequestError
+
+        class _RevokedWhileAsleep(_OfflineClient):
+            def get_courses(self):
+                if self.course_fetches:
+                    self.course_fetches += 1
+                    raise MoodleRequestError(
+                        "Invalid token", errorcode="invalidtoken",
+                    )
+                return super().get_courses()
+
+        def fixed_by_hand(wait):
+            syncstate.record_outcome(SITE, "failed", failure_class="auth")
+            syncstate.record_outcome(SITE, "success")
+
+        old, new = _RevokedWhileAsleep(), _OfflineClient()
+        status = self._cli([old, new], "--cycles", "2", sleep=fixed_by_hand)
+        assert status == 0
+        assert (old.course_fetches, new.course_fetches) == (1, 1)
+        assert syncstate.circuit_state(SITE) is None
+
+    def test_unchanged_credentials_keep_the_client_that_knows_who_it_is(
+        self, capsys, monkeypatch,
+    ):
+        # Reading the file again is free; building a new client is not,
+        # since a new one asks Moodle who it is all over again.
+        monkeypatch.delenv("WORSAGA_TOKEN", raising=False)
+
+        class _Configured(_OfflineClient):
+            def __init__(self):
+                super().__init__()
+                self._config = ("https://moodle.example.edu", "same-token")
+
+        first, second, third = _Configured(), _Configured(), _Configured()
+        status = self._cli([first, second, third], "--cycles", "3")
+        assert status == 0
+        assert first.course_fetches == 3
+        assert second.course_fetches == third.course_fetches == 0
+
+    def test_a_token_fixed_at_start_up_is_not_read_again_for_nothing(
+        self, capsys, monkeypatch,
+    ):
+        # Nothing the user corrects can reach it, so with nothing in
+        # question there is nothing to read; a second build would fail.
+        monkeypatch.setenv("WORSAGA_TOKEN", "fixed-at-startup")
+        client = _OfflineClient()
+        status = self._cli([client], "--cycles", "3")
+        assert status == 0
+        assert client.course_fetches == 3
 
     def test_a_site_that_changed_under_the_watch_is_not_followed(
         self, capsys, monkeypatch,

@@ -772,12 +772,14 @@ def _build_parser() -> argparse.ArgumentParser:
             "'worsaga auto-sync install' instead. Exit status: a watch "
             "that ends at its --cycles limit exits 1 when cycles failed "
             "and none succeeded, and 0 otherwise; a skipped cycle counts "
-            "as neither. Stopping with Ctrl+C exits 0. After Moodle "
-            "rejects the credentials, each cycle re-reads them first, "
-            "so correcting the credentials file is enough; a token "
-            "given with --token, --token-stdin or WORSAGA_TOKEN cannot "
-            "change while the watch runs, and the watch must be "
-            "restarted."
+            "as neither. Stopping with Ctrl+C exits 0. Each cycle reads "
+            "the saved credentials again before it starts, so a "
+            "corrected credentials file is picked up without a restart. "
+            "After Moodle rejects the credentials, cycles make no "
+            "request until a 'worsaga sync' you run yourself succeeds "
+            "with the corrected ones. A token given with --token, "
+            "--token-stdin or WORSAGA_TOKEN cannot change while the "
+            "watch runs; after a rejection that watch must be restarted."
         ),
     )
     wt.add_argument(
@@ -2936,6 +2938,16 @@ def cmd_changes(args: argparse.Namespace) -> None:
     _print_change_table(changes)
 
 
+def _same_configuration(first, second) -> bool:
+    """Whether two clients were built from the same site, token and user id.
+
+    Compared on the configuration each was built from, which is never
+    shown; a client without one is never taken for another.
+    """
+    mine = getattr(first, "_config", None)
+    return mine is not None and mine == getattr(second, "_config", None)
+
+
 def cmd_watch(args: argparse.Namespace) -> None:
     client = _client(args)
     # Clamp before announcing so the message matches actual behaviour.
@@ -2975,16 +2987,27 @@ def cmd_watch(args: argparse.Namespace) -> None:
     )
     # Whether a cycle of this watch has worked with the token it holds.
     token_has_worked = False
+    in_use = client
 
-    def _reload_client(previous: dict) -> MoodleClient:
-        """Build the client again from the configuration as it is now.
+    def _reload_client(previous: dict | None) -> MoodleClient:
+        """Return the client for the configuration as it is now.
 
-        Called before a cycle that follows a credential failure. The way
-        out of one is to fix the credentials and sync by hand; a watch
-        left running must then use the corrected ones, not wake up and
-        present the token Moodle rejected.
+        Called before every cycle after the first. The way out of a
+        rejected token is to fix the credentials and sync by hand; a
+        watch left running must then use the corrected ones, not wake up
+        and present the token Moodle rejected. It need not have seen the
+        rejection to be holding that token: the scheduled job can be
+        refused and the file fixed while it sleeps. *previous* is the
+        cycle that put the credentials in question, or None.
         """
-        outlived = previous.get("failure_class") == "auth" and (
+        nonlocal in_use
+        if previous is None and token_is_fixed:
+            # Nothing has put it in question, and nothing the user
+            # corrects can reach it.
+            return in_use
+        outlived = previous is not None and (
+            previous.get("failure_class") == "auth"
+        ) and (
             # This watch presented the token and Moodle said no.
             not previous.get("circuit_open")
             # Or another process was told no after the token had worked
@@ -3009,6 +3032,11 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 f"{fresh.base_url} while this watch was running. Stop it "
                 "and start a new one (no request was made)"
             )
+        if _same_configuration(fresh, in_use):
+            # Reading the credentials again cost nothing; a new client
+            # would ask Moodle who it is all over again.
+            return in_use
+        in_use = fresh
         return fresh
 
     def _on_cycle_start(cycle: int) -> None:

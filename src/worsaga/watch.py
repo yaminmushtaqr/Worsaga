@@ -35,11 +35,13 @@ ever-shrinking number of wake-ups rather than a fixed drumbeat forever.
 A watch runs for days, and the way out of a rejected token is to fix the
 credentials and run ``worsaga sync`` by hand. The watch that was running
 all along must not then wake up and present the old token again, which
-would put the circuit straight back. So after a cycle that was refused
-by the circuit, or that failed because the credentials or the service
-were refused, the next cycle starts by building its client afresh
-(``reload_client``); if that cannot be done the cycle fails without a
-request.
+would put the circuit straight back. That can happen without the watch
+seeing any of it: the scheduled job is refused, the user fixes the file
+and syncs by hand, all while the watch sleeps after a cycle that worked.
+So every cycle after the first starts by asking for its client again
+(``reload_client``), told which earlier cycle, if any, put the
+credentials in question; if that cannot be done the cycle fails without
+a request.
 
 A loop that ends at ``max_cycles`` has a verdict of its own,
 :func:`watch_failed`: it failed when cycles failed and none succeeded.
@@ -296,13 +298,15 @@ def run_watch(
         Forwarded to :func:`worsaga.sync.run_sync` for per-course progress
         during each cycle's fetch phase.
     reload_client : callable, optional
-        Builds the client again from the configuration as it is now.
-        Called at the start of a cycle that follows one refused by the
-        credential circuit, or failed for a reason that opens it, with
-        that earlier cycle's result; the client it returns replaces the
-        one the loop was given. If it raises, the cycle is a failed one
-        and makes no request, and the next cycle tries again. Without it
-        the loop keeps the client it was given, old token and all.
+        Returns the client for the configuration as it is now. Called at
+        the start of every cycle after the first, with the result of the
+        latest cycle that was refused by the credential circuit or failed
+        for a reason that opens it, until a cycle succeeds, and with None
+        when nothing has put the credentials in question. The client it
+        returns replaces the one the loop has. If it raises, the cycle is
+        a failed one and makes no request, and the next cycle tries
+        again. Without it the loop keeps the client it was given, old
+        token and all.
     notify_fn, sleep_fn, rng : callables
         Injection points for tests; defaults are the real ones.
 
@@ -323,7 +327,8 @@ def run_watch(
     cycles = succeeded = failures = changes_total = skipped = 0
     consecutive_failures = 0
     # The cycle result that put the credentials in question, until a
-    # cycle succeeds. While it is set, each cycle re-reads them first.
+    # cycle succeeds. Every cycle after the first asks for its client
+    # again, and is told about this.
     in_question: dict[str, Any] | None = None
 
     if max_cycles is not None and max_cycles <= 0:
@@ -343,7 +348,7 @@ def run_watch(
             on_cycle_start(cycles)
         result: dict[str, Any]
         try:
-            if in_question is not None and reload_client is not None:
+            if cycles > 1 and reload_client is not None:
                 client = reload_client(in_question)
             result = run_sync(
                 client, cache_path=cache_path, lookahead_days=lookahead_days,
