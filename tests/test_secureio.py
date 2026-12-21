@@ -454,6 +454,44 @@ def _this_user():
     return sid
 
 
+@functools.lru_cache(maxsize=None)
+def _account_named(alias):
+    """The number behind an SDDL abbreviation, asked of Windows directly.
+
+    Windows writes some accounts by abbreviation and not by number. The
+    built-in Administrator is ``LA`` whatever it has been renamed to, and
+    a suite run from that account, as hosted build machines do, meets it
+    in every list this account is on. Its number differs from machine to
+    machine, so it cannot be one of :data:`_WELL_KNOWN`. Not taken from
+    the module under test, for the reason :func:`_this_user` gives.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32.ConvertStringSidToSidW.argtypes = (
+        wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p),
+    )
+    advapi32.ConvertSidToStringSidW.argtypes = (
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+    )
+    kernel32.LocalFree.argtypes = (ctypes.c_void_p,)
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    sid, text = ctypes.c_void_p(), ctypes.c_void_p()
+    assert advapi32.ConvertStringSidToSidW(alias, ctypes.byref(sid)), (
+        f"account not understood: {alias}"
+    )
+    try:
+        assert advapi32.ConvertSidToStringSidW(sid, ctypes.byref(text)), alias
+        try:
+            return ctypes.wstring_at(text.value)
+        finally:
+            kernel32.LocalFree(text)
+    finally:
+        kernel32.LocalFree(sid)
+
+
 def _read_list(text):
     """``(flags, [(type, flags, rights, account number)])`` from SDDL text.
 
@@ -471,8 +509,7 @@ def _read_list(text):
         )
         account = fields[5]
         if not account.startswith("S-"):
-            assert account in _WELL_KNOWN, f"account not understood: {account}"
-            account = _WELL_KNOWN[account]
+            account = _WELL_KNOWN.get(account) or _account_named(account)
         entries.append((fields[0], fields[1], fields[2], account))
     return whole.group(1), entries
 
@@ -510,6 +547,13 @@ def _make_permissive(folder):
 @windows_only
 class TestWindowsAccessLists:
     """Real access lists on a real NTFS volume: the suite's own tmp_path."""
+
+    def test_the_reader_knows_the_built_in_administrator(self):
+        """Written ``LA``, never by number: a hosted build runs as it."""
+        _, [(_, _, _, account)] = _read_list("D:P(A;;FA;;;LA)")
+        assert re.fullmatch(r"S-1-5-21-\d+-\d+-\d+-500", account)
+        with pytest.raises(AssertionError, match="not understood"):
+            _read_list("D:P(A;;FA;;;QQ)")
 
     def test_a_written_file_is_private_to_this_account(self, tmp_path):
         dest = write_private_file(tmp_path / "config.json", "x")
