@@ -620,6 +620,24 @@ class TestCyclesThatCannotTakeTheLock:
         )
         assert client.course_fetches == 1
         assert summary["skipped"] == 0
+        # A sync that went and failed would satisfy the two lines above.
+        assert summary["succeeded"] == 1
+        assert summary["failures"] == 0
+
+    def test_a_directory_that_is_really_broken_skips_every_cycle(self, tmp_path):
+        # Not a patched opener: the cache's directory is a file.
+        blocker = tmp_path / "not-a-directory"
+        blocker.write_text("x", encoding="utf-8")
+        client = _OfflineClient()
+        seen = []
+        summary = run_watch(
+            client, max_cycles=2, notify=False,
+            cache_path=blocker / "cache.db", sleep_fn=lambda s: None,
+            on_cycle=seen.append,
+        )
+        assert client.course_fetches == 0
+        assert summary["skipped"] == 2 and summary["failures"] == 0
+        assert {c["skipped_reason"] for c in seen} == {"lock_unavailable"}
 
     def test_the_cli_says_why_each_cycle_was_skipped(
         self, capsys, no_lock_files,
@@ -672,18 +690,21 @@ class TestTheAnnouncementAsksMoodleNothing:
     with a client that counts what it is asked.
     """
 
-    def _watch(self, client, *argv):
+    def _watch(self, client, *argv, exits=0):
+        """Run the command and hold it to the exit status it should have."""
+        status = 0
         with patch.object(cli_module, "_client", return_value=client), \
              patch("time.sleep"):
             try:
                 main(["watch", "--no-notify", *argv])
-            except SystemExit:
-                pass
+            except SystemExit as exc:
+                status = exc.code
+        assert status == exits
 
     def test_an_open_circuit_means_no_request_at_all(self, capsys):
         syncstate.record_outcome(SITE, "failed", failure_class="auth", now=10)
         client = _OfflineClient()
-        self._watch(client, "--cycles", "3")
+        self._watch(client, "--cycles", "3", exits=1)
         captured = capsys.readouterr()
         # A watch with a rejected token used to make one request per
         # cycle just to print a course count.
@@ -730,11 +751,246 @@ class TestTheAnnouncementAsksMoodleNothing:
                 raise OSError("network down")
 
         client = _Unreachable()
-        self._watch(client, "--cycles", "1")
+        self._watch(client, "--cycles", "1", exits=1)
         captured = capsys.readouterr()
         assert "Sync cycle started..." in captured.err
         assert client.course_fetches == 1
         assert "sync failed" in captured.err
+
+
+class TestARefusalIsSaidOnceInARealProcess:
+    """The circuit's explanation, counted where logging is not captured.
+
+    Inside pytest a logged warning goes to pytest. In a real process it
+    goes to stderr, beside the line the command prints itself, and the
+    refusal used to be logged as one: every refused cycle said it twice.
+    """
+
+    def _run(self, tmp_path, *argv):
+        import os
+        import sys
+        from pathlib import Path
+
+        # Open the circuit where the child will look for it; it then
+        # refuses before any request, so this needs no network.
+        syncstate.record_outcome(SITE, "failed", failure_class="auth", now=10)
+        source = str(Path(watch_mod.__file__).resolve().parents[1])
+        return subprocess.run(
+            [sys.executable, "-m", "worsaga.cli", *argv],
+            capture_output=True, text=True, timeout=120, cwd=tmp_path,
+            env={**os.environ, "PYTHONPATH": source, "WORSAGA_URL": SITE},
+        )
+
+    def test_a_refused_watch_cycle_explains_itself_once(self, tmp_path):
+        proc = self._run(tmp_path, "watch", "--cycles", "1", "--no-notify")
+        assert proc.returncode == 1, proc.stderr
+        assert proc.stderr.count("circuit open") == 1
+        assert proc.stderr.count("no request was made") == 1
+
+    def test_the_json_stream_has_nothing_beside_it(self, tmp_path):
+        proc = self._run(
+            tmp_path, "--json", "watch", "--cycles", "1", "--no-notify",
+        )
+        assert proc.returncode == 1
+        assert json.loads(proc.stdout)["circuit_open"] is True
+        assert "circuit open" not in proc.stderr
+
+
+class TestCredentialsAreReadAgainAfterARejection:
+    """A watch left running must not undo the fix for a rejected token.
+
+    The way out of an open circuit is to correct the credentials and run
+    ``worsaga sync`` by hand. A watch that kept the client it started
+    with would then wake, present the old token, be rejected, and open
+    the circuit again, pausing the repaired scheduled job with it.
+    """
+
+    def _rejected_client(self):
+        from worsaga.client import MoodleRequestError
+
+        class _Rejected(_OfflineClient):
+            def get_courses(self):
+                self.course_fetches += 1
+                raise MoodleRequestError(
+                    "Invalid token", errorcode="invalidtoken",
+                )
+
+        return _Rejected()
+
+    def test_the_loop_uses_a_fresh_client_after_a_rejection(self, tmp_path):
+        old, new = self._rejected_client(), _OfflineClient()
+        asked = []
+
+        def reload(previous):
+            asked.append(previous.get("failure_class"))
+            # The user has fixed the credentials and synced by hand.
+            syncstate.record_outcome(SITE, "success")
+            return new
+
+        seen = []
+        summary = run_watch(
+            old, max_cycles=2, notify=False, cache_path=tmp_path / "cache.db",
+            sleep_fn=lambda s: None, on_cycle=seen.append, reload_client=reload,
+        )
+        assert [c["outcome"] for c in seen] == ["failed", "success"]
+        assert asked == ["auth"]
+        # The rejected token was presented once, and never again.
+        assert old.course_fetches == 1
+        assert new.course_fetches == 1
+        assert summary["succeeded"] == 1
+        assert syncstate.circuit_state(SITE) is None
+
+    def test_without_a_reload_the_old_token_goes_out_again(self, tmp_path):
+        # What the loop did before, and still does when it is given no
+        # way to rebuild its client: the harm the reload exists to stop.
+        old = self._rejected_client()
+
+        def fix_by_hand(wait):
+            syncstate.record_outcome(SITE, "success")
+
+        run_watch(
+            old, max_cycles=2, notify=False, cache_path=tmp_path / "cache.db",
+            sleep_fn=fix_by_hand,
+        )
+        assert old.course_fetches == 2
+        assert syncstate.circuit_state(SITE) is not None
+
+    def test_a_cycle_refused_by_the_circuit_also_reloads(self, tmp_path):
+        syncstate.record_outcome(SITE, "failed", failure_class="auth", now=10)
+        clients = [_OfflineClient(), _OfflineClient(), _OfflineClient()]
+        handed = iter(clients[1:])
+        run_watch(
+            clients[0], max_cycles=3, notify=False,
+            cache_path=tmp_path / "cache.db", sleep_fn=lambda s: None,
+            reload_client=lambda previous: next(handed),
+        )
+        # Refused every time, so nobody was asked anything, but each
+        # later cycle went to the trouble of looking again.
+        assert [c.course_fetches for c in clients] == [0, 0, 0]
+        assert next(handed, None) is None
+
+    def test_a_reload_that_fails_is_a_failed_cycle_with_no_request(
+        self, tmp_path,
+    ):
+        old = self._rejected_client()
+
+        def reload(previous):
+            raise ValueError("Moodle token not configured")
+
+        seen = []
+        summary = run_watch(
+            old, max_cycles=3, notify=False, cache_path=tmp_path / "cache.db",
+            sleep_fn=lambda s: None, on_cycle=seen.append, reload_client=reload,
+        )
+        assert old.course_fetches == 1
+        assert [c["outcome"] for c in seen] == ["failed"] * 3
+        assert seen[1]["error"] == seen[2]["error"] == "Moodle token not configured"
+        assert summary["failures"] == 3
+
+    def test_a_working_watch_never_reloads(self, tmp_path):
+        def reload(previous):
+            raise AssertionError("nothing put the credentials in question")
+
+        summary = run_watch(
+            _OfflineClient(), max_cycles=3, notify=False,
+            cache_path=tmp_path / "cache.db", sleep_fn=lambda s: None,
+            reload_client=reload,
+        )
+        assert summary["succeeded"] == 3
+
+    def test_a_network_failure_does_not_reload(self, tmp_path):
+        class _Down(_OfflineClient):
+            def get_courses(self):
+                self.course_fetches += 1
+                raise OSError("network down")
+
+        def reload(previous):
+            raise AssertionError("a timeout says nothing about the token")
+
+        client = _Down()
+        run_watch(
+            client, max_cycles=2, notify=False,
+            cache_path=tmp_path / "cache.db", sleep_fn=lambda s: None,
+            reload_client=reload,
+        )
+        assert client.course_fetches == 2
+
+    # ── through the command ──
+
+    def _cli(self, clients, *argv, sleep=None):
+        """Run ``watch`` with ``_client`` handing out *clients* in turn."""
+        handed = iter(clients)
+        status = 0
+        with patch.object(cli_module, "_client", lambda args: next(handed)), \
+             patch("time.sleep", sleep or (lambda s: None)):
+            try:
+                main(["watch", "--no-notify", "-q", *argv])
+            except SystemExit as exc:
+                status = exc.code
+        return status
+
+    def test_the_command_picks_up_a_corrected_credentials_file(
+        self, capsys, monkeypatch,
+    ):
+        monkeypatch.delenv("WORSAGA_TOKEN", raising=False)
+        old, new = self._rejected_client(), _OfflineClient()
+        status = self._cli(
+            [old, new], "--cycles", "2",
+            sleep=lambda s: syncstate.record_outcome(SITE, "success"),
+        )
+        assert status == 0
+        assert (old.course_fetches, new.course_fetches) == (1, 1)
+        assert syncstate.circuit_state(SITE) is None
+
+    def test_a_token_from_the_environment_is_not_presented_twice(
+        self, capsys, monkeypatch,
+    ):
+        # Nothing the user corrects can reach a token fixed at start-up,
+        # so after Moodle rejects it this watch stops asking, and says
+        # what to do, even once a manual sync has closed the circuit.
+        monkeypatch.setenv("WORSAGA_TOKEN", "fixed-at-startup")
+        old, never = self._rejected_client(), _OfflineClient()
+        status = self._cli(
+            [old, never, never], "--cycles", "3",
+            sleep=lambda s: syncstate.record_outcome(SITE, "success"),
+        )
+        assert status == 1
+        assert (old.course_fetches, never.course_fetches) == (1, 0)
+        err = capsys.readouterr().err
+        assert err.count("Stop this watch and start it again") == 2
+        assert "no request was made" in err
+        # And the circuit the manual sync closed has stayed closed.
+        assert syncstate.circuit_state(SITE) is None
+
+    def test_a_circuit_opened_before_the_watch_started_does_not_condemn_its_token(
+        self, capsys, monkeypatch,
+    ):
+        # The new token is already in the environment; the circuit is
+        # still open from the old one. Once a manual sync closes it this
+        # watch must simply carry on.
+        monkeypatch.setenv("WORSAGA_TOKEN", "the-corrected-one")
+        syncstate.record_outcome(SITE, "failed", failure_class="auth", now=10)
+        first, second = _OfflineClient(), _OfflineClient()
+        status = self._cli(
+            [first, second], "--cycles", "2",
+            sleep=lambda s: syncstate.record_outcome(SITE, "success"),
+        )
+        assert status == 0
+        assert (first.course_fetches, second.course_fetches) == (0, 1)
+
+    def test_a_site_that_changed_under_the_watch_is_not_followed(
+        self, capsys, monkeypatch,
+    ):
+        monkeypatch.delenv("WORSAGA_TOKEN", raising=False)
+
+        class _Elsewhere(_OfflineClient):
+            base_url = "https://moodle.other.example.edu"
+
+        old, other = self._rejected_client(), _Elsewhere()
+        status = self._cli([old, other], "--cycles", "2")
+        assert status == 1
+        assert other.course_fetches == 0
+        assert "the configured site changed from" in capsys.readouterr().err
 
 
 class TestExitStatus:

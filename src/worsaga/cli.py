@@ -737,7 +737,12 @@ def _build_parser() -> argparse.ArgumentParser:
             "'worsaga auto-sync install' instead. Exit status: a watch "
             "that ends at its --cycles limit exits 1 when cycles failed "
             "and none succeeded, and 0 otherwise; a skipped cycle counts "
-            "as neither. Stopping with Ctrl+C exits 0."
+            "as neither. Stopping with Ctrl+C exits 0. After Moodle "
+            "rejects the credentials, each cycle re-reads them first, "
+            "so correcting the credentials file is enough; a token "
+            "given with --token, --token-stdin or WORSAGA_TOKEN cannot "
+            "change while the watch runs, and the watch must be "
+            "restarted."
         ),
     )
     wt.add_argument(
@@ -2647,6 +2652,46 @@ def cmd_watch(args: argparse.Namespace) -> None:
             file=sys.stderr,
         )
 
+    site = client.base_url
+    # A token given on the command line or in the environment is fixed
+    # for the life of this process: nothing the user corrects can reach
+    # it. A credentials file is read again each time.
+    token_is_fixed = args.token is not None or bool(
+        os.environ.get("WORSAGA_TOKEN")
+    )
+
+    def _reload_client(previous: dict) -> MoodleClient:
+        """Build the client again from the configuration as it is now.
+
+        Called before a cycle that follows a credential failure. The way
+        out of one is to fix the credentials and sync by hand; a watch
+        left running must then use the corrected ones, not wake up and
+        present the token Moodle rejected.
+        """
+        rejected_here = (
+            previous.get("failure_class") == "auth"
+            # A refusal by the circuit made no request, so it says
+            # nothing about the token this watch holds: the circuit may
+            # have been opened by another token, before this one was set.
+            and not previous.get("circuit_open")
+        )
+        if token_is_fixed and rejected_here:
+            raise ValueError(
+                "Moodle rejected the token this watch was started with, "
+                "and a token given with --token, --token-stdin or "
+                "WORSAGA_TOKEN cannot be corrected while the watch runs. "
+                "Stop this watch and start it again with working "
+                "credentials (no request was made)"
+            )
+        fresh = _client(args)
+        if fresh.base_url != site:
+            raise ValueError(
+                f"the configured site changed from {site} to "
+                f"{fresh.base_url} while this watch was running. Stop it "
+                "and start a new one (no request was made)"
+            )
+        return fresh
+
     def _on_cycle_start(cycle: int) -> None:
         # A full-account sync can take minutes; announce the cycle so
         # watch never looks hung before its first output. Nothing is
@@ -2741,6 +2786,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
             on_cycle=_on_cycle,
             on_cycle_start=_on_cycle_start,
             on_progress=_progress_reporter(args),
+            reload_client=None if _demo_mode(args) else _reload_client,
         )
     except KeyboardInterrupt:
         if not structured and not args.quiet:

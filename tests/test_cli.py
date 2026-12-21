@@ -329,6 +329,15 @@ class TestPolitenessPolicy:
         out = " ".join(capsys.readouterr().out.split())
         assert "minimum 300s" in out
 
+    def test_watch_help_says_how_a_running_watch_gets_new_credentials(
+        self, capsys,
+    ):
+        with pytest.raises(SystemExit):
+            main(["watch", "--help"])
+        text = " ".join(capsys.readouterr().out.split())
+        assert "each cycle re-reads them first" in text
+        assert "the watch must be restarted" in text
+
     def test_watch_help_states_the_exit_status(self, capsys):
         with pytest.raises(SystemExit):
             main(["watch", "--help"])

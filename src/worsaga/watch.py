@@ -19,16 +19,27 @@ A run that reached Moodle and could not fetch a single category — or one
 refused before it started because the cache belongs to another account —
 returns normally today, and used to be reported as a successful cycle with
 no changes. It is a failed cycle. ``skipped`` (another process held the
-sync lock) is neither: nothing was attempted, so nothing is claimed.
+sync lock, or the lock could not be had at all) is neither: nothing was
+attempted, so nothing is claimed.
 
 Consecutive failed cycles **back off**: the interval doubles per failure,
 capped at eight intervals or an hour, whichever is smaller, with +/-10%
 jitter so several watchers that lost the same network do not return in
-lockstep. Any cycle that is not a failure resets the loop to its base
-interval. Cycles refused by the credential circuit breaker
-(:mod:`worsaga.syncstate`) make no requests at all but still count as
-failures, so a revoked token costs an ever-shrinking number of wake-ups
-rather than a fixed drumbeat forever.
+lockstep. A cycle that succeeds resets the loop to its base interval. A
+skipped one changes nothing: it leaves a failure streak, and the wait
+that goes with it, exactly as it found them. Cycles refused by the
+credential circuit breaker (:mod:`worsaga.syncstate`) make no requests at
+all but still count as failures, so a revoked token costs an
+ever-shrinking number of wake-ups rather than a fixed drumbeat forever.
+
+A watch runs for days, and the way out of a rejected token is to fix the
+credentials and run ``worsaga sync`` by hand. The watch that was running
+all along must not then wake up and present the old token again, which
+would put the circuit straight back. So after a cycle that was refused
+by the circuit, or that failed because the credentials or the service
+were refused, the next cycle starts by building its client afresh
+(``reload_client``); if that cannot be done the cycle fails without a
+request.
 
 A loop that ends at ``max_cycles`` has a verdict of its own,
 :func:`watch_failed`: it failed when cycles failed and none succeeded.
@@ -74,6 +85,7 @@ from worsaga.client import MoodleWriteAttemptError
 from worsaga.concurrency import ProgressCallback
 from worsaga.notify import send_notification
 from worsaga.sync import SYNC_LOOKAHEAD_DAYS, run_sync
+from worsaga.syncstate import CIRCUIT_CLASSES
 
 if TYPE_CHECKING:
     from worsaga.client import MoodleClient
@@ -232,6 +244,7 @@ def run_watch(
     on_cycle: Callable[[dict[str, Any]], None] | None = None,
     on_cycle_start: Callable[[int], None] | None = None,
     on_progress: ProgressCallback | None = None,
+    reload_client: Callable[[dict[str, Any]], "MoodleClient"] | None = None,
     notify_fn: Callable[[str, str], dict] = send_notification,
     sleep_fn: Callable[[float], None] | None = None,
     rng: Callable[[], float] | None = None,
@@ -282,6 +295,14 @@ def run_watch(
     on_progress : callable, optional
         Forwarded to :func:`worsaga.sync.run_sync` for per-course progress
         during each cycle's fetch phase.
+    reload_client : callable, optional
+        Builds the client again from the configuration as it is now.
+        Called at the start of a cycle that follows one refused by the
+        credential circuit, or failed for a reason that opens it, with
+        that earlier cycle's result; the client it returns replaces the
+        one the loop was given. If it raises, the cycle is a failed one
+        and makes no request, and the next cycle tries again. Without it
+        the loop keeps the client it was given, old token and all.
     notify_fn, sleep_fn, rng : callables
         Injection points for tests; defaults are the real ones.
 
@@ -301,6 +322,9 @@ def run_watch(
         sleep_fn = time.sleep
     cycles = succeeded = failures = changes_total = skipped = 0
     consecutive_failures = 0
+    # The cycle result that put the credentials in question, until a
+    # cycle succeeds. While it is set, each cycle re-reads them first.
+    in_question: dict[str, Any] | None = None
 
     if max_cycles is not None and max_cycles <= 0:
         return {
@@ -319,6 +343,8 @@ def run_watch(
             on_cycle_start(cycles)
         result: dict[str, Any]
         try:
+            if in_question is not None and reload_client is not None:
+                client = reload_client(in_question)
             result = run_sync(
                 client, cache_path=cache_path, lookahead_days=lookahead_days,
                 on_progress=on_progress, unattended=True,
@@ -353,6 +379,12 @@ def run_watch(
         else:
             succeeded += 1
             consecutive_failures = 0
+            in_question = None
+        if (
+            result.get("circuit_open")
+            or result.get("failure_class") in CIRCUIT_CLASSES
+        ):
+            in_question = result
         result["cycle"] = cycles
         result["consecutive_failures"] = consecutive_failures
 

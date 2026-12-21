@@ -951,7 +951,10 @@ def run_sync(
         blocked = circuit_state(origin)
         if blocked is None:
             return None
-        logger.warning(
+        # Not a warning: the result carries the same sentence, and every
+        # surface prints a result's warnings. Logged at that level too, a
+        # watch said it twice a cycle.
+        logger.info(
             "Skipping the unattended sync of %s: %s",
             site, circuit_message(blocked),
         )
