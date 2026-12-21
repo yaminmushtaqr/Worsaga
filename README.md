@@ -273,7 +273,7 @@ have already built),
 
 `search_text` reads the local index and nothing else when it is given a
 numeric course id or none. Given a course short-code it has to look the
-code up in your enrolled courses, which is one request to Moodle. Its hits
+code up in your enrolled courses, which means asking Moodle. Its hits
 carry excerpts of the indexed text, so once you have built an index — with
 `worsaga index`, or by enabling the `index` capability — the default
 profile can read passages from those files.
@@ -285,9 +285,9 @@ it has not been given:
 
 | Capability | Tools | What it adds |
 |---|---|---|
-| `forums` | `get_course_forums`, `get_forum_discussions`, `get_latest_updates` | Forum discussions: titles, authors, post text |
+| `forums` | `get_course_forums`, `get_forum_discussions`, `get_latest_updates` | Forum discussions: each one's title, who started it, its dates and link. Not the text of the posts |
 | `messages` | `get_messages` | Your private messages |
-| `notifications` | `get_notifications` | Your notifications. Those Moodle sends for forum posts are included only with `forums` as well |
+| `notifications` | `get_notifications` | Your notifications, each with the opening of its text. Those Moodle sends for forum posts are included only with `forums` as well |
 | `digest` | `get_digest` | Your deadlines and assignments in one call. Its forum, notification and message sections are each filled only with that content's own capability as well |
 | `sync` | `sync_now` | Collects deadlines, file metadata and grades into the local cache. Forum discussions are collected only with `forums` as well |
 | `materials` | `download_material`, `extract_material`, `export_study_pack`, `get_weekly_summary` | File contents; downloads and study packs are saved to disk |

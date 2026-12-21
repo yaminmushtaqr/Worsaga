@@ -72,9 +72,10 @@ the server starts (stdout is the protocol stream).
 
 A capability authorises an operation; each protected kind of content the
 operation would read needs a grant of its own. The protected kinds are
-forum discussions (titles, authors, post text), private messages, and
-notifications, and four tools could otherwise reach one of them by
-another road:
+forum discussions (who started each one, its title, when it moved - the
+forum tools return no post's text), private messages, and notifications
+(each with the opening of its text), and four tools could otherwise
+reach one of them by another road:
 
 - ``get_changes`` is a default tool, and the change feed it replays can
   hold forum events a foreground ``worsaga sync`` recorded. It replays a
@@ -1276,6 +1277,10 @@ def get_forum_discussions(
 ) -> list[dict[str, Any]] | dict[str, Any]:
     """Return forum discussions for one forum or all forums in a course.
 
+    Each record describes a discussion - its title, who started it, when
+    it was created and last changed, unread count, link - and not what
+    was posted in it: no post's text is returned.
+
     *course_id* accepts a numeric id or a course short-code (exact or an
     unambiguous prefix). An unknown name returns ``{"error", "error_code":
     "course_not_found"}``; an ambiguous prefix returns ``{"error",
@@ -1312,6 +1317,10 @@ def get_latest_updates(
     since_days: int = 7,
 ) -> list[dict[str, Any]] | dict[str, Any]:
     """Return recent forum updates.
+
+    The discussions changed in the window, described as
+    ``get_forum_discussions`` describes them: title, who started it,
+    dates and link, and no post's text.
 
     *course_id* accepts a numeric id or a course short-code (exact or an
     unambiguous prefix); omit it for all courses. An unknown name returns
@@ -2555,8 +2564,10 @@ def export_study_pack(
     pack metadata; set ``include_markdown=True`` to also return the
     full Markdown inline. No tokens or authenticated URLs appear in
     the pack or the response. ``path`` is the pack's absolute path on
-    this machine, so that an agent working here can open it: a real
-    local path, which goes wherever this result goes.
+    this machine, so that an agent working here can open it, and a
+    refused *output_dir* names the downloads directory for the same
+    reason. These are real local paths, and they go wherever this
+    result goes.
 
     Parameters
     ----------
