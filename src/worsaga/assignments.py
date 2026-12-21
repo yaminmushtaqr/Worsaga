@@ -71,12 +71,15 @@ def _listed_assignments(
     The status request takes an assignment id on trust, so the listing
     asked for the *requested* courses is the only thing that vouches for
     one, and only for an assignment it puts in one of those courses with
-    an id that can name it. Every course the listing names for an entry
-    (the course it is listed under, and its own ``course`` field when it
-    has one) must be a requested course. A server that answers with
-    anything else is inconsistent, and that entry is neither asked about
-    nor returned: a record of it would be an assignment of a course this
-    request was not about, presented as one of its own.
+    an id that can name it. The course it is listed under must be a
+    requested course, and its own ``course`` field, when it has one,
+    must name that same course: one listed under a course and saying it
+    belongs to another contradicts itself, even when both were asked
+    about, and would be returned as the one it is listed under. A server
+    that answers with anything else is inconsistent, and that entry is
+    neither asked about nor returned: a record of it would be an
+    assignment of a course this request was not about, presented as one
+    of its own.
 
     The result keeps the listing's shape, each course with only the
     assignments it vouches for, so it can be normalised as it is.
@@ -92,17 +95,19 @@ def _listed_assignments(
         for assignment in assignments if isinstance(assignments, list) else []:
             if not isinstance(assignment, dict):
                 continue
-            parents = {under}
-            if "course" in assignment:
-                parents.add(_child_id(assignment.get("course")))
             if (
                 _child_id(assignment.get("id")) is None
-                or not parents <= requested
+                or under not in requested
+                or (
+                    "course" in assignment
+                    and _child_id(assignment.get("course")) != under
+                )
             ):
                 logger.warning(
                     "Moodle listed assignment %r under course %r, which "
-                    "this request did not ask about or which names no "
-                    "assignment; its submission status was not requested",
+                    "this request did not ask about, which the assignment "
+                    "says is not its course, or which names no assignment; "
+                    "its submission status was not requested",
                     assignment.get("id"), course.get("id"),
                 )
                 continue

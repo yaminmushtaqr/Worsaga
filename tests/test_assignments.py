@@ -238,6 +238,26 @@ class TestOnlyTheListingsOwnAssignmentsAreAskedAbout:
         ]}]})
         assert asked == returned == [31]
 
+    def test_one_listed_under_one_requested_course_naming_another(self):
+        # Both courses were asked about at once. An entry under course 1
+        # that says it is course 2's contradicts itself, and was returned
+        # as course 1's.
+        client, asked = self._client({"courses": [
+            {"id": 1, "assignments": [
+                _assignment(course=1), _assignment(id=31, course=2),
+            ]},
+            {"id": 2, "assignments": [_assignment(id=32, course=2)]},
+        ]})
+        client.courses = [
+            {"id": 1, "shortname": "ECON101"}, {"id": 2, "shortname": "STAT120"},
+        ]
+        client.get_assignments_by_courses = lambda course_ids: client.payload
+        records = get_assignments(client, now=NOW)
+        assert sorted(asked) == [10, 32]
+        assert sorted(
+            (record["course_id"], record["id"]) for record in records
+        ) == [(1, 10), (2, 32)]
+
     def test_one_status_is_never_another_course_s_assignment(self):
         # Asked about assignment 32 of course 1, a listing that puts 32
         # in course 77 has not said course 1 has one.
