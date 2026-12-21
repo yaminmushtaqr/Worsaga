@@ -185,8 +185,11 @@ class MemoryWindowsVault:
             windows, "pywintypes", types.SimpleNamespace(error=CredError),
             raising=False,
         )
-        # Its priority asks for the Windows API, which other platforms lack.
-        monkeypatch.setattr(windows.WinVaultKeyring, "priority", 5)
+        # The backend's priority raises when the module could not import
+        # the Windows API, as on every other platform, and patching the
+        # priority itself reads it first. With the API supplied above, the
+        # module is told its imports worked and answers for itself.
+        monkeypatch.setattr(windows, "missing_deps", False)
         return windows.WinVaultKeyring()
 
 
