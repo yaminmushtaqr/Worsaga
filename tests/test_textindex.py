@@ -325,6 +325,21 @@ class TestTextIndexStore:
             assert store.search(SITE, "supply", course_shortname="econ101")
             assert store.search(SITE, "supply", course_shortname="CS210") == []
 
+    @pytest.mark.parametrize("stored", ["CS210   LAB", "CS210\nLAB", " CS210\tLAB "])
+    def test_a_code_is_matched_as_the_listing_shows_it(self, index_path, stored):
+        # Stored as the site sent it, by this build or an earlier one, and
+        # asked for as 'worsaga courses' shows it.
+        with TextIndexStore(index_path) as store:
+            self._put(store, meta={"course_shortname": stored})
+            assert store.search(SITE, "supply", course_shortname="CS210 LAB")
+            assert store.search(SITE, "supply", course_shortname="cs210 lab")
+            # And the code asked for is read the same way.
+            assert store.search(SITE, "supply", course_shortname="CS210  LAB")
+            assert store.count_matches(
+                SITE, "supply", (1,), course_shortname="CS210 LAB",
+            ) == 1
+            assert store.search(SITE, "supply", course_shortname="CS210") == []
+
     def test_reindex_replaces_pages(self, index_path):
         with TextIndexStore(index_path) as store:
             self._put(store)

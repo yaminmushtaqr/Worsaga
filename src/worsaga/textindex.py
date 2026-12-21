@@ -102,7 +102,7 @@ from worsaga.extraction import (
     SUPPORTED_EXTENSIONS,
     extract_file_structured,
 )
-from worsaga.courses import resolve_course_id
+from worsaga.courses import resolve_course_id, shown_course_code
 from worsaga.materials import extract_materials, get_section_materials
 from worsaga.principal import (
     assert_principal,
@@ -456,6 +456,9 @@ class TextIndexStore:
                     remedy=unreadable_remedy(exc, "index"),
                 )
             ) from exc
+        # On every connection, a newer index's read-only one included:
+        # a search compares short codes through it (see _match_filter).
+        self._conn.create_function(_LISTED_CODE_SQL, 1, _listed_code)
         if newer:
             # Written by a newer Worsaga; its rows are not this build's to
             # move, and not this build's to add to either. The same guard
@@ -1547,8 +1550,11 @@ class TextIndexStore:
             where += " AND d.course_id = ?"
             params.append(int(course_id))
         if course_shortname:
-            where += " AND lower(d.course_shortname) = lower(?)"
-            params.append(course_shortname)
+            # Both sides as the course listing shows a code, so a code
+            # copied off it finds documents stored with the site's own
+            # spacing, by this build or an earlier one.
+            where += f" AND {_LISTED_CODE_SQL}(d.course_shortname) = ?"
+            params.append(_listed_code(course_shortname))
         if exclude:
             where += f" AND d.course_id NOT IN ({', '.join('?' for _ in exclude)})"
             params.extend(int(value) for value in exclude)
@@ -1704,6 +1710,20 @@ class TextIndexStore:
 
 
 # ── Build orchestration ──────────────────────────────────────────
+
+
+#: The SQL name :func:`_listed_code` is registered under on a connection.
+_LISTED_CODE_SQL = "worsaga_listed_code"
+
+
+def _listed_code(value: Any) -> str:
+    """Return a short code as the course listing shows it, for comparing.
+
+    The spelling the course lookup compares (:func:`worsaga.courses.
+    shown_course_code`), in Python's lower case: SQLite's ``lower`` folds
+    ASCII only.
+    """
+    return shown_course_code(value).lower()
 
 
 def _supported(material: dict[str, Any]) -> bool:

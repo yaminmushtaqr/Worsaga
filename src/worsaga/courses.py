@@ -42,6 +42,25 @@ def shown_course_code(shortname: object) -> str:
     return " ".join(fit_to_leave(str(shortname or "")).split())
 
 
+def numeric_course_id(raw: object) -> int | None:
+    """Return *raw* as a course id when it is written as one, else None.
+
+    An ``int``, or a string of nothing but the digits 0-9 (space around
+    them aside), which is what every surface documents. ``int()`` takes
+    more: a sign, underscores between digits and other scripts' digits,
+    so ``123_45`` was course 12345 to it, and a course whose short code
+    that was lost to a course with that id. A ``bool`` is never an id.
+    """
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    text = str(raw).strip()
+    if text.isascii() and text.isdigit():
+        return int(text)
+    return None
+
+
 class CourseResolutionError(ValueError):
     """Raised when a course identifier cannot be resolved to one course."""
 
@@ -140,16 +159,11 @@ def resolve_course_id(
     Raises :class:`CourseAmbiguousError` when a prefix matches more than one
     course, or :class:`CourseResolutionError` when nothing matches.
     """
-    # A real integer id (bool is an int subclass but never a course id).
-    if isinstance(raw, int) and not isinstance(raw, bool):
-        return _require_enrolled(client, raw, courses)
-    text = str(raw).strip()
-    try:
-        numeric = int(text)
-    except ValueError:
-        pass
-    else:
+    # An integer id, or digits and nothing else (see numeric_course_id).
+    numeric = numeric_course_id(raw)
+    if numeric is not None:
         return _require_enrolled(client, numeric, courses)
+    text = str(raw).strip()
 
     # Read the way a listing shows a code, so a code copied off the screen
     # or out of an earlier result - with its spacing, or as it was sent -

@@ -63,6 +63,7 @@ from worsaga.client import (
 from worsaga.courses import (
     CourseAmbiguousError,
     CourseResolutionError,  # noqa: F401  re-exported for backward compat / tests
+    numeric_course_id,
     resolve_course_id as _resolve_course_id,
     shown_course_code,
 )
@@ -2866,11 +2867,11 @@ def cmd_search_text(args: argparse.Namespace) -> None:
     course_id = None
     course_shortname = None
     if args.course is not None:
-        # Resolve locally against the index (no network): numeric input
-        # is a course ID, anything else matches the stored short-code.
-        try:
-            course_id = int(args.course)
-        except ValueError:
+        # Resolve locally against the index (no network): digits are a
+        # course ID, by the rule the course lookup uses, and anything
+        # else matches the stored short-code.
+        course_id = numeric_course_id(args.course)
+        if course_id is None:
             course_shortname = args.course.strip()
 
     result = search_text_index(

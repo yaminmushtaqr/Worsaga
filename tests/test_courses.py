@@ -44,6 +44,55 @@ def test_numeric_id_outside_enrolment_is_refused():
         resolve_course_id(client, "999999")
 
 
+@pytest.mark.parametrize(
+    "written", ["123_45", "+12345", "\uff11\uff12\uff13\uff14\uff15"],
+    ids=["underscore", "sign", "full-width digits"],
+)
+def test_only_digits_are_a_numeric_id(written):
+    # int() reads each of these as 12345, and the account has a course
+    # 12345, so the short code selected the wrong course.
+    courses = [
+        {"id": 11, "shortname": written},
+        {"id": 12345, "shortname": "ECON101"},
+    ]
+    assert resolve_course_id(None, written, courses=courses) == 11
+
+
+def test_digits_with_space_around_them_are_still_an_id():
+    courses = [{"id": 42, "shortname": "ECON101"}]
+    assert resolve_course_id(None, " 42 ", courses=courses) == 42
+
+
+@pytest.mark.parametrize(
+    ("given", "as_id", "as_code"),
+    [("42", 42, None), ("123_45", None, "123_45"), ("+42", None, "+42")],
+)
+def test_offline_search_reads_an_id_by_the_same_rule(
+    capsys, given, as_id, as_code,
+):
+    from unittest.mock import patch
+
+    from worsaga.cli import main
+
+    empty = {"hits": [], "index": {"documents": 0, "pages": 0, "courses": 0,
+                                   "last_indexed_at": None}}
+    with patch("worsaga.cli.search_text_index", return_value=empty) as search:
+        main(["--json", "search-text", "supply", "--course", given])
+    assert search.call_args.kwargs["course_id"] == as_id
+    assert search.call_args.kwargs["course_shortname"] == as_code
+
+
+def test_the_mcp_server_reads_an_id_by_the_same_rule():
+    pytest.importorskip("mcp")
+    from worsaga import mcp_server
+
+    assert mcp_server._numeric_course_id("42") == 42
+    assert mcp_server._numeric_course_id("123_45") is None
+    assert mcp_server._means_all_courses("0") is True
+    assert mcp_server._means_all_courses(" 00 ") is True
+    assert mcp_server._means_all_courses("0_0") is False
+
+
 def test_numeric_id_checked_against_prefetched_courses_without_fetch():
     client = _client([])
     courses = [{"id": 42, "shortname": "ECON101"}]

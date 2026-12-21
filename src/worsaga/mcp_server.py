@@ -169,6 +169,7 @@ from worsaga.controls import strip_control_sequences
 from worsaga.courses import (
     CourseAmbiguousError,
     CourseResolutionError,
+    numeric_course_id,
     resolve_course_id,
     shown_course_code,
 )
@@ -1194,14 +1195,11 @@ def _numeric_course_id(course_id: int | str | None) -> int | None:
     only by the offline search tool, which must not turn a numeric filter
     into a network round-trip.
     """
-    if course_id is None or isinstance(course_id, bool):
+    if course_id is None:
         return None
-    if isinstance(course_id, int):
-        return course_id or None
-    try:
-        return int(str(course_id).strip()) or None
-    except ValueError:
-        return None
+    # Digits only, as the course lookup reads them: ``int()`` would take
+    # the short code ``123_45`` for course 12345.
+    return numeric_course_id(course_id) or None
 
 
 def _means_all_courses(course_id: int | str | None) -> bool:
@@ -1228,10 +1226,7 @@ def _means_all_courses(course_id: int | str | None) -> bool:
     text = str(course_id)
     if not text:
         return True
-    try:
-        return int(text.strip()) == 0
-    except ValueError:
-        return False
+    return numeric_course_id(text) == 0
 
 
 def _names_no_course(course_id: int | str | None) -> bool:
