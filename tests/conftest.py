@@ -33,6 +33,10 @@ So every test gets, automatically:
   a child process, or anything calling the package directly, finds no
   store either.
 
+All of it is made with a patch context of its own, so a test that calls
+``monkeypatch.undo()`` to drop its own patches drops only those: the
+isolation stays until the test is over.
+
 Tests that legitimately fake transport patch the seam themselves and so
 override the guard for their own scope; demo-mode tests never reach it.
 
@@ -125,37 +129,51 @@ def unusable_store(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def isolate_worsaga_environment(tmp_path, monkeypatch):
-    """Point every credential and store path at throwaway test state."""
-    monkeypatch.setenv("WORSAGA_URL", FAKE_URL)
-    monkeypatch.setenv("WORSAGA_TOKEN", FAKE_TOKEN)
-    monkeypatch.setenv("WORSAGA_USERID", FAKE_USERID)
-    monkeypatch.delenv("WORSAGA_CREDS_PATH", raising=False)
-    monkeypatch.delenv("WORSAGA_DEMO", raising=False)
+def isolate_worsaga_environment(tmp_path):
+    """Point every credential and store path at throwaway test state.
+
+    Made through a patch context of its own, never through the
+    ``monkeypatch`` fixture a test is handed. Several tests call
+    ``monkeypatch.undo()`` part-way through to drop a patch of their own,
+    and that reverts *everything* made with the shared fixture: when this
+    isolation was made with it, the rest of each such test ran against
+    the developer's real config directory, real stores and real
+    credential store. Nothing a test undoes can reach these.
+    """
+    with pytest.MonkeyPatch.context() as pinned:
+        yield from _isolated(tmp_path, pinned)
+
+
+def _isolated(tmp_path, pinned):
+    pinned.setenv("WORSAGA_URL", FAKE_URL)
+    pinned.setenv("WORSAGA_TOKEN", FAKE_TOKEN)
+    pinned.setenv("WORSAGA_USERID", FAKE_USERID)
+    pinned.delenv("WORSAGA_CREDS_PATH", raising=False)
+    pinned.delenv("WORSAGA_DEMO", raising=False)
 
     config_dir = tmp_path / "worsaga-config"
     config_path = config_dir / "config.json"
-    monkeypatch.setattr(config_module, "_PLATFORM_CONFIG_DIR", config_dir)
-    monkeypatch.setattr(config_module, "_PLATFORM_CONFIG_PATH", config_path)
+    pinned.setattr(config_module, "_PLATFORM_CONFIG_DIR", config_dir)
+    pinned.setattr(config_module, "_PLATFORM_CONFIG_PATH", config_path)
     # DEFAULT_CONFIG_PATH is imported by value elsewhere, so patching the
     # definition alone would leave those copies pointing at the real file.
     for module in (config_module, cli_module, worsaga_package):
         if hasattr(module, "DEFAULT_CONFIG_PATH"):
-            monkeypatch.setattr(module, "DEFAULT_CONFIG_PATH", config_path)
+            pinned.setattr(module, "DEFAULT_CONFIG_PATH", config_path)
 
-    monkeypatch.setenv("WORSAGA_CACHE_PATH", str(tmp_path / "cache.db"))
-    monkeypatch.setenv("WORSAGA_INDEX_PATH", str(tmp_path / "search.db"))
-    monkeypatch.setenv("WORSAGA_STATE_DIR", str(tmp_path / "state"))
+    pinned.setenv("WORSAGA_CACHE_PATH", str(tmp_path / "cache.db"))
+    pinned.setenv("WORSAGA_INDEX_PATH", str(tmp_path / "search.db"))
+    pinned.setenv("WORSAGA_STATE_DIR", str(tmp_path / "state"))
     # Downloads and study packs default here now, so without this a test
     # that exercises the default destination writes real files into the
     # developer's own downloads directory — which is exactly what happened
     # the first time the default moved off the working directory.
-    monkeypatch.setenv("WORSAGA_DOWNLOADS_DIR", str(tmp_path / "downloads"))
-    monkeypatch.delenv("WORSAGA_MIN_REQUEST_GAP_MS", raising=False)
-    monkeypatch.delenv("WORSAGA_MAX_IN_FLIGHT", raising=False)
+    pinned.setenv("WORSAGA_DOWNLOADS_DIR", str(tmp_path / "downloads"))
+    pinned.delenv("WORSAGA_MIN_REQUEST_GAP_MS", raising=False)
+    pinned.delenv("WORSAGA_MAX_IN_FLIGHT", raising=False)
     # The developer's own default sync selection: a test of the built-in
     # default would otherwise check whatever their syncs collect.
-    monkeypatch.delenv("WORSAGA_SYNC_CATEGORIES", raising=False)
+    pinned.delenv("WORSAGA_SYNC_CATEGORIES", raising=False)
 
     # Coordinators live in a module-level registry, so without this a
     # cooldown or a spent retry budget from one test would be inherited by
@@ -182,8 +200,8 @@ def isolate_worsaga_environment(tmp_path, monkeypatch):
             "credential store to use",
         )
 
-    monkeypatch.setattr(credstore_module, "_find_backend", _no_credential_store)
-    monkeypatch.setenv("PYTHON_KEYRING_BACKEND", "keyring.backends.null.Keyring")
+    pinned.setattr(credstore_module, "_find_backend", _no_credential_store)
+    pinned.setenv("PYTHON_KEYRING_BACKEND", "keyring.backends.null.Keyring")
     # A permission problem is reported once per process; one test's must
     # not silence the next test's.
     secureio_module._reported_access_problems.clear()
@@ -191,8 +209,8 @@ def isolate_worsaga_environment(tmp_path, monkeypatch):
     def _blocked(*args, **kwargs):
         raise AssertionError("unmocked network call in test")
 
-    monkeypatch.setattr(urllib.request, "urlopen", _blocked)
-    monkeypatch.setattr(client_module, "_open_url", _blocked)
+    pinned.setattr(urllib.request, "urlopen", _blocked)
+    pinned.setattr(client_module, "_open_url", _blocked)
     yield
     ratelimit_module.for_testing_reset()
     redact_module.forget_secrets()

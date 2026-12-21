@@ -50,6 +50,55 @@ class TestStoreIsolation:
         assert default_index_path().is_relative_to(tmp_path)
 
 
+class TestIsolationSurvivesATestsOwnUndo:
+    """``monkeypatch.undo()`` in a test must drop that test's patches only.
+
+    Several tests call it part-way through. When the isolation was made
+    with the same fixture, every redirect below went with it, and the
+    rest of such a test ran against the developer's real config
+    directory, stores and credential store.
+    """
+
+    def test_every_location_stays_inside_the_test(self, tmp_path, monkeypatch):
+        import os
+
+        import worsaga
+        from worsaga import credstore
+        from worsaga.config import default_downloads_dir, default_state_dir
+
+        monkeypatch.setenv("WORSAGA_CACHE_PATH", str(tmp_path / "moved.db"))
+        monkeypatch.undo()
+
+        # Plain values first, so that were the isolation gone, this fails
+        # before anything below has so much as looked at a real path.
+        for name, path in {
+            "config dir": config_module._PLATFORM_CONFIG_DIR,
+            "config path": config_module._PLATFORM_CONFIG_PATH,
+            "config default": config_module.DEFAULT_CONFIG_PATH,
+            "cli's copy": cli_module.DEFAULT_CONFIG_PATH,
+            "package's copy": getattr(
+                worsaga, "DEFAULT_CONFIG_PATH", config_module.DEFAULT_CONFIG_PATH,
+            ),
+        }.items():
+            assert path.is_relative_to(tmp_path), (name, path)
+        for variable in ("WORSAGA_CACHE_PATH", "WORSAGA_INDEX_PATH",
+                         "WORSAGA_STATE_DIR", "WORSAGA_DOWNLOADS_DIR"):
+            assert os.environ.get(variable, "").startswith(str(tmp_path)), variable
+        assert default_cache_path() == tmp_path / "cache.db"
+        for name, path in {
+            "index": default_index_path(),
+            "state": default_state_dir(),
+            "downloads": default_downloads_dir(),
+        }.items():
+            assert path.is_relative_to(tmp_path), (name, path)
+        assert "WORSAGA_CREDS_PATH" not in os.environ
+        assert os.environ["WORSAGA_TOKEN"] == FAKE_TOKEN
+        assert credstore.status().state == credstore.NOT_INSTALLED
+        assert os.environ["PYTHON_KEYRING_BACKEND"] == "keyring.backends.null.Keyring"
+        with pytest.raises(AssertionError, match="unmocked network call"):
+            urllib.request.urlopen("https://moodle.test.invalid")
+
+
 class TestNetworkIsolation:
     def test_urlopen_is_blocked(self):
         with pytest.raises(AssertionError, match="unmocked network call"):
