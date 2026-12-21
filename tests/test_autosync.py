@@ -600,7 +600,7 @@ class TestSystemdQuoting:
         "/home/o'brien/.venv/bin/python",
         '/srv/say "hi"/bin/python',
         "/srv/back\\slash/bin/python",
-        "/home/student/[Fall]/bin/python",
+        "/home/user/[Fall]/bin/python",
         "/srv/what?/bin/python",
         "/srv/star*/bin/python",
     ])
@@ -635,7 +635,7 @@ class TestSystemdQuoting:
     @pytest.mark.parametrize("interpreter", [
         # env would read the path as a variable to set.
         "/home/o'brien/a=b/bin/python",
-        "/home/student/[a=b]/bin/python",
+        "/home/user/[a=b]/bin/python",
         # Nothing carries a control character through a unit file.
         "/home/user/new\nline/bin/python",
     ])
@@ -649,7 +649,7 @@ class TestSystemdQuoting:
         "/home/user/50% done/bin/python",
         "/home/user/dir$1/.venv/bin/python",
         "/home/o'brien/.venv/bin/python",
-        "/home/student/[Fall]/bin/python",
+        "/home/user/[Fall]/bin/python",
     ])
     def test_every_line_reads_back_as_the_command(self, interpreter):
         # The 3.10 program has "[" in it, which is fine in an argument:
