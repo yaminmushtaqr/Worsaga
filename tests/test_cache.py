@@ -1022,6 +1022,58 @@ class TestAMarkerThatCouldNotBeReadIsNotAnAnswer:
         )
         assert read_last_sync_at("https://moodle.example.com", path) is None
 
+    @staticmethod
+    def _destination_look_fails(monkeypatch, path, error):
+        """Make the look at *path* itself fail, and nothing else."""
+        real = os.lstat
+
+        def _lstat(target, *args, **kwargs):
+            if Path(target) == path:
+                raise error
+            return real(target, *args, **kwargs)
+
+        monkeypatch.setattr(os, "lstat", _lstat)
+
+    def test_a_path_through_a_file_is_unreadable_where_the_look_fails(
+        self, tmp_path, monkeypatch,
+    ):
+        """What Linux and macOS do, wherever this runs.
+
+        There the look at the destination fails with ``ENOTDIR`` before
+        the marker is read, and the store was refused as an unsafe
+        destination instead of one nobody can reach.
+        """
+        from worsaga.cache import StoreUnreadableError
+
+        (tmp_path / "taken").write_text("a file, where a folder would go")
+        path = tmp_path / "taken" / "cache.db"
+        self._destination_look_fails(
+            monkeypatch, path, NotADirectoryError(20, "Not a directory"),
+        )
+        with pytest.raises(StoreUnreadableError) as raised:
+            CacheStore(path)
+        assert "not a folder" in str(raised.value)
+        assert raised.value.damaged is False
+        assert (tmp_path / "taken").read_text() == (
+            "a file, where a folder would go"
+        )
+
+    @pytest.mark.parametrize("error", [
+        PermissionError(13, "Permission denied"),
+        NotADirectoryError(20, "Not a directory"),
+    ], ids=["denied", "nothing in the way"])
+    def test_every_other_failed_look_is_still_refused(
+        self, tmp_path, monkeypatch, error,
+    ):
+        """Only a path that really runs through a file is answered so."""
+        from worsaga.secureio import SecureWriteError
+
+        path = tmp_path / "cache.db"
+        self._destination_look_fails(monkeypatch, path, error)
+        with pytest.raises(SecureWriteError):
+            CacheStore(path)
+        assert not path.exists()
+
     @pytest.mark.parametrize("failure", [
         PermissionError(13, "Permission denied"),
         sqlite3.OperationalError("database is locked"),

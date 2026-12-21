@@ -1599,6 +1599,37 @@ class TestAnIndexThatCouldNotBeReadIsNotWritten:
         with pytest.raises(TextIndexError, match="delete it and run"):
             TextIndexStore(garbage)
 
+    @pytest.mark.parametrize("look", ["as it is here", "as POSIX fails it"])
+    def test_an_index_whose_folder_is_a_file_cannot_be_opened(
+        self, tmp_path, monkeypatch, look,
+    ):
+        """Unreadable on every platform, not an unsafe destination on some.
+
+        Linux and macOS fail the look at the destination itself with
+        ``ENOTDIR``, before the marker is read; that is reproduced here
+        wherever the tests run.
+        """
+        import os
+
+        from worsaga.textindex import IndexUnreadableError
+
+        (tmp_path / "taken").write_text("a file, where a folder would go")
+        index_path = tmp_path / "taken" / "search.db"
+        if look == "as POSIX fails it":
+            real = os.lstat
+
+            def _lstat(target, *args, **kwargs):
+                if Path(target) == index_path:
+                    raise NotADirectoryError(20, "Not a directory")
+                return real(target, *args, **kwargs)
+
+            monkeypatch.setattr(os, "lstat", _lstat)
+        with pytest.raises(IndexUnreadableError, match="not a folder"):
+            TextIndexStore(index_path)
+        assert (tmp_path / "taken").read_text() == (
+            "a file, where a folder would go"
+        )
+
     def test_a_folder_nobody_has_made_yet_is_made(self, tmp_path):
         index_path = tmp_path / "not" / "made" / "yet" / "search.db"
         result = build_text_index(_MutableClient(), index_path=index_path)

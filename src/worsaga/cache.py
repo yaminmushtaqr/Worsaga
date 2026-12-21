@@ -113,7 +113,11 @@ from worsaga.principal import (
     scopes_for_origin,
 )
 from worsaga.redact import REDACTED, decoded_readings, redact_text
-from worsaga.secureio import _refuse_unsafe_destination, ensure_private_file
+from worsaga.secureio import (
+    SecureWriteError,
+    _refuse_unsafe_destination,
+    ensure_private_file,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -506,7 +510,19 @@ def _open_store(
     do; nothing of this build's is written until the marker has been
     read, and the permissions are left alone until then too.
     """
-    _refuse_unsafe_destination(path)
+    try:
+        _refuse_unsafe_destination(path)
+    except SecureWriteError as exc:
+        if not isinstance(exc.__cause__, NotADirectoryError):
+            raise
+        # A folder on the way to the store is a file. Windows reports
+        # that as nothing there and the version read below names the
+        # cause; POSIX refuses this look itself (``ENOTDIR``), so the same
+        # store was unreadable on one platform and an unsafe destination
+        # on the other. The read is left to answer for both, and should
+        # the path have become reachable in between, the refusal stands.
+        stored_schema_version(path)
+        raise
     recovering = False
     try:
         version = stored_schema_version(path)
