@@ -264,6 +264,20 @@ class TestTheMcpServer:
             _PLANTED[_number(name)][2]
         )
 
+    @pytest.mark.parametrize("blank", ["   ", "\t"], ids=repr)
+    def test_a_refused_file_named_only_by_its_module_is_called_that(
+        self, monkeypatch, blank,
+    ):
+        """A file name of spaces is no name: the file would be saved under
+        the module's, and the refusal says that one, not the spaces."""
+        monkeypatch.delenv(downloadpolicy.RISKY_DOWNLOADS_ENV, raising=False)
+        material = {"file_name": blank, "module_name": "Week Three.exe", "mime_type": ""}
+
+        refused = mcp_server._refused_file(material, action="saved")
+
+        assert refused is not None and refused["reason"] == "program"
+        assert refused["error"].startswith("Week Three.exe is a program")
+
     def test_the_person_running_the_server_can_allow_them(
         self, tmp_path, monkeypatch,
     ):

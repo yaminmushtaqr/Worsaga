@@ -1089,9 +1089,11 @@ class TestMacosSuccessIsWhatLaunchdLists:
             raise OSError(28, "No space left on device")
 
         real_replace = autosync.os.replace
+        tried = []
 
         def _no_way_back(source, destination):
             if Path(destination) == autosync.autosync_record_path():
+                tried.append((Path(source), Path(destination)))
                 raise PermissionError(13, "Permission denied")
             return real_replace(source, destination)
 
@@ -1099,6 +1101,11 @@ class TestMacosSuccessIsWhatLaunchdLists:
         monkeypatch.setattr(autosync.os, "replace", _no_way_back)
         with patch.object(autosync, "_run", side_effect=launchctl):
             result = install_autosync(60)
+        # The way back was tried - the set-aside record over the live one -
+        # and failed; only then is the record still called stale.
+        assert tried == [
+            (autosync._stale_record_path(), autosync.autosync_record_path()),
+        ]
         assert result["installed"] is False
         assert result["record_stale"] is True
         assert "invalidated" in result["record_error"]

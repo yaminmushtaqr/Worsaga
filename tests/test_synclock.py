@@ -344,6 +344,48 @@ class TestAFolderUnderALocksName:
         assert lock.acquire() is False
         assert lock.skipped_reason == SKIPPED_UNAVAILABLE
         assert where.is_dir()
+        # What is in the way, and that moving it is the remedy - not a
+        # directory to make writable.
+        message = lock.unavailable_message()
+        assert "has the sync lock's name" in message
+        assert "moved out of the way" in message
+
+    def test_what_windows_answers_says_the_same(self, tmp_path, monkeypatch):
+        """Access denied for the create, as Windows answers it for a
+        folder: the folder is still what is in the way."""
+        from worsaga import synclock
+
+        where = tmp_path / "sync.lock"
+        where.mkdir()
+
+        def _denied(path, **kwargs):
+            raise PermissionError(13, "Access is denied", str(path))
+
+        monkeypatch.setattr(synclock, "open_new_private_file", _denied)
+        lock = SyncLock(SITE, tmp_path / "cache.db", path=where, required=True)
+
+        assert lock.acquire() is False
+        assert lock.skipped_reason == SKIPPED_UNAVAILABLE
+        assert where.is_dir()
+        message = lock.unavailable_message()
+        assert "has the sync lock's name" in message
+        assert "can be written to" not in message
+
+    def test_access_denied_with_nothing_there_is_still_a_folder_to_fix(
+        self, tmp_path, monkeypatch,
+    ):
+        """Guards the guard: no folder in the way, so the folder above is
+        what cannot be written."""
+        from worsaga import synclock
+
+        def _denied(path, **kwargs):
+            raise PermissionError(13, "Access is denied", str(path))
+
+        monkeypatch.setattr(synclock, "open_new_private_file", _denied)
+        lock = SyncLock(SITE, tmp_path / "cache.db", required=True)
+
+        assert lock.acquire() is False
+        assert "can be written to" in lock.unavailable_message()
 
 
 class TestOwnershipToken:

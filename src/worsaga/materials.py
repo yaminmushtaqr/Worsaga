@@ -827,14 +827,21 @@ def _repeatable_file_name(file_name: str, *, fallback: str) -> str:
 def material_display_name(material: dict, *, fallback: str = "download") -> str:
     """Return what a progress line may call *material*.
 
-    Its file name, or the module's name when it has none, through the
-    same scrub the saved file and the returned record get
-    (:func:`_repeatable_file_name`), with the same *fallback* for a name
-    that cannot be shown. A line printed before the download starts is
-    still a line somebody reads, and it used to quote the name exactly
-    as the server sent it.
+    Its file name, or the module's name when it has none - a name of
+    spaces alone is none, as the file is saved and read under the
+    module's then (:func:`_named`) - through the same scrub the saved
+    file and the returned record get (:func:`_repeatable_file_name`),
+    with the same *fallback* for a name that cannot be shown. A line
+    printed before the download starts is still a line somebody reads,
+    and it used to quote the name exactly as the server sent it.
     """
-    name = material.get("file_name") or material.get("module_name") or ""
+    name = next(
+        (
+            each for each in (material.get("file_name"), material.get("module_name"))
+            if _named(each)
+        ),
+        "",
+    )
     return _repeatable_file_name(name, fallback=fallback)
 
 

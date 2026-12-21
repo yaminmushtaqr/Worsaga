@@ -481,6 +481,19 @@ class SyncLock:
             fd = open_new_private_file(self.path, mode=PRIVATE_FILE_MODE)
         except FileExistsError:
             return "exists"
+        except PermissionError as exc:
+            # Windows refuses the exclusive create of an existing folder as
+            # access denied, where POSIX says something is there. Told
+            # apart here, so the folder is judged as POSIX has it judged
+            # (:meth:`_read_holder`) and said to be in the way, not taken
+            # for a directory that cannot be written.
+            try:
+                mode = os.lstat(self.path).st_mode
+            except OSError:
+                mode = None
+            if mode is not None and not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+                return "exists"
+            return self._unavailable(exc)
         except OSError as exc:
             return self._unavailable(exc)
         try:

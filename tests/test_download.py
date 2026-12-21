@@ -836,6 +836,9 @@ class TestADownloadThatWorkedDoesNotRepeatTheNameEither:
         assert result["file_name"] == "Week_Three"
         assert os.listdir(tmp_path) == ["Week_Three"]
         assert extraction_file_name(material) == "Week_Three"
+        # And what the progress line calls it is that module, not spaces.
+        assert material_display_name(material).startswith("Week")
+        assert material_display_name(material, fallback="material").startswith("Week")
 
     @pytest.mark.parametrize("name,listed,file_type", [
         ("token=answer.txt", "token=***.txt", "txt"),
