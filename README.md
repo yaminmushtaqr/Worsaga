@@ -530,15 +530,21 @@ the words Moodle sent, so the row is adopted quietly rather than compared
 and reported as a change nobody made.
 
 The scrub reaches every row it can read, and **deletes the ones it
-cannot**. A grade row whose stored JSON will not parse, or will not
-re-encode once scrubbed, is removed rather than left in place: skipping it
-would leave its words in the file with the migration recorded as done, so
-nothing would ever come back for them. Nothing is lost that was usable —
-such a row is not inert but actively harmful, because reading a category
-decodes every row it selects, so one unreadable row can make reads of that
-category fail outright. Rows that parse are never deleted, whatever shape
-they are in. It takes corruption or truncation from outside Worsaga to
-produce an unreadable row, because every row Worsaga writes is valid JSON.
+cannot**. A grade row whose stored JSON will not parse is removed rather
+than left in place: skipping it would leave its words in the file with the
+migration recorded as done, so nothing would ever come back for them.
+Nothing is lost that was usable — such a row is not inert but actively
+harmful, because reading a category decodes every row it selects, so one
+unreadable row can make reads of that category fail outright. It takes
+corruption or truncation from outside Worsaga to produce an unreadable row,
+because every row Worsaga writes is valid JSON.
+
+One kind of row that *does* parse is deleted as well: a grade row or change
+event that carries feedback the scrub cannot take out and write back —
+feedback text that is not valid Unicode, for instance. There is no way to
+keep such a row without keeping the words, so it goes, and the next sync
+fetches the grade again if the course is still yours. A row that parses and
+carries no feedback is never deleted, whatever shape it is in.
 
 A cache written by a *newer* Worsaga is left alone entirely — neither
 migration runs against a format this build cannot be sure it understands.
@@ -566,8 +572,11 @@ itself (`worsaga config` prints both paths), which also removes the current
 data in it, and `worsaga sync` or `worsaga index` then builds a fresh one. A
 store written by 0.8.2 carries that record, so the ordinary upgrade is
 seamless. An older one may not, in which case your cached history or search
-results go quiet until you rebuild them with `worsaga sync` or `worsaga
-index`; the one-line notice printed on the first run afterwards says which.
+results go quiet; the one-line notice printed on the first run afterwards
+says which. `worsaga index` rebuilds the search results in full. `worsaga
+sync` cannot bring the earlier change history back: it starts a fresh
+baseline, reports nothing for that first run, and reports changes again from
+the next one on.
 Reading with no verified account — `worsaga
 changes` and `worsaga search-text` make no network request, so in a fresh
 process there is no account to check against — resolves to the single
@@ -675,6 +684,12 @@ worsaga index ECON101 --week 3         # index one week of one course
 worsaga search-text "price elasticity" # search — offline, ranked, snippets
 worsaga search-text tax --course ECON101 --limit 5
 ```
+
+`worsaga index` exits **1** when nothing could be indexed — the index
+refused the write, no account could be verified, or no course could be
+fetched — and 0 otherwise; a build that could not read some courses prints
+its warnings and exits 0. With `--json` the same verdict is in the `outcome`
+field (`success`, `partial`, or `failed`, the last with a `failure_reason`).
 
 `worsaga study-pack` exports a single Markdown document for a teaching week:
 deterministic study notes, a materials overview, and the full extracted

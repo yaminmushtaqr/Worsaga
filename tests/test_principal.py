@@ -2880,8 +2880,15 @@ class TestOnlyAFinishedCourseSupersedesItsOlderDocuments:
     course that was rebuilt in full.
     """
 
-    def _deferred_build(self, path, monkeypatch, **build):
-        """Run one build while the keying pass cannot land; then let it."""
+    def _deferred_build(self, path, monkeypatch, *, dies=None, **build):
+        """Run one build while the keying pass cannot land; then let it.
+
+        Returns the build's result. A build that raises fails the test,
+        unless the test says the build is meant to die and with what
+        (*dies*, matched against the message): a builder that crashed
+        for some other reason must not go on to satisfy assertions about
+        what a finished one left behind.
+        """
         _legacy_index(path)
         client = build.pop("client", None) or _CourseFilesClient()
         del client.files[101]["week2.txt"]
@@ -2889,18 +2896,24 @@ class TestOnlyAFinishedCourseSupersedesItsOlderDocuments:
             monkeypatch, TextIndexStore, "_namespace_documents_locked",
         )
         try:
+            if dies is not None:
+                with pytest.raises(RuntimeError, match=dies):
+                    build_text_index(client, index_path=path, **build)
+                return None
             result = build_text_index(client, index_path=path, **build)
-        except RuntimeError as exc:
-            result = exc
-        monkeypatch.undo()
+        finally:
+            monkeypatch.undo()
+        assert isinstance(result, dict) and "outcome" in result
         return result
 
     def test_a_course_filter_leaves_the_other_course_searchable(
         self, tmp_path, monkeypatch,
     ):
         path = tmp_path / "search.db"
-        self._deferred_build(path, monkeypatch, course_id=101)
+        result = self._deferred_build(path, monkeypatch, course_id=101)
 
+        assert result["outcome"] == "success"
+        assert [c["course_shortname"] for c in result["courses"]] == ["ECON101"]
         # CS210 was never looked at: its documents are adopted, not hidden.
         assert _hits(path, "binary")
         # ECON101 was rebuilt in full: current text in, withdrawn text out.
@@ -2914,8 +2927,11 @@ class TestOnlyAFinishedCourseSupersedesItsOlderDocuments:
         self, tmp_path, monkeypatch,
     ):
         path = tmp_path / "search.db"
-        self._deferred_build(path, monkeypatch, course_id=101, week=1)
+        result = self._deferred_build(
+            path, monkeypatch, course_id=101, week=1,
+        )
 
+        assert result["outcome"] == "success"
         assert _hits(path, "binary")
         assert _hits(path, "elasticity")
         # Not reconciled yet, exactly as after an ordinary upgrade...
@@ -3117,8 +3133,9 @@ class TestOnlyAFinishedCourseSupersedesItsOlderDocuments:
         path = tmp_path / "search.db"
         client = _CourseFilesClient()
         client.failing_files = {"week1.txt"}
-        self._deferred_build(path, monkeypatch, client=client)
+        result = self._deferred_build(path, monkeypatch, client=client)
 
+        assert result["files_failed"] == 1
         # The only copy of week1 the index has is the older one.
         assert _hits(path, "elasticity")
         assert _hits(path, "binary")
@@ -3129,9 +3146,10 @@ class TestOnlyAFinishedCourseSupersedesItsOlderDocuments:
         path = tmp_path / "search.db"
         client = _CourseFilesClient()
         client.crash_on = "lecture1.txt"
-        result = self._deferred_build(path, monkeypatch, client=client)
+        self._deferred_build(
+            path, monkeypatch, client=client, dies="the process died here",
+        )
 
-        assert isinstance(result, RuntimeError)
         assert _hits(path, "binary")
         assert _hits(path, "elasticity")
         assert _hits(path, "marginal") == []

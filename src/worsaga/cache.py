@@ -1442,14 +1442,23 @@ class CacheStore:
         re-encode is the same case for the same reason: the words are in
         there and cannot be written back out without them.
 
-        **A payload that decodes cleanly is never deleted, whatever shape
-        it is.** "Unreadable" has to mean unreadable, not unfamiliar. A
-        list, a string, a number, a JSON ``null`` — none of them can carry
-        a ``feedback`` key, so there is nothing here to remove and no
-        privacy argument for removing it, and a shape this build does not
-        recognise is as likely to be a later Worsaga's as it is to be
-        corruption. Destroying somebody's rows to tidy up a format
-        disagreement is not a trade this migration gets to make.
+        **A payload that decodes cleanly and carries no feedback is never
+        deleted, whatever shape it is.** "Unreadable" has to mean
+        unreadable, not unfamiliar. A list, a string, a number, a JSON
+        ``null`` — none of them can carry a ``feedback`` key, so there is
+        nothing here to remove and no privacy argument for removing it,
+        and a shape this build does not recognise is as likely to be a
+        later Worsaga's as it is to be corruption. Destroying somebody's
+        rows to tidy up a format disagreement is not a trade this
+        migration gets to make.
+
+        That leaves exactly one readable row this method deletes: one
+        that *does* carry feedback and cannot be scrubbed and written
+        back — its feedback will not hash, or what is left will not
+        encode (:meth:`_scrubbed_grade_row`). It decoded, so it is not
+        "unreadable"; it is deleted for the same reason an unreadable
+        row is, which is that the words are in it and there is no way to
+        keep the row without keeping them.
 
         The fingerprint is rewritten to the current shape only when the
         stored payload can be *proved* to be the one its fingerprint was

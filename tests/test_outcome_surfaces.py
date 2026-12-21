@@ -796,6 +796,10 @@ class TestCliIndexExitCode:
     def test_structured_modes_carry_the_outcome_and_the_exit_code(
         self, capsys, flag, reason,
     ):
+        if flag == "--yaml":
+            # An optional extra: without it the command explains how to
+            # install it, which is not what this test is about.
+            pytest.importorskip("yaml")
         failed = _index_result(
             "failed", failure_reason=reason,
             write_refused=reason == "write_refused",

@@ -1822,18 +1822,28 @@ def build_search_index(
     on failed fetches, and never from week-scoped builds). Tokens and
     authenticated URLs are never stored.
 
-    The result carries an ``outcome``: ``"success"`` (every course asked
-    for was read, which includes finding nothing new), ``"partial"``
+    The result carries an ``outcome``: ``"success"`` (no course that was
+    tried failed, which includes finding nothing new), ``"partial"``
     (``courses_failed`` courses could not be read - see ``warnings``), or
     ``"failed"`` (nothing could be indexed, so the zero counts mean "the
-    build did not happen", not "nothing changed"). A failed build also
-    carries ``failure_reason``: ``write_refused`` (the local index was
-    written by a newer Worsaga and takes nothing from this one;
-    ``write_refused`` is ``true`` and no request was made),
-    ``unverified_account`` (no Moodle account could be verified), or
-    ``fetch_failed`` (no course's contents could be fetched). Files that
-    fail individually are counted in ``files_failed`` and do not change
-    the outcome.
+    build did not happen", not "nothing changed"). Success is not the
+    same as finished: when ``budget_exhausted`` is ``true`` the file
+    budget stopped the run early, later files and courses were not
+    reached, and calling again continues from there. ``courses`` lists
+    the courses this run actually read.
+
+    A failed build also carries ``failure_reason``: ``write_refused``
+    (the local index was written by a newer Worsaga, or could not be
+    read, and takes nothing from this build; ``write_refused`` is
+    ``true`` and no request was made), ``unverified_account`` (no Moodle
+    account could be verified), or ``fetch_failed`` (the course list, or
+    every course's contents, could not be fetched). A ``fetch_failed``
+    result adds ``failure_class`` - ``auth``, ``network``,
+    ``rate_limited``, ``service_disabled`` or ``other`` - which says
+    whether retrying later can help. Files that fail individually,
+    including one whose text could not be extracted at all, are counted
+    in ``files_failed``, keep whatever the index already held for them,
+    and do not change the outcome.
 
     Parameters
     ----------

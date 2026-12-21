@@ -2055,11 +2055,12 @@ def _fail_sync(result: dict) -> None:
     """
     reason = result.get("warnings") or []
     if result.get("write_refused"):
-        # Everything was fetched; the local store was what refused. Saying
-        # "nothing could be fetched" here would send the user to check a
-        # connection and a token that are both working, and the actual
-        # remedy — upgrade, or point at a different store — is in the
-        # warning printed immediately below.
+        # Nothing was asked of Moodle: the local store was what refused,
+        # and it is asked before the first request. Saying "nothing could
+        # be fetched" here would send the user to check a connection and
+        # a token that were never tried, and the actual remedy — upgrade,
+        # or point at a different store — is in the warning printed
+        # immediately below.
         print(
             "Error: the sync could not be saved - nothing was written to "
             "the local cache.",

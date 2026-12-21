@@ -1296,8 +1296,11 @@ def build_text_index(
     :func:`worsaga.sync.run_sync`, because zero counts alone cannot tell
     a build that found nothing new from a build that did not happen:
 
-    - ``success`` — every course asked for was read (which includes
-      finding nothing to index);
+    - ``success`` — no course that was tried failed (which includes
+      finding nothing to index). Not the same as finished: with
+      ``budget_exhausted`` set, the file budget stopped the run before
+      the later files and courses were reached, and ``courses`` lists
+      the ones this run did read;
     - ``partial`` — some courses' contents could not be fetched
       (``courses_failed`` says how many);
     - ``failed`` — nothing could be indexed at all, with a
