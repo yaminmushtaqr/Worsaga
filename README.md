@@ -296,10 +296,12 @@ worsaga --json courses
 worsaga --json deadlines
 ```
 
-YAML output is optional:
+YAML output is optional. It needs the `yaml` extra, added the way this copy
+of Worsaga was installed: `worsaga update` says which way that was and gives
+the command, which you run with `"worsaga[mcp,yaml]"` in place of
+`"worsaga[mcp]"`. Then:
 
 ```
-pip install "worsaga[yaml]"
 worsaga --yaml courses
 ```
 

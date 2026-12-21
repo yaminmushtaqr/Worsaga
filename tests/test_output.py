@@ -33,8 +33,21 @@ def test_render_yaml_requires_pyyaml_when_missing():
         return real_import(name)
 
     with patch("importlib.import_module", side_effect=_fake_import):
-        with pytest.raises(RuntimeError, match="worsaga\\[yaml\\]"):
+        with pytest.raises(RuntimeError, match="worsaga\\[mcp,yaml\\]") as raised:
             render_yaml({"a": 1})
+    # A bare "pip install" adds the extra to whichever Python "pip" means,
+    # which is not this copy's for a pipx, uv tool or user install.
+    # `worsaga update` says how this copy was installed, and the command
+    # for that.
+    assert "worsaga update" in str(raised.value)
+    assert "pip install" not in str(raised.value)
+
+
+def test_the_mcp_servers_install_hint_does_not_assume_pip():
+    from worsaga import mcp_server
+
+    assert "worsaga update" in mcp_server.__doc__
+    assert "pip install" not in mcp_server.__doc__
 
 
 def test_render_structured_rejects_both_json_and_yaml():

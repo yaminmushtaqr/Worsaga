@@ -45,7 +45,9 @@ Tools behind a capability (see below):
       export_study_pack                                        [materials]
     - build_search_index                                            [index]
 
-Requires the ``mcp`` extra: pip install worsaga[mcp]
+Requires the ``mcp`` extra, ``worsaga[mcp]``. ``worsaga update`` says how
+this copy was installed and gives the command that installs it with the
+extra for that installer.
 
 Demo mode: run with ``WORSAGA_DEMO=1`` to serve built-in fake course
 data without Moodle credentials or network access.

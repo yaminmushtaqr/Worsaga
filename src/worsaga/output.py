@@ -34,7 +34,10 @@ def render_yaml(payload: Any) -> str:
         yaml = importlib.import_module("yaml")
     except ImportError as exc:
         raise RuntimeError(
-            'YAML output requires PyYAML. Install it with: pip install "worsaga[yaml]"'
+            "YAML output requires PyYAML, which the yaml extra installs. Run "
+            "`worsaga update` to see how this copy was installed and the "
+            'command that upgrades it, and run that command with "worsaga[mcp,yaml]" '
+            'in place of "worsaga[mcp]".'
         ) from exc
     return yaml.safe_dump(payload, sort_keys=False, allow_unicode=True).rstrip()
 
