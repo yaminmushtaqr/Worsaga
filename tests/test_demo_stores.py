@@ -259,6 +259,28 @@ class TestEveryDemoReaderAgrees:
         assert not real_cache.exists()
 
 
+class TestTheDemoFlagReachesNothingReal:
+    """``--demo`` on the command line, with ``WORSAGA_DEMO`` unset."""
+
+    def test_auto_sync_status_reads_the_demo_cache(
+        self, tmp_path, real_cache, monkeypatch, capsys,
+    ):
+        from worsaga import autosync
+
+        run_sync(DemoMoodleClient())
+        monkeypatch.setattr(
+            autosync, "autosync_record_path", lambda: tmp_path / "autosync.json",
+        )
+        monkeypatch.setattr(autosync, "autosync_platform", lambda: "linux")
+        monkeypatch.setattr(autosync.shutil, "which", lambda name: None)
+
+        main(["--demo", "--json", "auto-sync", "status"])
+        status = json.loads(capsys.readouterr().out)
+
+        assert status.get("last_sync_at")
+        assert not real_cache.exists()
+
+
 class TestOneRuleForBothStores:
     def test_the_cache_and_the_index_derive_their_sibling_the_same_way(
         self, tmp_path,

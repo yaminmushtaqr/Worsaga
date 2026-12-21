@@ -385,20 +385,21 @@ def _stage_existing_record() -> tuple[bool, str | None]:
     return True, None
 
 
-def _local_client() -> Any | None:
+def _local_client(demo: bool = False) -> Any | None:
     """Build the configured (or demo) client, or None if that fails.
 
     Configuration only — building a client makes no network request.
     Used for the two things this module wants to know about the local
     account without going online: which site it is, and whether an
-    identity has already been verified in this process.
+    identity has already been verified in this process. *demo* is the
+    command line's ``--demo``, which the environment does not carry.
     """
     try:
         from worsaga.client import MoodleClient
         from worsaga.config import MoodleConfig
         from worsaga.demo import DemoMoodleClient, demo_mode_enabled
 
-        if demo_mode_enabled():
+        if demo or demo_mode_enabled():
             return DemoMoodleClient()
         return MoodleClient(MoodleConfig.load())
     except Exception:
@@ -924,8 +925,11 @@ def _linux_state() -> tuple[str, str | None, dict[str, Any]]:
     return "unknown", f"unexpected LoadState '{load_state or '?'}'", {}
 
 
-def autosync_status() -> dict[str, Any]:
+def autosync_status(*, demo: bool = False) -> dict[str, Any]:
     """Report whether the background sync is registered (read-only).
+
+    *demo* reads the last sync from demo mode's own cache, as a demo
+    command does everywhere else.
 
     ``state`` is three-valued: ``"installed"`` (the scheduler
     affirmatively lists the job), ``"absent"`` (the scheduler answered
@@ -986,7 +990,7 @@ def autosync_status() -> dict[str, Any]:
         if not shutil.which("systemctl"):
             result["method"] = "none"
             result["error"] = "systemctl not found; cannot inspect user systemd"
-            _attach_last_sync(result)
+            _attach_last_sync(result, demo=demo)
             return result
         result["method"] = "systemd-user"
         state, error, extra = _linux_state()
@@ -1011,11 +1015,11 @@ def autosync_status() -> dict[str, Any]:
             expected = sync_command()
             if not _same_command(record.get("command"), expected):
                 result["expected_command"] = expected
-    _attach_last_sync(result)
+    _attach_last_sync(result, demo=demo)
     return result
 
 
-def _attach_last_sync(result: dict[str, Any]) -> None:
+def _attach_last_sync(result: dict[str, Any], *, demo: bool = False) -> None:
     """Attach the site's most recent sync time and outcome, read-only.
 
     The timestamp covers **any** sync — manual or scheduled; the cache
@@ -1035,7 +1039,7 @@ def _attach_last_sync(result: dict[str, Any]) -> None:
         from worsaga.cache import read_last_sync_at
         from worsaga.syncstate import read_site_state
 
-        client = _local_client()
+        client = _local_client(demo)
         if client is None:
             return
         # The timestamp is per account (every cached row is), so it is

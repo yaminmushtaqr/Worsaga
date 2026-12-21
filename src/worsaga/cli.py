@@ -3136,7 +3136,7 @@ def cmd_autosync(args: argparse.Namespace) -> None:
     if args.force_local and args.action != "remove":
         raise ValueError("--force-local only applies to the 'remove' action")
     if args.action == "status":
-        result = autosync_status()
+        result = autosync_status(demo=_demo_mode(args))
         if _emit_data(args, result):
             return
         labels = {"installed": "installed", "absent": "not installed",
