@@ -1937,6 +1937,44 @@ class TestScheduledSyncStatusForAHost:
         assert printed["record"]["principal_userid"] == 999
         assert printed["record"]["command"][0] == str(tmp_path / "python.exe")
 
+    def test_a_launchd_folder_that_cannot_be_entered(self, tmp_path, monkeypatch):
+        """On macOS the report looks for the launchd file itself, and the
+        look raises when the folder holding it may not be entered - before
+        there is a report to copy, so the error went to the host whole,
+        and it names the file under the user's home directory."""
+        from worsaga import autosync
+
+        launch_agents = tmp_path / "Library" / "LaunchAgents"
+
+        class _BehindAFolderNobodyMayEnter:
+            def __str__(self):
+                return str(launch_agents / "worsaga.plist")
+
+            def is_file(self):
+                raise PermissionError(13, "Permission denied", str(self))
+
+        monkeypatch.setattr(autosync, "autosync_platform", lambda: "macos")
+        monkeypatch.setattr(
+            autosync, "_macos_plist_path", _BehindAFolderNobodyMayEnter,
+        )
+        monkeypatch.setattr(
+            autosync, "autosync_record_path", lambda: tmp_path / "none.json",
+        )
+        with pytest.raises(PermissionError):
+            autosync.autosync_status()
+
+        status = mcp_server.get_autosync_status()
+        received = call_through_a_client(mcp_server, "get_autosync_status")
+
+        assert received.isError is False
+        for answer in (status, received.structuredContent):
+            assert answer["state"] == "unknown"
+            assert answer["installed"] is False
+            assert "'worsaga auto-sync status'" in answer["error"]
+        shown = [received.structuredContent, [b.text for b in received.content]]
+        assert _names_no_local_path(shown, launch_agents, tmp_path)
+        assert "worsaga.plist" not in json.dumps(shown)
+
 
 class TestMissingConfiguration:
     """``get_changes`` makes no request, so it is often the first tool an

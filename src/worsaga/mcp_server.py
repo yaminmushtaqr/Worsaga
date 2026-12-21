@@ -204,6 +204,7 @@ from worsaga.sections import (
     section_names,
     week_not_found_message,
 )
+from worsaga.autosync import autosync_platform
 from worsaga.autosync import autosync_status as _autosync_status
 from worsaga.notices import announce_third_party_collection
 from worsaga.principal import PrincipalMismatchError, known_principal
@@ -2759,6 +2760,11 @@ _AUTOSYNC_RECORD_UNREADABLE = (
     "The local auto-sync record could not be read or is not valid, so the "
     "interval and command it holds are not available."
 )
+_AUTOSYNC_FILES_UNREADABLE = (
+    "The scheduler's files could not be looked at, so whether a scheduled "
+    "sync is registered is not known. 'worsaga auto-sync status' prints "
+    "the detail in the user's terminal."
+)
 
 
 def _scheduled_sync_for_a_host(status: dict[str, Any]) -> dict[str, Any]:
@@ -2828,9 +2834,24 @@ def get_autosync_status() -> dict[str, Any]:
     earlier install is still there. The Moodle account an install was
     made for is never reported, and a record that could not be read is
     said to be unreadable without naming it; ``worsaga auto-sync status``
-    shows the user all of that in their own terminal.
+    shows the user all of that in their own terminal. Where the
+    scheduler's own files could not be looked at, ``state`` is
+    ``"unknown"`` and ``error`` says so, without naming them.
     """
-    return _scheduled_sync_for_a_host(_autosync_status())
+    try:
+        status = _autosync_status()
+    except OSError:
+        # The report looks at files of the scheduler's before it exists,
+        # and that look can fail - on macOS, a LaunchAgents folder this
+        # user may not enter - in the operating system's words, which
+        # name the file. There is no report to copy, only that.
+        return {
+            "platform": autosync_platform(),
+            "installed": False,
+            "state": "unknown",
+            "error": _AUTOSYNC_FILES_UNREADABLE,
+        }
+    return _scheduled_sync_for_a_host(status)
 
 
 @tool(
