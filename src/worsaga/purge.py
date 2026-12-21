@@ -596,8 +596,9 @@ def _collision_text(
 ) -> str:
     return (
         f"{first[1]} and {second[1]} are the same file ({second[2]}), so "
-        "removing one would remove the other. Nothing was touched. Point "
-        "the variable that moved one of them at a place of its own"
+        "writing or removing either would reach the other. Nothing was "
+        "touched. Point the variable that moved one of them at a place of "
+        "its own"
     )
 
 
