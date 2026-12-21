@@ -497,6 +497,66 @@ class TestInstallWindows:
         assert record["jitter_seconds"] == 0
 
 
+def _systemd_exec_start_argv(line):
+    """Read an ``ExecStart=`` value back into argv, by systemd's rules.
+
+    Written from systemd.service(5) ("Command lines"), systemd.syntax(7)
+    and systemd.unit(5) ("Specifiers"), and from what config_parse_exec()
+    does with the first word: a quote may only open a word and the word
+    ends with it; backslash escapes are C-style inside quotes and out;
+    "%%" is a percent sign and no other specifier is expected here;
+    "$NAME" would be substituted unless the program carries the ":"
+    prefix; and the program, once unquoted, may hold no quote of either
+    kind, no backslash, no DEL and no control character, or the line is
+    refused. Raises AssertionError for anything systemd would refuse or
+    read differently. Nothing here imports Worsaga.
+    """
+    escapes = {"\\": "\\", '"': '"', "'": "'", "n": "\n", "t": "\t"}
+    words, i = [], 0
+    while i < len(line):
+        if line[i] in " \t":
+            i += 1
+            continue
+        word, quote = "", None
+        if line[i] in "\"'":
+            quote, i = line[i], i + 1
+        while i < len(line):
+            ch = line[i]
+            if quote and ch == quote:
+                i += 1
+                assert i == len(line) or line[i] in " \t", line
+                break
+            if not quote and ch in " \t":
+                break
+            assert quote or ch not in "\"'", f"a quote inside a word: {line}"
+            if ch == "\\":
+                assert line[i + 1] in escapes, line
+                word, i = word + escapes[line[i + 1]], i + 2
+                continue
+            word, i = word + ch, i + 1
+        else:
+            assert not quote, f"unbalanced quote: {line}"
+        words.append(word)
+    program = words[0]
+    prefixes = set()
+    while program and program[0] in "-@:+!":
+        prefixes.add(program[0])
+        program = program[1:]
+    argv = [program, *words[1:]]
+    for index, word in enumerate(argv):
+        assert "%" not in word.replace("%%", ""), f"a specifier: {word}"
+        word = word.replace("%%", "%")
+        if ":" not in prefixes:
+            assert "$" not in word, f"would be substituted: {word}"
+        argv[index] = word
+    program = argv[0]
+    assert program.startswith("/"), program
+    assert not any(
+        ch in "\"'\\\x7f" or ord(ch) < 32 for ch in program
+    ), f"systemd refuses the program {program!r}"
+    return argv
+
+
 class TestSystemdQuoting:
     """An interpreter's path, written so systemd reads it back unchanged.
 
@@ -529,11 +589,75 @@ class TestSystemdQuoting:
         line = self._exec_start("/home/user/My Study %h/bin/python")
         assert line == f'"/home/user/My Study %%h/bin/python" {self.TAIL}'
 
-    def test_a_single_quote_makes_the_item_double_quoted(self):
-        # A quote may only open an item; left bare in the middle of one
-        # it is not a character systemd promises to keep.
+    @pytest.mark.parametrize("interpreter", [
+        "/home/o'brien/.venv/bin/python",
+        '/srv/say "hi"/bin/python',
+        "/srv/back\\slash/bin/python",
+    ])
+    def test_an_interpreter_systemd_will_not_name_runs_through_env(
+        self, interpreter,
+    ):
+        # Quoting is not enough for the program itself: systemd refuses
+        # one whose path holds a quote of either kind or a backslash,
+        # however it is written. As an argument to env it is fine.
+        line = self._exec_start(interpreter)
+        assert line.startswith("/usr/bin/env ")
+        assert _systemd_exec_start_argv(line) == [
+            "/usr/bin/env", interpreter, "-P", "-m", "worsaga.cli",
+            "sync", "--quiet", "--unattended",
+        ]
+
+    def test_a_single_quote_is_kept_inside_double_quotes(self):
         line = self._exec_start("/home/o'brien/.venv/bin/python")
-        assert line == f'"/home/o\'brien/.venv/bin/python" {self.TAIL}'
+        assert line == (
+            f'/usr/bin/env "/home/o\'brien/.venv/bin/python" {self.TAIL}'
+        )
+
+    def test_env_and_a_dollar_sign_together(self):
+        # The prefix belongs to the program, which is env now.
+        line = self._exec_start("/home/o'brien/$x/bin/python")
+        assert line.startswith(":/usr/bin/env ")
+        assert _systemd_exec_start_argv(line)[:2] == [
+            "/usr/bin/env", "/home/o'brien/$x/bin/python",
+        ]
+
+    @pytest.mark.parametrize("interpreter", [
+        # env would read the path as a variable to set.
+        "/home/o'brien/a=b/bin/python",
+        # Nothing carries a control character through a unit file.
+        "/home/user/new\nline/bin/python",
+    ])
+    def test_a_path_no_unit_can_run_is_refused(self, interpreter):
+        with pytest.raises(ValueError, match="systemd"):
+            self._exec_start(interpreter)
+
+    @pytest.mark.parametrize("interpreter", [
+        "/home/user/.venv/bin/python",
+        "/home/user/My Study/bin/python",
+        "/home/user/50% done/bin/python",
+        "/home/user/dir$1/.venv/bin/python",
+        "/home/o'brien/.venv/bin/python",
+    ])
+    def test_every_line_reads_back_as_the_command(self, interpreter):
+        command = [interpreter, "-c", autosync._SAFE_PATH_PROGRAM, "sync"]
+        argv = _systemd_exec_start_argv(autosync._systemd_exec_start(command))
+        if argv[0] == "/usr/bin/env":
+            argv = argv[1:]
+        assert argv == command
+
+    def test_install_says_so_instead_of_writing_a_unit_systemd_refuses(
+        self, linux, monkeypatch,
+    ):
+        monkeypatch.setattr(
+            autosync, "sync_command",
+            lambda: ["/home/o'brien/a=b/bin/python", "-P", "-m", "worsaga.cli"],
+        )
+        with patch.object(autosync.shutil, "which",
+                          return_value="/usr/bin/systemctl"):
+            result = install_autosync(30, dry_run=True)
+        assert result["installed"] is False
+        assert "systemd" in result["error"]
+        assert not [a for a in result["actions"] if "write" in a]
 
     def test_a_double_quote_and_a_backslash_are_escaped(self):
         assert autosync._systemd_quote('a"b') == '"a\\"b"'

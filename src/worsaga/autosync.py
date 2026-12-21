@@ -586,6 +586,20 @@ def _systemd_quote(part: str) -> str:
     return text
 
 
+#: What systemd refuses in the program to execute however it is quoted:
+#: either quote, a backslash, DEL and the control characters. The manual
+#: does not list them; config_parse_exec() checks the unquoted program
+#: with string_is_safe(), which rejects exactly these.
+_SYSTEMD_UNSAFE_PROGRAM = frozenset("\"'\\\x7f") | {
+    chr(code) for code in range(1, 32)
+}
+
+#: The program a unit runs when the interpreter's own path is one systemd
+#: will not take as a program. It is only an argument then, and an
+#: argument may hold any of those once quoted.
+_SYSTEMD_ENV = "/usr/bin/env"
+
+
 def _systemd_exec_start(command: list[str]) -> str:
     """Render *command* as the value of ``ExecStart=``.
 
@@ -596,11 +610,36 @@ def _systemd_exec_start(command: list[str]) -> str:
     (the interpreter's path). The documented way to have no substitution
     at all is the ``:`` prefix on the executable, so a command with a
     ``$`` anywhere gets that and its text is left exactly as it is.
+
+    An interpreter path systemd will not take as the program (see
+    :data:`_SYSTEMD_UNSAFE_PROGRAM`; an apostrophe in a home directory is
+    the likely one) is started through ``/usr/bin/env`` instead, with the
+    absolute path as env's first argument. Two paths cannot be written at
+    all, and raise ValueError: one that still needs env and has an ``=``
+    in it, which env would take for a variable to set, and one with a
+    control character, which no line of a unit file can carry.
     """
-    if not any("$" in part for part in command):
-        return " ".join(_systemd_quote(part) for part in command)
     first, *rest = command
-    return " ".join(_systemd_quote(part) for part in [":" + first, *rest])
+    if any(
+        ch in _SYSTEMD_UNSAFE_PROGRAM and ch not in "\"'\\"
+        for part in command for ch in part
+    ):
+        raise ValueError(
+            "the scheduled command contains a control character, which "
+            "a systemd unit file cannot hold"
+        )
+    if any(ch in _SYSTEMD_UNSAFE_PROGRAM for ch in first):
+        if "=" in first:
+            raise ValueError(
+                f"systemd will not run {first} as a program, and through "
+                f"{_SYSTEMD_ENV} the '=' in it would be read as a variable "
+                "to set. Install Worsaga in an environment whose path has "
+                "no quote or backslash in it"
+            )
+        command = [_SYSTEMD_ENV, first, *rest]
+    if any("$" in part for part in command):
+        command = [":" + command[0], *command[1:]]
+    return " ".join(_systemd_quote(part) for part in command)
 
 
 # ── Install ──────────────────────────────────────────────────────
@@ -750,10 +789,15 @@ def install_autosync(
         unit_dir = _linux_unit_dir()
         service_path = unit_dir / f"{LINUX_UNIT}.service"
         timer_path = unit_dir / f"{LINUX_UNIT}.timer"
-        service = _LINUX_SERVICE_TEMPLATE.format(
-            exec_start=_systemd_exec_start(command)
-        )
         result["method"] = "systemd-user"
+        try:
+            exec_start = _systemd_exec_start(command)
+        except ValueError as exc:
+            # Refused here, before anything is written: a unit systemd
+            # will not load is a job that never runs, reported nowhere.
+            result["error"] = str(exc)
+            return result
+        service = _LINUX_SERVICE_TEMPLATE.format(exec_start=exec_start)
         result["jitter_seconds"] = jitter_seconds(result["method"])
         timer = _LINUX_TIMER_TEMPLATE.format(
             interval_minutes=interval_minutes,
