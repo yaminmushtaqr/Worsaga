@@ -1191,6 +1191,7 @@ def run_sync(
     categories: str | Sequence[str] | None = None,
     store_feedback: bool | None = None,
     index_path: str | Path | None = None,
+    pause_on_unusable_state: bool = False,
 ) -> dict[str, Any]:
     """Sync metadata into the local cache and return detected changes.
 
@@ -1214,6 +1215,13 @@ def run_sync(
     *and* collect the narrower :data:`UNATTENDED_SYNC_CATEGORIES` by
     default. Foreground runs always attempt, because a successful one is
     what closes the circuit.
+
+    ``pause_on_unusable_state=True`` stops a foreground run where an
+    unattended one stops for a sync state file that cannot be used
+    (``state_unreadable``), and for nothing else: an open circuit does
+    not stop it. For a run an agent asks for, which may be asked for
+    again and again with nobody watching, and with nothing able to record
+    a rejected token nothing would ever turn it away.
 
     ``categories`` overrides that default either way — a comma-separated
     string or a sequence of names, validated by
@@ -1254,7 +1262,7 @@ def run_sync(
         no circuit, and with nothing recordable in it, it would let every
         unattended run go back to the site with a token it had rejected.
         """
-        if not unattended or is_demo:
+        if not (unattended or pause_on_unusable_state) or is_demo:
             return None
         problem = state_problem()
         if problem is not None:
@@ -1274,6 +1282,8 @@ def run_sync(
                 categories=selected,
                 extra={"state_unreadable": True},
             )
+        if not unattended:
+            return None
         blocked = circuit_state(origin)
         if blocked is None:
             return None

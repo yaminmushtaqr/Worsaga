@@ -1905,6 +1905,86 @@ class TestWhatAHostIsToldAboutAStoreAWriterCannotUse:
             )
 
 
+class TestSyncNowPausesOnAStateFileItCannotUse:
+    """With nothing able to record a rejected token, nothing stops the next
+    call presenting it, so ``sync_now`` makes no request; an open circuit
+    it still goes through, since a sync that works is what closes it."""
+
+    SITE = "https://moodle.test.invalid"
+
+    def _client(self):
+        from test_mcp_server import _FakeClient
+
+        class _CountingMoodle(_FakeClient):
+            """A real site's client as far as a sync can tell."""
+
+            base_url = self.SITE
+            is_demo = False
+            verified_userid = 4242
+            course_fetches = 0
+
+            def get_courses(self):
+                self.course_fetches += 1
+                return super().get_courses()
+
+            def enrolled_course_ids(self):
+                return frozenset(int(course["id"]) for course in self._courses)
+
+        return _CountingMoodle()
+
+    def _call(self, server, client):
+        from test_mcp_server import call_through_a_client
+
+        with patch.object(server, "_get_client", return_value=client):
+            received = call_through_a_client(
+                server, "sync_now", {"categories": "files"},
+            )
+        assert received.isError is False
+        return received
+
+    @pytest.mark.parametrize("spoiled", ["not-json", "folder-is-a-file"])
+    def test_it_makes_no_request_and_names_no_place(
+        self, spoiled, server_with, tmp_path, monkeypatch,
+    ):
+        from test_mcp_server import _names_no_local_path
+        from worsaga import syncstate
+
+        server = server_with("sync")
+        if spoiled == "not-json":
+            state = syncstate.sync_state_path()
+            state.parent.mkdir(parents=True, exist_ok=True)
+            state.write_text("{bad", encoding="utf-8")
+        else:
+            blocker = tmp_path / "state-is-a-file"
+            blocker.write_text("x", encoding="utf-8")
+            monkeypatch.setenv("WORSAGA_STATE_DIR", str(blocker))
+        client = self._client()
+
+        received = self._call(server, client)
+
+        answer = received.structuredContent
+        assert answer["error_code"] == "sync_paused"
+        assert "no request was made" in answer["error"]
+        assert "worsaga purge --state --yes" in answer["error"]
+        assert client.course_fetches == 0
+        shown = [answer, [part.text for part in received.content]]
+        assert _names_no_local_path(shown, tmp_path)
+
+    def test_an_open_circuit_is_still_gone_through(self, server_with):
+        from worsaga.syncstate import circuit_state, record_outcome
+
+        server = server_with("sync")
+        record_outcome(self.SITE, "failed", failure_class="auth", now=10)
+        client = self._client()
+
+        answer = self._call(server, client).structuredContent
+
+        assert "error_code" not in answer
+        assert answer["outcome"] == "success"
+        assert client.course_fetches == 1
+        assert circuit_state(self.SITE) is None
+
+
 class TestACategoryNameIsNeverSentBack:
     """What was typed where a category belongs is answered, not repeated.
 

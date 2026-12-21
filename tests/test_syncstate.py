@@ -995,6 +995,61 @@ class TestAStateFileThatCannotBeUsed:
         assert result["outcome"] == "success"
         assert read_site_state(SITE)["last_outcome"] == "success"
 
+    def test_a_run_an_agent_asks_for_stops_too(self, tmp_path):
+        path = self._plant("{bad")
+        client = _CountingClient()
+
+        result = run_sync(
+            client, cache_path=tmp_path / "cache.db",
+            pause_on_unusable_state=True,
+        )
+
+        assert result["outcome"] == "failed"
+        assert result["state_unreadable"] is True
+        assert client.course_fetches == 0
+        assert path.read_text(encoding="utf-8") == "{bad"
+
+    def test_an_agent_s_run_still_goes_through_an_open_circuit(self, tmp_path):
+        """Guards the guard: a sync that works is what closes the circuit."""
+        record_outcome(SITE, "failed", failure_class="auth", now=10)
+        client = _CountingClient()
+
+        result = run_sync(
+            client, cache_path=tmp_path / "cache.db",
+            pause_on_unusable_state=True,
+        )
+
+        assert result["outcome"] == "success"
+        assert client.course_fetches == 1
+        assert circuit_state(SITE) is None
+
+    def test_an_agent_s_run_reads_the_file_again_under_the_lock(
+        self, tmp_path, monkeypatch,
+    ):
+        """Spoiled while the run takes the sync lock: it is seen there."""
+        from worsaga import sync as sync_module
+
+        real_acquire = sync_module.SyncLock.acquire
+        state_lock = syncstate.state_lock_path()
+
+        def acquire(self):
+            if self.path != state_lock:
+                state_file = syncstate.sync_state_path()
+                state_file.parent.mkdir(parents=True, exist_ok=True)
+                state_file.write_text("{bad", encoding="utf-8")
+            return real_acquire(self)
+
+        monkeypatch.setattr(sync_module.SyncLock, "acquire", acquire)
+        client = _CountingClient()
+
+        result = run_sync(
+            client, cache_path=tmp_path / "cache.db",
+            pause_on_unusable_state=True,
+        )
+
+        assert result["state_unreadable"] is True
+        assert client.course_fetches == 0
+
     def test_a_watch_cycle_is_refused_the_same_way(self, tmp_path):
         from worsaga.watch import run_watch
 

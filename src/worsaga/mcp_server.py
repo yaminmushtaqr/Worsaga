@@ -2629,7 +2629,13 @@ def sync_now(
 
     While another Worsaga process is already syncing this site, this
     returns ``{"error", "error_code": "sync_in_progress"}`` and makes no
-    requests, rather than fetching every course a second time.
+    requests, rather than fetching every course a second time. While the
+    sync state file cannot be used, it returns ``{"error", "error_code":
+    "sync_paused"}`` and makes no requests either: a rejected token could
+    not be recorded, so nothing would stop the next call presenting it.
+    A sync paused because the site rejected the token is not one of
+    these; this call still makes it, since a sync that works is what
+    ends that pause.
 
     A cache that takes nothing from the run gives a ``"failed"`` result
     with ``write_refused: true`` and one warning saying why: a newer
@@ -2734,6 +2740,11 @@ def sync_now(
             store_feedback=(
                 None if store_feedback is None else bool(store_feedback)
             ),
+            # An open circuit does not stop this run, which is how a
+            # fixed token closes it. A state file that cannot be used
+            # does: nothing could record a rejection, so nothing would
+            # ever stop an agent that asks again and again.
+            pause_on_unusable_state=True,
         )
     except PrincipalMismatchError:
         return _store_problem("cache", "other_account")
@@ -2760,6 +2771,21 @@ def sync_now(
         return {
             "error": (result.get("warnings") or ["another sync is running"])[0],
             "error_code": "sync_in_progress",
+            "site": result.get("site", ""),
+        }
+    if result.get("state_unreadable"):
+        # The run's own warning names the file; this does not.
+        return {
+            "error": (
+                "syncing is paused and no request was made: Worsaga's sync "
+                "state file cannot be read, or is not Worsaga's record, so "
+                "a token the site has rejected could not be recorded and "
+                "nothing would stop the next sync presenting it again. Ask "
+                "the user to run 'worsaga purge --state --yes', or to fix "
+                "or delete that file ('worsaga config' says where it is); "
+                "a 'worsaga sync' they start themselves still runs"
+            ),
+            "error_code": "sync_paused",
             "site": result.get("site", ""),
         }
     result = _for_a_host(result, "cache", client, path_key="cache_path")
