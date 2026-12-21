@@ -5046,7 +5046,10 @@ def cmd_setup(args: argparse.Namespace) -> None:
     # Non-interactive mode: all required args provided on CLI
     setup_url = getattr(args, "url", None) or getattr(args, "setup_url", None)
     setup_token = getattr(args, "token", None) or getattr(args, "setup_token", None)
-    setup_userid = getattr(args, "userid", None) or getattr(args, "setup_userid", None)
+    # Given at all, 0 included: present, not true.
+    userid_given = any(
+        getattr(args, dest, None) is not None for dest in ("userid", "setup_userid")
+    )
 
     if _demo_mode(args):
         # Demo mode uses no credentials, and the real ones — the config
@@ -5059,7 +5062,7 @@ def cmd_setup(args: argparse.Namespace) -> None:
         )
 
     if getattr(args, "setup_move_to_keyring", False):
-        if setup_url or setup_token or setup_userid is not None or (
+        if setup_url or setup_token or userid_given or (
             getattr(args, "setup_save_to", "auto") != "auto"
         ):
             _setup_fail(
@@ -5196,7 +5199,12 @@ def cmd_setup(args: argparse.Namespace) -> None:
                 file=sys.stderr,
             )
             sys.exit(1)
-        userid_raw = input("User ID (press Enter to auto-detect): ").strip()
+        # A user id given as a flag was checked above and is the answer,
+        # taken as it is when setup asks nothing.
+        userid_raw = (
+            "" if userid_given
+            else input("User ID (press Enter to auto-detect): ").strip()
+        )
     except EOFError:
         # stdin reached EOF mid-prompt (piped, closed, or the Windows NUL
         # device, whose isatty() lies). Fail cleanly with a pointer to the
@@ -5220,7 +5228,7 @@ def cmd_setup(args: argparse.Namespace) -> None:
         print("Error: token is required.", file=sys.stderr)
         sys.exit(1)
 
-    userid_override: int | None = None
+    userid_override: int | None = setup_userid
     if userid_raw:
         try:
             userid_override = whole_userid(userid_raw)
@@ -5868,6 +5876,10 @@ def _main(argv: list[str] | None = None) -> None:
     if getattr(args, "json", False) and getattr(args, "yaml", False):
         parser.error("--json and --yaml cannot be used together")
 
+    if args.command == "setup":
+        # Checked as typed before the token is read from standard input or
+        # anything is asked: a user id no account has ends setup first.
+        _setup_userid(args)
     _apply_token_source(args, parser)
     # Every check that ends in a usage error has passed. What the line
     # registered by its shape alone is settled now: a folder named like a

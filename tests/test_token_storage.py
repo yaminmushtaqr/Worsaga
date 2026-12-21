@@ -2448,6 +2448,81 @@ class TestAUserIdNoAccountHas:
         assert not config_path.exists()
 
     @pytest.mark.parametrize("before_setup", [False, True], ids=["setup-flag", "top-level-flag"])
+    def test_refused_before_the_token_is_read_from_standard_input(
+        self, memory_store, site_answers, config_path, monkeypatch, capsys,
+        before_setup,
+    ):
+        read = []
+        monkeypatch.setattr(
+            "worsaga.cli._read_token_from_stdin",
+            lambda: read.append(True) or STORE_TOKEN,
+        )
+        flag = ["--userid", "-5"]
+        rest = ["--url", SITE, "--token-stdin"]
+        argv = [*flag, "setup", *rest] if before_setup else ["setup", *rest, *flag]
+
+        code, _, err = _run(argv, capsys)
+
+        assert code == 1
+        assert "must be a whole number" in err
+        assert read == []
+        site_answers.assert_not_called()
+        assert not config_path.exists()
+
+    @pytest.mark.parametrize("before_setup", [False, True], ids=["setup-flag", "top-level-flag"])
+    @pytest.mark.parametrize("typed", ["0_0", "0"])
+    def test_moving_the_token_takes_no_user_id_not_even_zero(
+        self, memory_store, config_path, monkeypatch, capsys, typed,
+        before_setup,
+    ):
+        """0 is a number like any other here: given, it is refused, where
+        the move once went ahead as though none had been given."""
+        moved = []
+        monkeypatch.setattr(
+            "worsaga.cli.move_token_to_store", lambda: moved.append(True) or {},
+        )
+        _write(config_path, url=SITE, userid=42, token=FILE_TOKEN)
+        flag = ["--userid", typed]
+        argv = (
+            [*flag, "setup", "--move-to-keyring"] if before_setup
+            else ["setup", "--move-to-keyring", *flag]
+        )
+
+        code, _, err = _run(argv, capsys)
+
+        assert code == 1
+        assert "must be a whole number" in err or "takes no" in err
+        assert moved == []
+        assert json.loads(config_path.read_text())["token"] == FILE_TOKEN
+
+    @pytest.mark.parametrize("before_setup", [False, True], ids=["setup-flag", "top-level-flag"])
+    def test_guided_setup_takes_the_flag_and_does_not_ask_again(
+        self, memory_store, config_path, monkeypatch, capsys, before_setup,
+    ):
+        """The site reports another id; the one given is the one saved."""
+        monkeypatch.setattr("worsaga.cli._stdin_is_interactive", lambda: True)
+        monkeypatch.setattr(
+            "worsaga.cli.test_connection", lambda cfg: {"userid": 999},
+        )
+        asked = []
+        replies = iter([SITE])
+
+        def answer(prompt=""):
+            asked.append(prompt)
+            return next(replies)
+
+        monkeypatch.setattr("builtins.input", answer)
+        monkeypatch.setattr("getpass.getpass", lambda prompt="": STORE_TOKEN)
+        flag = ["--userid", "7"]
+        argv = [*flag, "setup"] if before_setup else ["setup", *flag]
+
+        code, _, err = _run(argv, capsys)
+
+        assert code == 0, err
+        assert not any("User ID" in prompt for prompt in asked), asked
+        assert json.loads(config_path.read_text())["userid"] == 7
+
+    @pytest.mark.parametrize("before_setup", [False, True], ids=["setup-flag", "top-level-flag"])
     def test_a_whole_number_given_as_a_flag_is_saved(
         self, memory_store, site_answers, config_path, capsys, before_setup,
     ):
