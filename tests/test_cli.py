@@ -835,7 +835,7 @@ class TestUpdateCommand:
         # not being its package.
         installed = tmp_path / "repo"
         (installed / "src" / "worsaga").mkdir(parents=True)
-        running = installed / ".claude" / "worktrees" / "another" / "src" / "worsaga"
+        running = installed / "worktrees" / "another" / "src" / "worsaga"
         running.mkdir(parents=True)
         env = _Environment(tmp_path, direct_url=self._editable(installed))
         install, advice = self._advice(env.facts(package_dir=running))
