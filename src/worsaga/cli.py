@@ -97,6 +97,8 @@ from worsaga.materials import (
     extract_material_content,
     extract_materials,
     get_section_materials,
+    listed_file_urls,
+    listed_raw_contents,
     material_display_name,
     match_section,
     search_course_content,
@@ -2164,7 +2166,10 @@ def cmd_contents(args: argparse.Namespace) -> None:
     if args.week is not None:
         contents = [s for s in contents if match_section(s, args.week)]
 
-    payload = contents if getattr(args, "raw", False) else _normalize_contents(contents)
+    payload = (
+        listed_raw_contents(contents) if getattr(args, "raw", False)
+        else _normalize_contents(contents)
+    )
     if _emit_data(args, payload):
         return
     if not contents:
@@ -2206,7 +2211,7 @@ def cmd_materials(args: argparse.Namespace) -> None:
         materials = extract_materials(sections, course_id, base_url=client.base_url)
 
     payload = (
-        materials if getattr(args, "include_file_urls", False)
+        listed_file_urls(materials) if getattr(args, "include_file_urls", False)
         else strip_file_urls(materials)
     )
     if _emit_data(args, payload):

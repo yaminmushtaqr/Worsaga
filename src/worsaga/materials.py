@@ -354,6 +354,42 @@ def _listed_key(key: str) -> str:
     return sanitize_key(key) if _hides_a_credential(key) else key
 
 
+def listed_file_name(name: object) -> object:
+    """Return a file name the server chose, as a listing may carry it.
+
+    Replaced only when it hides a credential behind percent-escapes
+    (:func:`_hides_a_credential`), by :func:`_repeatable_file_name`: the
+    same name the file is saved under, which keeps a plain extension so
+    the file is still recognised for what it is. Every other name, text
+    or not, comes back exactly as given (:func:`_listed_name_and_key`
+    says why).
+
+    The one rule for every place a course file's name is listed: the
+    material records and the course map, the files a summary or a study
+    pack reads, and the raw course contents.
+    """
+    if isinstance(name, str) and _hides_a_credential(name):
+        return _repeatable_file_name(name, fallback="download")
+    return name
+
+
+def listed_link(url: object) -> object:
+    """Return a link the server chose, as a raw listing may carry it.
+
+    Empty when it hides a credential behind percent-escapes, which is
+    what :func:`worsaga.redact.redact_url` makes of such a link: there
+    is no span of it to strike, and no link is a better answer than one
+    that hands a credential to whoever follows it. A file's link holds
+    its name, percent-encoded once more, so a name that had to be
+    replaced is in its link too. Every other link comes back exactly as
+    given, and a credential written out in it is struck where it is
+    printed, like any other text.
+    """
+    if isinstance(url, str) and _hides_a_credential(url):
+        return ""
+    return url
+
+
 def _listed_name_and_key(module_id: object, file_info: dict) -> tuple[object, str]:
     """Return a file's ``(file_name, dedupe_key)`` as a record may carry them.
 
@@ -362,19 +398,22 @@ def _listed_name_and_key(module_id: object, file_info: dict) -> tuple[object, st
     then passed through :func:`_listed_key`, so a file whose name cannot
     be shown still has an identity of its own.
 
-    The name is replaced only when it hides a credential behind
-    percent-escapes, by :func:`_repeatable_file_name`: the same name the
-    file is saved under, which keeps a plain extension so the file is
-    still recognised for what it is. A name that merely shows something
-    credential-shaped as written (``lexer_token=int.txt`` is a file
-    name) is left alone: striking it here would take its extension with
-    it, and with that the file's place in the search index.
+    The name goes through :func:`listed_file_name`, which replaces it
+    only when it hides a credential behind percent-escapes. A name that
+    merely shows something credential-shaped as written
+    (``lexer_token=int.txt`` is a file name) is left exactly as built,
+    for two reasons. There is nothing here to mend: whatever prints or
+    stores the name strikes the credential where it stands, and the
+    file saved and the text extracted under it keep their extension
+    (:func:`_repeatable_file_name`). And the name as built is part of
+    the fingerprint the search index compares a file by
+    (:func:`worsaga.textindex.material_fingerprint`), so rewriting it
+    here would make every such file already indexed look changed, to be
+    downloaded and indexed again with nothing changed on the site.
     """
     name = file_info.get("filename", "")
     key = _listed_key(f"{module_id}:{name}:{_dedupe_location_key(file_info)}")
-    if isinstance(name, str) and _hides_a_credential(name):
-        name = _repeatable_file_name(name, fallback="download")
-    return name, key
+    return listed_file_name(name), key
 
 
 # ── Extraction helpers ───────────────────────────────────────────
@@ -835,6 +874,71 @@ def strip_file_urls(materials: list[dict]) -> list[dict]:
         {key: value for key, value in material.items() if key != "file_url"}
         for material in materials
     ]
+
+
+def listed_file_urls(materials: list[dict]) -> list[dict]:
+    """Return copies of material records with each ``file_url`` as listed.
+
+    For a listing that hands the raw links back on request. A link that
+    hides a credential is emptied (:func:`listed_link`); a file whose
+    name had to be replaced holds that name in its link, so without this
+    the opt-in link gave back what the name was withheld for.
+    """
+    return [
+        {
+            key: listed_link(value) if key == "file_url" else value
+            for key, value in material.items()
+        }
+        for material in materials
+    ]
+
+
+#: The fields of Moodle's raw course contents that the listings treat as
+#: a file name or a link, by where they sit: on a module, and on one of
+#: the entries in its ``contents``.
+_RAW_MODULE_FIELDS = {"url": listed_link}
+_RAW_FILE_FIELDS = {"filename": listed_file_name, "fileurl": listed_link}
+
+
+def _with_listed_fields(item: object, rules: dict) -> object:
+    """Return a copy of *item* with each field in *rules* passed through it."""
+    if not isinstance(item, dict):
+        return item
+    return {
+        key: rules[key](value) if key in rules else value
+        for key, value in item.items()
+    }
+
+
+def listed_raw_contents(sections: list) -> list:
+    """Return Moodle's course contents as a raw listing may show them.
+
+    The reply as Moodle sent it, with one change: every file name and
+    link in it goes through the rule the other listings use
+    (:func:`listed_file_name`, :func:`listed_link`). Asking for the raw
+    reply asks for its shape, not for a credential every other listing
+    of the same course withholds. Copied, never changed in place, and
+    anything not shaped like a section, a module or a file entry is
+    passed on as it is.
+    """
+    listed = []
+    for section in sections:
+        modules = section.get("modules") if isinstance(section, dict) else None
+        if not isinstance(modules, list):
+            listed.append(section)
+            continue
+        listed_modules = []
+        for module in modules:
+            module = _with_listed_fields(module, _RAW_MODULE_FIELDS)
+            contents = module.get("contents") if isinstance(module, dict) else None
+            if isinstance(contents, list):
+                module["contents"] = [
+                    _with_listed_fields(entry, _RAW_FILE_FIELDS)
+                    for entry in contents
+                ]
+            listed_modules.append(module)
+        listed.append({**section, "modules": listed_modules})
+    return listed
 
 
 def candidate_summary(material: dict, index: int) -> dict:

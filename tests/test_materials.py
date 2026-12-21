@@ -1,11 +1,15 @@
 """Tests for course content traversal and material discovery."""
 
+import copy
+import json
 import re
 import urllib.parse
 
 import pytest
 
 from worsaga.config import MoodleConfig
+from worsaga.demo import DEMO_BASE_URL, DemoMoodleClient
+from worsaga.extraction import FILE_PRIORITY
 from worsaga.materials import (
     _sanitize_filename,
     _token_free_url_key,
@@ -13,9 +17,11 @@ from worsaga.materials import (
     extract_materials,
     extract_week_number,
     get_section_materials,
+    listed_raw_contents,
     match_section,
     search_course_content,
 )
+from worsaga.sections import get_downloadable_files
 
 
 # ── Fixtures: realistic Moodle section data ──────────────────────
@@ -880,16 +886,14 @@ class TestWhatARecordCarries:
     def test_every_other_name_and_key_is_exactly_as_it_was_built(self, name):
         """Pinned, because the stores find a file's row by this text.
 
-        They file it under ``course:key`` through one mapping, so a key
-        built differently here is a row they do not hold: the file is
-        indexed again and announced as new. A key that shows a credential
-        as written is left as built too. Cleaning it here would land on
-        the same row, since the leading ids stay outside the digest, but
-        it is struck wherever it is printed or stored, and a listing
-        rewrites only what nothing further out can mend. And a name struck
-        here loses its extension with the value (``lexer_token=int.txt``
-        would read ``lexer_token=***``), which is how the index decides
-        a file can be read at all.
+        They file it under ``course:key`` through one mapping. A key that
+        shows a credential as written is left as built: cleaning it here
+        would land on the same row, since the leading ids stay outside the
+        digest, but it is struck wherever it is printed or stored, and a
+        listing rewrites only what nothing further out can mend. The name
+        is part of the fingerprint the search index compares a file by, so
+        a name rewritten here would make every such file already indexed
+        look changed.
         """
         sections = _course_with(_file(name))
         (record,) = extract_materials(sections, COURSE_ID)
@@ -954,6 +958,132 @@ class TestWhatARecordCarries:
         assert record["file_name"] == "download.pdf"
         # A key is read whatever its length, and this one holds nothing.
         assert record["dedupe_key"] == f"7001:{name}:/pluginfile.php/0/f.pdf"
+
+
+# ── Every other place a file's name or link is listed ────────────
+
+
+class _HiddenNameDemoClient(DemoMoodleClient):
+    """The demo site with a week of its own in ECON101, holding one file.
+
+    The file's name hides the configured token behind two layers of
+    percent-escapes, and its link is built from the name the way Moodle
+    builds one, so the link holds the name too.
+    """
+
+    NAME = f"answers-{_escaped(KEY_SECRET, 2)}.txt"
+    ADDRESS = (
+        f"{DEMO_BASE_URL}/webservice/pluginfile.php/990021/mod_resource/"
+        f"content/1/{urllib.parse.quote(NAME)}"
+    )
+    BODY = b"A market fails when a price leaves out a cost somebody else pays."
+
+    def get_course_contents(self, course_id):
+        sections = super().get_course_contents(course_id)
+        if int(course_id) == 101:
+            sections.append({
+                "id": 990020, "name": "Week 6 - Market Failures", "section": 6,
+                "summary": "", "modules": [{
+                    "id": 990021, "name": "Problem Set 6 key",
+                    "modname": "resource",
+                    "url": f"{DEMO_BASE_URL}/mod/resource/view.php?id=990021",
+                    "contents": [{
+                        "type": "file", "filename": self.NAME, "filepath": "/",
+                        "fileurl": self.ADDRESS, "filesize": len(self.BODY),
+                        "mimetype": "text/plain", "timemodified": 1000,
+                    }],
+                }],
+            })
+        return sections
+
+    def download_file(self, fileurl, **kwargs):
+        if fileurl == self.ADDRESS:
+            return self.BODY
+        return super().download_file(fileurl, **kwargs)
+
+
+class TestEveryOtherListingOfTheFile:
+    """The paths that read a file's name and link from the course contents.
+
+    Discovery replaces a name that hides a credential, and these never
+    went through it: a summary and a study pack printed the name as
+    progress and wrote it into the pack, and the two raw listings handed
+    back the name and the link that holds it.
+    """
+
+    @pytest.fixture(autouse=True)
+    def configured(self, monkeypatch):
+        from worsaga import cli
+
+        MoodleConfig(url="https://moodle.example.com", token=KEY_SECRET)
+        monkeypatch.setattr(cli, "DemoMoodleClient", _HiddenNameDemoClient)
+
+    @staticmethod
+    def _run(capsys, *argv: str):
+        from worsaga.cli import main
+
+        main(["--demo", *argv])
+        return capsys.readouterr()
+
+    def test_the_files_a_summary_or_a_pack_reads_are_listed_by_the_same_rule(self):
+        modules = _HiddenNameDemoClient().get_course_contents(101)[-1]["modules"]
+        (listed,) = get_downloadable_files(modules)
+        assert listed["filename"] == "download.txt"
+        # Still fetched from where it is, and still read as text.
+        assert listed["fileurl"] == _HiddenNameDemoClient.ADDRESS
+        assert listed["priority"] == FILE_PRIORITY[".txt"]
+
+    @pytest.mark.parametrize("argv", [
+        ("summary", "ECON101", "--week", "6"),
+        ("study-pack", "ECON101", "--week", "6", "--stdout"),
+        ("--json", "study-pack", "ECON101", "--week", "6", "--stdout"),
+    ], ids=["summary", "pack", "pack json"])
+    def test_a_summary_and_a_pack_do_not_repeat_the_name(self, capsys, argv):
+        captured = self._run(capsys, *argv)
+        shown = captured.out + captured.err
+        assert "download.txt" in shown
+        assert not _gives_up(shown, KEY_SECRET), shown
+
+    def test_the_raw_contents_hold_neither_the_name_nor_its_link(self, capsys):
+        captured = self._run(capsys, "--json", "contents", "ECON101", "--raw")
+        assert not _gives_up(captured.out + captured.err, KEY_SECRET)
+        shown = json.loads(captured.out)
+        (entry,) = shown[-1]["modules"][0]["contents"]
+        assert entry["filename"] == "download.txt"
+        assert entry["fileurl"] == ""
+        # Everything else is the reply exactly as Moodle sent it.
+        sent = _HiddenNameDemoClient().get_course_contents(101)
+        assert shown[:-1] == sent[:-1]
+        assert {**entry, "filename": "", "fileurl": ""} == {
+            **sent[-1]["modules"][0]["contents"][0], "filename": "", "fileurl": "",
+        }
+
+    def test_the_links_given_on_request_do_not_hold_the_name(self, capsys):
+        captured = self._run(
+            capsys, "--json", "materials", "ECON101", "--include-file-urls",
+        )
+        assert not _gives_up(captured.out + captured.err, KEY_SECRET)
+        records = json.loads(captured.out)
+        (hidden,) = [r for r in records if r["module_id"] == 990021]
+        assert hidden["file_url"] == "" and hidden["file_name"] == "download.txt"
+        # Every other link is given exactly as before.
+        others = [r for r in records if r["module_id"] != 990021]
+        sent = {
+            entry["fileurl"]
+            for section in _HiddenNameDemoClient().get_course_contents(101)
+            for module in section.get("modules", [])
+            for entry in module.get("contents", [])
+        }
+        assert others and all(r["file_url"] in sent for r in others)
+
+    def test_the_raw_contents_are_copied_and_odd_shapes_passed_on(self):
+        sections = _HiddenNameDemoClient().get_course_contents(101)
+        before = copy.deepcopy(sections)
+        odd = ["not a section", {"name": "no modules"}, {"modules": ["x", {}]}]
+        listed = listed_raw_contents(sections + odd)
+        assert sections == before
+        assert listed[-3:] == odd
+        assert listed[-4]["modules"][0]["contents"][0]["filename"] == "download.txt"
 
 
 # ── get_section_materials ────────────────────────────────────────

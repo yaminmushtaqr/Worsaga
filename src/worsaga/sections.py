@@ -16,6 +16,7 @@ import re
 from pathlib import PurePosixPath
 
 from worsaga.extraction import FILE_PRIORITY
+from worsaga.materials import listed_file_name
 
 
 # ── Errors ───────────────────────────────────────────────────────
@@ -172,6 +173,13 @@ def get_downloadable_files(
     Deduplicates by ``(fileurl, filename)``. ``max_files=None`` returns
     everything (callers that apply their own cap use this to count the
     real total first).
+
+    ``filename`` is the name as every listing gives it
+    (:func:`worsaga.materials.listed_file_name`): a summary prints it as
+    progress and a study pack writes it into its Markdown, and a name
+    hiding a credential behind percent-escapes is one neither of their
+    later boundaries can see into. The extension is kept, so the file is
+    still read by the right extractor.
     """
     files: list[dict] = []
     seen_keys: set[str] = set()
@@ -203,7 +211,7 @@ def get_downloadable_files(
             seen_keys.add(key)
 
             files.append({
-                "filename": fname,
+                "filename": listed_file_name(fname),
                 "fileurl": fileurl,
                 "filesize": content.get("filesize", 0),
                 "module_id": mod_id,
