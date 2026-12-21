@@ -123,6 +123,7 @@ import functools
 import json
 import math
 import os
+import re
 import sqlite3
 import sys
 import threading
@@ -163,6 +164,7 @@ from worsaga.config import (
     _find_config_file,
     _load_config_file,
     default_downloads_dir,
+    feedback_key_lock_path,
     feedback_key_path,
 )
 from worsaga.controls import strip_control_sequences
@@ -388,22 +390,29 @@ def _config_locations() -> list[tuple[str, str]]:
     """Return each configuration location a message can name, with its name.
 
     Worsaga's own config file, the folder it is in, the feedback key kept
-    beside it, and a credentials file ``WORSAGA_CREDS_PATH`` names. Each in
-    every spelling a message can carry it in: as ``str`` writes it, with
-    the backslashes an operating-system error's ``repr`` doubles, and
-    with forward slashes. Longest first, so a file is named before the
-    folder that holds it.
+    beside it and the lock taken while the key is written, and a
+    credentials file ``WORSAGA_CREDS_PATH`` names. Each in every spelling
+    a message can carry it in: as ``str`` writes it, with the backslashes
+    an operating-system error's ``repr`` doubles, and with forward
+    slashes. Longest first, so a file is named before the folder that
+    holds it, and the lock, whose name is the key's with more after it,
+    before the key.
     """
     named: dict[str, str] = {}
 
-    def add(path: Path, name: str) -> None:
+    def add(path: Path, name: str, *, said_as: str = "") -> None:
         for spelling in (
             str(path), str(path).replace("\\", "\\\\"), path.as_posix(),
         ):
             if len(spelling) > 3:
-                named.setdefault(spelling, name)
+                named.setdefault(said_as + spelling, name)
 
     try:
+        lock = feedback_key_lock_path()
+        # The key's messages say "the lock <path>", which with the path
+        # named alone read "the lock the feedback key's lock".
+        add(lock, "the feedback key's lock", said_as="the lock ")
+        add(lock, "the feedback key's lock")
         add(feedback_key_path(), "the feedback key file")
         own = Path(_config.DEFAULT_CONFIG_PATH)
         add(own, "Worsaga's config file")
@@ -1101,6 +1110,51 @@ def _may_name_a_place(message: str) -> bool:
     return "/" in message or "\\" in message
 
 
+#: An absolute path on this machine, as a message spells it: a drive
+#: letter that is not the end of a word (an address's scheme is), a
+#: network share, or a POSIX path of two parts or more whose first slash
+#: follows neither a word, a scheme, a host nor a "~". A course code
+#: such as ``CS210/STAT120`` and an address are not paths here.
+_LOCAL_PATH = re.compile(
+    r"(?<!\w)[A-Za-z]:[\\/]"
+    r"|(?<![\w\\])\\\\\w"
+    r"|(?<![\w:/.~-])/[^\s/]+/"
+)
+
+#: What a sync or index result says, for a host, in place of a warning
+#: that still names a file on this machine once every location this
+#: module can name is named.
+_NAMES_A_LOCAL_FILE = (
+    "{part}: this failed for a reason that names a file on this computer, "
+    "so it is not repeated here. Running '{command}' in a terminal shows "
+    "it, and 'worsaga config' shows where Worsaga keeps its files."
+)
+
+#: The command whose terminal output says it, by the store a result is for.
+_SAYS_IT_IN_FULL = {"cache": "worsaga sync", "index": "worsaga index"}
+
+
+def _with_no_local_path(text: str, store: str) -> str:
+    """Return *text* with every location named, or fixed words if one is left.
+
+    The locations this module knows are named (see
+    :func:`_without_config_locations`). One it does not know - a store
+    that shares the feedback key's file, where the key says which store
+    and where it is - is not cut out, which would depend on how it is
+    spelt, but the whole sentence is replaced. What it was about is kept
+    when it says so before its first colon and that names no place.
+    """
+    named = _without_config_locations(text)
+    if not _LOCAL_PATH.search(named):
+        return named
+    part, colon, _ = named.partition(": ")
+    if not colon or _LOCAL_PATH.search(part):
+        part = "part of this run"
+    return _NAMES_A_LOCAL_FILE.format(
+        part=part, command=_SAYS_IT_IN_FULL.get(store, "worsaga sync"),
+    )
+
+
 def _for_a_host(result: Any, store: str, client: Any, *, path_key: str) -> Any:
     """Return a sync or index result as a tool may hand it on.
 
@@ -1130,12 +1184,12 @@ def _for_a_host(result: Any, store: str, client: Any, *, path_key: str) -> Any:
     # the place is not. Failed and partial runs alike.
     if isinstance(shown.get("warnings"), list):
         shown["warnings"] = [
-            _without_config_locations(warning)
+            _with_no_local_path(warning, store)
             if isinstance(warning, str) else warning
             for warning in shown["warnings"]
         ]
     if isinstance(shown.get("error"), str):
-        shown["error"] = _without_config_locations(shown["error"])
+        shown["error"] = _with_no_local_path(shown["error"], store)
     if shown.get("write_refused"):
         problem = _store_state(store, client)
         said = [str(warning) for warning in shown.get("warnings") or []]

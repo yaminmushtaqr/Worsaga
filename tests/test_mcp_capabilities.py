@@ -2509,6 +2509,95 @@ class TestWhatAHostIsToldAboutWhereFilesGo:
         assert saved.is_file()
 
 
+class TestWhatASyncSaysAboutTheFeedbackKey:
+    """Through a real client session: a sync's warnings name no place.
+
+    A grades fetch that could not have the feedback key says why in the
+    key's words. The key's own place, and its config folder's, were named
+    for a host already; another location sharing the key's file was quoted
+    as it is, and the key's lock was named by cutting the key's name out
+    of its own, as "the lock the feedback key file.lock".
+    """
+
+    @staticmethod
+    def _synced(server, tmp_path):
+        from test_mcp_server import (
+            _GradesWithFeedback,
+            _names_no_local_path,
+            call_through_a_client,
+        )
+
+        with patch.object(
+            server, "_get_client", return_value=_GradesWithFeedback(),
+        ):
+            received = call_through_a_client(
+                server, "sync_now", {"categories": "grades,deadlines"},
+            )
+        assert received.isError is False
+        shown = [received.structuredContent, [b.text for b in received.content]]
+        assert _names_no_local_path(shown, tmp_path)
+        (said,) = [
+            warning for warning in received.structuredContent["warnings"]
+            if warning.startswith("grades: ")
+        ]
+        return said
+
+    def test_a_key_file_that_is_another_stores_file_is_not_located(
+        self, server_with, tmp_path, monkeypatch,
+    ):
+        # The search index moved somewhere of its own, and that file is
+        # the key file under another name.
+        import os
+
+        from worsaga.config import feedback_key_path
+
+        index = tmp_path / "elsewhere" / "search.db"
+        index.parent.mkdir()
+        index.write_bytes(b"")
+        feedback_key_path().parent.mkdir(parents=True, exist_ok=True)
+        os.link(index, feedback_key_path())
+        monkeypatch.setenv("WORSAGA_INDEX_PATH", str(index))
+        said = self._synced(server_with("sync"), tmp_path)
+        assert "elsewhere" not in said
+        assert "'worsaga sync'" in said
+
+    def test_the_keys_lock_is_named_in_words(self, server_with, tmp_path):
+        # A folder where the lock is made, so no key can be written.
+        from worsaga.config import feedback_key_lock_path
+
+        feedback_key_lock_path().mkdir(parents=True)
+        said = self._synced(server_with("sync"), tmp_path)
+        assert "the feedback key's lock could not be" in said
+        assert "lock the feedback key" not in said
+
+    @pytest.mark.parametrize("warning", [
+        "files: CS210/STAT120: contents fetch failed: the reply was not a list",
+        "deadlines: Moodle API error: see https://moodle.example.com/a/b.php",
+        "grades: the feedback key file could not be read (Permission denied)",
+    ])
+    def test_a_warning_that_names_no_local_file_is_kept(self, warning):
+        assert mcp_server._with_no_local_path(warning, "cache") == warning
+
+    @pytest.mark.parametrize("place", [
+        r"C:\Users\student\stores\search.db",
+        "C:\\\\Users\\\\student\\\\stores\\\\search.db",
+        "/home/student/stores/search.db",
+        r"\\fileserver\share\search.db",
+    ])
+    @pytest.mark.parametrize("store, command", [
+        ("cache", "'worsaga sync'"), ("index", "'worsaga index'"),
+    ])
+    def test_one_that_does_is_replaced_whole(self, place, store, command):
+        said = mcp_server._with_no_local_path(
+            "grades: the feedback key and the search index are the same "
+            f"file ({place}), so writing or removing either would reach "
+            "the other", store,
+        )
+        assert said.startswith("grades: ")
+        assert "student" not in said and "fileserver" not in said
+        assert command in said
+
+
 class TestACourseArgumentAsAHostSendsIt:
     """Through a real client session, before and after the SDK reads it."""
 
