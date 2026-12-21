@@ -2297,6 +2297,88 @@ class TestCliSurface:
         assert install.call_args[0][0] == DEFAULT_INTERVAL_MINUTES
 
 
+class TestDemoModeLeavesTheSchedulerAlone:
+    """A demo has no account, and the scheduled job belongs to the real one.
+
+    An install from demo mode registered a real sync of the configured
+    account, and read its configuration to bind the record; a removal
+    took the real entry away; and a dry run of either read the real
+    configuration or asked the real scheduler. Status only reads, and
+    keeps working.
+    """
+
+    @pytest.fixture
+    def touched(self, windows, monkeypatch):
+        """Every scheduler command and configuration load, in order."""
+        from worsaga.config import MoodleConfig
+
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append(list(argv))
+            return _ok(_TASK_ROW)
+
+        def load(*args, **kwargs):
+            calls.append("MoodleConfig.load")
+            raise AssertionError("demo mode read the real configuration")
+
+        monkeypatch.setattr(autosync, "_run", run)
+        monkeypatch.setattr(MoodleConfig, "load", staticmethod(load))
+        return calls
+
+    @staticmethod
+    def _demo_argv(how, monkeypatch):
+        if how == "env":
+            monkeypatch.setenv("WORSAGA_DEMO", "1")
+            return []
+        return ["--demo"]
+
+    @pytest.mark.parametrize("how", ["flag", "env"])
+    @pytest.mark.parametrize("action", ["install", "remove"])
+    @pytest.mark.parametrize("dry_run", [False, True], ids=["real", "dry-run"])
+    def test_a_change_is_refused_before_anything_is_read(
+        self, touched, monkeypatch, capsys, how, action, dry_run,
+    ):
+        autosync._write_record({
+            "interval_minutes": 30, "method": "schtasks",
+            "command": sync_command(),
+        })
+        before = autosync.autosync_record_path().read_bytes()
+        argv = [
+            *self._demo_argv(how, monkeypatch), "auto-sync", action,
+            *(["--dry-run"] if dry_run else []),
+        ]
+        with pytest.raises(SystemExit) as exc:
+            main(argv)
+        assert exc.value.code == 1
+        assert touched == []
+        assert autosync.autosync_record_path().read_bytes() == before
+        err = capsys.readouterr().err
+        assert f"auto-sync {action}" in err
+        assert "demo mode" in err
+        assert "without --demo" in err
+
+    @pytest.mark.parametrize("how", ["flag", "env"])
+    def test_force_local_removal_is_refused_too(
+        self, touched, monkeypatch, capsys, how,
+    ):
+        autosync._write_record({"interval_minutes": 30, "method": "schtasks"})
+        argv = [*self._demo_argv(how, monkeypatch),
+                "auto-sync", "remove", "--force-local"]
+        with pytest.raises(SystemExit) as exc:
+            main(argv)
+        assert exc.value.code == 1
+        assert touched == []
+        assert autosync.autosync_record_path().exists()
+
+    @pytest.mark.parametrize("how", ["flag", "env"])
+    def test_status_still_reports(self, touched, monkeypatch, capsys, how):
+        main([*self._demo_argv(how, monkeypatch), "auto-sync", "status"])
+        assert "Auto-sync: installed (schtasks)" in capsys.readouterr().out
+        # The listing, and nothing that changes or loads anything.
+        assert touched == [["schtasks", "/Query", "/FO", "CSV", "/NH"]]
+
+
 class TestMcpSurface:
     def test_get_autosync_status(self):
         from worsaga import mcp_server

@@ -3538,6 +3538,18 @@ def _print_shell_note() -> None:
 def cmd_autosync(args: argparse.Namespace) -> None:
     if args.force_local and args.action != "remove":
         raise ValueError("--force-local only applies to the 'remove' action")
+    if args.action != "status" and _demo_mode(args):
+        # The scheduled job is the real account's: it runs a real sync
+        # with the real credentials long after this command is over, and
+        # binding its record reads them. A demo uses no account, so it
+        # neither registers nor removes one, and a dry run would read the
+        # real configuration to preview it. Status only reads.
+        raise ValueError(
+            f"auto-sync {args.action} changes the real scheduled sync of "
+            "the real Moodle account, and demo mode uses no account, so "
+            "nothing was read or changed. Run it without --demo (and with "
+            "WORSAGA_DEMO unset)."
+        )
     if args.action == "status":
         result = autosync_status(demo=_demo_mode(args))
         if _emit_data(args, result):
