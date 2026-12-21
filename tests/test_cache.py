@@ -1575,6 +1575,12 @@ class TestOpeningACurrentCacheWritesNothing:
 
 
 class TestTheReadOnlyLookFindsTheFile:
+    # Pure paths, so that every platform checks the Windows and POSIX
+    # spellings. Python 3.14 deprecates as_uri() on a pure path; the
+    # stores only ever pass a resolved, concrete one.
+    @pytest.mark.filterwarnings(
+        "ignore:.*as_uri.*:DeprecationWarning",
+    )
     @pytest.mark.parametrize("path, uri", [
         (PureWindowsPath(r"\\server\share\dir\cache.db"),
          "file:////server/share/dir/cache.db?mode=ro"),

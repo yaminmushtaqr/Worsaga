@@ -538,7 +538,9 @@ class TestRedactingStream:
             # reached it — dunders are looked up on the type, and neither
             # wrapper defines one — and still does not.
             assert not hasattr(stream, "__enter__")
-            with pytest.raises(TypeError):
+            # Python 3.11 raises TypeError for an object that is not a
+            # context manager; 3.10 raised AttributeError.
+            with pytest.raises((TypeError, AttributeError)):
                 with stream:
                     pass
         finally:
