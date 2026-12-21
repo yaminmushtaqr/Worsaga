@@ -6,8 +6,8 @@ import html
 import re
 from typing import Any
 
-from worsaga.extraction import strip_control_sequences
-from worsaga.redact import redact_url
+from worsaga.controls import cut_text, strip_control_sequences
+from worsaga.redact import redact_text, redact_url
 from worsaga.time_utils import timestamp_to_display, timestamp_to_iso
 
 
@@ -50,22 +50,55 @@ def as_bool(value: Any, default: bool | None = None) -> bool | None:
     return default
 
 
+# Something shaped like a tag: "<", then a letter or one of the characters
+# that open a closing tag, a comment or a declaration, then anything up to
+# the next ">". Text that merely contains angle brackets ("x < y and z >
+# 0") is not a tag and is left alone. The body cannot hold another "<", so
+# an unmatched one is given up at the next and never rescans the rest of
+# the string: a name made of nothing but "<" costs one pass, not one pass
+# per character.
+_TAG_RE = re.compile(r"<[/!?A-Za-z][^<>]*>")
+
+
+def _without_controls(text: str) -> str:
+    """Strip control sequences without disturbing credential redaction.
+
+    The two interfere in both directions. Stripping first can remove the
+    characters a redaction rule keys on: an escape sequence is ``ESC``
+    plus the characters after it, so one placed before ``&token=`` takes
+    the ``&t`` with it and what is left no longer reads as a parameter.
+    Redacting first alone would miss a name that only becomes readable
+    once a control character inside it has gone. So: redact, strip, and
+    redact again. Text with nothing to strip is returned untouched, and is
+    redacted where everything else is, on its way out.
+    """
+    if strip_control_sequences(text) is text:
+        return text
+    return redact_text(strip_control_sequences(redact_text(text)))
+
+
 def clean_text(value: Any, *, limit: int | None = None) -> str:
     """Return compact plain text from a Moodle string or HTML fragment.
 
-    Entities are decoded and tags dropped, then terminal control sequences
-    and the invisible characters that reorder or hide text are removed
-    (:func:`worsaga.extraction.strip_control_sequences`), and whitespace
-    is collapsed last. The order matters: an entity can spell a character
-    this has to remove, so decoding comes first, and a control that stood
-    between two words leaves a break the collapse then tidies.
+    Tags are dropped, then entities are decoded, then terminal control
+    sequences and the invisible characters that reorder or hide text are
+    removed (:func:`worsaga.controls.strip_control_sequences`), and
+    whitespace is collapsed last. Each step is where it is for a reason:
+
+    - tags go before entities are decoded, because Moodle writes a literal
+      ``<`` as ``&lt;``. Decoding first turned ``x &lt; y and z &gt; 0``
+      into something that looked like one long tag, and the middle of the
+      sentence was deleted with it;
+    - controls go after decoding, because an entity can spell a character
+      this has to remove;
+    - the collapse is last, because a control that stood between two words
+      leaves a break for it to tidy.
     """
-    text = html.unescape(str(value or ""))
-    text = re.sub(r"<[^>]+>", " ", text)
-    text = strip_control_sequences(text)
+    text = _TAG_RE.sub(" ", str(value or ""))
+    text = _without_controls(html.unescape(text))
     text = re.sub(r"\s+", " ", text).strip()
     if limit is not None and len(text) > limit:
-        return text[: max(0, limit - 1)].rstrip() + "..."
+        return cut_text(text, max(0, limit - 1)).rstrip() + "..."
     return text
 
 
@@ -80,7 +113,17 @@ def plain_text(value: Any) -> str:
     and the characters that reorder or hide text come out of them like
     anywhere else.
     """
-    return strip_control_sequences(str(value or ""))
+    return _without_controls(str(value or ""))
+
+
+def _link(value: Any) -> str:
+    """Return a Moodle-supplied link with no credential and no controls.
+
+    Redacted on both sides of the stripping, for the reason given in
+    :func:`_without_controls`; here the redaction is the stricter one for
+    links, which withholds a link it cannot make safe.
+    """
+    return redact_url(strip_control_sequences(redact_url(value)))
 
 
 # Cap plain-text section summaries so a pathological inline-styled summary
@@ -212,7 +255,7 @@ def assignment_record(
         "graded": graded,
         "feedback_available": feedback_available,
         "days_left": days_left,
-        "view_url": redact_url(plain_text(view_url)),
+        "view_url": _link(view_url),
     }
 
 
@@ -304,7 +347,7 @@ def forum_discussion_record(
         "unread_count": unread_count,
         "pinned": pinned,
         "locked": locked,
-        "view_url": redact_url(plain_text(view_url)),
+        "view_url": _link(view_url),
     }
 
 
@@ -333,7 +376,11 @@ def notification_record(
     factory, rather than at each of the surfaces that print it.
     """
     return {
-        "id": notification_id,
+        # Moodle sends a number; a caller may pass whatever it was given.
+        "id": (
+            plain_text(notification_id)
+            if isinstance(notification_id, str) else notification_id
+        ),
         "type": plain_text(notification_type),
         "subject": clean_text(subject),
         "body_preview": clean_text(body, limit=180),
@@ -343,7 +390,7 @@ def notification_record(
         "created_iso": timestamp_to_iso(created_at),
         "created_str": timestamp_to_display(created_at),
         "read": read,
-        "view_url": redact_url(plain_text(view_url)),
+        "view_url": _link(view_url),
     }
 
 

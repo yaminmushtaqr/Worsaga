@@ -1,5 +1,7 @@
 """Tests for normalized Worsaga record factories."""
 
+import pytest
+
 from worsaga.models import (
     assignment_record,
     change_record,
@@ -421,3 +423,125 @@ def test_view_url_is_stripped_before_it_is_checked_for_a_credential():
     )
     assert "SECRETVALUE1234" not in record["view_url"]
     _assert_inert(record)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("Theorem x &lt; y and z &gt; 0", "Theorem x < y and z > 0"),
+        ("Week 1 - std::vector&lt;int&gt;", "Week 1 - std::vector<int>"),
+        ("a &lt;b&gt; c", "a <b> c"),
+        ("if x < y and y > z", "if x < y and y > z"),
+        ("3 < 4", "3 < 4"),
+        ("<p>Hello <b>there</b></p>", "Hello there"),
+        ("<br/>line<br />two", "line two"),
+        ("<!-- note -->kept", "kept"),
+        ("&lt;script&gt;alert(1)&lt;/script&gt;", "<script>alert(1)</script>"),
+        ("AT&amp;T &amp;amp; co", "AT&T &amp; co"),
+    ],
+)
+def test_clean_text_drops_real_tags_and_keeps_written_angle_brackets(raw, expected):
+    # Moodle writes a literal "<" as "&lt;". Decoding before the tags were
+    # dropped made the middle of such a sentence look like one long tag.
+    assert clean_text(raw) == expected
+
+
+def test_clean_text_still_removes_a_control_an_entity_spells():
+    assert clean_text("exe&#x202e;txt.pdf and &#8238;more&#xfeff;") == (
+        "exetxt.pdf and more"
+    )
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(lambda: "<" * 40_000, id="brackets"),
+        pytest.param(lambda: "<a" * 20_000, id="open-tags"),
+        pytest.param(lambda: "< " * 20_000, id="spaced-brackets"),
+        pytest.param(lambda: "<a href=" * 5_000 + ">", id="one-closer-at-the-end"),
+    ],
+)
+def test_clean_text_reads_unclosed_brackets_in_one_pass(build):
+    import time
+
+    text = build()
+    started = time.perf_counter()
+    clean_text(text)
+    # Milliseconds. Rescanning from every "<" took two seconds for the
+    # first of these.
+    assert time.perf_counter() - started < 0.5
+
+
+def test_clean_text_limit_cannot_cut_a_flag_in_half():
+    scotland = (
+        "\U0001F3F4\U000E0067\U000E0062\U000E0073\U000E0063\U000E0074\U000E007F"
+    )
+    for limit in range(8, 20):
+        cut = clean_text(f"1234567 {scotland} and more text", limit=limit)
+        assert not any(0xE0000 <= ord(ch) <= 0xE007F for ch in cut.replace(scotland, ""))
+
+
+@pytest.mark.parametrize("parameter", ["token", "wstoken", "sesskey"])
+@pytest.mark.parametrize(
+    "link",
+    [
+        # An escape sequence takes the characters after ESC with it: here
+        # the "&t" (or "&s") that made the parameter recognisable.
+        "https://moodle.example.com/view.php?id=7\x1b&{p}=VISIBLE1234",
+        # A control inside the name hides it until it is stripped.
+        "https://moodle.example.com/view.php?id=7&{hidden}=VISIBLE1234",
+        "https://moodle.example.com/view.php?id=7&{p}=VISIBLE1234\x1b[0m",
+        "https://moodle.example.com/view.php?id=7\x9d&{p}=VISIBLE1234\x9c",
+    ],
+)
+def test_a_link_keeps_no_credential_whichever_way_controls_are_placed(
+    parameter, link,
+):
+    hidden = parameter[:2] + "\x00" + parameter[2:]
+    url = link.format(p=parameter, hidden=hidden)
+    for record in (
+        assignment_record(
+            course_id=1, course_shortname="AA101",
+            assignment={"id": 1, "name": "PS1"}, view_url=url,
+        ),
+        forum_discussion_record(
+            course_id=1, forum_id=2, forum_name="News", discussion_id=3,
+            name="Hello", view_url=url,
+        ),
+        notification_record(
+            notification_id=5, notification_type="notification", subject="Hi",
+            view_url=url,
+        ),
+    ):
+        assert "VISIBLE1234" not in record["view_url"]
+        _assert_inert(record)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "see ?id=7\x1b&token=VISIBLE1234 for the file",
+        "see ?id=7&to\x00ken=VISIBLE1234 for the file",
+    ],
+)
+def test_a_name_keeps_no_credential_that_stripping_would_have_hidden(text):
+    assert "VISIBLE1234" not in plain_text(text)
+    assert "VISIBLE1234" not in clean_text(text)
+
+
+def test_text_with_nothing_to_strip_is_not_redacted_by_the_factory():
+    # Redaction belongs to the way out. The factory only steps in where
+    # its own stripping would otherwise get in the redactor's way.
+    text = "download.php?token=abc"
+    assert plain_text(text) == text
+
+
+def test_a_notification_id_given_as_text_is_stripped():
+    record = notification_record(
+        notification_id="17\x1b[31m", notification_type="notification",
+        subject="Hi",
+    )
+    assert record["id"] == "17"
+    assert notification_record(
+        notification_id=17, notification_type="notification", subject="Hi",
+    )["id"] == 17
