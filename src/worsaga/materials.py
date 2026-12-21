@@ -1148,9 +1148,10 @@ def download_material(
     # made fit to leave and flattened into something a file can be
     # called, in that order: flattening turns ``%`` and ``=`` into ``_``,
     # after which an escaped token is no longer anything the scrub can
-    # read, and still is to anyone who puts the ``%`` back.
+    # read, and still is to anyone who puts the ``%`` back. A name of
+    # spaces alone is no name (:func:`_named`), and is stood in for too.
     file_name = material.get("file_name", "")
-    if file_name:
+    if _named(file_name):
         file_name = _repeatable_file_name(file_name, fallback="download")
     else:
         file_name = _sanitize_filename(fit_to_leave(_repeatable_file_name(
@@ -1222,7 +1223,7 @@ def extraction_file_name(material: dict) -> str:
     extension at all.
     """
     file_name = material.get("file_name", "")
-    if file_name:
+    if _named(file_name):
         return _repeatable_file_name(file_name, fallback="material")
     return _sanitize_filename(
         fit_to_leave(_repeatable_file_name(

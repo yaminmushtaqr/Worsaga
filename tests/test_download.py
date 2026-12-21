@@ -21,6 +21,7 @@ from worsaga.materials import (
     download_material,
     extract_material_content,
     extract_materials,
+    extraction_file_name,
     get_section_materials,
     material_display_name,
     sections_matching_week,
@@ -825,6 +826,16 @@ class TestADownloadThatWorkedDoesNotRepeatTheNameEither:
         result = download_material(self._client(), material, output_dir=tmp_path)
         assert result["file_name"] == saved_as
         assert Path(result["local_path"]).name == saved_as
+
+    @pytest.mark.parametrize("blank", ["", "   ", "\t"], ids=repr)
+    def test_a_blank_file_name_is_named_after_its_module(self, tmp_path, blank):
+        """Spaces say no more than nothing does. Taken for a name, three
+        of them were saved as ``___``, and read as a file with no name."""
+        material = {**self._material(blank), "module_name": "Week Three"}
+        result = download_material(self._client(), material, output_dir=tmp_path)
+        assert result["file_name"] == "Week_Three"
+        assert os.listdir(tmp_path) == ["Week_Three"]
+        assert extraction_file_name(material) == "Week_Three"
 
     @pytest.mark.parametrize("name,listed,file_type", [
         ("token=answer.txt", "token=***.txt", "txt"),
