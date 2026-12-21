@@ -354,8 +354,13 @@ class HostileDemoClient(DemoMoodleClient):
     def get_forums_by_courses(self, course_ids):
         return self._planted(super().get_forums_by_courses(course_ids))
 
-    def get_forum_discussions(self, forum_id):
-        return self._planted(super().get_forum_discussions(forum_id))
+    def _get_forum_discussions(self, forum_id):
+        return self._planted(super()._get_forum_discussions(forum_id))
+
+    def _get_assignment_submission_status(self, assignment_id):
+        return self._planted(
+            super()._get_assignment_submission_status(assignment_id),
+        )
 
     def get_popup_notifications(self, unread_only=False):
         return self._planted(super().get_popup_notifications(unread_only))
@@ -380,7 +385,7 @@ def test_the_hostile_site_really_is_hostile():
     for answer in (
         client.site_info(), client.get_courses(), client.get_course_contents(101),
         client.get_assignments_by_courses([101]), client.get_user_grade_items(101),
-        client.get_forums_by_courses([101]), client.get_forum_discussions(6101),
+        client.get_forums_by_courses([101]), client._get_forum_discussions(6101),
         client.get_popup_notifications(), client.get_messages(),
         client.get_calendar_events([101]),
     ):
