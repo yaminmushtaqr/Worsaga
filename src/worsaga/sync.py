@@ -1303,6 +1303,7 @@ def get_recent_changes(
     since_days: int = 7,
     since_ts: int | None = None,
     category: str | None = None,
+    categories: tuple[str, ...] | frozenset[str] | None = None,
     limit: int = 500,
     principal: int | None = None,
 ) -> list[dict[str, Any]]:
@@ -1310,6 +1311,13 @@ def get_recent_changes(
 
     ``since_ts`` (a Unix timestamp) takes precedence over ``since_days``
     so callers with sub-day windows are not rounded up to whole days.
+
+    *categories*, when given, is every category the caller may be shown.
+    It goes to the store, which never selects a row outside it, so an
+    event that is withheld cannot use up a place in *limit* either.
+    ``None`` (the default, and what ``worsaga changes`` passes) withholds
+    nothing; *category* narrows within it. The MCP server passes the
+    categories its capability profile includes.
 
     Events belong to the account that recorded them. *principal* — a user
     id this process has **already** verified, never a fetched or
@@ -1338,7 +1346,8 @@ def get_recent_changes(
             _warn_if_ambiguous(cache, site)
             return []
         events = cache.get_changes(
-            scope, since_ts=int(since_ts), category=category, limit=limit,
+            scope, since_ts=int(since_ts), category=category,
+            categories=categories, limit=limit,
         )
     return [_without_feedback_text(event) for event in events]
 

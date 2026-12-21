@@ -93,7 +93,6 @@ import functools
 import json
 import os
 import sys
-import time
 from typing import Any, Callable, get_origin
 
 from mcp.server.fastmcp import FastMCP
@@ -103,7 +102,7 @@ from mcp.types import ToolAnnotations
 from worsaga import __version__
 from worsaga.assignments import get_assignment_status as _get_assignment_status
 from worsaga.assignments import get_assignments as _get_assignments
-from worsaga.cache import CacheStore, StoreRefusedError, sanitize_payload
+from worsaga.cache import StoreRefusedError, sanitize_payload
 from worsaga.calendar import get_calendar_events as _get_calendar_events
 from pathlib import Path
 
@@ -176,8 +175,7 @@ from worsaga.textindex import (
 )
 from worsaga.sync import (
     SYNC_LOOKAHEAD_DAYS,
-    _warn_if_ambiguous,
-    _without_feedback_text,
+    get_recent_changes as _get_recent_changes,
     resolve_sync_categories as _resolve_sync_categories,
     run_sync as _run_sync,
 )
@@ -1645,37 +1643,6 @@ def sync_now(
     return result
 
 
-def _replay_changes(
-    site: str,
-    *,
-    since_days: int,
-    categories: tuple[str, ...],
-    limit: int,
-    principal: int | None,
-) -> list[dict[str, Any]]:
-    """Return the recorded events in *categories*, newest first.
-
-    The read ``worsaga changes`` makes through
-    :func:`worsaga.sync.get_recent_changes` - the same account
-    resolution, the same removal of feedback text - with one difference,
-    and it has to be made where the rows are selected: *categories* goes
-    to the store, which never selects a row outside it. Dropping withheld
-    events from the page afterwards would let them use the page up, so
-    that a feed whose newest entries were forum events answered with
-    nothing while the caller's own deadlines sat just past the limit.
-    """
-    since_ts = int(time.time()) - since_days * 86400
-    with CacheStore() as cache:
-        scope = cache.read_scope(site, principal)
-        if scope is None:
-            _warn_if_ambiguous(cache, site)
-            return []
-        events = cache.get_changes(
-            scope, since_ts=since_ts, categories=categories, limit=limit,
-        )
-    return [_without_feedback_text(event) for event in events]
-
-
 def _category_not_replayed(
     category: str, visible: tuple[str, ...],
 ) -> dict[str, Any]:
@@ -1773,7 +1740,13 @@ def get_changes(
         return [_category_not_replayed(wanted, visible)]
     client = _get_client()
     try:
-        return _replay_changes(
+        # The read ``worsaga changes`` makes, with one difference: the
+        # categories this profile includes go with it to the store, which
+        # selects no row outside them. Dropping withheld events from the
+        # page afterwards would let them use the page up, so that a feed
+        # whose newest entries were forum events answered with nothing
+        # while the caller's own deadlines sat just past the limit.
+        return _get_recent_changes(
             client.base_url,
             since_days=_bounded(
                 since_days, default=7, minimum=0, maximum=MAX_SINCE_DAYS,

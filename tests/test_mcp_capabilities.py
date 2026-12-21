@@ -673,19 +673,19 @@ class TestChangeReplayFollowsTheProfile:
         }]
 
     def test_asking_for_a_withheld_category_is_refused_by_name(
-        self, server_with, demo,
+        self, server_with, demo, tmp_path,
     ):
         """Not silently empty, and not served: the same answer a name that
         is no category gets, saying which capability would change it."""
         server = server_with(None)
-        _seed_change_feed(demo)
+        cache_file = tmp_path / "cache.db"
+        assert not cache_file.exists()
 
-        def _must_not_read(*args, **kwargs):
-            raise AssertionError("the cache was read for a withheld category")
+        result = self._changes(server, demo, category="forums")
 
-        with patch.object(server, "_replay_changes", _must_not_read):
-            result = self._changes(server, demo, category="forums")
-
+        # Opening the cache creates it, whoever does the opening, so the
+        # file still being absent is what says nothing looked.
+        assert not cache_file.exists()
         assert len(result) == 1 and set(result[0]) == {"error", "error_code"}
         assert result[0]["error_code"] == "invalid_categories"
         assert result[0]["error_code"] in server.ERROR_CODES
@@ -758,6 +758,55 @@ class TestChangeReplayFollowsTheProfile:
         assert self._changes(server, demo, since_days=30) == [
             event for event in from_cli if event["category"] != "forums"
         ]
+
+    def test_it_is_the_command_lines_reader_and_not_a_copy_of_it(self):
+        """One reader, so a guard added to it guards both surfaces."""
+        from worsaga.sync import get_recent_changes
+
+        assert mcp_server._get_recent_changes is get_recent_changes
+        for name in (
+            "_replay_changes", "_warn_if_ambiguous", "_without_feedback_text",
+            "CacheStore",
+        ):
+            assert not hasattr(mcp_server, name), name
+
+    def test_the_shared_reader_applies_the_categories_before_the_limit(
+        self, demo,
+    ):
+        from worsaga.sync import get_recent_changes
+
+        _seed_change_feed(demo, forum_events=6)
+        permitted = ("deadlines", "files", "grades")
+
+        page = get_recent_changes(
+            demo.base_url, since_days=30, categories=permitted, limit=2,
+            principal=demo.verified_userid,
+        )
+        assert [event["title"] for event in page] == ["Quiz 2", "Week 4 slides"]
+        # Narrowing by name works inside the set and cannot leave it.
+        assert [
+            event["title"] for event in get_recent_changes(
+                demo.base_url, since_days=30, categories=permitted,
+                category="grades", principal=demo.verified_userid,
+            )
+        ] == ["Quiz 2"]
+        assert get_recent_changes(
+            demo.base_url, since_days=30, categories=permitted,
+            category="forums", principal=demo.verified_userid,
+        ) == []
+        assert get_recent_changes(
+            demo.base_url, since_days=30, categories=(),
+            principal=demo.verified_userid,
+        ) == []
+
+    def test_a_window_before_today_is_not_a_window_into_the_future(self, demo):
+        """A negative window reads as none, as it does on the command line."""
+        from worsaga.sync import get_recent_changes
+
+        _seed_change_feed(demo, forum_events=0)
+        assert get_recent_changes(
+            demo.base_url, since_days=-30, principal=demo.verified_userid,
+        ) == []
 
     def test_feedback_text_is_never_replayed(self, server_with, demo):
         """A grade event recorded with the words in it loses them on the way out."""
@@ -903,7 +952,7 @@ class TestInputCaps:
             base_url = "https://moodle.example.edu"
             verified_userid = None
 
-        with patch.object(mcp_server, "_replay_changes", _capture), \
+        with patch.object(mcp_server, "_get_recent_changes", _capture), \
                 patch.object(mcp_server, "_get_client", return_value=_Client()):
             mcp_server.get_changes(since_days=since_days, limit=limit)
         assert (seen["since_days"], seen["limit"]) == expected
