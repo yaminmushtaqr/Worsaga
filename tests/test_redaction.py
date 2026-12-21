@@ -1842,7 +1842,8 @@ def test_two_dashes_alone_still_end_the_options():
     from worsaga import cli
 
     redact.forget_secrets()
-    cli._remember_argv_tokens(["--demo", "contents", "--", HEX_SENTINEL])
+    # Not shaped like a Moodle token, which registers wherever it stands.
+    cli._remember_argv_tokens(["--demo", "contents", "--", SENTINEL])
     cli._remember_argv_tokens(["--", "courses"])
     assert known_secrets() == ()
     args = cli._build_parser().parse_args(
@@ -2249,6 +2250,55 @@ def test_a_token_shaped_value_after_token_stdin_is_not_echoed(capsys):
     # The other half of the trade, in the same output: every real command
     # name argparse lists is still spelled out.
     assert "notifications" in captured.err
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--userid", HEX_SENTINEL, "courses"],
+        [f"--userid={HEX_SENTINEL}", "courses"],
+        ["deadlines", "--days", HEX_SENTINEL],
+        [f"-x{HEX_SENTINEL}", "courses"],
+        [f"-q{HEX_SENTINEL}", "courses"],
+        [HEX_SENTINEL],
+        ["courses", "--", HEX_SENTINEL],
+        [f"--userid= {HEX_SENTINEL}\n", "courses"],
+    ],
+    ids=["another-option", "another-option-joined", "a-number-option",
+         "unknown-short-option-joined", "value-less-short-option-joined",
+         "where-the-command-goes", "after-the-options-end", "pasted-with-spaces"],
+)
+def test_a_token_given_to_any_other_option_is_not_echoed(capsys, monkeypatch, argv):
+    """Pasted where something else was asked for, and quoted back by argparse.
+
+    The scan registered a value only beside an option named for a token.
+    A Moodle token anywhere else on a failing command line went into the
+    error message as typed. Now anything shaped like one is registered
+    before parsing, whole or as the value after ``=`` or a short option.
+    """
+    from worsaga import cli
+
+    redact.forget_secrets()
+    monkeypatch.delenv("WORSAGA_TOKEN", raising=False)
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(argv)
+    assert excinfo.value.code == 2
+    captured = capsys.readouterr()
+    assert REDACTED in captured.err                    # argparse did quote it
+    assert HEX_SENTINEL not in captured.out + captured.err
+    assert _everything_chained(excinfo.value) == []
+
+
+def test_a_command_word_and_an_ordinary_value_are_not_registered():
+    """Guards the guard: only the shape of a Moodle token registers."""
+    from worsaga import cli
+
+    redact.forget_secrets()
+    cli._remember_argv_tokens([
+        "--userid", "42", "search-text", "--course", "ECON101",
+        f"--query={HEX_SENTINEL.upper()}", HEX_SENTINEL + "0", "-q",
+    ])
+    assert known_secrets() == ()
 
 
 def test_a_stdin_run_redacts_the_token_and_nothing_else(capsys, monkeypatch):

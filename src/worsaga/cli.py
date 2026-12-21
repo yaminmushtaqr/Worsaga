@@ -5039,6 +5039,22 @@ def _abbreviates_a_token_flag(name: str) -> bool:
     return len(name) > 2 and "--token".startswith(name.lower())
 
 
+def _token_shaped_parts(item: str) -> list[str]:
+    """The parts of one command-line item shaped like a Moodle token.
+
+    The item itself, what follows its first ``=``, and what is joined to a
+    short option, each with the whitespace a paste brings along taken off.
+    """
+    parts = [item]
+    if "=" in item:
+        parts.append(item.split("=", 1)[1])
+    if item.startswith("-") and not item.startswith("--"):
+        parts.append(item[2:])
+    return [
+        part.strip() for part in parts if _MOODLE_TOKEN_RE.fullmatch(part.strip())
+    ]
+
+
 def _remember_argv_tokens(argv: list[str] | None) -> None:
     """Register a token written on the command line, before parsing it.
 
@@ -5097,8 +5113,20 @@ def _remember_argv_tokens(argv: list[str] | None) -> None:
     Values too short to be a token are ignored by
     :func:`~worsaga.redact.remember_secret`, so an accidental match on
     something harmless costs nothing.
+
+    Beside all of that, anything shaped like a Moodle token is registered
+    wherever it stands: a whole item, the value after the first ``=`` of
+    one, or the value joined to a short option (``-xVALUE``). A token
+    pasted where something else was asked for (``--userid``, the command)
+    is what argparse then reports as invalid, and quotes. The shape is
+    what makes this safe: no option value or command word this CLI takes
+    looks like one, and a run that does pass one only redacts it.
     """
     items = list(sys.argv[1:] if argv is None else argv)
+    for item in items:
+        if isinstance(item, str):
+            for part in _token_shaped_parts(item):
+                remember_secret(part)
     for index, item in enumerate(items):
         if not isinstance(item, str) or not item.startswith("--"):
             continue
