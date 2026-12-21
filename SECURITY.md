@@ -84,9 +84,13 @@ worthless.
   package itself would not recommend, the plain-text file backends of
   `keyrings.alt` among them), setup stops and asks rather than falling
   back to plain text on its own; any other third-party backend you select
-  is trusted as the package presents it. On Windows the entry is kept on
-  this machine only, not roamed with the profile, unless you set
-  `KEYRING_PROPERTY_PERSIST` yourself.
+  is trusted as the package presents it. Where the package chains several
+  stores, the token goes to the first of them only, the one that was
+  checked; if that one only reads (as some package-index helpers do),
+  setup says so rather than hand the token to another. On Windows the
+  entry is kept on this machine only, not roamed with the profile, unless
+  you set `KEYRING_PROPERTY_PERSIST` yourself, and an entry that would
+  last only until sign-out is rewritten when the token moves there.
 - **Which site gets the token.** A stored token is only ever sent to the
   site it was stored for: a `--url` or `WORSAGA_URL` naming another site
   is refused, and the token for that site has to be given explicitly. A
