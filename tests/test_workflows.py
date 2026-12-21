@@ -1224,3 +1224,65 @@ class TestThePackageSmoke:
 
         assert "--all-extras" in export and "--no-emit-project" in export
         assert '--output-file "$RUNNER_TEMP/constraints.txt"' in export
+
+
+class TestTheDependencyAudit:
+    NAME = "dependency-audit.yml"
+
+    def test_it_runs_every_week_by_hand_and_when_the_dependencies_change(self):
+        """Not on every change: an old pin's new advisory is not about it."""
+        text = _read(self.NAME)
+        scalars = [(path, scalar) for path, _, scalar, _ in _scalars(text)]
+        (cron,) = [scalar for path, scalar in scalars if path[-1:] == ("cron",)]
+        minute, hour, day, month, weekday = cron.split()
+
+        assert _triggers(text) == {
+            "schedule", "workflow_dispatch", "push", "pull_request",
+        }
+        assert (day, month) == ("*", "*") and weekday.isdigit()
+        assert minute.isdigit() and hour.isdigit()
+        for event in ("push", "pull_request"):
+            assert {
+                scalar for path, scalar in scalars if path == ("on", event, "paths")
+            } == {"pyproject.toml", "uv.lock", ".github/workflows/" + self.NAME}
+
+    @pytest.mark.parametrize("job", ["locked", "latest"])
+    def test_the_whole_lock_is_audited_and_a_finding_fails_the_job(self, job):
+        """Every extra and group is audited unless a flag says otherwise."""
+        commands = _commands(self.NAME, job)
+        (audit,) = [line for line in commands if "uv audit" in line]
+
+        assert audit.split()[:3] == ["uv", "audit", "--locked"]
+        for narrowing in (
+            "--no-extra", "--no-dev", "--no-group", "--no-default-groups",
+            "--only-", "--python-platform", "--script",
+        ):
+            assert narrowing not in audit
+        # The one exception that ends by itself, and no other.
+        assert not re.search(r"--ignore(?!-until-fixed)", audit)
+        assert "||" not in audit
+        assert not any(
+            "continue-on-error" in path
+            for path, _ in _around_the_steps(self.NAME, job)
+        )
+        assert not any(
+            ("continue-on-error",) in step for step in _jobs(self.NAME)[job]
+        )
+
+    def test_the_newest_versions_are_resolved_before_they_are_audited(self):
+        commands = _commands(self.NAME, "latest")
+        (audit,) = [line for line in commands if "uv audit" in line]
+
+        assert commands.index("uv lock --upgrade") < commands.index(audit)
+        assert "uv lock --upgrade" not in _commands(self.NAME, "locked")
+
+    def test_the_lock_is_only_ever_rewritten_to_audit_what_is_newest(self):
+        rewrites = {
+            (name, job, line)
+            for name in _ALL
+            for job in _jobs(name)
+            for line in _commands(name, job)
+            if re.search(r"\buv (lock|add|remove)\b", line)
+        }
+
+        assert rewrites == {("dependency-audit.yml", "latest", "uv lock --upgrade")}
