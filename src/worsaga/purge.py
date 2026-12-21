@@ -66,6 +66,7 @@ from typing import Any, Callable, Iterable, Iterator
 from worsaga import autosync
 from worsaga import cache as cache_store
 from worsaga import config
+from worsaga import credstore
 from worsaga import notices, ratelimit, syncstate
 from worsaga import textindex
 from worsaga.demo import DEMO_BASE_URL, DEMO_USERID
@@ -1028,12 +1029,76 @@ def _read_stored(path: Path) -> dict[str, Any] | None:
 def _holds_token(path: Path) -> bool:
     """Whether the file at *path* may still hand Worsaga a token.
 
-    A file that cannot be parsed counts: it is not known to be clean.
+    A file that cannot be parsed counts: it is not known to be clean. So
+    does one that points to a token in the credential store, which a run
+    reading it would use.
     """
     if _size(path) is None:
         return False
     stored = _read_stored(path)
-    return stored is None or bool(stored.get("token"))
+    return (
+        stored is None
+        or bool(stored.get("token"))
+        or config.points_to_store(stored)
+    )
+
+
+def _store_label(backend: str) -> str:
+    """Name the credential store in a sentence."""
+    return f"the operating system's credential store ({backend})"
+
+
+def _store_entry_of(stored: dict[str, Any] | None) -> tuple[str, int] | None:
+    """The store entry a config file's token would be under, if it names one."""
+    if stored is None:
+        return None
+    try:
+        return config.store_entry(stored)
+    except ValueError:
+        return None
+
+
+def _store_preview(
+    stored: dict[str, Any] | None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Say what a logout would do in the credential store, changing nothing.
+
+    ``(action, problem)``: the action when there is something to remove
+    there, the reason when the configuration keeps its token there and
+    the store cannot be reached. A file that does not point to the store
+    is checked for an entry all the same, because a logout removes one
+    from wherever Worsaga put it.
+    """
+    entry = _store_entry_of(stored)
+    pointed = config.points_to_store(stored)
+    if entry is None:
+        if pointed:
+            return None, (
+                "the config file keeps its token in the operating system's "
+                "credential store but names no site or user id to find it by"
+            )
+        return None, None
+    service, user = credstore.entry_name(*entry)
+    status = credstore.status()
+    if not status.ready:
+        if pointed:
+            return None, (
+                "the token is in the operating system's credential store as "
+                f"'{service}' for '{user}', which cannot be reached here: "
+                f"{status.reason}"
+            )
+        return None, None
+    if not pointed:
+        try:
+            there = credstore.read_token(*entry) is not None
+        except credstore.CredentialStoreError:
+            there = False
+        if not there:
+            return None, None
+    return {
+        "remove_token": f"{_store_label(status.backend)} as '{service}' for '{user}'",
+        "what": "the stored token, kept in the operating system's credential store",
+    }, None
 
 
 def _token_sources(
@@ -1060,14 +1125,30 @@ def _token_sources(
         })
     external = _external_credentials_file(creds_path)
     if external is not None and _holds_token(external):
-        remaining.append({
-            "source": "credentials_file",
-            "path": str(external),
-            "detail": (
+        theirs = _read_stored(external)
+        entry = _store_entry_of(theirs)
+        if config.points_to_store(theirs) and not (theirs or {}).get("token"):
+            where = (
+                "'{}' for '{}'".format(*credstore.entry_name(*entry))
+                if entry is not None else "an entry it does not name"
+            )
+            detail = (
+                f"{external}, a credentials file Worsaga reads but did not "
+                "create and will not edit, points to a token in the "
+                f"operating system's credential store ({where}). Remove "
+                "that entry with your system's credential manager, or the "
+                "file, yourself"
+            )
+        else:
+            detail = (
                 f"the token is in {external}, a credentials file Worsaga "
                 "reads but did not create and will not edit. Delete the "
                 "\"token\" entry from it, or the file, yourself"
-            ),
+            )
+        remaining.append({
+            "source": "credentials_file",
+            "path": str(external),
+            "detail": detail,
         })
     return remaining
 
@@ -1128,7 +1209,11 @@ def _config_target(creds_path: str | Path | None = None) -> dict[str, Any]:
                 else "the credentials file in use holds no token"
             )
         return target
-    if stored:
+    contents = _read_stored(owned)
+    store_action, store_problem = _store_preview(contents)
+    if store_action is not None:
+        target["actions"].append(store_action)
+    if stored and (contents is None or contents.get("token")):
         target["actions"].append({
             "remove_token": str(owned),
             "what": "the stored token; the site address stays",
@@ -1138,6 +1223,13 @@ def _config_target(creds_path: str | Path | None = None) -> dict[str, Any]:
          "bytes": _size(path) or 0}
         for path in _temp_leftovers(owned)
     )
+    if store_problem:
+        # Said the way a token the environment supplies is said: in use,
+        # and beyond what this run can remove.
+        remaining = [*remaining, {
+            "source": "credential_store", "detail": store_problem,
+        }]
+        target["remaining"] = remaining
     if remaining and not target["actions"]:
         target["status"] = "refused"
         target["error"] = _cannot_log_out(remaining, shadowed=False, owned=owned)
@@ -1500,11 +1592,24 @@ def _purge_token(
         url=(account or {}).get("site") or None, creds_path=creds_path,
     )
     done = []
-    if result["token_removed"]:
-        done.append({
-            "remove_token": result["config_path"], "result": "removed",
-            "what": "the stored token; the site address stays",
-        })
+    for place in result.get("removed_from") or []:
+        if place["place"] == "credential_store":
+            done.append({
+                "remove_token": (
+                    f"{_store_label(place['backend'])} as "
+                    f"'{place['service']}' for '{place['username']}'"
+                ),
+                "result": "removed",
+                "what": (
+                    "the stored token, kept in the operating system's "
+                    "credential store"
+                ),
+            })
+        else:
+            done.append({
+                "remove_token": place["path"], "result": "removed",
+                "what": "the stored token; the site address stays",
+            })
     done.extend(
         {"delete": path, "result": "deleted",
          "what": "unfinished write of the config file"}
@@ -1757,10 +1862,15 @@ def logout(
 ) -> dict[str, Any]:
     """Remove the token this machine is using. Makes no request.
 
-    The token is taken out of the config file ``worsaga setup`` wrote
-    (see :func:`worsaga.config.remove_stored_token`); the site address
-    stays. Any unfinished write of that file a crash left behind goes
-    too, since it may hold the token.
+    The token is removed from wherever ``worsaga setup`` put it, and from
+    both places if both hold one: the operating system's credential
+    store, under the site and user id the config file names, and the
+    config file itself (see :func:`worsaga.config.remove_stored_token`);
+    the site address stays. ``removed_from`` lists each place a token
+    went from. Any unfinished write of the config file a crash left
+    behind goes too, since it may hold the token. A token the config file
+    says is in the store, when the store cannot be reached, is reported
+    as not removed, and the file keeps saying where it is.
 
     Two places a token can come from are not Worsaga's to change: the
     ``WORSAGA_TOKEN`` environment variable, and a credentials file named
@@ -1789,6 +1899,7 @@ def logout(
         "site": "",
         "revoke_url": "",
         "remaining": [],
+        "removed_from": [],
         "leftovers_removed": [],
         "demo_mode": bool(demo),
     }
@@ -1838,12 +1949,60 @@ def logout(
         return result
 
     failures: list[str] = []
+    removed_from: list[dict[str, Any]] = result["removed_from"]
+    # The credential store first, and the note in the file that points
+    # there only once the store no longer holds the token: a note dropped
+    # ahead of a failed removal would leave a token nothing can find.
+    store_cleared = True
+    entry = _store_entry_of(stored)
+    pointed = config.points_to_store(stored)
+    if pointed and entry is None:
+        store_cleared = False
+        failures.append(
+            f"{owned} keeps its token in the operating system's credential "
+            "store but names no site or user id to find it by, so it could "
+            "not be removed from there"
+        )
+    elif entry is not None:
+        service, user = credstore.entry_name(*entry)
+        status = credstore.status()
+        if status.ready:
+            failure = None
+            removed = False
+            try:
+                removed = credstore.delete_token(*entry)
+            except credstore.CredentialStoreError as exc:
+                failure = str(exc)
+            if failure is not None:
+                store_cleared = False
+                failures.append(
+                    f"the token could not be removed from "
+                    f"{_store_label(status.backend)}: {failure}"
+                )
+            elif removed:
+                removed_from.append({
+                    "place": "credential_store",
+                    "backend": status.backend,
+                    "service": service,
+                    "username": user,
+                })
+        elif pointed:
+            store_cleared = False
+            failures.append(
+                "the token is in the operating system's credential store as "
+                f"'{service}' for '{user}', which cannot be reached here "
+                f"({status.reason}), so it was not removed. Run 'worsaga "
+                "logout' again where the store can be reached, or remove "
+                "that entry with your system's credential manager"
+            )
     try:
-        result["token_removed"] = config.remove_stored_token(owned)
+        if config.remove_stored_token(owned, forget_store=store_cleared):
+            removed_from.append({"place": "config_file", "path": str(owned)})
     except OSError as exc:
         failures.append(
             f"the token could not be removed from {owned}: {_why(exc)}"
         )
+    result["token_removed"] = bool(removed_from)
     for leftover in _temp_leftovers(owned):
         why = _remove_file(leftover)
         if why is None:

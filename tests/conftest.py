@@ -22,7 +22,16 @@ So every test gets, automatically:
 - an empty output-redaction registry, so a token registered by one test
   cannot silently rewrite another test's expected output;
 - an empty record of already-reported relative-override refusals, which
-  are warned about once per process.
+  are warned about once per process;
+- no operating-system credential store. The ``keyring`` package may well
+  be installed where the suite runs, and a test that reached it would
+  read, write or delete entries in the developer's own Windows Credential
+  Manager, Keychain or Secret Service. Worsaga reaches it only through
+  ``credstore._find_backend``, which here reports the package as not
+  installed; tests of the store install an in-memory one of their own.
+  ``PYTHON_KEYRING_BACKEND`` names the package's null backend as well, so
+  a child process, or anything calling the package directly, finds no
+  store either.
 
 Tests that legitimately fake transport patch the seam themselves and so
 override the guard for their own scope; demo-mode tests never reach it.
@@ -42,6 +51,7 @@ import worsaga as worsaga_package
 from worsaga import cli as cli_module
 from worsaga import client as client_module
 from worsaga import config as config_module
+from worsaga import credstore as credstore_module
 from worsaga import ratelimit as ratelimit_module
 from worsaga import redact as redact_module
 from worsaga import secureio as secureio_module
@@ -51,6 +61,67 @@ from worsaga import secureio as secureio_module
 FAKE_URL = "https://moodle.test.invalid"
 FAKE_TOKEN = "fake-test-token-not-a-real-credential"
 FAKE_USERID = "424242"
+
+
+class MemoryCredentialStore:
+    """An in-memory stand-in for the operating system's credential store.
+
+    Shaped like a ``keyring`` backend (``get_password``, ``set_password``,
+    ``delete_password``, a ``name`` and a positive ``priority``) without
+    importing the package, so the tests that use it run whether or not it
+    is installed. ``fail_on`` makes one operation raise what it names;
+    ``calls`` records every operation, entry names included.
+    """
+
+    name = "in-memory test store"
+    priority = 1
+
+    def __init__(self):
+        self.entries: dict[tuple[str, str], str] = {}
+        self.fail_on: dict[str, BaseException] = {}
+        self.calls: list[tuple[str, str, str]] = []
+
+    def _record(self, operation, service, username):
+        self.calls.append((operation, service, username))
+        failure = self.fail_on.get(operation)
+        if failure is not None:
+            raise failure
+
+    def get_password(self, service, username):
+        self._record("get", service, username)
+        return self.entries.get((service, username))
+
+    def set_password(self, service, username, password):
+        self._record("set", service, username)
+        self.entries[(service, username)] = password
+
+    def delete_password(self, service, username):
+        self._record("delete", service, username)
+        if (service, username) not in self.entries:
+            raise LookupError("no such entry")
+        del self.entries[(service, username)]
+
+
+@pytest.fixture
+def memory_store(monkeypatch):
+    """Give Worsaga a usable credential store that lives in this test only."""
+    store = MemoryCredentialStore()
+    monkeypatch.setattr(credstore_module, "_find_backend", lambda: store)
+    return store
+
+
+@pytest.fixture
+def unusable_store(monkeypatch):
+    """The keyring package installed, with no store it can use."""
+    def _unusable():
+        raise credstore_module._Unavailable(
+            credstore_module.UNUSABLE,
+            "the keyring package is installed but found no credential "
+            "store it can use here (it fell back to null Keyring, which "
+            "keeps nothing)",
+        )
+
+    monkeypatch.setattr(credstore_module, "_find_backend", _unusable)
 
 
 @pytest.fixture(autouse=True)
@@ -104,6 +175,15 @@ def isolate_worsaga_environment(tmp_path, monkeypatch):
     # and fail for a reason that has nothing to do with what it tests.
     config_module._forget_override_warnings()
 
+    def _no_credential_store():
+        raise credstore_module._Unavailable(
+            credstore_module.NOT_INSTALLED,
+            "the keyring package is not installed, so there is no "
+            "credential store to use",
+        )
+
+    monkeypatch.setattr(credstore_module, "_find_backend", _no_credential_store)
+    monkeypatch.setenv("PYTHON_KEYRING_BACKEND", "keyring.backends.null.Keyring")
     # A permission problem is reported once per process; one test's must
     # not silence the next test's.
     secureio_module._reported_access_problems.clear()

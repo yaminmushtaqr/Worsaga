@@ -9,6 +9,13 @@ Default config file location:
 - $WORSAGA_CREDS_PATH (if set)
 - platformdirs.user_config_dir("worsaga")/config.json  (platform-native)
 
+Where the stored token lives: a config file whose ``token_store`` entry
+is ``"keyring"`` keeps its token in the operating system's credential
+store (:mod:`worsaga.credstore`) under the site address and user id the
+same file holds, and that entry is read first; a ``token`` in the file
+itself is the fallback, and the only place a token is kept when the
+optional ``keyring`` package is not installed.
+
 No secrets are hardcoded.
 """
 
@@ -24,6 +31,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import platformdirs
 
+from worsaga import credstore
 from worsaga.redact import redact_server_text, remember_secret
 from worsaga.secureio import write_private_file
 
@@ -31,6 +39,15 @@ _APP_NAME = "worsaga"
 _PLATFORM_CONFIG_DIR = Path(platformdirs.user_config_dir(_APP_NAME))
 _PLATFORM_CONFIG_PATH = _PLATFORM_CONFIG_DIR / "config.json"
 DEFAULT_CONFIG_PATH = _PLATFORM_CONFIG_PATH
+
+#: The config-file entry saying where the token is kept, and the one
+#: value it has: the token is in the operating system's credential store,
+#: under the ``url`` and ``userid`` beside it, not in the file.
+TOKEN_STORE_FIELD = "token_store"
+KEYRING = "keyring"
+
+#: What ``write_config`` and ``worsaga setup --save-to`` accept.
+TOKEN_STORAGE_CHOICES = ("file", KEYRING)
 
 
 #: ``(variable, value)`` pairs whose refusal has already been reported.
@@ -176,6 +193,85 @@ def _load_config_file(path: Path) -> dict:
     """Read a JSON config file and return its contents as a dict."""
     with open(path) as f:
         return json.load(f)
+
+
+_BAD_FILE_USERID = (
+    "The 'userid' in the credentials file must be a whole number: the "
+    "numeric Moodle user id. The value it holds is not repeated here."
+)
+
+
+def points_to_store(creds: object) -> bool:
+    """Whether a config file's contents say the token is in the store."""
+    return isinstance(creds, dict) and creds.get(TOKEN_STORE_FIELD) == KEYRING
+
+
+def store_entry(creds: dict) -> tuple[str, int]:
+    """Return the ``(site, userid)`` a config file's token is kept under.
+
+    The site in its canonical form, so a hand-edited trailing slash or an
+    upper-case host still finds the entry ``setup`` wrote. Raises
+    ``ValueError`` when the file names no usable site or user id, because
+    without both there is no saying which entry is meant.
+    """
+    site = creds.get("url")
+    if not isinstance(site, str) or not site.strip():
+        raise ValueError(
+            "The config file keeps its token in the operating system's "
+            "credential store, but names no Moodle site to find it by. "
+            "Run 'worsaga setup' again."
+        )
+    canonical = canonical_moodle_url(site)
+    try:
+        userid = int(creds.get("userid", 0) or 0)
+    except (TypeError, ValueError):
+        userid = None
+    if userid is None:
+        raise ValueError(_BAD_FILE_USERID)
+    return canonical, userid
+
+
+def _stored_token(creds: dict, file_token: object) -> object:
+    """Return the token a config file stands for: the store's, else its own.
+
+    The credential store is asked only when the file says the token is
+    there. A file that says nothing about it has never had a token put in
+    the store by ``setup``, and asking anyway would make every plain
+    configuration depend on the store answering — a locked keychain, a
+    Linux session with no Secret Service, a scheduled run with no desktop
+    to unlock one — for no gain.
+
+    When the file says the store and also holds a token, the store's
+    wins: it is where ``setup`` put the token, and a copy left in the file
+    is a leftover (``worsaga doctor`` says when there are two). The file's
+    copy is used only if the store cannot answer.
+    """
+    if not points_to_store(creds):
+        return file_token
+    site, userid = store_entry(creds)
+    failure = None
+    found = None
+    try:
+        found = credstore.read_token(site, userid)
+    except credstore.CredentialStoreError as exc:
+        failure = str(exc)
+    if found:
+        return found
+    if file_token:
+        return file_token
+    service, user = credstore.entry_name(site, userid)
+    if failure is not None:
+        raise ValueError(
+            "The config file keeps the token in the operating system's "
+            f"credential store, but it could not be read: {failure}. Set "
+            "WORSAGA_TOKEN for this run, or run 'worsaga setup' again "
+            "where the store can be reached."
+        )
+    raise ValueError(
+        "The config file keeps the token in the operating system's "
+        f"credential store, but there is no entry '{service}' for "
+        f"'{user}' there. Run 'worsaga setup' again to store one."
+    )
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -419,8 +515,9 @@ class MoodleConfig:
                 if need_file_url:
                     resolved_url = creds.get("url", "")
                 if need_file_token:
-                    resolved_token = creds.get("token", "")
-                    remember_secret(resolved_token)
+                    file_token = creds.get("token", "")
+                    remember_secret(file_token)
+                    resolved_token = _stored_token(creds, file_token)
                 if need_file_userid:
                     try:
                         resolved_userid = int(creds.get("userid", 0) or 0)
@@ -429,11 +526,7 @@ class MoodleConfig:
                             None if need_file_url or need_file_token else 0
                         )
                     if resolved_userid is None:
-                        raise ValueError(
-                            "The 'userid' in the credentials file must be "
-                            "a whole number: the numeric Moodle user id. "
-                            "The value it holds is not repeated here."
-                        )
+                        raise ValueError(_BAD_FILE_USERID)
 
         if not resolved_url:
             raise ValueError(
@@ -460,6 +553,8 @@ class MoodleConfig:
         token: str,
         userid: int = 0,
         path: Path | None = None,
+        *,
+        token_storage: str = "file",
     ) -> Path:
         """Write credentials to a JSON config file. Returns the path written.
 
@@ -469,21 +564,42 @@ class MoodleConfig:
         file exists on disk. A destination that is a symbolic link is
         refused rather than followed. See :mod:`worsaga.secureio` for the
         primitive and for what those guarantees mean on Windows, where
-        POSIX modes do not apply and the file inherits the profile
-        directory's ACLs.
+        POSIX modes do not apply and the file is given an access list of
+        its own instead.
+
+        *token_storage* says where the token goes. ``"file"`` (the
+        default) puts it in the file. ``"keyring"`` puts it in the
+        operating system's credential store under this site and user id,
+        checks that it reads back, and only then writes the file, which
+        then holds the site address, the user id and a note that the
+        token is in the store. If the store refuses, nothing is written
+        and :class:`worsaga.credstore.CredentialStoreError` says why.
         """
+        if token_storage not in TOKEN_STORAGE_CHOICES:
+            raise ValueError(
+                f"token_storage must be one of {', '.join(TOKEN_STORAGE_CHOICES)}"
+            )
         # Registered before the URL is judged, for the reason
         # ``__post_init__`` gives: the refusal quotes the URL it was given.
         remember_secret(token)
         canonical_url = canonical_moodle_url(url)
         dest = path or DEFAULT_CONFIG_PATH
-        payload = {"url": canonical_url, "token": token, "userid": userid}
+        payload: dict = {"url": canonical_url, "token": token, "userid": userid}
+        if token_storage == KEYRING:
+            credstore.save_token(canonical_url, userid, token)
+            payload = {
+                "url": canonical_url,
+                "userid": userid,
+                TOKEN_STORE_FIELD: KEYRING,
+            }
         return write_private_file(
             dest, json.dumps(payload, indent=2) + "\n",
         )
 
 
-def remove_stored_token(path: Path | None = None) -> bool:
+def remove_stored_token(
+    path: Path | None = None, *, forget_store: bool = False,
+) -> bool:
     """Take the token out of Worsaga's own config file. True if one went.
 
     The file is rewritten whole, without its ``token`` entry, through
@@ -493,6 +609,11 @@ def remove_stored_token(path: Path | None = None) -> bool:
     the new. The site address and user id stay, which is what lets a
     later ``worsaga setup`` or ``worsaga purge`` still know which site
     and account this machine was set up for.
+
+    *forget_store* also drops the note that the token is in the
+    credential store, for a caller that has just removed it from there.
+    Without it the note stays, so a token the store still holds can be
+    found again.
 
     A file that does not parse as a JSON object is **deleted** instead.
     It cannot be rewritten without its token, because there is no saying
@@ -519,14 +640,355 @@ def remove_stored_token(path: Path | None = None) -> bool:
         os.unlink(dest)
         return True
     token = stored.get("token")
-    if not token:
+    dropped = {"token", TOKEN_STORE_FIELD} if forget_store else {"token"}
+    if not token and not (forget_store and TOKEN_STORE_FIELD in stored):
         return False
     # Before anything can raise: an error below names the file, and the
     # token must already be something the output boundary strikes out.
     remember_secret(token if isinstance(token, str) else None)
-    kept = {key: value for key, value in stored.items() if key != "token"}
+    kept = {key: value for key, value in stored.items() if key not in dropped}
     write_private_file(dest, json.dumps(kept, indent=2) + "\n")
-    return True
+    return bool(token)
+
+
+def read_config_quietly(path: str | Path | None = None) -> dict | None:
+    """Return a config file's contents, or None if it has none to give."""
+    try:
+        loaded = _load_config_file(Path(path or DEFAULT_CONFIG_PATH))
+    except (OSError, ValueError):
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+def _store_failure(status: credstore.StoreStatus) -> str:
+    """Say why the store cannot be used, and for a missing one, the cure."""
+    if status.state == credstore.NOT_INSTALLED:
+        return f"{status.reason}. To use one, {credstore.INSTALL_HINT}"
+    return status.reason
+
+
+def move_token_to_store(path: Path | None = None) -> dict:
+    """Move the token from Worsaga's own config file into the credential store.
+
+    Opt-in (``worsaga setup --move-to-keyring``), and ordered so that the user
+    is never without a copy: the token is written to the store and read
+    back first, and only then is the file rewritten without it — with the
+    same owner-only atomic rewrite as every other write of that file —
+    and with a note that the token is in the store. Nothing is sent to
+    Moodle.
+
+    Returns ``{"moved", "path", "backend", "service", "username"}``;
+    ``moved`` is False (and ``already`` True) for a file whose token is
+    already in the store. Raises ``ValueError`` (a
+    :class:`~worsaga.credstore.CredentialStoreError` among them) when
+    there is nothing to move or nowhere to move it, with the file
+    untouched, and ``OSError`` when the store took the token but the file
+    could not be rewritten, which leaves the same token in both.
+    """
+    dest = Path(path or DEFAULT_CONFIG_PATH)
+    if not dest.is_file():
+        raise ValueError(
+            f"There is no config file at {dest} to move a token from. Run "
+            "'worsaga setup' first."
+        )
+    stored = read_config_quietly(dest)
+    if stored is None:
+        raise ValueError(
+            f"{dest} is not a config file Worsaga can read, so nothing was "
+            "moved. Run 'worsaga setup' again."
+        )
+    token = stored.get("token")
+    status = credstore.status()
+    result = {
+        "moved": False,
+        "path": str(dest),
+        "backend": status.backend,
+        "service": "",
+        "username": "",
+    }
+    if not isinstance(token, str) or not token.strip():
+        if points_to_store(stored):
+            service, user = credstore.entry_name(*store_entry(stored))
+            result.update(already=True, service=service, username=user)
+            return result
+        raise ValueError(f"There is no token in {dest} to move.")
+    remember_secret(token)
+    site, userid = store_entry(stored)
+    result["service"], result["username"] = credstore.entry_name(site, userid)
+    if not status.ready:
+        raise credstore.CredentialStoreError(
+            f"The token was left in {dest}: {_store_failure(status)}."
+        )
+    in_store = credstore.read_token(site, userid)
+    if in_store is not None and in_store != token and points_to_store(stored):
+        raise ValueError(
+            f"{status.backend} already holds a different token for this "
+            "site and account, and that is the one in use; the copy in "
+            f"{dest} is ignored. Nothing was moved. To keep the one in use, "
+            f"delete the \"token\" entry from {dest} yourself; to replace "
+            "both, run 'worsaga setup' again."
+        )
+    credstore.save_token(site, userid, token)
+    kept = {key: value for key, value in stored.items() if key != "token"}
+    kept[TOKEN_STORE_FIELD] = KEYRING
+    failure = None
+    try:
+        write_private_file(dest, json.dumps(kept, indent=2) + "\n")
+    except OSError as exc:
+        failure = str(exc)
+    if failure is not None:
+        raise OSError(
+            f"The token is now in {status.backend}, but {dest} could not be "
+            f"rewritten without it ({failure}), so both hold the same token. "
+            "Run 'worsaga setup --move-to-keyring' again to finish."
+        )
+    result["moved"] = True
+    return result
+
+
+def tidy_store_entries(
+    previous: dict | None,
+    *,
+    url: str,
+    userid: int,
+    token_storage: str,
+) -> list[str]:
+    """Remove the store entries a newly written configuration left behind.
+
+    Called by ``setup`` once the new configuration is safely written.
+    Re-running setup has always replaced the stored token, and with the
+    credential store involved there can be a copy the new file no longer
+    points at: the previous configuration's entry, when it was for
+    another site or account, and this site and account's own entry when
+    the token has just been put in the file instead. Each is removed, so
+    no token is left where no command will find it again. Returns one
+    line per thing worth telling the user; never raises.
+    """
+    site = canonical_moodle_url(url)
+    candidates: list[tuple[str, int]] = []
+    pointed = points_to_store(previous)
+    if pointed:
+        try:
+            old = store_entry(previous)
+        except ValueError:
+            old = None
+        if old is not None and (old != (site, userid) or token_storage == "file"):
+            candidates.append(old)
+    if token_storage == "file" and (site, userid) not in candidates:
+        candidates.append((site, userid))
+    if not candidates:
+        return []
+    status = credstore.status()
+    notes: list[str] = []
+    if not status.ready:
+        if pointed:
+            service, user = credstore.entry_name(*candidates[0])
+            notes.append(
+                "The previous configuration kept its token in the "
+                f"credential store as '{service}' for '{user}', which cannot "
+                f"be reached here ({status.reason}). Remove that entry with "
+                "your system's credential manager."
+            )
+        return notes
+    for entry in candidates:
+        service, user = credstore.entry_name(*entry)
+        try:
+            removed = credstore.delete_token(*entry)
+        except credstore.CredentialStoreError as exc:
+            notes.append(
+                f"An earlier token is still in {status.backend} as "
+                f"'{service}' for '{user}' and could not be removed ({exc}). "
+                "Remove it with your system's credential manager."
+            )
+            continue
+        if removed:
+            notes.append(
+                f"Removed an earlier token from {status.backend} "
+                f"('{service}' for '{user}'). It still works on the server "
+                "until it is reset there."
+            )
+    return notes
+
+
+def _same_file(left: Path, right: Path) -> bool:
+    try:
+        return left.resolve() == right.resolve()
+    except OSError:
+        return left == right
+
+
+def describe_token(
+    *,
+    token: str | None = None,
+    creds_path: str | Path | None = None,
+    look: bool = False,
+) -> dict:
+    """Say where the token a run would use is kept, without showing it.
+
+    For ``worsaga config`` (``look`` false: what the configuration says,
+    reading no secret) and ``worsaga doctor`` (``look`` true: the store
+    is asked, so a missing entry, or a token kept in two places, is found
+    and said). Follows :meth:`MoodleConfig.load`'s order: a token on the
+    command line, then ``WORSAGA_TOKEN``, then the config file in use and
+    the store it points to.
+
+    Returns ``in_use`` (``command_line``, ``environment``,
+    ``credential_store``, ``config_file``, ``credentials_file`` or
+    ``none``), ``where`` (a sentence), ``config_file``,
+    ``file_holds_token``, ``file_points_to_store``, ``credential_store``
+    (the store's state, its entry for this configuration and, when
+    looked at, whether it holds a token), ``copies`` (every place a
+    stored token is) and ``notes`` (what is worth doing about it).
+    """
+    path = _find_config_file(creds_path)
+    stored = read_config_quietly(path) if path is not None else None
+    owned = path is not None and _same_file(Path(path), Path(DEFAULT_CONFIG_PATH))
+    file_token = (stored or {}).get("token")
+    holds = isinstance(file_token, str) and bool(file_token.strip())
+    if holds:
+        remember_secret(file_token)
+    points = points_to_store(stored)
+    status = credstore.status() if path is not None else None
+    store: dict = status.as_dict() if status is not None else {
+        "state": "", "backend": "", "reason": "",
+    }
+    store.update(entry=None, holds_token=None)
+    notes: list[str] = []
+    label = (
+        f"the config file {path}" if owned
+        else f"your credentials file {path}"
+    )
+
+    entry = None
+    if stored is not None and (points or (look and holds)):
+        try:
+            entry = store_entry(stored)
+        except ValueError as exc:
+            if points:
+                notes.append(str(exc))
+    in_store = None
+    if entry is not None:
+        service, user = credstore.entry_name(*entry)
+        store["entry"] = {"service": service, "username": user}
+        if look and status is not None and status.ready:
+            try:
+                in_store = credstore.read_token(*entry)
+                store["holds_token"] = in_store is not None
+            except credstore.CredentialStoreError as exc:
+                store["error"] = str(exc)
+                notes.append(f"The credential store could not be read: {exc}.")
+
+    copies: list[str] = []
+    if points and (in_store is not None or (not look and status and status.ready)):
+        copies.append("credential_store")
+    if holds:
+        copies.append("config_file" if owned else "credentials_file")
+
+    if token:
+        in_use, where = "command_line", "given on the command line"
+    elif os.environ.get("WORSAGA_TOKEN", ""):
+        in_use = "environment"
+        where = "taken from the WORSAGA_TOKEN environment variable"
+    elif path is None:
+        in_use, where = "none", "not configured: there is no config file"
+    elif "credential_store" in copies:
+        in_use = "credential_store"
+        entry_text = store["entry"]
+        where = (
+            f"kept in {status.describe()} as '{entry_text['service']}' for "
+            f"'{entry_text['username']}'"
+        )
+        if not look:
+            where += f", as {label} says"
+    elif holds:
+        in_use = "config_file" if owned else "credentials_file"
+        where = f"kept in plain text in {label}"
+    elif points:
+        in_use = "none"
+        where = (
+            f"missing: {label} says it is in the operating system's "
+            "credential store, and it cannot be had from there"
+        )
+    else:
+        in_use, where = "none", f"not configured: {label} holds no token"
+
+    if points and status is not None and not status.ready:
+        notes.append(
+            f"{label[:1].upper()}{label[1:]} says the token is in the "
+            "operating system's credential store, which cannot be used "
+            f"here: {_store_failure(status)}."
+            + (" The copy in the file is used instead." if holds else "")
+        )
+    elif points and look and store["holds_token"] is False:
+        notes.append(
+            f"{label[:1].upper()}{label[1:]} says the token is in "
+            f"{status.backend}, but there is no entry for it there"
+            + (", so the copy in the file is used." if holds else
+               ". Run 'worsaga setup' again to store one.")
+        )
+    if points and holds and in_store is not None:
+        same = in_store == file_token
+        notes.append(
+            f"The token is kept in two places: {status.backend} and "
+            f"{label}. The credential store's is the one used, and the two "
+            + ("are the same; 'worsaga setup --move-to-keyring' removes the copy "
+               "in the file." if same else
+               "differ. Run 'worsaga setup' again to replace both with one, "
+               "or delete the \"token\" entry from the file yourself.")
+        )
+    elif points and holds and not look and status is not None and status.ready:
+        notes.append(
+            f"A token is in both {status.backend} and {label}; the credential "
+            "store's is the one used. 'worsaga doctor' says whether they "
+            "are the same."
+        )
+    if holds and not points:
+        if not owned:
+            notes.append(
+                f"The token is in plain text in {label}, which Worsaga reads "
+                "but never edits."
+            )
+        elif status is not None and status.ready:
+            notes.append(
+                "The token is in plain text in the config file. "
+                f"{status.backend} is available here: 'worsaga setup "
+                "--move-to-keyring' moves the token into it."
+            )
+        elif status is not None and status.state == credstore.NOT_INSTALLED:
+            notes.append(
+                "The token is in plain text in the config file. To keep it "
+                "in the operating system's credential store instead, "
+                f"{credstore.INSTALL_HINT}, then run 'worsaga setup "
+                "--move-to-keyring'."
+            )
+        elif status is not None:
+            notes.append(
+                "The token is in plain text in the config file, and the "
+                f"credential store cannot be used here: {status.reason}."
+            )
+        if look and owned and in_store is not None:
+            notes.append(
+                "Another token for this site and account is also in "
+                f"{status.backend}, where nothing reads it. 'worsaga setup "
+                "--move-to-keyring' replaces it with the one in use; 'worsaga "
+                "logout' removes both."
+            )
+    if in_use in ("command_line", "environment") and copies:
+        notes.append(
+            "That takes precedence, so the token stored on this machine is "
+            "not the one being used."
+        )
+
+    return {
+        "in_use": in_use,
+        "where": where,
+        "config_file": str(path) if path is not None else None,
+        "file_holds_token": holds,
+        "file_points_to_store": points,
+        "credential_store": store,
+        "copies": copies,
+        "notes": notes,
+    }
 
 
 def test_connection(config: MoodleConfig | None = None) -> dict:

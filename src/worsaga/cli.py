@@ -63,14 +63,20 @@ from worsaga.courses import (
     resolve_course_id as _resolve_course_id,
 )
 from worsaga.models import as_int
+from worsaga import credstore, secureio
 from worsaga.config import (
     DEFAULT_CONFIG_PATH,
     MoodleConfig,
     _PLATFORM_CONFIG_DIR,
     _find_config_file,
+    canonical_moodle_url,
     default_downloads_dir,
     default_state_dir,
+    describe_token,
+    move_token_to_store,
+    read_config_quietly,
     test_connection,
+    tidy_store_entries,
 )
 from worsaga.cache import default_cache_path
 
@@ -566,6 +572,26 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     sp.add_argument("--userid", dest="setup_userid", default=None, type=int, metavar="ID", help="Moodle user ID")
+    sp.add_argument(
+        "--save-to", dest="setup_save_to",
+        choices=("auto", "keyring", "file"), default="auto",
+        help=(
+            "Where to keep the token. auto (the default): the operating "
+            "system's credential store (Windows Credential Manager, macOS "
+            "Keychain, Secret Service) when the 'secure' extra is installed "
+            "and the store works, else the config file in plain text, said "
+            "so. keyring: the store or nothing. file: the config file, in "
+            "plain text, even when a store is available"
+        ),
+    )
+    sp.add_argument(
+        "--move-to-keyring", dest="setup_move_to_keyring", action="store_true",
+        help=(
+            "Move the token already in the config file into the operating "
+            "system's credential store, then remove it from the file. Asks "
+            "nothing and contacts nobody"
+        ),
+    )
 
     sr = sub.add_parser(
         "search", parents=[_shared], help="Search course content by keyword",
@@ -951,7 +977,9 @@ def _build_parser() -> argparse.ArgumentParser:
         "logout", parents=[_shared],
         help="Remove the stored Moodle token from this machine",
         description=(
-            "Remove the token from Worsaga's config file, keeping the site "
+            "Remove the token from where Worsaga keeps it, the operating "
+            "system's credential store or the config file (both, if both "
+            "hold one), keeping the site "
             "address. Makes no request: the token goes on working on the "
             "server until you revoke it on your Moodle site's Security "
             "keys page, which this command prints the address of. A token "
@@ -1478,12 +1506,48 @@ def _display_timestamp(value) -> str:
         return str(value or "")
 
 
-def _print_setup_success(dest) -> None:
-    """Print post-setup success message with platform-aware guidance."""
+def _print_setup_success(
+    dest,
+    *,
+    storage: str = "file",
+    status: credstore.StoreStatus | None = None,
+    why_file: str = "",
+    notes: list[str] | None = None,
+    entry: tuple[str, str] | None = None,
+) -> None:
+    """Print post-setup success message with platform-aware guidance.
+
+    Says where the token went. When that is the config file it says so in
+    as many words — plain text, which file, and how to get the credential
+    store instead — because a token in a file is a choice the user should
+    see being made, never something that happened quietly.
+    """
     cmd = _invocation_hint()
     print(f"\nConfig saved to {dest}")
+    if storage == "keyring" and status is not None:
+        where = (
+            f" as '{entry[0]}' for '{entry[1]}'" if entry is not None else ""
+        )
+        print(
+            f"Token saved in {status.describe()}{where}. The config file "
+            "holds the site address and user id, and no token."
+        )
+    else:
+        print(
+            "Token saved in that file, in plain text: any program running "
+            "as your user account can read it."
+        )
+        if why_file:
+            print(why_file)
     if os.name != "nt":
         print("Permissions set to owner-only (600).")
+    elif secureio.private_to_this_account(dest):
+        print(
+            "Access is limited to your Windows account, SYSTEM and "
+            "Administrators."
+        )
+    for note in notes or []:
+        print(note)
     print()
     print("Setup complete! Try these next:")
     print(f"  {cmd} courses                    # list your enrolled courses")
@@ -3089,6 +3153,13 @@ _LOCATIONS_HINT = (
 )
 
 
+def _print_token_report(report: dict) -> None:
+    """Say where the token comes from — never what it is — and what to do."""
+    print(f"Token: {report['where']}.")
+    for note in report["notes"]:
+        print(f"  note: {note}")
+
+
 def cmd_doctor(args: argparse.Namespace) -> None:
     # Where things are is part of every answer this command gives, the
     # failures included: "which config file was that?" is the first
@@ -3114,6 +3185,14 @@ def cmd_doctor(args: argparse.Namespace) -> None:
         _print_locations(locations)
         return
 
+    # Where the token is kept, looked at in the store itself: a missing
+    # entry, or a token kept in two places, is exactly what this command
+    # is for finding. Never the token itself.
+    token_report = describe_token(
+        token=args.token, creds_path=getattr(args, "creds_path", None),
+        look=True,
+    )
+
     # Resolve config — report missing credentials as a diagnostic, not a crash.
     try:
         cfg = MoodleConfig.load(
@@ -3124,11 +3203,13 @@ def cmd_doctor(args: argparse.Namespace) -> None:
         )
     except ValueError as e:
         if wants_structured(args):
-            _emit_data(
-                args, {"ok": False, "error": str(e), "locations": locations},
-            )
+            _emit_data(args, {
+                "ok": False, "error": str(e), "token": token_report,
+                "locations": locations,
+            })
         else:
             print(f"FAIL: {e}")
+            _print_token_report(token_report)
             print(_LOCATIONS_HINT)
         sys.exit(1)
 
@@ -3136,10 +3217,15 @@ def cmd_doctor(args: argparse.Namespace) -> None:
         info = test_connection(cfg)
     except Exception as e:
         if wants_structured(args):
-            _emit_data(
-                args, {"ok": False, "error": str(e), "locations": locations},
-            )
+            _emit_data(args, {
+                "ok": False, "error": str(e), "token": token_report,
+                "locations": locations,
+            })
         else:
+            # Not the token's whereabouts here: the site's answer is the
+            # thing to read, and a mention of the token beside a site that
+            # offers no web services sends people to reissue one that was
+            # never the problem. 'worsaga config' still says where it is.
             print(f"FAIL: {e}")
             print(_LOCATIONS_HINT)
         sys.exit(1)
@@ -3153,6 +3239,7 @@ def cmd_doctor(args: argparse.Namespace) -> None:
             "userid": userid,
             "username": username,
             "sitename": sitename,
+            "token": token_report,
             "locations": locations,
         }):
         return
@@ -3164,6 +3251,8 @@ def cmd_doctor(args: argparse.Namespace) -> None:
         print(f"  User ID: {userid}")
     if sitename:
         print(f"  Site:   {sitename}")
+    print()
+    _print_token_report(token_report)
     print()
     _print_locations(locations)
 
@@ -3199,6 +3288,11 @@ def cmd_config(args: argparse.Namespace) -> None:
     # files that sit beside it, and the ones no variable above names (the
     # demo-mode stores, the auto-sync record).
     locations = storage_locations(creds_path=creds_path)
+    # Where the token is kept, as the configuration says it is. Reads no
+    # secret: 'worsaga doctor' asks the store itself.
+    token_report = describe_token(
+        token=getattr(args, "token", None), creds_path=creds_path,
+    )
 
     if _emit_data(args, {
             "config_path": str(found) if found else str(DEFAULT_CONFIG_PATH),
@@ -3209,6 +3303,7 @@ def cmd_config(args: argparse.Namespace) -> None:
             "state_dir": str(state_dir),
             "found": found is not None,
             "os": os_name,
+            "token": token_report,
             "locations": locations,
         }):
         return
@@ -3224,6 +3319,8 @@ def cmd_config(args: argparse.Namespace) -> None:
     print(f"Index:       {index_path}")
     print(f"State dir:   {state_dir}")
     print(f"OS:          {os_name}")
+    print()
+    _print_token_report(token_report)
     print()
     _print_locations(locations)
     print(
@@ -3461,12 +3558,21 @@ def _print_logout(result: dict) -> None:
         note = result.get("note", "demo mode uses no credentials")
         print(f"{note[:1].upper()}{note[1:]}.")
         return
-    if result["token_removed"]:
-        print(
-            f"Removed the stored token from {result['config_path']}. The "
-            "site address was kept."
-        )
-    elif not result["remaining"] and not result.get("error"):
+    for place in result.get("removed_from") or []:
+        if place["place"] == "credential_store":
+            print(
+                f"Removed the stored token from {place['backend']} (the "
+                f"operating system's credential store): '{place['service']}' "
+                f"for '{place['username']}'."
+            )
+        else:
+            print(
+                f"Removed the stored token from {place['path']}. The site "
+                "address was kept."
+            )
+    if not result["token_removed"] and (
+        not result["remaining"] and not result.get("error")
+    ):
         print("No stored token is in use: there was nothing to remove.")
     if result.get("note"):
         print(f"Note: {result['note']}.")
@@ -3615,11 +3721,202 @@ def _stdin_is_interactive() -> bool:
         return False
 
 
+def _setup_fail(*lines: str) -> None:
+    """Print *lines* to stderr, the first as the error, and exit 1."""
+    print(f"Error: {lines[0]}", file=sys.stderr)
+    for line in lines[1:]:
+        print(line, file=sys.stderr)
+    sys.exit(1)
+
+
+def _plaintext_consent(
+    status: credstore.StoreStatus, *, interactive: bool,
+) -> tuple[str, credstore.StoreStatus, str]:
+    """Keep the token in the file only if the user says so, here and now.
+
+    Reached when the ``keyring`` package is installed and the store it
+    found cannot be used, or refused the token. Installing the ``secure``
+    extra is a request to keep the token out of plain text; quietly
+    writing it to the file anyway would defeat it, and a locked keychain
+    or a missing Secret Service is a problem the user would want to hear
+    about. So an interactive setup asks, and a non-interactive one stops
+    unless ``--save-to file`` already said it. When the package is
+    simply not installed there is nothing to defeat: setup keeps the
+    token in the file and says so (see :func:`_setup_storage`).
+    """
+    problem = (
+        "Worsaga cannot use the operating system's credential store: "
+        f"{status.reason}."
+    )
+    if not interactive:
+        _setup_fail(
+            problem,
+            "With the 'secure' extra installed, setup does not fall back to "
+            "a plain-text token unless told to. Fix the credential store, "
+            "or run setup again with --save-to file to keep the token "
+            f"in plain text in {DEFAULT_CONFIG_PATH}.",
+        )
+    print(problem)
+    try:
+        answer = input(
+            f"Keep the token in plain text in {DEFAULT_CONFIG_PATH} instead? "
+            "[y/N] "
+        ).strip().lower()
+    except EOFError:
+        # The same clean exit as the other prompts: stdin closed (or the
+        # Windows NUL device, whose isatty() says otherwise).
+        _setup_fail(
+            "setup aborted (no input received). Provide credentials "
+            "non-interactively with 'worsaga setup --url <URL> "
+            "--token-stdin --save-to file'.",
+        )
+    except KeyboardInterrupt:
+        print("Setup aborted.", file=sys.stderr)
+        sys.exit(130)
+    if answer not in ("y", "yes"):
+        _setup_fail(
+            "setup stopped, and nothing was saved. Fix the credential "
+            "store and run 'worsaga setup' again, or run it with "
+            "--save-to file.",
+        )
+    return "file", status, (
+        "Kept in the file because you chose to: the credential store "
+        "could not be used."
+    )
+
+
+def _setup_storage(
+    args: argparse.Namespace, *, interactive: bool,
+) -> tuple[str, credstore.StoreStatus, str]:
+    """Decide where setup keeps the token, before anything is sent.
+
+    Returns ``(storage, status, why_file)``: ``"keyring"`` or ``"file"``,
+    what the credential store looked like, and for the file, the sentence
+    that says why and how to do better.
+    """
+    asked = getattr(args, "setup_save_to", None) or "auto"
+    status = credstore.status()
+    if asked == "file":
+        why = (
+            "Kept in the file because --save-to file was given."
+            if status.ready else ""
+        )
+        return "file", status, why
+    if status.ready:
+        return "keyring", status, ""
+    if asked == "keyring":
+        hint = (
+            f" To get one, {credstore.INSTALL_HINT}."
+            if status.state == credstore.NOT_INSTALLED else ""
+        )
+        _setup_fail(
+            f"--save-to keyring was given, but {status.reason}.{hint}",
+            "Nothing was saved.",
+        )
+    if status.state == credstore.NOT_INSTALLED:
+        return "file", status, (
+            "There is no credential store to use: the keyring package is "
+            "not installed. To keep the token in the operating system's "
+            f"credential store instead, {credstore.INSTALL_HINT}, then run "
+            "'worsaga setup --move-to-keyring'."
+        )
+    return _plaintext_consent(status, interactive=interactive)
+
+
+def _save_setup(
+    args: argparse.Namespace,
+    *,
+    url: str,
+    token: str,
+    userid: int,
+    storage: str,
+    status: credstore.StoreStatus,
+    why_file: str,
+    interactive: bool,
+) -> None:
+    """Write the verified credentials where *storage* says, and report it."""
+    previous = read_config_quietly()
+    failure = None
+    try:
+        dest = MoodleConfig.write_config(
+            url=url, token=token, userid=userid, token_storage=storage,
+        )
+    except credstore.CredentialStoreError as exc:
+        failure = str(exc)
+    if failure is not None:
+        # The store looked usable and then refused the token: the same
+        # choice as a store that is unusable from the start.
+        if getattr(args, "setup_save_to", "auto") == "keyring":
+            _setup_fail(
+                f"the token could not be stored: {failure}.",
+                "Nothing was saved.",
+            )
+        storage, status, why_file = _plaintext_consent(
+            credstore.StoreStatus(
+                credstore.UNUSABLE, backend=status.backend, reason=failure,
+            ),
+            interactive=interactive,
+        )
+        dest = MoodleConfig.write_config(
+            url=url, token=token, userid=userid, token_storage=storage,
+        )
+    try:
+        notes = tidy_store_entries(
+            previous, url=url, userid=userid, token_storage=storage,
+        )
+    except ValueError:
+        notes = []
+    entry = None
+    if storage == "keyring":
+        entry = credstore.entry_name(canonical_moodle_url(url), userid)
+    _print_setup_success(
+        dest, storage=storage, status=status, why_file=why_file,
+        notes=notes, entry=entry,
+    )
+
+
+def _move_token(args: argparse.Namespace) -> None:
+    """``worsaga setup --move-to-keyring``: the file's token into the store."""
+    result = move_token_to_store()
+    if _emit_data(args, result):
+        return
+    entry = f"'{result['service']}' for '{result['username']}'"
+    if result.get("already"):
+        print(
+            f"The token is already kept in the credential store as {entry}; "
+            f"{result['path']} holds no token. Nothing was moved."
+        )
+        return
+    print(
+        f"Moved the token into {result['backend']} (the operating system's "
+        f"credential store) as {entry}, checked that it reads back, and "
+        f"removed it from {result['path']}."
+    )
+    print(
+        "The old file's bytes are not overwritten in place, and backups or "
+        "file-sync folders may still hold an earlier copy of it. Resetting "
+        "the token on your Moodle site's Security keys page makes any such "
+        "copy useless."
+    )
+
+
 def cmd_setup(args: argparse.Namespace) -> None:
     # Non-interactive mode: all required args provided on CLI
     setup_url = getattr(args, "url", None) or getattr(args, "setup_url", None)
     setup_token = getattr(args, "token", None) or getattr(args, "setup_token", None)
     setup_userid = getattr(args, "userid", None) or getattr(args, "setup_userid", None)
+
+    if getattr(args, "setup_move_to_keyring", False):
+        if setup_url or setup_token or setup_userid is not None or (
+            getattr(args, "setup_save_to", "auto") != "auto"
+        ):
+            _setup_fail(
+                "--move-to-keyring moves the token already in the config file, "
+                "so it takes no --url, --token, --token-stdin, --userid or "
+                "--save-to.",
+            )
+        _move_token(args)
+        return
 
     # The setup subcommand has its own --url/--token/--userid that shadow
     # the top-level ones. argparse puts the subcommand's values on args
@@ -3643,7 +3940,10 @@ def cmd_setup(args: argparse.Namespace) -> None:
         sys.exit(1)
 
     if setup_url and setup_token:
-        # Fully non-interactive path
+        # Fully non-interactive path. Where the token will go is settled
+        # first: a store that cannot be used stops setup before a request
+        # is made, rather than after.
+        storage, status, why_file = _setup_storage(args, interactive=False)
         print("worsaga setup (non-interactive)")
         print("=" * 40)
         print(f"\nVerifying connection to {setup_url}... ", end="", flush=True)
@@ -3665,8 +3965,11 @@ def cmd_setup(args: argparse.Namespace) -> None:
             userid = 0
             print("OK (user ID not detected - set manually if needed)")
 
-        dest = MoodleConfig.write_config(url=setup_url, token=setup_token, userid=userid)
-        _print_setup_success(dest)
+        _save_setup(
+            args, url=setup_url, token=setup_token, userid=userid,
+            storage=storage, status=status, why_file=why_file,
+            interactive=False,
+        )
         return
 
     # Interactive fallback. Guard it: the guided prompts need a terminal,
@@ -3701,8 +4004,19 @@ def cmd_setup(args: argparse.Namespace) -> None:
     print("worsaga setup")
     print("=" * 40)
     print()
-    print("This will save your Moodle credentials to:")
-    print(f"  {DEFAULT_CONFIG_PATH}")
+    storage, status, why_file = _setup_storage(args, interactive=True)
+    if storage == "keyring":
+        print("This will save your Moodle site address and user id to:")
+        print(f"  {DEFAULT_CONFIG_PATH}")
+        print(f"and your API token in {status.describe()}.")
+    else:
+        print(
+            "This will save your Moodle credentials, the API token "
+            "included, in plain text to:"
+        )
+        print(f"  {DEFAULT_CONFIG_PATH}")
+        if why_file:
+            print(why_file)
     print()
     print("You need:")
     print("  1. Your Moodle site URL (e.g. https://moodle.example.ac.uk)")
@@ -3765,8 +4079,10 @@ def cmd_setup(args: argparse.Namespace) -> None:
         userid = 0
         print("OK (user ID not detected - set manually if needed)")
 
-    dest = MoodleConfig.write_config(url=url, token=token, userid=userid)
-    _print_setup_success(dest)
+    _save_setup(
+        args, url=url, token=token, userid=userid, storage=storage,
+        status=status, why_file=why_file, interactive=True,
+    )
 
 
 # ── Main ──────────────────────────────────────────────────────────
