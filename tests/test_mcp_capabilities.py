@@ -1063,7 +1063,7 @@ class TestSyncFollowsTheProfile:
         default too, it handed every new discussion to a host that had
         ``sync`` and nothing else.
         """
-        from worsaga.cache import CacheStore
+        from worsaga.cache import CacheStore, demo_cache_path
         from worsaga.principal import scope_key
 
         monkeypatch.setenv("WORSAGA_SYNC_CATEGORIES", "all")
@@ -1094,7 +1094,11 @@ class TestSyncFollowsTheProfile:
         # not a filter over the answer.
         assert client.forum_reads == 0
         scope = scope_key(client.base_url, client.verified_userid)
-        with CacheStore() as store:
+        # The file this demo client's syncs wrote, which is demo mode's own
+        # sibling of the cache; the categories that were collected are in
+        # it, so an empty answer for forums is about forums.
+        with CacheStore(demo_cache_path()) as store:
+            assert store.get_items(scope, "grades"), "the sync wrote elsewhere"
             assert store.get_items(scope, "forums") == {}
             assert store.get_changes(scope, category="forums") == []
 

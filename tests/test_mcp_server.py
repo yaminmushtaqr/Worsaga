@@ -1010,14 +1010,18 @@ class TestSecondAccountMcp:
         """Fill the store files with a *different* account's rows."""
         from worsaga.cache import CacheStore
         from worsaga.principal import scope_key
-        from worsaga.textindex import TextIndexStore
+        from worsaga.textindex import TextIndexStore, demo_index_path
 
         client = _demo()
         other = scope_key(client.base_url, 999)
         cache_path = tmp_path / "shared-cache.db"
-        index_path = tmp_path / "shared-search.db"
         monkeypatch.setenv("WORSAGA_CACHE_PATH", str(cache_path))
-        monkeypatch.setenv("WORSAGA_INDEX_PATH", str(index_path))
+        monkeypatch.setenv(
+            "WORSAGA_INDEX_PATH", str(tmp_path / "shared-search.db"),
+        )
+        # The file this client's builds and searches use, which for the
+        # demo site is the index's demo sibling.
+        index_path = demo_index_path()
         # The file this client's own sync and replay use, so the other
         # account's rows really are beside its own.
         with CacheStore(cache_path_for(client.base_url)) as store:
@@ -1061,7 +1065,13 @@ class TestSecondAccountMcp:
     def test_search_text_never_returns_the_other_accounts_pages(
         self, tmp_path, monkeypatch,
     ):
-        client, _ = self._with_another_accounts_data(tmp_path, monkeypatch)
+        from worsaga.textindex import TextIndexStore, demo_index_path
+
+        client, other = self._with_another_accounts_data(tmp_path, monkeypatch)
+        # Their page is in the very file this search reads, so an empty
+        # answer below is the scoping and not a different file.
+        with TextIndexStore(demo_index_path()) as store:
+            assert store.search(other, "privately")
         with patch.object(mcp_server, "_get_client", return_value=client):
             result = mcp_server.search_text("privately")
         assert "error_code" not in result
