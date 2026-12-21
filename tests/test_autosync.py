@@ -735,15 +735,14 @@ class TestInstallMacos:
             a["run"] for a in install_autosync(30, dry_run=True)["actions"]
             if "run" in a
         ]
-        ran = []
-
-        def run(argv, **kwargs):
-            ran.append(list(argv))
-            return _ok("com.worsaga.autosync")
-
-        with patch.object(autosync, "_run", side_effect=run):
-            install_autosync(30)
-        assert ran[:len(planned)] == planned
+        launchctl = _QuietLaunchctl()
+        with patch.object(autosync, "_run", side_effect=launchctl):
+            result = install_autosync(30)
+        assert result["installed"] is True
+        # The listings in between only read; what changes launchd is
+        # what the preview showed.
+        changed = [argv for argv in launchctl.calls if argv[1] != "list"]
+        assert changed == planned
 
     def test_no_random_delay_is_claimed_where_launchd_has_none(self, macos):
         result = install_autosync(30, dry_run=True)
@@ -791,6 +790,8 @@ class TestAMacosInstallLaunchdRefused:
         def run(argv, **kwargs):
             if argv[:2] == ["launchctl", "load"]:
                 return load()
+            if argv[:2] == ["launchctl", "list"]:
+                return _ok("PID\tStatus\tLabel\n")
             # The unload ahead of it fails on a first install.
             return _fail("Could not find specified service")
 
@@ -858,6 +859,9 @@ class _QuietLaunchctl:
     def _next(answers):
         return answers.pop(0) if len(answers) > 1 else answers[0]
 
+    def ran(self, verb):
+        return [call for call in self.calls if call[1] == verb]
+
     def __call__(self, argv, **kwargs):
         self.calls.append(list(argv))
         verb = argv[1]
@@ -883,6 +887,20 @@ class _QuietLaunchctl:
                 argv, 0, "", "Unload failed: 5: Input/output error\n",
             )
         raise AssertionError(f"unexpected launchctl call: {argv}")
+
+
+def _unreadable_after_the_first_load(launchctl):
+    """Run *launchctl*, whose listing cannot be read once: after its first load."""
+    failed = []
+
+    def run(argv, **kwargs):
+        if argv[1] == "list" and not failed and launchctl.ran("load"):
+            failed.append(argv)
+            launchctl.calls.append(list(argv))
+            return _fail("Could not list services")
+        return launchctl(argv)
+
+    return run
 
 
 class TestMacosSuccessIsWhatLaunchdLists:
@@ -932,8 +950,27 @@ class TestMacosSuccessIsWhatLaunchdLists:
         assert "could not be read" in result["error"]
         assert not plist.exists()
         assert not autosync.autosync_record_path().exists()
-        # Whatever load did, the job it may have loaded is unloaded again.
-        assert launchctl.calls[-1][:2] == ["launchctl", "unload"]
+        # Nothing is loaded while launchd cannot say the label is free,
+        # and what may still hold it is said, not taken as gone.
+        assert launchctl.ran("load") == []
+        assert launchctl.loaded is False
+        assert "keeps running" in result["error"]
+
+    def test_a_first_install_left_loaded_is_reported_as_running(self, plist):
+        # The load works, the listing after it cannot be read, and the
+        # unload that undoes it is ignored: launchd still runs the job,
+        # and the agent file and the record are gone.
+        launchctl = _QuietLaunchctl(unloads=[True, False])
+        run = _unreadable_after_the_first_load(launchctl)
+        with patch.object(autosync, "_run", side_effect=run):
+            result = install_autosync(30)
+        assert result["installed"] is False
+        assert launchctl.loaded is True
+        assert not plist.exists()
+        assert not autosync.autosync_record_path().exists()
+        assert "still lists" in result["error"]
+        assert "keeps running" in result["error"]
+        assert "'worsaga auto-sync remove'" in result["error"]
 
     def test_a_listed_install_is_an_install(self, plist):
         launchctl = _QuietLaunchctl()
@@ -970,6 +1007,46 @@ class TestMacosSuccessIsWhatLaunchdLists:
         assert previous.read_bytes() == self.PREVIOUS
         assert "next login" in result["error"]
         assert launchctl.loaded is False
+
+    def test_an_old_agent_that_will_not_unload_is_not_taken_for_the_new(
+        self, previous,
+    ):
+        # The thirty-minute agent stays loaded through the unload. A load
+        # of the sixty-minute one would fail against it, and the listing
+        # after that would name the old job's label as the new one's.
+        launchctl = _QuietLaunchctl(loaded=True, unloads=[False], loads=[False])
+        with patch.object(autosync, "_run", side_effect=launchctl):
+            result = install_autosync(60)
+        assert result["installed"] is False
+        assert "verified" not in result
+        assert result["record_stale"] is True
+        assert not autosync.autosync_record_path().exists()
+        assert launchctl.ran("load") == []
+        assert "still lists" in result["error"]
+        assert "Unload failed" in result["error"]
+        # What runs is the old agent, from its own unchanged file.
+        assert launchctl.loaded is True
+        assert previous.read_bytes() == self.PREVIOUS
+        assert "never unloaded" in result["error"]
+        assert "loaded again" not in result["error"]
+
+    def test_a_new_agent_that_will_not_unload_is_not_called_the_old_one(
+        self, previous,
+    ):
+        # The sixty-minute agent loads, the listing after it cannot be
+        # read, and the unload that undoes it is ignored. The label stays
+        # listed, but the job behind it is the new one, not the old one
+        # put back.
+        launchctl = _QuietLaunchctl(loaded=True, unloads=[True, False])
+        run = _unreadable_after_the_first_load(launchctl)
+        with patch.object(autosync, "_run", side_effect=run):
+            result = install_autosync(60)
+        assert result["installed"] is False
+        assert "loaded again" not in result["error"]
+        assert "may be the new one" in result["error"]
+        assert len(launchctl.ran("load")) == 1
+        assert launchctl.loaded is True
+        assert previous.read_bytes() == self.PREVIOUS
 
     def test_a_reinstall_that_times_out_puts_the_previous_agent_back(
         self, previous,

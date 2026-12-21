@@ -599,13 +599,52 @@ def _replace_file(path: Path, data: bytes) -> None:
         raise
 
 
-def _restore_agent(plist_path: Path, previous: bytes | None, why: str) -> str:
+def _launchctl_said(proc: subprocess.CompletedProcess, operation: str) -> str:
+    """Quote what the legacy *operation* printed, which is all it reports."""
+    said = (proc.stderr or "").strip() or (proc.stdout or "").strip()
+    return f"'{operation}' said: {said}" if said else f"'{operation}' said nothing"
+
+
+def _left_loaded(state: str, listing_error: str | None) -> str:
+    """Say what may still run after a first install was undone, or nothing.
+
+    The agent file is gone by then and the record was never written, so
+    a job launchd still holds runs with neither until it is stopped or
+    the user logs out, and nothing else would mention it.
+    """
+    if state == "absent":
+        return ""
+    if state == "installed":
+        seen = f"launchd still lists {MACOS_LABEL} after unloading it"
+    else:
+        seen = (
+            f"whether launchd still holds a job under {MACOS_LABEL} cannot be "
+            f"told, because its job listing could not be read ({listing_error})"
+        )
+    return (
+        f"; {seen}, and such a job keeps running, with no agent file and no "
+        "record, until 'worsaga auto-sync remove' stops it or you log out"
+    )
+
+
+def _restore_agent(
+    plist_path: Path, previous: bytes | None, why: str, *, loaded_new: bool,
+) -> str:
     """Undo a launchd install that did not take; return *why* with what is left.
 
     launchd loads every agent in that folder at login, so whatever the
     file holds after a failed install is what runs next. A first install
     leaves no file. A reinstall puts the previous agent back exactly as
     it was and loads it again, because its own unload went first.
+
+    What launchd is running now is a separate question from what the
+    file holds, and the legacy unload exits 0 whether or not it stopped
+    anything, so only the listing after it says the label is free.
+    *loaded_new* says whether the new agent may have been loaded; when
+    it was not, a job still listed is the one loaded before the install.
+    The previous agent is called loaded again only when the label was
+    free before it was loaded and listed after: a new job that would
+    not unload keeps the label listed too.
     """
     try:
         # The listing may have failed rather than said no, in which case
@@ -613,6 +652,7 @@ def _restore_agent(plist_path: Path, previous: bytes | None, why: str) -> str:
         _run(["launchctl", "unload", str(plist_path)])
     except (OSError, subprocess.TimeoutExpired):
         pass
+    state, listing_error, _ = _macos_state()
     if previous is None:
         try:
             plist_path.unlink(missing_ok=True)
@@ -621,8 +661,8 @@ def _restore_agent(plist_path: Path, previous: bytes | None, why: str) -> str:
                 f"{why}; the agent file written for it could not be removed "
                 f"({exc}): launchd loads it at the next login unless "
                 f"{plist_path} is deleted"
-            )
-        return why
+            ) + _left_loaded(state, listing_error)
+        return why + _left_loaded(state, listing_error)
     try:
         _replace_file(plist_path, previous)
     except OSError as exc:
@@ -631,12 +671,42 @@ def _restore_agent(plist_path: Path, previous: bytes | None, why: str) -> str:
             f"so {plist_path} holds the new one, which launchd loads at the "
             "next login"
         )
+    if state == "installed":
+        # Loading would only fail against the job that holds the label.
+        if loaded_new:
+            return (
+                f"{why}; the previous agent file was put back unchanged, but "
+                f"launchd still lists {MACOS_LABEL} after unloading it, so "
+                "the job running now may be the new one until 'worsaga "
+                "auto-sync remove' stops it or you log out; the previous "
+                "agent runs from the next login"
+            )
+        return (
+            f"{why}; the agent loaded before this install was never "
+            "unloaded, so it is still the one launchd runs, and its file "
+            "was put back unchanged"
+        )
     try:
         _run(["launchctl", "load", "-w", str(plist_path)])
     except (OSError, subprocess.TimeoutExpired):
         pass
-    if _macos_state()[0] == "installed":
+    if state == "unknown":
+        return (
+            f"{why}; the previous agent file was put back unchanged and "
+            "loaded again, but launchd's job listing could not be read "
+            f"({listing_error}), so which agent it is running cannot be "
+            "confirmed; the previous one runs from the next login"
+        )
+    after, after_error, _ = _macos_state()
+    if after == "installed":
         return f"{why}; the previous agent was put back and is loaded again"
+    if after == "unknown":
+        return (
+            f"{why}; the previous agent file was put back unchanged, but "
+            "whether launchd loaded it cannot be told, because its job "
+            f"listing could not be read ({after_error}); it runs again from "
+            "the next login"
+        )
     return (
         f"{why}; the previous agent file was put back unchanged, but launchd "
         "does not list it as loaded, so it runs again from the next login"
@@ -969,9 +1039,11 @@ def install_autosync(
             if not _prepare_record():
                 return result
 
-            def _launchd_failure(message: str) -> None:
+            def _launchd_failure(message: str, *, loaded_new: bool) -> None:
                 _mark_scheduler_failure(
-                    _restore_agent(plist_path, previous, message)
+                    _restore_agent(
+                        plist_path, previous, message, loaded_new=loaded_new,
+                    )
                 )
 
             try:
@@ -979,24 +1051,48 @@ def install_autosync(
                 _replace_file(plist_path, plist.encode("utf-8"))
                 # A stale agent with the same label must be unloaded first;
                 # failure here just means nothing was loaded.
-                _run(["launchctl", "unload", str(plist_path)])
+                unload = _run(["launchctl", "unload", str(plist_path)])
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                _launchd_failure(str(exc) or type(exc).__name__, loaded_new=False)
+                return result
+            # The legacy unload exits 0 whether or not it stopped anything.
+            # An agent still loaded under this label makes the load below
+            # fail, and the listing after it would then name the old job as
+            # though it were the new one: the new agent is loaded only once
+            # launchd has stopped listing the label.
+            state, listing_error, _ = _macos_state()
+            if state != "absent":
+                said = _launchctl_said(unload, "launchctl unload")
+                if state == "installed":
+                    why = (
+                        f"launchd still lists {MACOS_LABEL} after unloading "
+                        f"it ({said}), so the new agent was not loaded"
+                    )
+                else:
+                    why = (
+                        "cannot tell whether launchd still holds a job under "
+                        f"{MACOS_LABEL}, because its job listing could not be "
+                        f"read ({listing_error}), so the new agent was not "
+                        "loaded"
+                    )
+                _launchd_failure(why, loaded_new=False)
+                return result
+            try:
                 proc = _run(["launchctl", "load", "-w", str(plist_path)])
             except (OSError, subprocess.TimeoutExpired) as exc:
-                _launchd_failure(str(exc) or type(exc).__name__)
+                _launchd_failure(str(exc) or type(exc).__name__, loaded_new=True)
                 return result
             if proc.returncode != 0:
-                _launchd_failure(_failure_text(proc, "launchctl load"))
+                _launchd_failure(
+                    _failure_text(proc, "launchctl load"), loaded_new=True,
+                )
                 return result
             # The legacy load exits 0 whatever happened (its manual says
             # only improper usage makes it fail) and prints why it failed
             # instead, so only launchd's own listing says it worked.
             state, listing_error, _ = _macos_state()
             if state != "installed":
-                said = (proc.stderr or "").strip() or (proc.stdout or "").strip()
-                said = (
-                    f"'launchctl load' said: {said}" if said
-                    else "'launchctl load' said nothing"
-                )
+                said = _launchctl_said(proc, "launchctl load")
                 if state == "absent":
                     why = (
                         f"launchd does not list {MACOS_LABEL} after loading "
@@ -1008,7 +1104,7 @@ def install_autosync(
                         "because its job listing could not be read "
                         f"({listing_error}); {said}"
                     )
-                _launchd_failure(why)
+                _launchd_failure(why, loaded_new=True)
                 return result
 
     else:
