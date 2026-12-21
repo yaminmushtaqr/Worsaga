@@ -1287,14 +1287,14 @@ class TestScrubThenNamespaceOrdering:
         real_scrub = _Store._scrub_feedback_from_items
         real_namespace = _Store._namespace_rows_locked
 
-        def _scrub(self):
+        def _scrub(self, *args):
             order.append((
                 "scrub",
                 {row[0] for row in self._conn.execute(
                     "SELECT DISTINCT site FROM items"
                 ).fetchall()},
             ))
-            return real_scrub(self)
+            return real_scrub(self, *args)
 
         def _namespace(self):
             order.append((
@@ -1334,7 +1334,7 @@ class TestScrubThenNamespaceOrdering:
         path = tmp_path / "cache.db"
         seed_legacy_cache(path, principal=41)
 
-        def _busy(self):
+        def _busy(self, *args):
             raise sqlite3.OperationalError("database is locked")
 
         monkeypatch.setattr(_Store, "_scrub_feedback_from_items", _busy)

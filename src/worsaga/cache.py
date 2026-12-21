@@ -101,6 +101,7 @@ from worsaga.config import _absolute_override, load_feedback_key
 from worsaga.grademeta import (
     DEMO_FEEDBACK_KEY,
     GRADE_FINGERPRINT_VERSION,
+    UNKEYED_GRADE_FINGERPRINT_VERSION,
     fingerprint_version,
     legacy_grade_fingerprint,
     rekey_change_detail,
@@ -163,7 +164,9 @@ FEEDBACK_RECLAIM_META_KEY = "grades_feedback_reclaimed"
 #: the sync still compares its fingerprint, so deleting it costs that
 #: grade its comparison: the next sync reports it again, unchanged (see
 #: :meth:`CacheStore._scrub_feedback_from_items`). It is the only way to
-#: make the text actually go.
+#: make the text actually go. The rerun leaves the words a sync was
+#: asked to keep after revision 1 had run: only the rows it skipped
+#: were ever the reason for it.
 FEEDBACK_SCRUB_VERSION = 2
 
 #: Marker for the per-account keying migration, and its revision. Kept
@@ -2044,7 +2047,7 @@ class CacheStore:
                 return True
             first = scrubbed is None
             if scrubbed != FEEDBACK_SCRUB_VERSION:
-                items, item_drops = self._scrub_feedback_from_items()
+                items, item_drops = self._scrub_feedback_from_items(scrubbed)
                 events, event_drops = self._scrub_feedback_from_changes()
                 dropped = item_drops + event_drops
                 self._set_meta(FEEDBACK_SCRUB_META_KEY, FEEDBACK_SCRUB_VERSION)
@@ -2172,13 +2175,29 @@ class CacheStore:
             )
             return None
 
-    def _scrub_feedback_from_items(self) -> tuple[int, int]:
+    def _scrub_feedback_from_items(
+        self, previous: int | None = None,
+    ) -> tuple[int, int]:
         """Scrub cached grade payloads; returns ``(rewritten, deleted)``.
 
         Only the ``grades`` category, only rows that actually carry a
         ``feedback`` key, and only the payload and the fingerprint: the
         timestamps are left alone because nothing about the item changed
         in Moodle.
+
+        **Words a sync was asked to keep stay.** *previous* is the
+        revision of the scrub this file has already had, if any. Every
+        revision took the words out of every readable row it could, and
+        from then on a sync stores them only when the user asked it to
+        (``--store-feedback``, ``WORSAGA_SYNC_STORE_FEEDBACK``), in a row
+        whose fingerprint is tagged with the digest's shape (version 2 or
+        later), which no earlier Worsaga wrote. So after a scrub, such a
+        row carrying feedback holds exactly what the user chose to keep,
+        and rerunning the scrub to reach the rows an earlier revision
+        skipped is no reason to take it: for a course the user has left
+        no sync would ever bring the words back. Unreadable rows still go,
+        and so do the words in a row of an older shape, which only a
+        revision that could not rewrite it left there.
 
         **A row that cannot be read or rewritten is deleted.** Revision 1
         skipped it, on the reasoning that the next sync overwrites it.
@@ -2246,6 +2265,14 @@ class CacheStore:
                 # Readable, and carrying no feedback field — whether that
                 # is an ordinary grade row that never had one or a shape
                 # this build has never seen. Either way, nothing to do.
+                continue
+            version = fingerprint_version(fingerprint)
+            if previous is not None and previous >= 1 and (
+                version is not None
+                and version >= UNKEYED_GRADE_FINGERPRINT_VERSION
+            ):
+                # Written after an earlier scrub, by a sync told to keep
+                # the words (see above).
                 continue
             replacement = self._scrubbed_grade_row(fingerprint, payload)
             if replacement is None:

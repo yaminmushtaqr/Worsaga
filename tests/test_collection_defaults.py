@@ -1150,6 +1150,91 @@ class TestStoredFeedbackScrub:
             pass
         assert cache_path.read_bytes() == settled
 
+    KEPT_TEXT = "Kept on purpose: the user synced with --store-feedback."
+
+    def _kept_as_0_8_2_kept_it(self):
+        """A grade row as 0.8.2 wrote it for a sync told to keep the words.
+
+        Its preparation: the text, its presence, and the plain 16-character
+        digest of it beside it, under a fingerprint tagged ``v2:`` over the
+        digest, never the text. Computed here as 0.8.2 computed it.
+        """
+        import hashlib
+
+        payload = {
+            "course_id": 202, "course_shortname": "CS210", "item_id": 4,
+            "item_name": "Lab report", "grade_display": "71.00",
+            "percentage": "71.00 %", "status": "graded", "graded": True,
+            "feedback": self.KEPT_TEXT, "feedback_present": True,
+            "feedback_hash": hashlib.sha256(
+                self.KEPT_TEXT.encode("utf-8"),
+            ).hexdigest()[:16],
+        }
+        fields = ("grade_display", "percentage", "status", "feedback_hash")
+        digest = hashlib.sha256(json.dumps(
+            {field: payload.get(field) for field in fields},
+            sort_keys=True, default=str,
+        ).encode("utf-8")).hexdigest()
+        return (
+            "grades", "202:4", f"v2:{digest}",
+            json.dumps(payload, sort_keys=True, default=str),
+        )
+
+    def test_words_a_0_8_2_sync_was_asked_to_keep_stay(self, cache_path):
+        """Revision 2 reruns for the rows revision 1 skipped, not for these.
+
+        After revision 1, 0.8.2 stored feedback only when the user asked
+        it to, so a readable row of the digest's shape that carries the
+        words is the user's choice. For a course they have left nothing
+        would bring the words back. The rest of what the rerun is for
+        still happens: an unreadable row goes, and so do the words left
+        in rows of the older shape and in recorded events.
+        """
+        from worsaga.cache import (
+            FEEDBACK_RECLAIM_META_KEY,
+            FEEDBACK_SCRUB_META_KEY,
+        )
+
+        self._write_old_shape(
+            cache_path, _FakeClient(feedback=self.OLD_TEXT),
+            extra_rows=[
+                self._kept_as_0_8_2_kept_it(),
+                ("grades", "101:broken", "a" * 64,
+                 '{not json: "' + self.OLD_TEXT + '"'),
+            ],
+            markers=[
+                (FEEDBACK_SCRUB_META_KEY, "1"),
+                (FEEDBACK_RECLAIM_META_KEY, "1"),
+            ],
+        )
+
+        with CacheStore(cache_path):
+            pass
+
+        rows = {key: (fp, payload) for key, fp, payload in self._raw_rows(cache_path)}
+        fingerprint, payload = rows["202:4"]
+        assert json.loads(payload)["feedback"] == self.KEPT_TEXT
+        # Keyed like any other row once the scrub has landed.
+        assert fingerprint_version(fingerprint) == GRADE_FINGERPRINT_VERSION
+        assert "101:broken" not in rows
+        assert self.OLD_TEXT.encode() not in cache_path.read_bytes()
+        assert self.EVENT_AFTER.encode() not in cache_path.read_bytes()
+        assert self._markers(cache_path) == ("2", "2")
+
+    def test_the_same_row_in_a_cache_never_scrubbed_loses_its_words(
+        self, cache_path,
+    ):
+        """Guards the guard: nothing says who chose to keep these."""
+        self._write_old_shape(
+            cache_path, _FakeClient(feedback=self.OLD_TEXT),
+            extra_rows=[self._kept_as_0_8_2_kept_it()],
+        )
+
+        with CacheStore(cache_path):
+            pass
+
+        assert self.KEPT_TEXT.encode() not in cache_path.read_bytes()
+
     def _markers(self, cache_path):
         import sqlite3
 
