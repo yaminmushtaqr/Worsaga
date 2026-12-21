@@ -22,9 +22,24 @@ and a Markdown viewer will act on what it is given: fetch an image the
 moment the file is opened, run a script, follow a ``javascript:`` link. So
 none of that text is ever emitted as Markdown. Names, titles and notes are
 escaped to render as the characters they are (:func:`markdown_literal`),
-and page text sits in a code fence longer than any run of backticks inside
-it (:func:`fenced_block`), which it therefore cannot close. The only
-Markdown in a pack is the pack's own: its header, its headings, its table.
+and page text sits in a code fence longer than any run of its fence
+character inside it (:func:`fenced_block`), which it therefore cannot
+close. The only Markdown in a pack is the pack's own: its header, its
+headings, its table.
+
+One thing is left as it is, in names and notes: an address written out in
+the text. Viewers that follow GitHub's flavour of Markdown link a bare
+``https://`` or ``http://`` address, anything beginning ``www.``, and an
+e-mail address, without any markup to escape. Such a link goes to the
+address that is shown and only when it is clicked, so nothing is fetched
+or run by opening the pack, and the alternative - disguising the address
+- would damage text a student may need to read. Inside a code fence none
+of them is a link.
+
+Credentials are removed from the text before it is escaped, and the
+escaped text is then left in a form no later redaction pass matches: a
+pass that rewrote a ``token=`` value after escaping took the escaping
+backslash with it and turned the text after it back into markup.
 
 ``build_study_pack`` is the shared orchestrator used by the CLI
 (``worsaga study-pack``) and the MCP server (``export_study_pack``).
@@ -46,13 +61,11 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from worsaga.cache import sanitize_payload
 from worsaga.client import DownloadError
-from worsaga.extraction import (
-    MAX_TEXT_PER_FILE,
-    extract_file_structured,
-    strip_control_sequences,
-)
+from worsaga.controls import encodable_text, strip_control_sequences
+from worsaga.extraction import MAX_TEXT_PER_FILE, extract_file_structured
 from worsaga.materials import _reserve_path, _sanitize_filename
 from worsaga.models import clean_text, plain_text
+from worsaga.redact import REDACTED, redact_text
 from worsaga.secureio import ensure_private_dir, write_private_file
 from worsaga.sections import (
     WeekNotFoundError,
@@ -101,29 +114,74 @@ _MARKDOWN_MARKUP_RE = re.compile(r"[\\`*_{}\[\]<>#|~$]|&(?=[#A-Za-z])")
 _MARKDOWN_BLOCK_START_RE = re.compile(r"^(?:(?=[-+=])|(\d{1,9})(?=[.)]))")
 
 
+# The name of a credential parameter, where a separator follows it. The
+# redactor rewrites "token=VALUE" wherever it finds it, taking the value up
+# to the next delimiter - and an escaping backslash is not a delimiter. A
+# backslash between the name and its separator is one, in effect: with it
+# there the pattern has nothing to match, and "\=" still displays as "=".
+_CREDENTIAL_NAME_RE = re.compile(r"(?i)(?:token|sesskey)(?=[=%])")
+
+# The redaction marker, escaped: three asterisks that display as three
+# asterisks rather than opening emphasis or drawing a rule.
+_REDACTED_LITERAL = "".join("\\" + char for char in REDACTED)
+
+# GitHub's renderer keeps a fence's length in eight bits, so a fence
+# longer than this is read as this long, and a run of this many of its
+# characters in the text closes it.
+_MAX_FENCE = 255
+
+
+def _shown(value: Any) -> str:
+    """Return *value* as text that may be shown: no credential, no controls.
+
+    Redacted on both sides of the stripping, because each can undo the
+    other (see :func:`worsaga.models.plain_text`), and with any lone
+    surrogate escaped, since a pack is written as UTF-8.
+    """
+    text = "" if value is None else str(value)
+    text = redact_text(strip_control_sequences(redact_text(text)))
+    return encodable_text(text)
+
+
 def markdown_literal(value: Any, *, block_start: bool = False) -> str:
     """Return *value* as one line of Markdown that renders as itself.
 
-    The text is flattened to a single line first, with control sequences
-    removed: a line break is how text placed in a heading or a table cell
-    would start a block of its own. Then every character Markdown would
-    read as markup is backslash-escaped, which CommonMark defines for all
-    ASCII punctuation, so the result displays as exactly the characters
-    that went in and nothing in it is a tag, a link, an image, or emphasis.
+    Credentials are redacted first. The text is then flattened to a single
+    line, with control sequences removed: a line break is how text placed
+    in a heading or a table cell would start a block of its own. Then
+    every character Markdown would read as markup is backslash-escaped,
+    which CommonMark defines for all ASCII punctuation, so the result
+    displays as exactly the characters that went in and nothing in it is a
+    tag, a link, an image, or emphasis.
+
+    The result is also something no later redaction pass changes. A pack
+    is redacted again as a whole, again when it is printed, and again on
+    its way out of the MCP server, and a pass that rewrites part of an
+    escaped line removes escapes with it. That is checked rather than
+    assumed: text the redactor would still alter after all this is not
+    shown at all.
 
     Pass ``block_start=True`` where the text opens a block (a list item),
     so that a leading ``-``, ``+``, ``=`` or ``1.`` is escaped too. Midway
     through a line those are ordinary characters and are left readable.
 
-    A bare ``https://`` address stays a bare address. Renderers that link
-    those do so to the address that is shown, and only when it is clicked.
+    A bare address stays a bare address (see the module docstring).
     """
-    text = "" if value is None else str(value)
-    text = " ".join(strip_control_sequences(text).split())
+    text = " ".join(_shown(value).split())
     text = _MARKDOWN_MARKUP_RE.sub(r"\\\g<0>", text)
+    text = _CREDENTIAL_NAME_RE.sub(r"\g<0>\\", text)
     if block_start:
         text = _MARKDOWN_BLOCK_START_RE.sub(r"\1\\", text)
+    if redact_text(text) != text:
+        return _REDACTED_LITERAL
     return text
+
+
+def _longest_run(text: str, char: str) -> int:
+    """Return the length of the longest run of *char* in *text*."""
+    return max(
+        (len(run) for run in re.findall(re.escape(char) + "+", text)), default=0,
+    )
 
 
 def fenced_block(text: str) -> list[str]:
@@ -131,23 +189,57 @@ def fenced_block(text: str) -> list[str]:
 
     Inside a fence nothing is markup: no HTML, no link, no image, no
     heading. The one thing that ends a fence is a line of at least as many
-    backticks as opened it, so the fence used here is one backtick longer
-    than the longest run anywhere in *text* (and never shorter than three).
-    No line of *text* can then be a closing fence, whatever it contains.
+    of its own character as opened it, so the fence used here is one
+    longer than the longest run of that character anywhere in *text* (and
+    never shorter than three). No line of *text* can then be a closing
+    fence, whatever it contains.
+
+    A fence is made of backticks or of tildes, and whichever gives the
+    shorter fence is used, backticks when it makes no difference. That
+    matters past tidiness: a fence has a longest length a renderer will
+    honour (:data:`_MAX_FENCE`), so a page holding a run of that many
+    backticks cannot be fenced in backticks at all. If it holds as long a
+    run of tildes as well, the runs of one of them are broken with a space
+    every so often - the only case in which page text is altered, and
+    there is no reading such a page would have survived anyway.
 
     The info string is the pack's own (``text``), so the content cannot
     choose a language for a viewer to highlight, render, or run.
     """
-    text = strip_control_sequences(text).replace("\r\n", "\n")
-    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
-    fence = "`" * max(3, longest + 1)
+    text = _shown(text)
+    backticks, tildes = _longest_run(text, "`"), _longest_run(text, "~")
+    # Compared as fence lengths, which have a floor of three: a page with
+    # two backticks and no tildes is as short either way.
+    if max(3, backticks + 1) <= max(3, tildes + 1):
+        char, longest = "`", backticks
+    else:
+        char, longest = "~", tildes
+    if longest >= _MAX_FENCE:
+        keep = _MAX_FENCE - 1
+        text = re.sub(
+            re.escape(char) + "{%d,}" % _MAX_FENCE,
+            lambda run: " ".join(
+                run.group()[start:start + keep]
+                for start in range(0, len(run.group()), keep)
+            ),
+            text,
+        )
+        longest = keep
+    fence = char * max(3, longest + 1)
     return [f"{fence}text", *text.split("\n"), fence]
 
 
 def study_pack_filename(course_label: str, week: int | str) -> str:
     """Return a filesystem-safe study pack filename."""
-    week_part = _sanitize_filename(str(week), fallback="week")
-    course_part = _sanitize_filename(str(course_label), fallback="course")
+    # Stripped first: the name sanitiser turns what it does not allow into
+    # underscores, so the parameters of an escape sequence would otherwise
+    # end up spelt out in the file name.
+    week_part = _sanitize_filename(
+        strip_control_sequences(str(week)), fallback="week",
+    )
+    course_part = _sanitize_filename(
+        strip_control_sequences(str(course_label)), fallback="course",
+    )
     return f"{course_part}-week-{week_part}-study-pack.md"
 
 
@@ -442,6 +534,10 @@ def write_study_pack(
     rename. Reopening the reserved path by name to write into it would
     have followed a symbolic link swapped in after the reservation.
     """
+    # Made writable before anything is reserved. A name Moodle sent can
+    # hold a lone surrogate, which cannot be encoded, and finding that out
+    # after the reservation left an empty file behind.
+    markdown = encodable_text(markdown)
     dest = Path(dest_dir)
     ensure_private_dir(dest)
     path = _reserve_path(
@@ -449,7 +545,8 @@ def write_study_pack(
     )
     try:
         write_private_file(path, markdown)
-    except OSError:
+    except BaseException:
+        # Whatever went wrong, the reservation is not a study pack.
         path.unlink(missing_ok=True)
         raise
     return path

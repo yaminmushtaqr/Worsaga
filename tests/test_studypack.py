@@ -634,17 +634,75 @@ class TestMarkdownLiteral:
 
 
 class TestFencedBlock:
+    @staticmethod
+    def _closes(fence, line):
+        """Whether *line* ends a block opened by *fence*, as GitHub reads it.
+
+        Its renderer keeps the opening length in eight bits, so a fence
+        longer than 255 is closed by a run of 255.
+        """
+        needed = min(len(fence), 255)
+        run = line.strip(" ")
+        indent = len(line) - len(line.lstrip(" "))
+        return (
+            indent <= 3 and len(run) >= needed and set(run) == {fence[0]}
+        )
+
     @pytest.mark.parametrize("run", range(0, 12))
     def test_the_fence_outruns_every_backtick_run_in_the_text(self, run):
-        text = f"before\n{'`' * run}\nafter {'`' * max(0, run - 1)} inline"
+        # Tildes too, so backticks are what the fence is made of.
+        text = (
+            f"before\n{'`' * run}\nafter {'`' * max(0, run - 1)} inline\n"
+            f"{'~' * 20}"
+        )
         lines = studypack.fenced_block(text)
         fence = "`" * max(3, run + 1)
         assert lines[0] == f"{fence}text"
         assert lines[-1] == fence
         assert lines[1:-1] == text.split("\n")
-        # No line of the text is a closing fence for the one that was used.
-        closing = re.compile(rf"^ {{0,3}}`{{{len(fence)},}}\s*$")
-        assert not any(closing.match(line) for line in lines[1:-1])
+        assert not any(self._closes(fence, line) for line in lines[1:-1])
+
+    @pytest.mark.parametrize(
+        ("backticks", "tildes", "fence"),
+        [
+            (0, 0, "```"), (2, 0, "```"), (3, 0, "~~~"), (3, 3, "````"),
+            (9, 4, "~~~~~"), (4, 9, "`````"), (0, 300, "```"), (300, 0, "~~~"),
+        ],
+    )
+    def test_the_shorter_fence_is_the_one_used(self, backticks, tildes, fence):
+        text = f"a\n{'`' * backticks}\nb\n{'~' * tildes}\nc"
+        lines = studypack.fenced_block(text)
+        assert lines[0] == f"{fence}text" and lines[-1] == fence
+        assert lines[1:-1] == text.split("\n")
+        assert not any(self._closes(fence, line) for line in lines[1:-1])
+
+    @pytest.mark.parametrize("backticks", [253, 254, 255, 256, 600])
+    @pytest.mark.parametrize("tildes", [0, 3, 253, 254, 255, 256, 600])
+    def test_no_run_of_any_length_can_close_the_fence(self, backticks, tildes):
+        text = (
+            f"before\n{'`' * backticks}\n![p](https://tracker.invalid/open.png)\n"
+            f"{'~' * tildes}\n<img src=x onerror=alert(1)>\nafter"
+        )
+        lines = studypack.fenced_block(text)
+        fence = lines[-1]
+        assert lines[0] == f"{fence}text"
+        # Never longer than a renderer will honour, and never matched.
+        assert 3 <= len(fence) <= 255 and len(set(fence)) == 1
+        assert not any(self._closes(fence, line) for line in lines[1:-1])
+        if min(backticks, tildes) < 255:
+            # One of the two characters could fence it: nothing is altered.
+            assert lines[1:-1] == text.split("\n")
+        else:
+            # Neither could, so the runs of one are broken, and only those.
+            assert [line.replace(" ", "") for line in lines[1:-1]] == [
+                line.replace(" ", "") for line in text.split("\n")
+            ]
+        markdown = "\n".join(lines) + "\n\n## Next\n"
+        assert [
+            (t.type, t.tag) for t in _parse(markdown)
+            if t.level == 0 and t.nesting >= 0
+        ] == [("fence", "code"), ("heading_open", "h2")]
+        _assert_passive(markdown)
 
     @pytest.mark.parametrize(
         "text",
@@ -684,6 +742,10 @@ class TestFencedBlock:
     def test_line_endings_and_control_sequences_are_normalised(self):
         lines = studypack.fenced_block("one\r\ntwo\rthree\x1b[31m red\x1b[0m")
         assert lines == ["```text", "one", "two", "three red", "```"]
+
+    def test_a_credential_is_gone_before_the_fence_is_measured(self):
+        lines = studypack.fenced_block("see token=abc`````` and sesskey=xyz")
+        assert lines == ["```text", f"see token={REDACTED} and sesskey={REDACTED}", "```"]
 
 
 class TestPackIsPassiveMarkdown:
@@ -950,3 +1012,227 @@ class TestPackIsPassiveMarkdown:
         assert [tag for tag, _ in _headings(content)] == [
             "h1", "h2", "h2", "h2", "h2", "h2", "h2",
         ]
+
+
+# ── Redaction cannot undo the escaping ───────────────────────────
+#
+# A pack is redacted more than once after it is built: as a whole, by the
+# stream it is printed to, and on its way out of the MCP server. The
+# redactor rewrites a credential parameter's value up to the next
+# delimiter, and an escaping backslash is not a delimiter.
+
+_AFTER_A_PARAMETER = {
+    "html": "token=x<img src=https://tracker.invalid/open.png token=y>",
+    "quoted-attributes": (
+        'token=<img src="https://tracker.invalid/open.png" onerror=alert(1) token=>'
+    ),
+    "script": "sesskey=x<script>alert(1)</script>",
+    "javascript-autolink": "token=<javascript:alert(1)?token=>",
+    "encoded-separator": "token%3Dx<img src=x onerror=alert(1) token%3Dy>",
+    "twice-encoded": "wstoken%253Dx<img src=x onerror=alert(1)>",
+    "upper-case": "WSTOKEN=x<iframe src=https://attacker.invalid/frame>",
+    "emphasis": "token=a and token=b",
+    "link": "token=x[notes](javascript:alert(1))",
+    "entity": "token=x&lt;script&gt; and sesskey=y&#60;b&#62;",
+}
+
+_PARAMETER = pytest.mark.parametrize(
+    "hostile", list(_AFTER_A_PARAMETER.values()), ids=list(_AFTER_A_PARAMETER),
+)
+
+
+def _every_redaction(markdown):
+    """Return *markdown* after each pass it meets on its way out."""
+    import io
+
+    from worsaga.cache import sanitize_payload
+    from worsaga.redact import RedactingStream, redact_payload, redact_text
+
+    sink = io.StringIO()
+    stream = RedactingStream(sink)
+    stream.write(markdown)
+    stream.flush()
+    return {
+        "text": redact_text(markdown),
+        "stored": sanitize_payload({"markdown": markdown})["markdown"],
+        "payload": redact_payload({"markdown": markdown}, redact_keys=True)["markdown"],
+        "stream": sink.getvalue(),
+    }
+
+
+class TestRedactionCannotUndoTheEscaping:
+    @_PARAMETER
+    def test_an_escaped_line_is_left_alone_by_every_later_pass(self, hostile):
+        line = studypack.markdown_literal(hostile, block_start=True)
+        assert "VALUE" not in line
+        for name, after in _every_redaction(f"- {line}\n").items():
+            assert after == f"- {line}\n", name
+        _assert_passive(f"## {line}\n\n- {line}\n\n| {line} |\n| --- |\n")
+
+    @_PARAMETER
+    def test_what_is_displayed_is_the_redacted_text(self, hostile):
+        from worsaga.redact import redact_text
+
+        line = studypack.markdown_literal(hostile)
+        assert _headings(f"## {line}\n") == [("h2", redact_text(hostile))]
+
+    def test_a_registered_secret_shows_as_three_asterisks_not_a_rule(self):
+        from worsaga.redact import remember_secret
+
+        remember_secret("hunter2-hunter2")
+        line = studypack.markdown_literal("hunter2-hunter2", block_start=True)
+        assert line == r"\*\*\*"
+        markdown = f"- {line}\n- before hunter2-hunter2 after\n"
+        shape = [t.type for t in _parse(f"- {line}\n") if t.nesting >= 0]
+        assert "hr" not in shape
+        for name, after in _every_redaction(f"- {line}\n").items():
+            assert after == f"- {line}\n", name
+        assert "hunter2" not in _every_redaction(markdown)["text"]
+
+    def test_text_the_redactor_would_still_change_is_not_shown(self, monkeypatch):
+        # The property is checked on the finished line, so a redaction rule
+        # this module has never heard of cannot reopen the hole.
+        from worsaga import redact
+
+        def also_redacts_passwords(text):
+            return redact.redact_text(text).replace("password", REDACTED)
+
+        monkeypatch.setattr(studypack, "redact_text", also_redacts_passwords)
+        assert studypack.markdown_literal("the password<b>") == r"the \*\*\*\<b\>"
+        monkeypatch.setattr(
+            studypack, "redact_text",
+            lambda text: text.replace("\\<", "<"),
+        )
+        assert studypack.markdown_literal("some <b>bold</b> text") == r"\*\*\*"
+
+    @_PARAMETER
+    def test_a_built_pack_is_passive_and_already_redacted(self, hostile):
+        body = (
+            "Prices adjust because supply is limited in the short run.\n"
+            f"Demand responds to price {hostile} when buyers can wait.\n"
+            "Elasticity measures how strongly demand responds to price.\n"
+        ).encode()
+        client = _PackClient(
+            {f"{hostile}.txt": body}, fullname=f"Testing {hostile}",
+            section_name=f"Week 1 {hostile}",
+        )
+        result = build_study_pack(client, 1, 1, now=1_700_000_000)
+        markdown = result["markdown"]
+        # The sentence made it into the notes, so the notes are tested.
+        assert any("buyers can wait" in bullet for bullet in result["bullets"])
+        assert _shape(markdown) == _ONE_FILE_SHAPE
+        _assert_passive(markdown)
+        for name, after in _every_redaction(markdown).items():
+            assert after == markdown, name
+
+    @_PARAMETER
+    def test_printed_through_the_command_it_is_still_passive(
+        self, hostile, capsys,
+    ):
+        from worsaga import cli as cli_module
+
+        body = (
+            "Prices adjust because supply is limited in the short run.\n"
+            f"Demand responds to price {hostile} when buyers can wait.\n"
+        ).encode()
+        client = _PackClient({f"{hostile}.txt": body}, section_name=f"Week 1 {hostile}")
+        with patch.object(cli_module, "DemoMoodleClient", lambda: client):
+            main(["--demo", "study-pack", "AA101", "--week", "1", "--stdout", "-q"])
+        out = capsys.readouterr().out
+        assert "buyers can wait" in out
+        assert _shape(out) == _ONE_FILE_SHAPE
+        _assert_passive(out)
+
+    @_PARAMETER
+    def test_returned_by_the_mcp_tool_it_is_still_passive(self, hostile, tmp_path):
+        from worsaga import mcp_server
+
+        body = (
+            "Prices adjust because supply is limited in the short run.\n"
+            f"Demand responds to price {hostile} when buyers can wait.\n"
+        ).encode()
+        client = _PackClient({f"{hostile}.txt": body}, section_name=f"Week 1 {hostile}")
+        with patch.object(mcp_server, "_get_client", return_value=client), \
+             patch.object(mcp_server, "default_downloads_dir",
+                          return_value=tmp_path):
+            result = mcp_server.export_study_pack(1, "1", include_markdown=True)
+        assert "error" not in result
+        assert _shape(result["markdown"]) == _ONE_FILE_SHAPE
+        _assert_passive(result["markdown"])
+        written = (tmp_path / os.path.basename(result["path"])).read_text(
+            encoding="utf-8",
+        )
+        assert written == result["markdown"]
+
+
+class TestWhatAPackLeavesAlone:
+    @pytest.mark.parametrize(
+        "address",
+        [
+            "https://moodle.example.com/course/view.php?id=7",
+            "http://moodle.example.com",
+            "www.example.org/reading",
+            "reader@example.org",
+        ],
+    )
+    def test_a_written_out_address_stays_as_it_was_written(self, address):
+        # The one exception to "nothing in a name is a link", and stated
+        # where a pack's passivity is described: viewers that follow
+        # GitHub's flavour link these with no markup to escape. Such a
+        # link shows its own destination and is followed only on a click.
+        text = f"Reading list at {address} for week 3"
+        line = studypack.markdown_literal(text)
+        assert line == text
+        assert _headings(f"## {line}\n") == [("h2", text)]
+        # Explicit link syntax around the same address is still escaped.
+        _assert_passive("## " + studypack.markdown_literal(f"<{address}>") + "\n")
+
+    def test_an_address_in_page_text_is_inside_a_fence(self):
+        text = "See www.example.org and reader@example.org"
+        assert _fences("\n".join(studypack.fenced_block(text))) == [
+            ("text", text + "\n"),
+        ]
+
+
+class TestTextThatCannotBeEncoded:
+    def test_a_lone_surrogate_in_a_name_does_not_stop_the_pack(self, tmp_path):
+        client = _PackClient(
+            {"bad\ud800.txt": _PLAIN_TEXT + "odd \udfff character\n".encode(
+                "utf-8", "surrogatepass",
+            )},
+            section_name="Week 1 \ud83d",
+        )
+        result = build_study_pack(client, 1, 1, now=1_700_000_000)
+        markdown = result["markdown"]
+        markdown.encode("utf-8")
+        assert "bad\\\\ud800.txt" in markdown
+        path = write_study_pack(markdown, tmp_path, result["suggested_filename"])
+        assert path.read_text(encoding="utf-8") == markdown
+
+    def test_text_that_cannot_be_written_is_escaped_before_a_name_is_taken(
+        self, tmp_path,
+    ):
+        path = write_study_pack("# Pack\n\nbad\ud800 text\n", tmp_path, "pack.md")
+        assert path.read_text(encoding="utf-8") == "# Pack\n\nbad\\ud800 text\n"
+        assert [p.name for p in tmp_path.iterdir()] == ["pack.md"]
+
+    @pytest.mark.parametrize("error", [ValueError("boom"), KeyboardInterrupt()])
+    def test_a_failed_write_of_any_kind_leaves_no_empty_file(
+        self, tmp_path, error,
+    ):
+        # Only OSError used to be cleaned up after, so any other failure
+        # left the reservation behind as an empty pack.
+        with patch.object(studypack, "write_private_file", side_effect=error):
+            with pytest.raises(type(error)):
+                write_study_pack("# Pack\n", tmp_path, "pack.md")
+        assert list(tmp_path.iterdir()) == []
+
+
+class TestFileNameFromTheWeekLabel:
+    def test_an_escape_sequence_is_not_spelt_out_in_the_file_name(self):
+        assert study_pack_filename("AA101", "revision\x1b[31m") == (
+            "AA101-week-revision-study-pack.md"
+        )
+        assert study_pack_filename("AA101\x1b]0;t\x07", 3) == (
+            "AA101-week-3-study-pack.md"
+        )
