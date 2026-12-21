@@ -29,6 +29,7 @@ from worsaga.redact import (
     REDACTED,
     LogRedaction,
     RedactingLogFilter,
+    hold_apart,
     install_log_redaction,
     known_secrets,
     own_secrets,
@@ -202,6 +203,40 @@ class TestSecretOwners:
             old.release()
             assert TOKEN in known_secrets()
         assert known_secrets() == ()
+
+
+class TestHeldApart:
+    """A guess held for a stretch of a command, not for all of it."""
+
+    def test_what_is_held_apart_leaves_before_the_owner_around_it(self):
+        with own_secrets():
+            guesses = hold_apart([TOKEN])
+            assert TOKEN in known_secrets()
+            guesses.release()
+            # The command is still running, and no longer holds the guess.
+            assert known_secrets() == ()
+
+    def test_a_value_the_command_registers_as_well_stays(self):
+        with own_secrets():
+            guesses = hold_apart([TOKEN])
+            remember_secret(TOKEN)
+            guesses.release()
+            assert TOKEN in known_secrets()
+        assert known_secrets() == ()
+
+    def test_what_comes_after_is_credited_as_if_it_had_not_been_called(self):
+        with own_secrets():
+            hold_apart([HOST_SECRET])
+            remember_secret(TOKEN)
+        # Had the apart owner been left current, the command's own token
+        # would have outlived the command.
+        assert TOKEN not in known_secrets()
+
+    def test_a_host_secret_it_happens_to_name_is_not_taken(self):
+        remember_secret(HOST_SECRET)
+        with own_secrets():
+            hold_apart([HOST_SECRET]).release()
+        assert known_secrets() == (HOST_SECRET,)
 
 
 # ── The logging hooks ─────────────────────────────────────────────

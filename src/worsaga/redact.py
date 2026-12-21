@@ -443,6 +443,31 @@ def own_secrets() -> SecretOwner:
     return SecretOwner()
 
 
+def hold_apart(values: Iterable[Any]) -> SecretOwner:
+    """Register *values* under an owner of their own, and return it open.
+
+    For a registration that is only a guess, made to cover a stretch of
+    a command rather than the whole of it: releasing the returned owner
+    takes back every one of *values* that nothing else holds. That is the
+    difference from :func:`own_secrets`, whose registrations are credited
+    to every owner open around it as well and so outlive it by design.
+    Here no other owner is credited, and the value stays registered past
+    the release only if something else registered it too - the command
+    itself, a host, or a registration made outside every owner.
+
+    The owner is not left current: what this context registers next is
+    credited exactly as it would have been without this call.
+    """
+    outer = _current_owner.set(None)
+    try:
+        owner = SecretOwner()
+        for value in values:
+            remember_secret(value)
+    finally:
+        _current_owner.reset(outer)
+    return owner
+
+
 def _forms(secrets: Iterable[str] | None) -> tuple[str, ...]:
     """Return the spellings to strip for *secrets* (registry when None)."""
     if secrets is None:
@@ -1767,6 +1792,7 @@ __all__ = [
     "decoded_readings",
     "fit_to_leave",
     "forget_secrets",
+    "hold_apart",
     "install_log_redaction",
     "known_secrets",
     "own_secrets",

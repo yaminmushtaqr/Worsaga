@@ -2301,6 +2301,77 @@ def test_a_command_word_and_an_ordinary_value_are_not_registered():
     assert known_secrets() == ()
 
 
+_DOWNLOAD_INTO = [
+    "--demo", "--json", "download", "ECON101", "--week", "1", "--index", "0",
+]
+
+
+def test_a_folder_shaped_like_a_token_comes_back_whole_from_a_download(
+    capsys, monkeypatch, tmp_path,
+):
+    """Shape alone guards a parse error, not the run that parsed.
+
+    A folder named by a hash, or by a UUID without its hyphens, has the
+    shape of a Moodle token. Registered for the whole command, it was
+    struck from the path a successful download reported, and the caller
+    was handed a path that named nowhere.
+    """
+    from worsaga import cli
+
+    redact.forget_secrets()
+    monkeypatch.delenv("WORSAGA_TOKEN", raising=False)
+    monkeypatch.chdir(tmp_path)
+    cli.main([*_DOWNLOAD_INTO, "--output", HEX_SENTINEL])
+    captured = capsys.readouterr()
+    local_path = json.loads(captured.out)["local_path"]
+    assert HEX_SENTINEL in local_path
+    assert REDACTED not in captured.out
+    assert Path(local_path).is_file()
+    assert Path(local_path).parent == tmp_path / HEX_SENTINEL
+    assert known_secrets() == ()
+
+
+def test_the_same_value_is_still_struck_when_the_parse_fails_on_it(
+    capsys, monkeypatch, tmp_path,
+):
+    """The other side of that line: argparse quotes it, so it is a guess kept."""
+    from worsaga import cli
+
+    redact.forget_secrets()
+    monkeypatch.delenv("WORSAGA_TOKEN", raising=False)
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main([*_DOWNLOAD_INTO, HEX_SENTINEL])
+    assert excinfo.value.code == 2
+    captured = capsys.readouterr()
+    assert "unrecognized arguments" in captured.err
+    assert REDACTED in captured.err
+    assert HEX_SENTINEL not in captured.out + captured.err
+    assert _everything_chained(excinfo.value) == []
+    assert not (tmp_path / HEX_SENTINEL).exists()
+
+
+@pytest.mark.parametrize("source", ["environment", "option"])
+def test_a_token_given_as_one_stays_struck_after_the_parse(
+    capsys, monkeypatch, tmp_path, source,
+):
+    """Releasing the guesses gives back nothing a token source registered."""
+    from worsaga import cli
+
+    redact.forget_secrets()
+    monkeypatch.chdir(tmp_path)
+    given: list[str] = []
+    if source == "environment":
+        monkeypatch.setenv("WORSAGA_TOKEN", HEX_SENTINEL)
+    else:
+        monkeypatch.delenv("WORSAGA_TOKEN", raising=False)
+        given = ["--token", HEX_SENTINEL]
+    cli.main([*given, *_DOWNLOAD_INTO, "--output", HEX_SENTINEL])
+    captured = capsys.readouterr()
+    assert HEX_SENTINEL not in captured.out + captured.err
+    assert REDACTED in json.loads(captured.out)["local_path"]
+
+
 def test_a_stdin_run_redacts_the_token_and_nothing_else(capsys, monkeypatch):
     """The other half of that trade, end to end through a real command."""
     from worsaga import cli

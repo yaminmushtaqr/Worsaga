@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import contextvars
 import getpass
 import json
 import os
@@ -144,7 +145,9 @@ from worsaga.purge import logout as remove_stored_credentials
 from worsaga.redact import (
     LogRedaction,
     RedactingStream,
+    SecretOwner,
     fit_to_leave,
+    hold_apart,
     install_log_redaction,
     own_secrets,
     redact_payload,
@@ -5031,6 +5034,14 @@ _TOKEN_FLAG_RE = re.compile(r"--[A-Za-z0-9-]*token", re.IGNORECASE)
 #: :func:`_remember_argv_tokens`).
 _MOODLE_TOKEN_RE = re.compile(r"[a-f0-9]{32}")
 
+#: What the running command's line registered by its shape alone, for
+#: :func:`_main` to give back once the line has parsed. Set by
+#: :func:`main` around the command; a context variable so that commands a
+#: host runs side by side each give back their own.
+_ARGV_GUESSES: contextvars.ContextVar[SecretOwner | None] = (
+    contextvars.ContextVar("worsaga_argv_guesses", default=None)
+)
+
 
 def _abbreviates_a_token_flag(name: str) -> bool:
     """Whether *name* is a shortened spelling of a token option.
@@ -5065,7 +5076,7 @@ def _token_shaped_parts(item: str) -> list[str]:
     ]
 
 
-def _remember_argv_tokens(argv: list[str] | None) -> None:
+def _remember_argv_tokens(argv: list[str] | None) -> SecretOwner:
     """Register a token written on the command line, before parsing it.
 
     ``_apply_token_source`` registers ``--token`` too, but only after
@@ -5128,15 +5139,25 @@ def _remember_argv_tokens(argv: list[str] | None) -> None:
     wherever it stands: a whole item, the value after the first ``=`` of
     one, or the value joined to a short option (``-xVALUE``). A token
     pasted where something else was asked for (``--userid``, the command)
-    is what argparse then reports as invalid, and quotes. The shape is
-    what makes this safe: no option value or command word this CLI takes
-    looks like one, and a run that does pass one only redacts it.
+    is what argparse then reports as invalid, and quotes. Those are only
+    guesses, though, and an ordinary value can have the same shape: a
+    folder named by a hash or by a UUID without its hyphens, given to
+    ``--output``. So they are held apart (:func:`~worsaga.redact.hold_apart`)
+    and returned, for the caller to release once the command line has
+    parsed: a parse error, and the report of it, is what they guard.
+    Struck out of a successful run's output, the folder a download went to
+    would come back as a path nobody can open. What the rules above register
+    beside a token-named option stays for the whole command, as do the
+    token sources themselves - ``--token``, ``--token-stdin``,
+    ``WORSAGA_TOKEN`` and the stored configuration - which register on
+    their own as they are read.
     """
     items = list(sys.argv[1:] if argv is None else argv)
-    for item in items:
-        if isinstance(item, str):
-            for part in _token_shaped_parts(item):
-                remember_secret(part)
+    guesses = hold_apart(
+        part
+        for item in items if isinstance(item, str)
+        for part in _token_shaped_parts(item)
+    )
     for index, item in enumerate(items):
         if not isinstance(item, str) or not item.startswith("--"):
             continue
@@ -5161,17 +5182,21 @@ def _remember_argv_tokens(argv: list[str] | None) -> None:
             isinstance(following, str) and _MOODLE_TOKEN_RE.fullmatch(following)
         ):
             remember_secret(following)
+    return guesses
 
 
 def _redact_streams(
     argv: list[str] | None = None,
-) -> tuple[tuple, tuple, LogRedaction]:
+) -> tuple[tuple, tuple, LogRedaction, SecretOwner]:
     """Wrap stdout/stderr so nothing leaves this process carrying a token.
 
-    Returns ``(originals, wrappers, log_redaction)`` — the originals for
-    the caller to restore, the wrappers so it can drain whatever they are
-    still holding (see :class:`worsaga.redact._HoldingRedactor`), and the
-    handle that takes the logging hooks off again. Installed for the
+    Returns ``(originals, wrappers, log_redaction, guesses)`` — the
+    originals for the caller to restore, the wrappers so it can drain
+    whatever they are still holding (see
+    :class:`worsaga.redact._HoldingRedactor`), the handle that takes the
+    logging hooks off again, and the owner of what *argv* registered only
+    by its shape, to release once parsing has succeeded
+    (:func:`_remember_argv_tokens`). Installed for the
     whole command rather than at each print site, because "the boundary
     redacts" is a property that survives the next feature and "every
     print remembered to" is not.
@@ -5190,7 +5215,7 @@ def _redact_streams(
     and still ended in a crash.
     """
     remember_secret(os.environ.get("WORSAGA_TOKEN", ""))
-    _remember_argv_tokens(argv)
+    guesses = _remember_argv_tokens(argv)
     log_redaction = install_log_redaction()
     original = (sys.stdout, sys.stderr)
     wrappers = tuple(
@@ -5204,7 +5229,7 @@ def _redact_streams(
         # lines into its own JSON. What was meant for the missing stream
         # is dropped instead. Not a wrapper: nothing is held to drain.
         sys.stderr = DISCARDED_STREAM
-    return original, wrappers, log_redaction
+    return original, wrappers, log_redaction, guesses
 
 
 def _crash_report(exc: BaseException) -> str:
@@ -5407,7 +5432,8 @@ def main(argv: list[str] | None = None) -> None:
     # not keep every token it has seen. A host's own secrets, and any it
     # registered around this call, are not this command's to give back.
     secrets = own_secrets()
-    original_streams, wrappers, log_redaction = _redact_streams(argv)
+    original_streams, wrappers, log_redaction, guesses = _redact_streams(argv)
+    named_guesses = _ARGV_GUESSES.set(guesses)
     leaving: list[object] = []
     try:
         _main(argv)
@@ -5506,6 +5532,8 @@ def main(argv: list[str] | None = None) -> None:
             # above, while they were registered.
             sys.stdout, sys.stderr = original_streams
             log_redaction.remove()
+            _ARGV_GUESSES.reset(named_guesses)
+            guesses.release()
             secrets.release()
         if drain_failure is not None:
             # After the restore, never instead of it. ``from None`` keeps
@@ -5525,6 +5553,12 @@ def _main(argv: list[str] | None = None) -> None:
         parser.error("--json and --yaml cannot be used together")
 
     _apply_token_source(args, parser)
+    # Every check that ends in a usage error has passed: nothing from here
+    # on quotes the command line back as invalid, so what it registered by
+    # its shape alone is given back (see :func:`_remember_argv_tokens`).
+    guesses = _ARGV_GUESSES.get()
+    if guesses is not None:
+        guesses.release()
 
     if args.command is None:
         if should_show_banner(json_mode=args.json, quiet=args.quiet):
