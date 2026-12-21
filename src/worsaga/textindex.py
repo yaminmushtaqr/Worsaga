@@ -521,6 +521,13 @@ class TextIndexStore:
                 quarantined += 1
                 continue
             scope = scope_key(legacy, principal)
+            # Both sides under the key a document is written with today,
+            # before the two are compared: an older Worsaga stored keys
+            # exactly as they were built, so the same file can be sitting
+            # under a different key on each side, and the join below
+            # would take it for two documents and keep both.
+            self._scrub_keys_locked(legacy)
+            self._scrub_keys_locked(scope)
             # Courses a build has rebuilt in full under the account's own
             # key, which can only have happened because this migration
             # deferred itself once (a contended write) while the index
@@ -749,6 +756,64 @@ class TextIndexStore:
             raise
         return int(removed)
 
+    @_mutates
+    def scrub_keys(self, scope: str) -> int:
+        """Move the documents under *scope* to the key they are written by now.
+
+        Returns how many moved. The index's
+        :meth:`worsaga.cache.CacheStore.scrub_keys`, and needed for the
+        same reason with more at stake: every lookup sanitizes the key it
+        is given (:func:`worsaga.cache.sanitize_key`), so a document an
+        older Worsaga stored under a key that carried a credential is
+        found by none of them. The file would look new and be downloaded
+        again; then, being absent from the list of keys to keep, the copy
+        already indexed would be deleted as withdrawn — and if the
+        download had failed, that was the only copy.
+
+        The build calls this before it looks anything up. A moved
+        document keeps its id, so its pages stay its own. Where a
+        document already sits under the clean key it is the newer one and
+        wins, and the older goes with its pages, as in the keying
+        migration. One transaction: a key is never half-moved.
+        """
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            moved = self._scrub_keys_locked(scope)
+            self._conn.execute("COMMIT")
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+        return moved
+
+    def _scrub_keys_locked(self, scope: str) -> int:
+        """:meth:`scrub_keys` for a caller already inside a transaction."""
+        moved = 0
+        rows = self._conn.execute(
+            "SELECT id, doc_key FROM documents WHERE site = ?", (scope,),
+        ).fetchall()
+        for doc_id, stored in rows:
+            clean = sanitize_key(stored)
+            if clean == stored:
+                continue
+            taken = self._conn.execute(
+                "SELECT 1 FROM documents WHERE site = ? AND doc_key = ?",
+                (scope, clean),
+            ).fetchone()
+            if taken is not None:
+                self._conn.execute(
+                    "DELETE FROM pages WHERE doc_id = ?", (doc_id,),
+                )
+                self._conn.execute(
+                    "DELETE FROM documents WHERE id = ?", (doc_id,),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE documents SET doc_key = ? WHERE id = ?",
+                    (clean, doc_id),
+                )
+            moved += 1
+        return moved
+
     # ── Account binding ───────────────────────────────────────────
 
     @_reads
@@ -921,10 +986,9 @@ class TextIndexStore:
         (their pages are removed with them).
 
         *keep_keys* are sanitized as they would be on the way in, and
-        compared with the keys as stored. So a document an earlier
-        Worsaga filed under a key that carried a credential is not kept:
-        it goes here, and the build has already re-indexed the file under
-        the key it is stored by now.
+        compared with the keys as stored, so the two sides only agree
+        once :meth:`scrub_keys` has moved whatever an earlier Worsaga
+        stored under another key. The build runs that first.
         """
         keep_keys = {sanitize_key(key) for key in keep_keys}
         rows = self._conn.execute(
@@ -1275,6 +1339,12 @@ def build_text_index(
                 )
                 failure_reason = "unverified_account"
                 courses = []
+            else:
+                # Documents an earlier Worsaga stored under a key that
+                # carried a credential move to the key they would be
+                # written under now, before anything is looked up or
+                # reconciled by it.
+                store.scrub_keys(scope)
         for course in courses:
             cid = course["id"]
             shortname = str(course.get("shortname", ""))

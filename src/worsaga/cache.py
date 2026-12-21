@@ -22,6 +22,10 @@ sanitized before every write —
   ``%253D``;
 - tuples and sets are converted to sanitized lists.
 
+Row keys are held to the same rule, because they are built from the same
+server-chosen text: see :func:`sanitize_key`, which also keeps two keys
+apart when what was removed from them was all that differed.
+
 Opening a store also runs the one-time migrations the database has not
 had yet, **in this order, and the order is load-bearing**:
 
@@ -73,9 +77,11 @@ for that rule and its one honest gap.
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import stat
 import time
@@ -105,7 +111,7 @@ from worsaga.principal import (
     scope_principal,
     scopes_for_origin,
 )
-from worsaga.redact import redact_text
+from worsaga.redact import REDACTED, decoded_readings, redact_text
 from worsaga.secureio import _refuse_unsafe_destination, ensure_private_file
 
 logger = logging.getLogger(__name__)
@@ -671,6 +677,55 @@ def sanitize_payload(value: Any) -> Any:
     return value
 
 
+#: A bare run shaped like a Moodle token: exactly thirty-two lowercase
+#: hex characters. Only ever applied to **keys**. A key is an identifier
+#: nobody reads for its wording, so treating the shape as a credential
+#: costs nothing a user sees, and it is the only way to catch a token
+#: that is no longer the configured one — a key an older Worsaga stored
+#: before the token was rotated holds a value no registry remembers.
+_TOKEN_SHAPED_RE = re.compile(r"(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])")
+
+#: How many hex characters of the digest tag a rewritten key. Sixty-four
+#: bits: far past any chance of two keys in one store sharing a tag, and
+#: short enough that the tag can never itself look like a token.
+_KEY_TAG_CHARS = 16
+
+#: What joins the tag to the text that follows it. Not a character an
+#: identifier can hold, so no pattern applied to the text can reach back
+#: across it into the tag.
+_KEY_TAG_SEPARATOR = "~"
+
+
+def _key_tag(raw: str) -> str:
+    """Return the short digest that carries *raw*'s identity."""
+    digest = hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()
+    return digest[:_KEY_TAG_CHARS]
+
+
+def _shows_a_credential(text: str) -> bool:
+    """Whether *text*, read as written, holds anything a key must not."""
+    return redact_text(text) != text or bool(_TOKEN_SHAPED_RE.search(text))
+
+
+def _key_text(text: str) -> str:
+    """Return the part of a key that is safe to keep as words.
+
+    *text* itself when nothing is found in it at any depth. Otherwise
+    the text with what was found replaced — or, when a credential shows
+    only once the text is percent-decoded, or the text is still changing
+    at the decoding bound, nothing but the placeholder: there is no span
+    of the text as written to cut out, the same reasoning as
+    :func:`worsaga.redact.redact_server_text`.
+    """
+    cleaned = _TOKEN_SHAPED_RE.sub(REDACTED, redact_text(text))
+    readings, converged = decoded_readings(cleaned)
+    if not converged or any(
+        _shows_a_credential(reading) for reading in readings[1:]
+    ):
+        return REDACTED
+    return cleaned
+
+
 def sanitize_key(key: Any) -> str:
     """Return a row key safe to persist and to hand back.
 
@@ -681,24 +736,49 @@ def sanitize_key(key: Any) -> str:
     recorded against it, and back out through the replay, past a payload
     sanitizer that never saw it.
 
-    The rule is the payload's rule (:func:`worsaga.redact.redact_text`),
-    which has the property the keys need: text that holds no secret comes
-    back **byte-identical**. That is what keeps this from being a
-    migration. Every row an existing cache holds under an ordinary key is
-    found under the same key afterwards, so nothing is reported as new;
-    only a key that actually carried a credential changes, and
-    :meth:`CacheStore.scrub_keys` moves the row that was stored under it.
+    **A key that holds nothing comes back byte-identical**, which is
+    every key in an ordinary store, percent signs and all (``100%25.pdf``
+    is a file name). That is what keeps this from being a migration:
+    every row is found under the same key afterwards and nothing is
+    reported as new.
 
-    Lone surrogates are escaped, because SQLite refuses to bind them and
-    one file name JSON decoded that way would otherwise abort a whole
-    sync at the first write.
+    **A key that had to change keeps its identity.** Redaction is
+    many-to-one by design — two files named ``token=a.pdf`` and
+    ``token=b.pdf`` read the same once the values are gone — and a key
+    is what tells two rows apart, so the redacted words alone made
+    different files one row. The result is therefore a short digest of
+    the key as it was built, then the words that are safe to keep
+    (:func:`_key_text`): the digest carries the identity, the words are
+    for whoever is reading a change feed. A digest of text holding a
+    token confirms nothing about the token to anyone who does not
+    already hold it, and it is the same on every run, so the row is
+    found again.
+
+    What counts as holding something: a registered secret or a
+    credential-bearing parameter (:func:`worsaga.redact.redact_text`), a
+    bare token-shaped run (:data:`_TOKEN_SHAPED_RE`), either of those at
+    any depth of percent-decoding, and a lone surrogate — SQLite refuses
+    to bind one, and a file name JSON decoded that way would otherwise
+    abort a whole sync at the first write.
+
+    Applying it twice changes nothing more, so a key read back from the
+    store and one built from a live item pass through the same call:
+    writes, lookups, reconciliation, the key-moving passes
+    (:meth:`CacheStore.scrub_keys`) and the replay all use this one
+    mapping.
     """
-    text = redact_text(str(key))
+    raw = str(key)
+    text = raw
     try:
         text.encode("utf-8")
     except UnicodeEncodeError:
+        # Escaped before anything is looked for, so that what is looked
+        # at is what will be stored.
         text = text.encode("utf-8", "backslashreplace").decode("utf-8")
-    return text
+    text = _key_text(text)
+    if text == raw:
+        return raw
+    return f"{_key_tag(raw)}{_KEY_TAG_SEPARATOR}{text}"
 
 
 def _decoded(stored: Any) -> Any:
@@ -1610,11 +1690,13 @@ class CacheStore:
         first, inside its own transaction, and the row moves to the key
         it would be written under today.
 
-        Every key is read and nearly none is touched: a key that holds no
-        secret is byte-identical after sanitizing and is skipped, which is
-        every key in an ordinary cache. Where both spellings somehow
-        exist, the row already under the clean key wins, as in
-        :meth:`_move_scope`.
+        Every key is read and nearly none is touched: a key that holds
+        nothing is byte-identical after sanitizing and is skipped, which
+        is every key in an ordinary cache. Two stored keys can no longer
+        land on one clean key — each carries its own digest — so the only
+        collision left is a row already written under the clean key, by a
+        sync that ran before this did. That row is the newer one and
+        wins, as in :meth:`_move_scope`.
         """
         rows = self._conn.execute(
             "SELECT category, item_key FROM items WHERE site = ?"
@@ -1726,16 +1808,33 @@ class CacheStore:
         view, not every category its sync. The next sync of the item
         overwrites it. A payload that decodes is returned whatever shape
         it is.
+
+        Keys go through :func:`sanitize_key` on the way out, as they do
+        in the replay. In a cache a sync has written to that changes
+        nothing (:meth:`scrub_keys` has already moved them), but a cache
+        this build may only read — one a newer Worsaga wrote — can still
+        hold a key exactly as an older one stored it, and a caller that
+        prints what it is handed must not print that. Where a row under
+        the raw key and a row under its clean key both exist, the clean
+        one is returned: it is the one a sync wrote most recently.
         """
         rows = self._conn.execute(
             "SELECT item_key, fingerprint, payload FROM items "
             "WHERE site = ? AND category = ?",
             (scope, category),
         ).fetchall()
-        return {
-            key: {"fingerprint": fingerprint, "payload": _decoded(payload)}
-            for key, fingerprint, payload in rows
-        }
+        items: dict[str, dict[str, Any]] = {}
+        clean_rows: set[str] = set()
+        for stored, fingerprint, payload in rows:
+            key = sanitize_key(stored)
+            if key in clean_rows:
+                continue
+            if key == stored:
+                clean_rows.add(key)
+            items[key] = {
+                "fingerprint": fingerprint, "payload": _decoded(payload),
+            }
+        return items
 
     @_mutates
     def upsert_item(

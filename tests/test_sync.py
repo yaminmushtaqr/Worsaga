@@ -708,12 +708,11 @@ class TestKeysBuiltFromServerText:
     ):
         """The upgrade path: the key on disk still holds the token."""
         client = _TokenInNameClient()
-        # No secret registered yet, so this run stores the key as built —
-        # which is what every earlier Worsaga did.
+        remember_secret(CREDENTIAL)
         run_sync(client, cache_path=cache_path)
+        self._restore_the_key_as_built(cache_path)
         assert CREDENTIAL.encode() in cache_path.read_bytes()
 
-        remember_secret(CREDENTIAL)
         result = run_sync(client, cache_path=cache_path)
 
         assert result["changes"] == []
@@ -721,6 +720,70 @@ class TestKeysBuiltFromServerText:
         assert CREDENTIAL.encode() not in cache_path.read_bytes()
         with CacheStore(cache_path) as cache:
             assert len(cache.get_items(SCOPE, "files")) == 1
+
+    RAW_KEY = (
+        f"201:10:{CREDENTIAL}.pdf:/|/webservice/pluginfile.php/10/"
+        f"{CREDENTIAL}.pdf"
+    )
+
+    def _restore_the_key_as_built(self, cache_path):
+        """Put the file's row back under the key an earlier Worsaga used."""
+        conn = sqlite3.connect(cache_path, isolation_level=None)
+        try:
+            changed = conn.execute(
+                "UPDATE items SET item_key = ? WHERE category = 'files'",
+                (self.RAW_KEY,),
+            ).rowcount
+        finally:
+            conn.close()
+        assert changed == 1
+
+    def test_a_rotated_token_in_a_stored_key_is_moved_not_announced(
+        self, cache_path,
+    ):
+        """The token in the key is no longer the one this run knows."""
+        client = _TokenInNameClient()
+        run_sync(client, cache_path=cache_path)
+        self._restore_the_key_as_built(cache_path)
+
+        # Nothing registered: the old token is in no registry any more.
+        result = run_sync(client, cache_path=cache_path)
+
+        assert result["changes"] == []
+        assert result["categories"]["files"]["new"] == 0
+        with CacheStore(cache_path) as cache:
+            (key,) = cache.get_items(SCOPE, "files")
+        assert CREDENTIAL not in key
+
+    def test_files_whose_names_only_look_like_a_parameter_stay_apart(
+        self, cache_path,
+    ):
+        """One folder, two files; they used to share a row and a key.
+
+        The second overwrote the first, and every sync after that
+        compared one file with the other's fingerprint and reported an
+        update nobody had made.
+        """
+        client = _FakeClient()
+        module = client.contents[0]["modules"][0]
+        module["contents"] = [
+            {"type": "file", "filename": f"lexer_token={kind}", "filepath": path,
+             "fileurl": f"{SITE}/webservice/pluginfile.php/10/{kind}",
+             "filesize": size, "mimetype": "application/pdf",
+             "timemodified": RECENT}
+            for kind, path, size in (
+                ("int.pdf", "/week1/", 100), ("str.pptx", "/week2/", 200),
+            )
+        ]
+        first = run_sync(client, cache_path=cache_path)
+        assert first["categories"]["files"]["items"] == 2
+        with CacheStore(cache_path) as cache:
+            assert len(cache.get_items(SCOPE, "files")) == 2
+
+        for _ in range(2):
+            again = run_sync(client, cache_path=cache_path)
+            assert again["changes"] == []
+            assert again["categories"]["files"]["updated"] == 0
 
     def test_ordinary_keys_are_exactly_what_they_were(self, cache_path):
         """Pinned, because changing one re-reports every item in a cache."""

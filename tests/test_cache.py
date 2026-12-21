@@ -1098,6 +1098,14 @@ class TestRowKeysAreSanitized:
         "?forcedownload=1",
         "201:12::/mod/url/view.php?id=12",
         "201:13:caf\u00e9 \u2014 r\u00e9sum\u00e9.pdf:/",
+        # A percent sign is a character in a file name, not an invitation
+        # to rewrite it: reading deeper is for finding, never for editing.
+        "201:10:100%25.pdf:/|/pluginfile.php/10/100%2525.pdf",
+        "201:10:50% off.pdf:/|/pluginfile.php/10/50%25%20off.pdf",
+        # Hex, but not the shape of a token: too short, too long, mixed.
+        "201:10:" + "ab12" * 7 + ".pdf:/",
+        "201:10:" + "ab12" * 16 + ".pdf:/",
+        "201:10:" + "AB12" * 8 + ".pdf:/",
         "",
     ])
     def test_an_ordinary_key_comes_out_byte_identical(self, key):
@@ -1137,7 +1145,9 @@ class TestRowKeysAreSanitized:
             store.upsert_item(self.SCOPE, "files", key, "fp", {}, now=100)
             (stored,) = store.get_items(self.SCOPE, "files")
         assert b"SESSIONSECRET" not in path.read_bytes()
-        assert stored == f"201:12::/mod/url/view.php?id=12&sesskey={REDACTED}"
+        assert stored.endswith(
+            f"~201:12::/mod/url/view.php?id=12&sesskey={REDACTED}"
+        )
 
     def test_the_same_item_keeps_one_row_across_writes(self, tmp_path):
         """Sanitizing is stable, so a second write updates the first."""
@@ -1235,6 +1245,244 @@ class TestRowKeysAreSanitized:
             store.upsert_item(self.SCOPE, "files", key, "fp", {}, now=1)
             store.upsert_item(self.SCOPE, "files", key, "fp", {}, now=2)
             assert len(store.get_items(self.SCOPE, "files")) == 1
+
+
+def _percent_encoded(text, times=1):
+    """Return *text* with every character escaped, *times* deep."""
+    for _ in range(times):
+        text = "".join(f"%{byte:02X}" for byte in text.encode())
+    return text
+
+
+def _escaped_deep(passes):
+    """Return text that takes *passes* decodings to stop changing."""
+    return "%" + "25" * (passes - 1) + "41"
+
+
+class TestAKeyThatChangedKeepsItsIdentity:
+    """Redacted words are many-to-one; a key has to tell two rows apart.
+
+    The words alone used to be the key, so two files whose names differed
+    only in what was redacted became one row: one overwrote the other,
+    and the survivor was reported as changed on every sync after.
+    """
+
+    SCOPE = scope_key("https://moodle.example.com", 41)
+    FOLDER_FILES = (
+        "201:10:lexer_token=int.pdf:/week1/|/pluginfile.php/10/a.pdf",
+        "201:10:lexer_token=str.pptx:/week2/|/pluginfile.php/10/b.pptx",
+    )
+
+    def test_two_ordinary_files_stay_two_rows(self, tmp_path):
+        """No secret anywhere: the names only look like a parameter."""
+        from worsaga.cache import sanitize_key
+
+        first, second = (sanitize_key(key) for key in self.FOLDER_FILES)
+        assert first != second
+        with CacheStore(tmp_path / "cache.db") as store:
+            for key, mark in zip(self.FOLDER_FILES, ("one", "two")):
+                store.upsert_item(self.SCOPE, "files", key, mark, {}, now=1)
+            items = store.get_items(self.SCOPE, "files")
+        assert set(items) == {first, second}
+        assert items[first]["fingerprint"] == "one"
+        assert items[second]["fingerprint"] == "two"
+
+    def test_two_keys_that_differ_only_in_a_secret_stay_two(self):
+        from worsaga.cache import sanitize_key
+
+        other = "4b3a2f1e" * 4
+        remember_secret(CREDENTIAL)
+        remember_secret(other)
+        first = sanitize_key(f"201:10:{CREDENTIAL}.pdf:/")
+        second = sanitize_key(f"201:10:{other}.pdf:/")
+        assert first != second
+        assert first.split("~", 1)[1] == second.split("~", 1)[1]
+
+    def test_an_escaped_surrogate_is_not_its_own_literal_spelling(self):
+        from worsaga.cache import sanitize_key
+
+        actual = json.loads('"201:10:odd\\ud800name.pdf:/"')
+        literal = "201:10:odd\\ud800name.pdf:/"
+        assert sanitize_key(literal) == literal
+        assert sanitize_key(actual) != literal
+        assert sanitize_key(actual).endswith("~" + literal)
+
+    def test_the_tag_is_a_digest_of_the_key_as_built(self):
+        """Pinned: a different tag tomorrow re-reports every such row."""
+        from worsaga.cache import sanitize_key
+
+        key = self.FOLDER_FILES[0]
+        tag = hashlib.sha256(key.encode()).hexdigest()[:16]
+        assert sanitize_key(key) == f"{tag}~201:10:lexer_token={REDACTED}"
+
+    @pytest.mark.parametrize("key", [
+        FOLDER_FILES[0],
+        f"1:7:{CREDENTIAL}.txt:/files/{CREDENTIAL}.txt",
+        "201:12::/mod/url/view.php?id=12&sesskey=SESSIONSECRET",
+        "201:10:a.pdf:/|/x?wstoken%3Dabc%26next=1",
+        "201:10:" + _percent_encoded(CREDENTIAL) + ".pdf:/",
+        "201:10:" + _percent_encoded(CREDENTIAL, 3) + ".pdf:/",
+        "201:10:a.pdf:/|/x?to%6Ben=abcdef",
+        "201:10:" + _escaped_deep(3) + ".pdf",
+        "201:10:" + _escaped_deep(12) + ".pdf",
+        "\ud800" + "ab12" * 7,
+        "odd\ud800name.pdf",
+        "token=",
+        "~",
+    ], ids=[
+        "parameter-shaped name", "bare token", "sesskey", "encoded separator",
+        "token escaped once", "token escaped three deep",
+        "parameter name escaped", "settles", "never settles",
+        "surrogate beside hex", "surrogate", "empty value", "separator",
+    ])
+    def test_sanitizing_twice_changes_nothing_more(self, key):
+        """A key read back from the store goes through the same call."""
+        from worsaga.cache import sanitize_key
+
+        remember_secret(CREDENTIAL)
+        once = sanitize_key(key)
+        assert sanitize_key(once) == once
+        assert sanitize_key(sanitize_key(once)) == once
+
+    def test_a_token_nobody_registered_is_still_not_stored(self, tmp_path):
+        """A rotated token: the registry only knows the current one."""
+        from worsaga.cache import sanitize_key
+
+        old_key = f"1:7:{CREDENTIAL}.txt:/files/{CREDENTIAL}.txt"
+        clean = sanitize_key(old_key)
+        assert CREDENTIAL not in clean
+        assert clean.endswith(f"~1:7:{REDACTED}.txt:/files/{REDACTED}.txt")
+
+        path = tmp_path / "cache.db"
+        with CacheStore(path) as store:
+            store.bind_principal(self.SCOPE, 41)
+            store.commit()
+        conn = sqlite3.connect(path, isolation_level=None)
+        try:
+            conn.execute(
+                "INSERT INTO items (site, category, item_key, fingerprint,"
+                " payload, first_seen_at, last_seen_at, updated_at)"
+                " VALUES (?, 'files', ?, 'old-fp', '{}', 50, 50, 50)",
+                (self.SCOPE, old_key),
+            )
+            conn.execute(
+                "INSERT INTO changes (site, category, item_key, kind, detail,"
+                " detected_at) VALUES (?, 'files', ?, 'new_file',"
+                " '{\"kind\": \"new_file\"}', 50)",
+                (self.SCOPE, old_key),
+            )
+        finally:
+            conn.close()
+
+        with CacheStore(path) as store:
+            # The replay, before anything has moved the row.
+            assert CREDENTIAL not in json.dumps(store.get_changes(self.SCOPE))
+            assert CREDENTIAL not in json.dumps(
+                sorted(store.get_items(self.SCOPE, "files")),
+            )
+            assert store.scrub_keys(self.SCOPE) == 1
+            items = store.get_items(self.SCOPE, "files")
+        # Moved, not re-announced: the row and its history are the same.
+        assert items[clean]["fingerprint"] == "old-fp"
+        assert CREDENTIAL.encode() not in path.read_bytes()
+
+    @pytest.mark.parametrize("depth", [1, 2, 3])
+    def test_a_token_that_only_shows_once_decoded_is_withheld(self, depth):
+        """No span of the text as written is "the token" three escapes deep."""
+        from urllib.parse import unquote
+
+        from worsaga.cache import sanitize_key
+
+        remember_secret(CREDENTIAL)
+        key = f"201:10:{_percent_encoded(CREDENTIAL, depth)}.pdf:/sub/"
+        clean = sanitize_key(key)
+        tag, _, shown = clean.partition("~")
+        assert shown == REDACTED
+        assert len(tag) == 16
+        reading = clean
+        for _ in range(depth + 2):
+            assert CREDENTIAL not in reading
+            reading = unquote(reading)
+
+    def test_a_decoded_token_nobody_registered_is_withheld_too(self):
+        from worsaga.cache import sanitize_key
+
+        clean = sanitize_key(f"201:10:{_percent_encoded(CREDENTIAL)}.pdf:/")
+        assert clean.partition("~")[2] == REDACTED
+
+    def test_a_parameter_that_only_shows_once_decoded_is_withheld(self):
+        from worsaga.cache import sanitize_key
+
+        clean = sanitize_key("201:10:a.pdf:/|/x?to%6Ben=abcdef")
+        assert "abcdef" not in clean
+        assert clean.partition("~")[2] == REDACTED
+
+    def test_text_still_changing_at_the_bound_is_withheld(self):
+        from worsaga.cache import sanitize_key
+        from worsaga.redact import MAX_DECODE_PASSES
+
+        settles = "201:10:" + _escaped_deep(MAX_DECODE_PASSES) + ".pdf"
+        assert sanitize_key(settles) == settles
+        never = "201:10:" + _escaped_deep(MAX_DECODE_PASSES + 2) + ".pdf"
+        assert sanitize_key(never).partition("~")[2] == REDACTED
+
+    def test_two_withheld_keys_are_still_two_rows(self, tmp_path):
+        from worsaga.cache import sanitize_key
+
+        remember_secret(CREDENTIAL)
+        keys = [
+            f"201:10:{_percent_encoded(CREDENTIAL)}.pdf:/week{n}/"
+            for n in (1, 2)
+        ]
+        assert len({sanitize_key(key) for key in keys}) == 2
+        with CacheStore(tmp_path / "cache.db") as store:
+            for key in keys:
+                store.upsert_item(self.SCOPE, "files", key, "fp", {}, now=1)
+            assert len(store.get_items(self.SCOPE, "files")) == 2
+
+    def _newer_cache_with_a_raw_key(self, path, *, and_its_clean_twin=False):
+        from worsaga.cache import sanitize_key
+
+        raw = f"1:7:{CREDENTIAL}.txt:/files/{CREDENTIAL}.txt"
+        with CacheStore(path) as store:
+            store.bind_principal(self.SCOPE, 41)
+            if and_its_clean_twin:
+                store.upsert_item(self.SCOPE, "files", raw, "newer", {}, now=9)
+        conn = sqlite3.connect(path, isolation_level=None)
+        try:
+            conn.execute(
+                "INSERT INTO items (site, category, item_key, fingerprint,"
+                " payload, first_seen_at, last_seen_at, updated_at)"
+                " VALUES (?, 'files', ?, 'older', '{}', 5, 5, 5)",
+                (self.SCOPE, raw),
+            )
+            conn.execute(
+                "UPDATE meta SET value = '99' WHERE key = 'schema_version'",
+            )
+        finally:
+            conn.close()
+        return sanitize_key(raw)
+
+    def test_keys_leave_a_store_this_build_may_only_read_sanitized(
+        self, tmp_path,
+    ):
+        """Nothing can move the rows there, so the read has to do it."""
+        path = tmp_path / "cache.db"
+        clean = self._newer_cache_with_a_raw_key(path)
+        with CacheStore(path) as store:
+            assert store.refuses_writes is not None
+            items = store.get_items(self.SCOPE, "files")
+        assert list(items) == [clean]
+        assert CREDENTIAL not in json.dumps(sorted(items))
+
+    def test_the_row_under_the_clean_key_is_the_one_returned(self, tmp_path):
+        path = tmp_path / "cache.db"
+        clean = self._newer_cache_with_a_raw_key(path, and_its_clean_twin=True)
+        with CacheStore(path) as store:
+            items = store.get_items(self.SCOPE, "files")
+        assert {key: row["fingerprint"] for key, row in items.items()} == {
+            clean: "newer",
+        }
 
 
 class TestReadersSurviveRowsTheyCannotUse:

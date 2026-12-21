@@ -998,22 +998,142 @@ class TestDocumentKeysAreSanitized:
         assert again["files_removed"] == 0
         assert again["index"]["documents"] == 1
 
-    def test_a_document_stored_under_a_raw_key_is_replaced_by_the_next_build(
+    RAW_KEY = (
+        f"1:100:{CREDENTIAL}.txt:/|/pluginfile.php/{CREDENTIAL}.txt"
+    )
+
+    def _an_index_with_the_key_as_built(self, index_path):
+        """Build once, then put the document back under its older key."""
+        client = _TokenInNameIndexClient()
+        remember_secret(CREDENTIAL)
+        build_text_index(client, index_path=index_path)
+        conn = sqlite3.connect(index_path, isolation_level=None)
+        try:
+            (doc_id,) = conn.execute("SELECT id FROM documents").fetchone()
+            conn.execute("UPDATE documents SET doc_key = ?", (self.RAW_KEY,))
+        finally:
+            conn.close()
+        assert CREDENTIAL.encode() in Path(index_path).read_bytes()
+        client.downloads = 0
+        return client, doc_id
+
+    def _documents(self, index_path):
+        conn = sqlite3.connect(index_path)
+        try:
+            return conn.execute(
+                "SELECT id, doc_key, page_count FROM documents ORDER BY id"
+            ).fetchall()
+        finally:
+            conn.close()
+
+    def test_a_document_under_its_older_key_is_moved_not_fetched_again(
         self, index_path,
     ):
-        client = _TokenInNameIndexClient()
-        # Nothing registered yet, so the key is stored as built — what
-        # every earlier Worsaga did.
-        build_text_index(client, index_path=index_path)
-        assert CREDENTIAL.encode() in Path(index_path).read_bytes()
-
-        remember_secret(CREDENTIAL)
+        client, doc_id = self._an_index_with_the_key_as_built(index_path)
         result = build_text_index(client, index_path=index_path)
 
-        assert (result["files_indexed"], result["files_removed"]) == (1, 1)
-        assert result["index"]["documents"] == 1
+        assert client.downloads == 0
+        assert (
+            result["files_unchanged"], result["files_indexed"],
+            result["files_removed"],
+        ) == (1, 0, 0)
+        ((kept_id, key, pages),) = self._documents(index_path)
+        # The same document: its id, and so its pages, came with it.
+        assert (kept_id, pages) == (doc_id, 1)
+        assert CREDENTIAL not in key
         assert CREDENTIAL.encode() not in Path(index_path).read_bytes()
         assert search_text_index(SITE, "duality", index_path=index_path)["hits"]
+
+    def test_a_failed_download_does_not_cost_the_only_copy(self, index_path):
+        """The file is still on Moodle; only its key had changed.
+
+        Looked up by the new key it was missing, so it was fetched; the
+        fetch failed; and reconciliation, finding the older key in
+        nobody's list, deleted the one copy there was.
+        """
+        from worsaga.client import DownloadError
+
+        client, doc_id = self._an_index_with_the_key_as_built(index_path)
+        client.files[f"{CREDENTIAL}.txt"] += b" Revised."
+
+        def _refuse(fileurl):
+            raise DownloadError("http_error", "503 for that file")
+
+        client.download_file = _refuse
+        result = build_text_index(client, index_path=index_path)
+
+        assert (result["files_failed"], result["files_removed"]) == (1, 0)
+        assert [row[0] for row in self._documents(index_path)] == [doc_id]
+        assert search_text_index(SITE, "duality", index_path=index_path)["hits"]
+
+    def test_a_week_scoped_build_does_not_leave_two_copies(self, index_path):
+        client, doc_id = self._an_index_with_the_key_as_built(index_path)
+        client.files[f"{CREDENTIAL}.txt"] += b" Revised."
+        result = build_text_index(client, index_path=index_path, week=1)
+
+        assert result["files_indexed"] == 1
+        assert [row[0] for row in self._documents(index_path)] == [doc_id]
+        hits = search_text_index(SITE, "revised", index_path=index_path)["hits"]
+        assert len(hits) == 1
+
+    def test_the_key_moving_pass_keeps_the_newer_of_two_copies(
+        self, index_path,
+    ):
+        from worsaga.cache import sanitize_key
+
+        client, old_id = self._an_index_with_the_key_as_built(index_path)
+        with TextIndexStore(index_path) as store:
+            store.upsert_document(
+                SCOPE, self.RAW_KEY, "newer", {"course_id": 1},
+                [(1, "the newer text")],
+            )
+            assert store.scrub_keys(SCOPE) == 1
+            assert store.scrub_keys(SCOPE) == 0
+            assert store.search(SCOPE, "duality") == []
+            assert store.search(SCOPE, "newer")
+        ((kept_id, key, _),) = self._documents(index_path)
+        assert kept_id != old_id
+        assert key == sanitize_key(self.RAW_KEY)
+        # The older copy went with its pages, not without them.
+        conn = sqlite3.connect(index_path)
+        try:
+            assert conn.execute(
+                "SELECT COUNT(*) FROM pages WHERE doc_id = ?", (old_id,),
+            ).fetchone()[0] == 0
+        finally:
+            conn.close()
+
+    def test_a_refused_index_is_not_given_the_pass(self, index_path):
+        self._an_index_with_the_key_as_built(index_path)
+        conn = sqlite3.connect(index_path, isolation_level=None)
+        try:
+            conn.execute(
+                "UPDATE meta SET value = '99' WHERE key = 'schema_version'",
+            )
+        finally:
+            conn.close()
+        with TextIndexStore(index_path) as store:
+            with pytest.raises(TextIndexError):
+                store.scrub_keys(SCOPE)
+
+    def test_two_files_whose_names_only_look_like_a_parameter_stay_two(
+        self, index_path,
+    ):
+        """One module, two files, no secret; they used to share a document."""
+        client = _MutableClient()
+        client.files = {
+            "lexer_token=int.txt": b"Integer literals and their tokens.",
+            "lexer_token=str.txt": b"String literals and escape sequences.",
+        }
+        client.module_ids = dict.fromkeys(client.files, 100)
+        first = build_text_index(client, index_path=index_path)
+        assert first["files_indexed"] == 2
+        assert first["index"]["documents"] == 2
+
+        again = build_text_index(client, index_path=index_path)
+        assert (again["files_unchanged"], again["files_indexed"]) == (2, 0)
+        for word in ("integer", "escape"):
+            assert search_text_index(SITE, word, index_path=index_path)["hits"]
 
     def test_ordinary_document_keys_are_exactly_what_they_were(
         self, index_path,

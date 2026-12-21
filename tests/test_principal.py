@@ -2692,6 +2692,72 @@ class TestOnlyAFinishedCourseSupersedesItsOlderDocuments:
         assert raw_site_keys(path, "documents") == {scope_key(SITE, 41)}
 
 
+class TestTheKeyingPassComparesKeysAsTheyAreWrittenNow:
+    """An older index stored document keys exactly as they were built.
+
+    A build since then stores the same file under a sanitized key. Joined
+    as they stood, the older document and its replacement looked like two
+    different files, and the keying pass kept both.
+    """
+
+    #: Shaped like a Moodle token; assembled so the literal is not here.
+    NAME = "6c5b4a39" * 4 + ".txt"
+
+    def test_one_file_is_one_document_after_the_pass(
+        self, tmp_path, monkeypatch,
+    ):
+        from worsaga.cache import sanitize_key
+        from worsaga.redact import remember_secret
+
+        remember_secret(self.NAME[:32])
+        path = tmp_path / "search.db"
+        client = _CourseFilesClient()
+        client.files[102] = {self.NAME: b"Binary search trees and heaps."}
+        build_text_index(client, index_path=path)
+        scope = scope_key(SITE, 41)
+        raw_key = f"102:10201:{self.NAME}:/|/pluginfile.php/{self.NAME}"
+        conn = sqlite3.connect(path, isolation_level=None)
+        try:
+            # Back to the layout 0.8.2 left: the bare site key, its stamp,
+            # no keying marker, and this one document under its raw key.
+            assert conn.execute(
+                "UPDATE documents SET doc_key = ? WHERE doc_key = ?",
+                (raw_key, sanitize_key(raw_key)),
+            ).rowcount == 1
+            conn.execute(
+                "UPDATE documents SET site = ? WHERE site = ?", (SITE, scope),
+            )
+            conn.execute(
+                "DELETE FROM meta WHERE key IN (?, 'store_scope_namespaced')",
+                (principal_meta_key(scope),),
+            )
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES (?, '41')",
+                (principal_meta_key(SITE),),
+            )
+        finally:
+            conn.close()
+
+        # A week-scoped build while the pass cannot land: it writes the
+        # file again under the account's key and proves nothing about
+        # the course, so the older documents are adopted, not left.
+        defer_the_keying(
+            monkeypatch, TextIndexStore, "_namespace_documents_locked",
+        )
+        result = build_text_index(
+            client, index_path=path, course_id=102, week=1,
+        )
+        monkeypatch.undo()
+        assert result["files_indexed"] == 1
+
+        hits = _hits(path, "binary")
+        assert len(hits) == 1
+        with TextIndexStore(path) as store:
+            assert store.quarantined_scopes() == []
+            assert store.stats(scope)["documents"] == 3
+        assert self.NAME[:32].encode() not in path.read_bytes()
+
+
 def _digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
