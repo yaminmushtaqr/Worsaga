@@ -829,13 +829,13 @@ class TestUpdateCommand:
         env = _Environment(tmp_path, installer="uv\n")
         install = cli._detect_install(**env.facts())
         advice = cli._upgrade_advice(
-            install, python=r"C:\Users\O'Neil\100% real\python.exe", os_name="nt",
+            install, python=r"D:\Tools\O'Neil\100% real\python.exe", os_name="nt",
         )
         # cmd expands %...% even inside quotes, so it gets no spelling.
         assert advice["options"] == [{
             "label": "in PowerShell",
             "command": (
-                r"uv pip install --python 'C:\Users\O''Neil\100% real\python.exe'"
+                r"uv pip install --python 'D:\Tools\O''Neil\100% real\python.exe'"
                 ' --upgrade "worsaga[mcp]"'
             ),
         }]
