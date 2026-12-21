@@ -189,6 +189,33 @@ def record_notice(
         logger.debug("could not record the %s notice for %s: %s", notice, site, exc)
 
 
+class _DiscardedStream:
+    """Where the command line sends stderr text when there is no stderr.
+
+    A process can be started with stdout and no stderr. ``print`` given
+    ``file=None`` writes to stdout, which is the command's answer, so the
+    command line puts this in place of the missing stream instead: it
+    takes text and keeps none of it. The notice below treats it as no
+    stream at all, so a notice dropped here is still owed.
+    """
+
+    def write(self, text: str) -> int:
+        return len(text)
+
+    def flush(self) -> None:
+        return None
+
+    def isatty(self) -> bool:
+        return False
+
+    def writable(self) -> bool:
+        return True
+
+
+#: The one stand-in for a missing stderr (see :class:`_DiscardedStream`).
+DISCARDED_STREAM = _DiscardedStream()
+
+
 def announce_third_party_collection(
     site: str,
     *,
@@ -218,10 +245,11 @@ def announce_third_party_collection(
     if is_demo or quiet or not site:
         return False
     target = stream if stream is not None else sys.stderr
-    if target is None:
+    if target is None or target is DISCARDED_STREAM:
         # No error stream at all: a host that started this process
         # without one. print(file=None) writes to stdout, which is a data
-        # channel and, for the MCP server, the protocol itself. Nothing
+        # channel and, for the MCP server, the protocol itself, and the
+        # command line drops what it would have written there. Nothing
         # is shown, so nothing is recorded: the notice is still owed.
         return False
     # Cheap unlocked check first: after the first run this is the answer
@@ -239,6 +267,7 @@ def announce_third_party_collection(
 
 
 __all__ = [
+    "DISCARDED_STREAM",
     "NOTICES_VERSION",
     "NOTICE_LOCK_TTL_SECONDS",
     "THIRD_PARTY_NOTICE",

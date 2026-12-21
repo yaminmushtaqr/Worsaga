@@ -9,6 +9,7 @@ and which for the MCP server is the protocol itself.
 """
 
 import io
+import json
 import sys
 from unittest.mock import patch
 
@@ -40,6 +41,35 @@ class TestTheCommandLine:
         assert _exit_code(["--demo", "sync"]) in (None, 0)
         assert _exit_code(["--demo", "--json", "courses"]) in (None, 0)
         assert sys.stdout is None and sys.stderr is None
+
+    def test_stderr_text_does_not_land_in_the_json_answer(
+        self, monkeypatch, capsys,
+    ):
+        """stdout is there, stderr is not: what was meant for stderr is
+        dropped, not printed into the answer by print(file=None)."""
+        monkeypatch.setattr(sys, "stderr", None)
+        assert _exit_code(
+            ["--demo", "--json", "download", "ECON101", "--week", "1"],
+        ) in (None, 0)
+        assert sys.stderr is None
+        answer = json.loads(capsys.readouterr().out)
+        assert answer
+
+    def test_the_notice_is_not_spent_on_a_discarded_stream(
+        self, monkeypatch, tmp_path,
+    ):
+        seen = {}
+
+        def _announce(argv):
+            seen["shown"] = notices.announce_third_party_collection(
+                "https://moodle.example.invalid", path=tmp_path / "n.json",
+            )
+
+        monkeypatch.setattr(cli, "_main", _announce)
+        monkeypatch.setattr(sys, "stderr", None)
+        assert _exit_code(["courses"]) in (None, 0)
+        assert seen["shown"] is False
+        assert not (tmp_path / "n.json").exists()
 
     def test_a_crash_without_an_error_stream_still_ends_on_1(self, monkeypatch):
         """Not on a second failure about a stream it never had."""

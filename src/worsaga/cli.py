@@ -123,7 +123,7 @@ from worsaga.autosync import (
     remove_autosync,
     render_command,
 )
-from worsaga.notices import announce_third_party_collection
+from worsaga.notices import DISCARDED_STREAM, announce_third_party_collection
 from worsaga.output import render_structured, truncate_cell, wants_structured
 from worsaga.principal import known_principal
 from worsaga.purge import (
@@ -5123,6 +5123,12 @@ def _redact_streams(
         for stream in original
     )
     sys.stdout, sys.stderr = wrappers
+    if sys.stderr is None and sys.stdout is not None:
+        # print(..., file=sys.stderr) with no stderr writes to stdout,
+        # which is the answer: a --json command would print its progress
+        # lines into its own JSON. What was meant for the missing stream
+        # is dropped instead. Not a wrapper: nothing is held to drain.
+        sys.stderr = DISCARDED_STREAM
     return original, wrappers, log_redaction
 
 
