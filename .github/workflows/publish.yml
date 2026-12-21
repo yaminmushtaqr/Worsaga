@@ -9,13 +9,22 @@ on:
 permissions:
   contents: read
 
+env:
+  # The audit's record of the bytes it cleared, as a file name. It is kept
+  # in the runner's temporary directory, outside the workspace, so it can
+  # never be swept into dist/ or into a build.
+  #
+  # Only the name is set here, and that is deliberate. The directory comes
+  # from the runner, and the runner context does not exist where workflow-
+  # or job-level env is evaluated: a file that reads it there is rejected
+  # before a single job starts. So each step joins the two itself, as
+  # "$RUNNER_TEMP/$DIGESTS_NAME" in a script and as runner.temp with
+  # env.DIGESTS_NAME in a step's inputs, and both jobs read the one name.
+  DIGESTS_NAME: dist-digests.txt
+
 jobs:
   build:
     runs-on: ubuntu-latest
-    env:
-      # The audit's record of the bytes it cleared. Kept out of the
-      # workspace so it can never be swept into dist/ or into a build.
-      DIGESTS: ${{ runner.temp }}/dist-digests.txt
     steps:
       # Actions are pinned to full commit SHAs (the tag in the comment is
       # informational): tags are mutable and could be repointed at malicious
@@ -53,7 +62,7 @@ jobs:
       # passing audit, so the manifest existing at all is already a claim
       # that these exact bytes were cleared.
       - name: Public release audit (tracked files + the built artifacts)
-        run: bash scripts/audit_public_release.sh --dist-only --manifest "$DIGESTS"
+        run: bash scripts/audit_public_release.sh --dist-only --manifest "$RUNNER_TEMP/$DIGESTS_NAME"
 
       - name: Check package metadata
         run: python -m twine check dist/*
@@ -89,12 +98,13 @@ jobs:
       - name: Verify the artifacts still match the audited digests
         shell: bash
         run: |
-          sha256sum -c "$DIGESTS"
+          digests="$RUNNER_TEMP/$DIGESTS_NAME"
+          sha256sum -c "$digests"
           # -c only checks the files the manifest lists. A file that
           # appeared in dist/ afterwards would be uploaded by the step
           # below and published by the job after that, so the membership
           # is compared too.
-          audited="$(wc -l < "$DIGESTS")"
+          audited="$(wc -l < "$digests")"
           present="$(find dist -mindepth 1 | wc -l)"
           if [ "$audited" -ne "$present" ]; then
             echo "dist/ holds $present entries; $audited were audited" >&2
@@ -115,7 +125,7 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-digests
-          path: ${{ runner.temp }}/dist-digests.txt
+          path: ${{ runner.temp }}/${{ env.DIGESTS_NAME }}
           if-no-files-found: error
 
   # Publishing is gated on the ref being a tag, not on how the run was
@@ -134,8 +144,6 @@ jobs:
       url: https://pypi.org/p/worsaga
     permissions:
       id-token: write
-    env:
-      DIGESTS: ${{ runner.temp }}/dist-digests.txt
     steps:
       - name: Retrieve release distributions
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -155,8 +163,9 @@ jobs:
       - name: Verify the artifacts match the audited digests
         shell: bash
         run: |
-          sha256sum -c "$DIGESTS"
-          audited="$(wc -l < "$DIGESTS")"
+          digests="$RUNNER_TEMP/$DIGESTS_NAME"
+          sha256sum -c "$digests"
+          audited="$(wc -l < "$digests")"
           present="$(find dist -mindepth 1 | wc -l)"
           if [ "$audited" -ne "$present" ]; then
             echo "dist/ holds $present entries; $audited were audited" >&2
