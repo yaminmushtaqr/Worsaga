@@ -378,6 +378,13 @@ class TestInstallWindows:
         assert "-m worsaga.cli sync --quiet --unattended" in task_command
         assert "other" not in task_command
 
+    def test_no_random_delay_is_claimed_where_schtasks_has_none(self, windows):
+        result = install_autosync(30, dry_run=True)
+        # The switches this registers with cannot set one, so the result
+        # says zero rather than implying a delay that is not there.
+        assert result["jitter_seconds"] == 0
+        assert "RandomDelay" not in json.dumps(result["actions"])
+
     def test_the_record_keeps_what_was_registered(self, windows):
         with patch.object(autosync, "_run", return_value=_ok(_TASK_ROW)):
             install_autosync(30)
@@ -385,9 +392,17 @@ class TestInstallWindows:
             autosync.autosync_record_path().read_text(encoding="utf-8")
         )
         assert record["command"] == sync_command()
+        assert record["jitter_seconds"] == 0
 
 
 class TestInstallMacos:
+    def test_no_random_delay_is_claimed_where_launchd_has_none(self, macos):
+        result = install_autosync(30, dry_run=True)
+        assert result["jitter_seconds"] == 0
+        plist = result["actions"][0]["content"]
+        assert "<key>StartInterval</key>" in plist
+        assert "Random" not in plist
+
     def test_dry_run_plist_content(self, macos):
         with patch.object(autosync, "sync_command",
                           return_value=["/usr/local/bin/worsaga",
@@ -426,6 +441,47 @@ class TestInstallLinux:
         assert "OnUnitActiveSec=20min" in writes[1]["content"]
         runs = [a["run"] for a in result["actions"] if "run" in a]
         assert ["systemctl", "--user", "daemon-reload"] in runs
+
+    def test_dry_run_timer_asks_for_a_random_delay(self, linux):
+        with patch.object(autosync.shutil, "which",
+                          return_value="/usr/bin/systemctl"):
+            result = install_autosync(20, dry_run=True)
+        timer = [a for a in result["actions"] if "write" in a][1]["content"]
+        # In the [Timer] section, where systemd reads it, and a few
+        # minutes: enough to spread a cohort, small beside the interval.
+        section = timer.split("[Timer]")[1].split("[Install]")[0]
+        assert "RandomizedDelaySec=300s" in section.splitlines()
+        assert result["jitter_seconds"] == autosync.JITTER_SECONDS == 300
+        assert autosync.JITTER_SECONDS < MIN_INTERVAL_MINUTES * 60
+
+    def test_the_record_keeps_the_delay_that_was_registered(
+        self, linux, tmp_path, monkeypatch,
+    ):
+        monkeypatch.setattr(
+            autosync, "_linux_unit_dir", lambda: tmp_path / "systemd" / "user",
+        )
+        monkeypatch.setattr(
+            autosync.shutil, "which", lambda name: "/usr/bin/systemctl",
+        )
+        with patch.object(
+            autosync, "_run",
+            return_value=_ok("LoadState=loaded\nActiveState=active"),
+        ):
+            result = install_autosync(30)
+            status = autosync_status()
+        assert result["installed"] is True
+        written = (
+            tmp_path / "systemd" / "user" / "worsaga-autosync.timer"
+        ).read_text(encoding="utf-8")
+        assert "RandomizedDelaySec=300s" in written
+        record = json.loads(
+            autosync.autosync_record_path().read_text(encoding="utf-8")
+        )
+        assert record["jitter_seconds"] == 300
+        # What was just installed is, by definition, current.
+        assert status["needs_reinstall"] is False
+        assert "reinstall_reasons" not in status
+
 
 _TASK_ROW = '"\\WorsagaAutoSync","21/07/2026 15:00:00","Ready"'
 _OTHER_ROW = '"\\SomeOtherTask","21/07/2026 15:00:00","Ready"'
@@ -625,7 +681,7 @@ class TestNeedsReinstall:
     def test_a_current_entry_does_not(self, windows):
         status = self._status({
             "interval_minutes": 45, "method": "schtasks",
-            "command": sync_command(),
+            "command": sync_command(), "jitter_seconds": 0,
         })
         assert status["needs_reinstall"] is False
         assert "reinstall_reasons" not in status
@@ -664,6 +720,54 @@ class TestNeedsReinstall:
         assert status["installed"] is True
         assert "needs_reinstall" not in status
         assert "record_error" in status
+
+    def _linux_status(self, record, monkeypatch):
+        monkeypatch.setattr(
+            autosync.shutil, "which", lambda name: "/usr/bin/systemctl",
+        )
+        autosync._write_record(record)
+        with patch.object(
+            autosync, "_run",
+            return_value=_ok("LoadState=loaded\nActiveState=active"),
+        ):
+            return autosync_status()
+
+    def test_a_timer_registered_without_the_delay_needs_reinstall(
+        self, linux, monkeypatch,
+    ):
+        status = self._linux_status({
+            "interval_minutes": 30, "method": "systemd-user",
+            "command": sync_command(),
+        }, monkeypatch)
+        # Same rule as the command: the entry differs from what an
+        # install would write now, so it is reported the same way.
+        assert status["needs_reinstall"] is True
+        (reason,) = status["reinstall_reasons"]
+        assert "random start delay of up to 300 s" in reason
+
+    def test_a_timer_registered_with_the_delay_does_not(
+        self, linux, monkeypatch,
+    ):
+        status = self._linux_status({
+            "interval_minutes": 30, "method": "systemd-user",
+            "command": sync_command(), "jitter_seconds": 300,
+        }, monkeypatch)
+        assert status["needs_reinstall"] is False
+
+    @pytest.mark.parametrize("value", ["lots", None, [], -5])
+    def test_a_corrupt_delay_reads_as_none(self, linux, monkeypatch, value):
+        status = self._linux_status({
+            "interval_minutes": 30, "method": "systemd-user",
+            "command": sync_command(), "jitter_seconds": value,
+        }, monkeypatch)
+        assert status["needs_reinstall"] is True
+
+    def test_both_differences_are_both_reported(self, linux, monkeypatch):
+        status = self._linux_status({
+            "interval_minutes": 30, "method": "systemd-user",
+            "command": ["/usr/local/bin/worsaga", "sync", "--quiet"],
+        }, monkeypatch)
+        assert len(status["reinstall_reasons"]) == 2
 
     def test_reinstalling_clears_it(self, windows):
         self._status({
@@ -1134,6 +1238,35 @@ class TestCliSurface:
         assert payload["needs_reinstall"] is True
         assert payload["expected_command"] == sync_command()
         assert payload["reinstall_reasons"]
+
+    def test_status_shows_the_delay_an_entry_was_registered_with(self, capsys):
+        fake = {"platform": "linux", "method": "systemd-user",
+                "installed": True, "state": "installed",
+                "needs_reinstall": False,
+                "record": {"interval_minutes": 30, "jitter_seconds": 300,
+                           "command": ["python", "-m", "worsaga.cli"]}}
+        with patch("worsaga.cli.autosync_status", return_value=fake):
+            main(["auto-sync", "status"])
+        out = capsys.readouterr().out
+        assert "jitter:   up to 300 s random delay before each run" in out
+
+    def test_install_dry_run_shows_the_delay(self, linux, capsys):
+        with patch.object(autosync.shutil, "which",
+                          return_value="/usr/bin/systemctl"):
+            main(["auto-sync", "install", "--dry-run", "--interval", "30m"])
+        out = capsys.readouterr().out
+        assert (
+            "Auto-sync install: systemd-user, every 30 min plus a random "
+            "delay of up to 300 s (dry run - nothing was changed)"
+        ) in out
+
+    def test_install_dry_run_claims_no_delay_on_windows(self, windows, capsys):
+        main(["auto-sync", "install", "--dry-run", "--interval", "30m"])
+        out = capsys.readouterr().out
+        assert "Auto-sync install: schtasks, every 30 min (dry run" in out
+        assert "random delay" not in out
+        # And the command it would register is this interpreter's.
+        assert f"/TR {sys.executable}" in out or f'/TR "{sys.executable}"' in out
 
     def test_status_hides_quarantined_record_detail(
         self, windows, capsys,

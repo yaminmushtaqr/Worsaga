@@ -2380,6 +2380,11 @@ def cmd_autosync(args: argparse.Namespace) -> None:
         record = result.get("record")
         if record:
             print(f"  interval: {record.get('interval_minutes', '?')} min")
+            if record.get("jitter_seconds"):
+                print(
+                    f"  jitter:   up to {record['jitter_seconds']} s random "
+                    "delay before each run"
+                )
             print(f"  command:  {' '.join(record.get('command', []))}")
             expected = result.get("expected_command")
             if expected and expected != record.get("command"):
@@ -2483,9 +2488,13 @@ def cmd_autosync(args: argparse.Namespace) -> None:
 
     suffix = " (dry run - nothing was changed)" if result["dry_run"] else ""
     if args.action == "install":
+        jitter = result.get("jitter_seconds") or 0
+        jitter_note = (
+            f" plus a random delay of up to {jitter} s" if jitter else ""
+        )
         print(
             f"Auto-sync {label}: {result['method']}, "
-            f"every {result['interval_minutes']} min{suffix}"
+            f"every {result['interval_minutes']} min{jitter_note}{suffix}"
         )
     else:
         print(f"Auto-sync {label}: {result['method']}{suffix}")

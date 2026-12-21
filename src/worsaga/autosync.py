@@ -21,6 +21,18 @@ credentials** — the sync run loads configuration the way any other
 invocation does — and all subprocess calls run without a shell and
 with a timeout.
 
+**Start-time jitter.** Everybody who schedules a sync of one Moodle should
+not arrive in the same second, so the entry asks its scheduler for a
+random delay where the scheduler has one to give
+(:data:`JITTER_SECONDS`, see :func:`jitter_seconds`). That is systemd's
+``RandomizedDelaySec``. The other two get none, because there is none to
+ask for: ``launchd`` has no such key, and Task Scheduler has one
+(``RandomDelay``) only in a task's XML definition, which the ``schtasks``
+switches Worsaga registers with cannot set. Both already count each
+machine's interval from its own load or install time rather than from
+the clock, so a cohort is spread across the interval either way; a
+Windows task does start on the minute.
+
 Alongside the scheduler entry, install writes a small local metadata
 record (``autosync.json`` in the user data directory) so ``status``
 can report the intended interval and command without parsing
@@ -79,6 +91,14 @@ MAX_INTERVAL_MINUTES = 1439
 
 _SUBPROCESS_TIMEOUT = 30
 
+#: Longest random delay added to each scheduled run, where the scheduler
+#: can add one. A few minutes is plenty to spread a cohort out, and small
+#: beside the shortest interval (:data:`MIN_INTERVAL_MINUTES`).
+JITTER_SECONDS = 300
+
+#: Scheduler mechanisms that can delay each run by a random amount.
+_JITTER_METHODS = frozenset({"systemd-user"})
+
 _MACOS_PLIST_TEMPLATE = """<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -112,6 +132,7 @@ Description=Run the Worsaga metadata sync periodically
 [Timer]
 OnBootSec=5min
 OnUnitActiveSec={interval_minutes}min
+RandomizedDelaySec={jitter_seconds}s
 
 [Install]
 WantedBy=timers.target
@@ -166,7 +187,28 @@ def sync_command() -> list[str]:
     return [shutil.which("worsaga") or "worsaga", *arguments]
 
 
-def _reinstall_reasons(record: dict[str, Any]) -> list[str]:
+def jitter_seconds(method: str) -> int:
+    """Return the random start delay an entry of *method* is given.
+
+    Zero means the mechanism cannot add one, not that Worsaga chose
+    none; see the module docstring for what each scheduler offers.
+    """
+    return JITTER_SECONDS if method in _JITTER_METHODS else 0
+
+
+def _recorded_jitter(record: dict[str, Any]) -> int:
+    """Return the jitter *record* says its entry was registered with.
+
+    A record written before jitter existed has no such field, and its
+    entry has none either, so absent reads as zero.
+    """
+    try:
+        return max(0, int(record.get("jitter_seconds") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _reinstall_reasons(record: dict[str, Any], method: str) -> list[str]:
     """Return why the registered entry is not what an install would write.
 
     The scheduler keeps running whatever it was given. An entry from an
@@ -186,6 +228,15 @@ def _reinstall_reasons(record: dict[str, Any]) -> list[str]:
             "the scheduled command is not the one this installation would "
             "register, so the job may be running a different copy of "
             "Worsaga"
+        )
+    expected_jitter = jitter_seconds(method)
+    if _recorded_jitter(record) != expected_jitter:
+        reasons.append(
+            f"the entry was registered without the random start delay of "
+            f"up to {expected_jitter} s that a new one gets"
+            if expected_jitter else
+            "the entry was registered with a random start delay that a "
+            "new one would not have"
         )
     return reasons
 
@@ -473,6 +524,8 @@ def install_autosync(
         "dry_run": dry_run,
         "platform": platform,
         "interval_minutes": interval_minutes,
+        # Zero until the branch below knows which mechanism it is using.
+        "jitter_seconds": 0,
         "command": command,
         "actions": [],
     }
@@ -582,11 +635,15 @@ def install_autosync(
         service = _LINUX_SERVICE_TEMPLATE.format(
             exec_start=" ".join(_systemd_quote(part) for part in command)
         )
-        timer = _LINUX_TIMER_TEMPLATE.format(interval_minutes=interval_minutes)
+        result["method"] = "systemd-user"
+        result["jitter_seconds"] = jitter_seconds(result["method"])
+        timer = _LINUX_TIMER_TEMPLATE.format(
+            interval_minutes=interval_minutes,
+            jitter_seconds=result["jitter_seconds"],
+        )
         enable = [
             "systemctl", "--user", "enable", "--now", f"{LINUX_UNIT}.timer",
         ]
-        result["method"] = "systemd-user"
         result["actions"].append(
             {"write": str(service_path), "content": service}
         )
@@ -621,6 +678,7 @@ def install_autosync(
             "platform": platform,
             "method": result["method"],
             "interval_minutes": interval_minutes,
+            "jitter_seconds": result["jitter_seconds"],
             "command": command,
             "installed_at": int(time.time()),
             **binding,
@@ -821,7 +879,7 @@ def autosync_status() -> dict[str, Any]:
         # Only for an entry the scheduler really lists and Worsaga has a
         # record of: with either missing there is nothing to compare, and
         # the record errors above already say so.
-        reasons = _reinstall_reasons(record)
+        reasons = _reinstall_reasons(record, result["method"])
         result["needs_reinstall"] = bool(reasons)
         if reasons:
             result["reinstall_reasons"] = reasons
@@ -1098,6 +1156,7 @@ __all__ = [
     "autosync_record_path",
     "autosync_status",
     "install_autosync",
+    "jitter_seconds",
     "remove_autosync",
     "sync_command",
 ]
