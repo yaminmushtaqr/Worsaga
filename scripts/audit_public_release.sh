@@ -58,9 +58,11 @@
 #
 # Each of the two must also be nothing but its members: one compressed
 # stream holding one tar archive, or zip entries laid end to end, with no
-# comment, extension record or stray bytes anywhere. The scans read what
-# unpacks, so anything in the file that does not unpack would be published
-# unread (see unpack.py below).
+# comment and no stray bytes anywhere. The only extension records let
+# through are the tar ones a plain file can need -- a long name, a large
+# size, a precise time, an owner -- and a zip entry may carry none. The
+# scans read what unpacks, so anything in the file that does not unpack
+# would be published unread (see unpack.py below).
 
 set -u
 
@@ -729,7 +731,10 @@ PY
 #     archive, is not on disk, and is never scanned.
 #   - An absolute path, a drive, or a path that climbs out with "..".
 #   - A name with a NUL or a line break in it, which is cut short or split
-#     by whatever reads it next.
+#     by whatever reads it next. That is the name as the tar reader hands
+#     it over: in a tar header a NUL ends the name, so whatever the field
+#     holds after one is not part of it. Those bytes belong to the header,
+#     and are scanned with everything else outside the members' bodies.
 #
 # Nothing is written until all of that has passed. Then every member is
 # written with a create-only open, so two members cannot land on one file

@@ -122,9 +122,11 @@ jobs:
           digests="$RUNNER_TEMP/$DIGESTS_NAME"
           sha256sum -c "$digests"
           # -c only checks the files the manifest lists. A file that
-          # appeared in dist/ afterwards would be uploaded by the step
-          # below and published by the job after that, so the membership
-          # is compared too.
+          # appeared in dist/ afterwards could be uploaded by the step
+          # below and published by the job after that: any file at all,
+          # unless its name starts with a dot, which the upload skips by
+          # default. So the membership is compared too, over every entry,
+          # hidden or not.
           audited="$(wc -l < "$digests")"
           present="$(find dist -mindepth 1 | wc -l)"
           if [ "$audited" -ne "$present" ]; then

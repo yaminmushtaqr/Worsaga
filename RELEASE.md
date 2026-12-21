@@ -58,8 +58,10 @@ current. `PATH` inside `dist/` is refused outright, by whatever route it
 gets there: the one-sdist-one-wheel check has already run by the time the
 manifest is written, so a manifest there would be a third entry nothing
 ever inspected. That question is settled before the deletion, and if it
-cannot be answered — the interpreter is missing or fails — the audit stops
-without removing anything.
+cannot be answered — the interpreter is missing or fails, or the path
+cannot be followed — the audit stops without removing anything. It is
+asked again just before the manifest is written, when the build has made
+`dist/` and another spelling of it can be recognised.
 
 Then run the MCP server out of the wheel itself, in a virtual environment
 that has nothing else in it (`smoke-env/Scripts/` on Windows):
@@ -106,7 +108,9 @@ turns the rest away:
   plain file needs, a name listed twice or twice but for letter case (the
   later member overwrites the earlier), an absolute path, a drive letter,
   a path that climbs out with `..`, and a name with a NUL or a line break
-  in it.
+  in it. A tar member's name is checked as the tar reader returns it,
+  which ends at the first NUL in the header; anything after that NUL is
+  header bytes, scanned with the rest of what is left over (below).
 
 It judges all of that from the archive's own records rather than from what
 lands on disk, because the disk gives a different answer on each platform —
@@ -120,10 +124,11 @@ going unread. No `tar` or `unzip` is involved, so what an archive is judged
 to hold does not depend on the platform the audit runs on.
 
 What is left of an sdist once its members' bodies are set aside — the gzip
-header, the fields and padding of each tar header — is scanned for the
-leak-shaped patterns as it stands. A wheel that has passed the checks above
-has nothing left over to scan: every byte of it is a member's body, a
-member's name, or a fixed field a few bytes long.
+header, every field of each tar header, and the zero padding after each
+body and after the end marker — is scanned for the leak-shaped patterns as
+it stands. A wheel that has passed the checks above has nothing left over
+to scan: every byte of it is a member's body, a member's name, or a fixed
+field a few bytes long.
 
 A tar header also records the account and group that built it. On Linux
 and macOS those are the names of whoever ran the build, and they are

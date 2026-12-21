@@ -1803,6 +1803,22 @@ def _member_longer_than_what_is_left() -> bytes:
     return _gzipped(_tar(_member("demo-1.0/PKG-INFO", b"Name: demo\n" * 60))[:1024])
 
 
+def _global_header(where: int) -> bytes:
+    """An extended header for every member after it, *where* bytes in.
+
+    It holds a comment, which no build writes. Put before a member, it
+    becomes part of that member's own extended header; put after the
+    last one, there is no member for it to become part of.
+    """
+    records = b"21 comment=free text\n"
+    note = tarfile.TarInfo("pax_global_header")
+    note.type = tarfile.XGLTYPE
+    note.size = len(records)
+    block = note.tobuf(tarfile.USTAR_FORMAT) + records.ljust(512, b"\0")
+    stream = _tar(_member(*PKG_INFO))
+    return _gzipped(stream[:where] + block + stream[where:])
+
+
 class TestBytesThatAreNotAMember:
     """Everything in a distribution is published; only members were read.
 
@@ -1849,6 +1865,19 @@ class TestBytesThatAreNotAMember:
             pytest.param(
                 _member_longer_than_what_is_left, "     not unpacked: ReadError",
                 id="member-longer-than-what-is-left",
+            ),
+            # A header for the members after it is held to the same few
+            # records as a member's own. After the last member the reader
+            # stops at it, for want of a member to apply it to.
+            pytest.param(
+                lambda: _global_header(0),
+                "     demo-1.0/PKG-INFO: under an extended header a build does "
+                "not write, not a plain file",
+                id="global-header-before-a-member",
+            ),
+            pytest.param(
+                lambda: _global_header(1024), "     not unpacked: ReadError",
+                id="global-header-after-the-last-member",
             ),
         ],
     )
