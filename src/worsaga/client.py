@@ -1121,6 +1121,34 @@ def _ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | No
         return None
 
 
+#: A host label that reads as a number: decimal, or ``0x`` hexadecimal.
+#: (Octal is decimal digits with a leading zero, so it is covered.)
+_NUMERIC_LABEL_RE = re.compile(r"0[xX][0-9A-Fa-f]*|[0-9]+")
+
+
+def _is_an_address_in_disguise(host: str) -> bool:
+    """Whether *host* would reach an address without being written as one.
+
+    :func:`_ip_literal` recognises an address in its one canonical
+    spelling, and the address-class rules run on what it returns. The
+    operating system's resolver is more generous: it also reads
+    ``2130706433``, ``0x7f.1``, ``0177.0.0.1`` and ``192.0.513`` as IPv4
+    addresses, with the last number filling whatever bytes are left. To
+    this module each of those is a DNS name it has no opinion about, and
+    to the connection it is ``127.0.0.1`` or the like — so the check that
+    refuses a loopback or metadata address never sees one.
+
+    No public DNS name ends in a label that is a number, so a host whose
+    last label is one is either a canonical address, which
+    :func:`_ip_literal` has already taken, or one of these. The same goes
+    for a host that contains a colon and is still not an IPv6 literal.
+    """
+    labels = host.split(".")
+    if len(labels) > 1 and not labels[-1]:
+        labels.pop()        # the root label a fully-qualified name ends in
+    return ":" in host or bool(_NUMERIC_LABEL_RE.fullmatch(labels[-1]))
+
+
 def _is_globally_routable(
     address: ipaddress.IPv4Address | ipaddress.IPv6Address,
 ) -> bool:
@@ -1152,11 +1180,14 @@ def _is_globally_routable(
     )
 
 
-def _echoes_a_credential(readings: tuple[str, ...], token: str) -> bool:
+def _echoes_a_credential(
+    url: str, readings: tuple[str, ...], token: str,
+) -> bool:
     """Whether a redirect target would hand a credential to another host.
 
-    *readings* is the target as :func:`worsaga.redact.decoded_readings`
-    returns it: as written, then under each further percent-decoding.
+    *readings* is the target *url* as
+    :func:`worsaga.redact.decoded_readings` returns it: as written, then
+    under each further percent-decoding.
 
     Two independent rules, because they catch different mistakes:
 
@@ -1166,13 +1197,25 @@ def _echoes_a_credential(readings: tuple[str, ...], token: str) -> bool:
     - this client's own token appearing anywhere in the target, in any of
       the spellings :func:`worsaga.redact.secret_forms` knows.
 
-    Both rules run against every reading, not only the URL as written,
-    because a percent-encoded spelling reaches the far end decoded either
-    way — and against *all* of them rather than the first two, because a
-    token escaped three times over is no further from the far end than
-    one escaped twice. Whether the readings ever settled is the caller's
-    question (:func:`_cross_host_refusal`); this judges what could be
-    read.
+    The token rule runs against every reading of the whole target, not
+    only the URL as written, because a percent-encoded spelling reaches
+    the far end decoded either way — and against *all* of them rather
+    than the first two, because a token escaped three times over is no
+    further from the far end than one escaped twice. Whether the readings
+    ever settled is the caller's question (:func:`_cross_host_refusal`);
+    this judges what could be read. The host is compared once more in
+    lower case: a host name means the same thing in any letter case, so
+    the token written in capitals there is still the token, in the DNS
+    query and the TLS handshake both.
+
+    The name rule reads the query the way the far end will: split into
+    fields *as written*, and only then each field's name decoded, to
+    every depth. Decoding the whole target first and splitting what came
+    out got this wrong in both directions. An escaped ``#`` in one value
+    became a fragment delimiter and hid every parameter after it; and an
+    escaped ``&token=`` deep inside a signed *value* — a download name, a
+    return address — was taken for a parameter of its own, and a redirect
+    to a real object store was refused for it.
 
     Either rule refuses the redirect outright. Stripping the offending
     parameter and following anyway was the obvious alternative and is
@@ -1184,20 +1227,32 @@ def _echoes_a_credential(readings: tuple[str, ...], token: str) -> bool:
     for reading in readings:
         if any(form and form in reading for form in forms):
             return True
-        try:
-            query = urllib.parse.urlsplit(reading).query
-        except ValueError:
-            # Unreadable once decoded is not a target to reason about.
+    try:
+        target = urllib.parse.urlsplit(url)
+        host = (target.hostname or "").lower()
+    except ValueError:
+        # Unreadable is not a target to reason about.
+        return True
+    if any(form and form.lower() in host for form in forms):
+        return True
+    for written in target.query.split("&"):
+        # ``+`` read as a space and the edges trimmed, as the parsers at
+        # the far end do. A name that decodes to something with a
+        # delimiter of its own in it is judged piece by piece: no real
+        # parameter name contains one, so nothing honest is lost.
+        names, settled = decoded_readings(written.partition("=")[0], plus=True)
+        if not settled:
             return True
-        for name, _value in urllib.parse.parse_qsl(
-            query, keep_blank_values=True,
-        ):
-            if name.lower() in _CREDENTIAL_PARAMS:
+        for name in names:
+            if any(
+                piece.strip().lower() in _CREDENTIAL_PARAMS
+                for piece in re.split(r"[&=;]", name)
+            ):
                 return True
     return False
 
 
-def _unsafe_authority(url: str) -> str | None:
+def _unsafe_authority(url: str, *, known_host: str = "") -> str | None:
     """Return why *url* must not be requested at all, or None.
 
     These rules hold for **every** hop, whatever origin it lands on,
@@ -1218,6 +1273,20 @@ def _unsafe_authority(url: str) -> str | None:
     shape is more durable than normalising it — no legitimate Moodle or
     CDN redirect needs an encoded authority, and the one arguable case, an
     IPv6 zone id, is link-local and refused on address class anyway.
+
+    An authority that is not plain ASCII is the same problem by another
+    route. The standard library transcodes such a host on its way to the
+    resolver, the TLS handshake and the ``Host`` header, and the
+    transcoding folds characters: a soft hyphen disappears, and
+    superscript or full-width digits become ordinary ones. So a host
+    spelled with them is one string to every rule here and a different
+    host to the connection — the token rebuilt out of pieces no
+    comparison matched, or ``127.0.0.1`` out of characters no address
+    parser reads. A real internationalised host arrives in a redirect in
+    its ASCII ``xn--`` form, so nothing honest needs the other spelling.
+    The one exception is *known_host*: the configured site's own host,
+    spelled exactly as it was configured, is where every request this
+    client makes already goes.
     """
     if _DISALLOWED_URL_CHARS_RE.search(url):
         # http.client raises InvalidURL on these, and its message quotes
@@ -1238,6 +1307,10 @@ def _unsafe_authority(url: str) -> str | None:
         return "the target has no host"
     if port is not None and not 0 < port < 65536:
         return "the target has an invalid port"
+    if not target.netloc.isascii():
+        spelled = target.netloc.lower()
+        if not known_host or spelled not in (known_host, f"{known_host}:{port}"):
+            return "the target's host is not plain ASCII"
     return None
 
 
@@ -1265,8 +1338,15 @@ def _cross_host_refusal(url: str, token: str) -> str | None:
     address = _ip_literal(host)
     if address is not None and not _is_globally_routable(address):
         return "the target is a non-routable IP address"
+    if address is None and _is_an_address_in_disguise(host):
+        return "the target's host is not a name or a plain IP address"
 
     readings, converged = decoded_readings(url)
+    if converged and " " in token:
+        # A token with a space in it is also spelled with ``+``, which
+        # only the readings a query parser takes turn back into it.
+        spaced, converged = decoded_readings(url, plus=True)
+        readings += spaced[1:]
     if not converged:
         # Still changing after every pass the reader makes, so there is a
         # layer nobody has looked at — and "no credential was found" says
@@ -1275,7 +1355,7 @@ def _cross_host_refusal(url: str, token: str) -> str | None:
             "the target is percent-encoded too deeply to be checked for a "
             "credential"
         )
-    if _echoes_a_credential(readings, token):
+    if _echoes_a_credential(url, readings, token):
         return "the target would echo an authentication credential"
     return None
 
@@ -1701,9 +1781,20 @@ class MoodleClient:
         # complaint can quote the authority it rejected, user-info and
         # all, and an exception raised from within the ``except`` block
         # would carry that ``ValueError`` along as its ``__context__``.
+        #
+        # A target that is already absolute is taken exactly as written
+        # and only a relative one is joined: joining re-assembles the URL
+        # from its parsed parts, which silently drops an empty ``;`` or
+        # ``?`` — and on a presigned target the signature was computed
+        # over the path that had it.
         target_url: str | None
         try:
-            target_url = urllib.parse.urljoin(current_url, location.strip())
+            written = location.strip()
+            parts = urllib.parse.urlsplit(written)
+            if parts.scheme and parts.netloc:
+                target_url = written
+            else:
+                target_url = urllib.parse.urljoin(current_url, written)
         except ValueError:
             target_url = None
         if target_url is None:
@@ -1721,7 +1812,10 @@ class MoodleClient:
         # :func:`_unsafe_authority` for the hole that left. Judged here,
         # ahead of the two refusals below that do not depend on it,
         # because the verdict also decides what any refusal may print.
-        authority_problem = _unsafe_authority(target_url)
+        authority_problem = _unsafe_authority(
+            target_url,
+            known_host=urllib.parse.urlsplit(self.base_url).hostname or "",
+        )
 
         # The destination's origin, once, and only for an authority that
         # passed: nothing else about the target is allowed into a message
@@ -1785,11 +1879,15 @@ class MoodleClient:
         # anticipated splits differently — the hop is refused rather than
         # fetched. "We judge exactly what we will fetch" becomes a property
         # the code enforces instead of a claim this docstring makes.
+        #
+        # No destination is named: reaching this line means the rules
+        # above were wrong about this authority, so their verdict is not
+        # what should decide that it is safe to print.
         if (hop.host or "") != urllib.parse.urlsplit(target_url).netloc:
             self._refuse_redirect(
                 what,
                 status=status,
-                target=target,
+                target="",
                 reason=(
                     "the authority the request would use is not the one "
                     "that was checked"
@@ -2353,12 +2451,12 @@ class MoodleClient:
         # after the handler: one of them quotes the authority it rejected,
         # user-info included, and another the port it could not read.
         target: urllib.parse.ParseResult | None
+        candidate = raw
         try:
-            target = urllib.parse.urlparse(raw)
+            target = urllib.parse.urlparse(candidate)
             if not target.scheme and not target.netloc:
-                target = urllib.parse.urlparse(
-                    urllib.parse.urljoin(f"{self.base_url}/", raw)
-                )
+                candidate = urllib.parse.urljoin(f"{self.base_url}/", raw)
+                target = urllib.parse.urlparse(candidate)
         except ValueError:
             target = None
         if target is None:
@@ -2389,6 +2487,15 @@ class MoodleClient:
         if not ({"pluginfile.php", "draftfile.php"} & path_parts):
             raise ValueError("file URL is not a Moodle file endpoint")
 
+        # The rules every redirect hop is held to, for the one request
+        # that carries the token. The origin comparison above reads the
+        # *parsed* host, while the request is built from the authority as
+        # written — so user-info in front of a matching host passed, and
+        # was then sent along as part of the name to look up.
+        problem = _unsafe_authority(candidate, known_host=base_origin[1])
+        if problem is not None:
+            raise ValueError(problem.replace("the target", "file URL", 1))
+
         query = [
             (key, value)
             for key, value in urllib.parse.parse_qsl(
@@ -2397,6 +2504,19 @@ class MoodleClient:
             if key.lower() not in _CREDENTIAL_PARAMS
         ]
         query.append(("token", self._config.token))
-        return urllib.parse.urlunparse(
+        authenticated = urllib.parse.urlunparse(
             target._replace(query=urllib.parse.urlencode(query))
         )
+
+        # And the same reconciliation: the authority the request will use
+        # has to be the one that was just judged, or nothing is sent.
+        used: str | None
+        try:
+            used = urllib.request.Request(authenticated).host or ""
+        except ValueError:
+            used = None
+        if used != target.netloc:
+            raise ValueError(
+                "file URL's authority is not the one that was checked"
+            )
+        return authenticated

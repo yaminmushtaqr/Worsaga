@@ -2318,20 +2318,28 @@ class TestAnEncodedTokenInTheDisplayName:
         assert not _holds_token(_readable_text(error, caplog))
         _assert_nothing_chained(error)
 
-    @pytest.mark.parametrize("upper", [False, True])
-    def test_a_name_escaped_in_either_case_is_withheld(
-        self, hex_token_client, upper,
-    ):
-        fileurl, script, kwargs = _token_named_failure(
-            "not_found", _escaped(HEX_TOKEN, 3, upper=upper),
+    def test_a_name_escaped_in_either_case_is_withheld(self, redirect_client):
+        """``%6b`` and ``%6B`` are one byte, and both are read.
+
+        Asked of a token with letters outside ``a``-``f`` in it. Every
+        character of a hex-only one escapes to decimal digits alone, so
+        its "two" spellings are a single string.
+        """
+        lower, upper = (
+            _escaped(REDIRECT_TOKEN, 3, upper=flag) for flag in (False, True)
         )
-        forget_secrets()
-        with patch("worsaga.client._open_url", side_effect=_HopTransport(script)):
-            with pytest.raises(DownloadError) as exc_info:
-                hex_token_client.download_file(fileurl, **kwargs)
-        message = str(exc_info.value)
-        assert not _holds_token(message)
-        assert "'(file)'" in message
+        assert lower != upper                               # the premise
+        for spelled in (lower, upper):
+            fileurl, script, kwargs = _token_named_failure("not_found", spelled)
+            forget_secrets()
+            with patch(
+                "worsaga.client._open_url", side_effect=_HopTransport(script),
+            ):
+                with pytest.raises(DownloadError) as exc_info:
+                    redirect_client.download_file(fileurl, **kwargs)
+            message = str(exc_info.value)
+            assert not _holds_token(message, REDIRECT_TOKEN)
+            assert "'(file)'" in message
 
     def test_a_token_escaped_unevenly_is_still_found(self, hex_token_client):
         """Half as written, half escaped three times: no one spelling."""
@@ -2576,6 +2584,323 @@ class TestARefusedRedirectNamesItsOriginAndNothingElse:
         for piece in ("cdn-example", "%2", "bucket", "notes", " to "):
             assert piece not in text, (piece, text)
 
+    def test_a_reconciliation_refusal_names_no_plain_authority_either(
+        self, hex_token_client, caplog, monkeypatch,
+    ):
+        """The same refusal, for a target every earlier rule was happy with.
+
+        The encoded authority above is one the label refuses to print on
+        its own account, so that test passes whether or not the refusal
+        asks for a label. A plain host is the case that tells them apart.
+        """
+        monkeypatch.setattr(
+            urllib.request, "Request", _request_that_misreads("files.cdn-example.net"),
+        )
+        with caplog.at_level(logging.DEBUG):
+            error = _refused_download(
+                hex_token_client,
+                "https://files.cdn-example.net/bucket/notes.pdf",
+            )
+        assert error.code == "redirect"
+        assert "not the one that was checked" in str(error)
+        text = _readable_text(error, caplog)
+        for piece in ("cdn-example", "elsewhere", "bucket", "notes", " to "):
+            assert piece not in text, (piece, text)
+
+
+def _request_that_misreads(authority: str):
+    """A ``Request`` that takes *authority* for some other host.
+
+    Stands in for a urllib that reads one spelling of an authority
+    differently from ``urlsplit`` — the disagreement the reconciliation
+    step exists for, and which no URL produces on demand today.
+    """
+
+    class _Misreading(urllib.request.Request):
+        @property
+        def host(self):
+            return "elsewhere.example.net" if self._host == authority else self._host
+
+        @host.setter
+        def host(self, value):
+            self._host = value
+
+    return _Misreading
+
+
+#: The characters a single Latin-1 header byte can deliver that fold into
+#: plain ASCII on the way to the resolver. These, unlike the full-width
+#: forms, arrive over a real socket: ``http.client`` decodes header bytes
+#: as Latin-1.
+_LATIN1_LOOKALIKES = {"a": "\u00aa", "1": "\u00b9", "2": "\u00b2", "3": "\u00b3"}
+
+
+def _in_latin1_lookalikes(text: str) -> str:
+    return "".join(_LATIN1_LOOKALIKES.get(char, char) for char in text)
+
+
+def _in_full_width(text: str) -> str:
+    return "".join(
+        chr(ord(char) + 0xFEE0) if char.isalnum() else char for char in text
+    )
+
+
+def _with_a_soft_hyphen(text: str) -> str:
+    half = len(text) // 2
+    return text[:half] + "\u00ad" + text[half:]
+
+
+class TestTheHostTheResolverWillUse:
+    """A host is judged as the string the connection will be made to.
+
+    The checks read a redirect target's host as it is written. The
+    standard library does not connect to it as written: a host that is not
+    ASCII is transcoded for the resolver, the TLS handshake and the
+    ``Host`` header, and the operating system reads a number as an
+    address in more spellings than one. Either way the string that was
+    checked and the host that was asked for could differ.
+    """
+
+    @pytest.mark.parametrize(
+        "respell",
+        [_in_latin1_lookalikes, _in_full_width, _with_a_soft_hyphen],
+    )
+    def test_a_host_that_folds_into_the_token_is_never_requested(
+        self, hex_token_client, caplog, respell,
+    ):
+        label = respell(HEX_TOKEN)
+        assert label != HEX_TOKEN
+        assert label.encode("idna").decode() == HEX_TOKEN   # the premise
+        forget_secrets()
+        with caplog.at_level(logging.DEBUG):
+            error = _refused_download(
+                hex_token_client, f"https://{label}.cdn-example.net/x",
+            )
+        assert error.code == "redirect"
+        assert "not plain ASCII" in str(error)
+        text = _readable_text(error, caplog)
+        assert label not in text and " to " not in text
+        _assert_nothing_chained(error)
+
+    @pytest.mark.parametrize("address", ["127.0.0.1", "169.254.169.254", "10.0.0.1"])
+    @pytest.mark.parametrize("respell", [_in_latin1_lookalikes, _in_full_width])
+    def test_a_host_that_folds_into_a_private_address_is_never_requested(
+        self, hex_token_client, respell, address,
+    ):
+        host = respell(address)
+        assert host != address
+        assert host.encode("idna").decode() == address      # the premise
+        error = _refused_download(
+            hex_token_client, f"https://{host}/latest/meta-data/",
+        )
+        assert error.code == "redirect"
+        assert "not plain ASCII" in str(error)
+
+    def test_a_site_configured_under_such_a_name_still_downloads(self):
+        """Guards the guard: the configured host is not a new destination.
+
+        Spelled exactly as it was configured, it is where every request
+        already goes, so a relative redirect that stays on it is followed
+        as it always was.
+        """
+        client = MoodleClient(config=MoodleConfig(
+            url="https://caf\u00e9.example.com", token=HEX_TOKEN, userid=1,
+        ))
+        transport = _HopTransport([
+            _redirect(302, "/pluginfile.php/1/moved.pdf"), _FakeResponse(b"ok"),
+        ])
+        with patch("worsaga.client._open_url", side_effect=transport):
+            data = client.download_file(
+                "https://caf\u00e9.example.com/pluginfile.php/1/a.pdf",
+            )
+        assert data == b"ok"
+        assert transport.urls[1] == (
+            "https://caf\u00e9.example.com/pluginfile.php/1/moved.pdf"
+        )
+
+    def test_another_host_under_such_a_name_is_still_refused(self):
+        client = MoodleClient(config=MoodleConfig(
+            url="https://caf\u00e9.example.com", token=HEX_TOKEN, userid=1,
+        ))
+        transport = _HopTransport([
+            _redirect(302, "https://caf\u00e9.cdn-example.net/a.pdf"),
+        ])
+        with patch("worsaga.client._open_url", side_effect=transport):
+            with pytest.raises(DownloadError) as exc_info:
+                client.download_file(
+                    "https://caf\u00e9.example.com/pluginfile.php/1/a.pdf",
+                )
+        assert "not plain ASCII" in str(exc_info.value)
+        assert len(transport.urls) == 1
+
+    @pytest.mark.parametrize("host", [
+        "2130706433", "017700000001", "0x7f000001",
+        "127.1", "192.0.513", "0x7f.1", "0177.0.0.1", "1.1.1.0x1",
+        "192.0.2.1.", "0x7f.0.0.1.",
+    ])
+    def test_a_number_the_resolver_reads_as_an_address_is_never_requested(
+        self, hex_token_client, host,
+    ):
+        error = _refused_download(
+            hex_token_client, f"https://{host}/latest/meta-data/",
+        )
+        assert error.code == "redirect"
+        assert "not a name or a plain IP address" in str(error)
+
+    @pytest.mark.parametrize("host", [
+        "files.cdn-example.net", "files.cdn-example.net.",
+        "s3.eu-west-1.cdn-example.net", "cdn7.example.net",
+        "192.0.2.1.example.net", "0x7f.example.net", "93.184.216.34",
+    ])
+    def test_an_ordinary_name_or_public_address_is_still_followed(
+        self, hex_token_client, host,
+    ):
+        """Guards the guard."""
+        target = f"https://{host}/bucket/file.txt?{PRESIGNED_QUERY}"
+        transport = _HopTransport([_redirect(302, target), _FakeResponse(b"ok")])
+        with patch("worsaga.client._open_url", side_effect=transport):
+            assert hex_token_client.download_file(MOODLE_FILE) == b"ok"
+        assert transport.urls[1] == target
+
+    @pytest.mark.parametrize(
+        "respell",
+        [str.upper, str.capitalize, lambda text: text[:16] + text[16:].upper()],
+        ids=["upper", "first-letter", "second-half"],
+    )
+    def test_the_token_as_a_host_label_in_any_letter_case(
+        self, hex_token_client, respell,
+    ):
+        """A host name means the same thing in capitals; so does the token."""
+        label = respell(HEX_TOKEN)
+        assert label != HEX_TOKEN and label.lower() == HEX_TOKEN
+        forget_secrets()
+        error = _refused_download(
+            hex_token_client, f"https://{label}.cdn-example.net/file.pdf",
+        )
+        assert error.code == "redirect"
+        assert "echo an authentication credential" in str(error)
+        assert not _holds_token(str(error).lower())
+
+    @pytest.mark.parametrize("target, selector", [
+        ("https://files.cdn-example.net/f;?X-Amz-Signature=abc",
+         "/f;?X-Amz-Signature=abc"),
+        ("https://files.cdn-example.net/f?", "/f?"),
+        ("https://files.cdn-example.net/a/./b/../c;v=1?X-Amz-Signature=abc",
+         "/a/./b/../c;v=1?X-Amz-Signature=abc"),
+        ("https://moodle.example.com/pluginfile.php/1/f;?forcedownload=1",
+         "/pluginfile.php/1/f;?forcedownload=1"),
+        ("HTTPS://files.cdn-example.net/f;?X-Amz-Signature=abc",
+         "/f;?X-Amz-Signature=abc"),
+    ])
+    def test_an_absolute_target_is_requested_exactly_as_written(
+        self, hex_token_client, target, selector,
+    ):
+        """Byte for byte on the wire, not only in the URL that was recorded.
+
+        Joining an absolute target to the current URL re-assembles it from
+        its parsed parts, and an empty ``;`` or ``?`` does not survive
+        that — which matters when a signature was computed over it.
+        """
+        sent: list[urllib.request.Request] = []
+
+        def _open(req, timeout=30):
+            sent.append(req)
+            if len(sent) == 1:
+                raise _redirect(302, target)
+            return _FakeResponse(b"ok")
+
+        with patch("worsaga.client._open_url", side_effect=_open):
+            assert hex_token_client.download_file(MOODLE_FILE) == b"ok"
+        assert sent[1].full_url == target
+        assert sent[1].selector == selector
+
+    def test_a_relative_target_is_still_joined(self, hex_token_client):
+        sent: list[urllib.request.Request] = []
+
+        def _open(req, timeout=30):
+            sent.append(req)
+            if len(sent) == 1:
+                raise _redirect(302, "../124/moved.txt?forcedownload=1")
+            return _FakeResponse(b"ok")
+
+        with patch("worsaga.client._open_url", side_effect=_open):
+            assert hex_token_client.download_file(MOODLE_FILE) == b"ok"
+        assert sent[1].full_url == (
+            "https://moodle.example.com/pluginfile.php/124/moved.txt"
+            "?forcedownload=1"
+        )
+
+
+class TestTheFirstRequestIsHeldToTheSameRules:
+    """The request that carries the token, judged like every hop after it.
+
+    The origin check compares the *parsed* host of a file URL, and the
+    request is built from the authority as written. Anything the parser
+    sets aside on the way to the host — user-info, most of all — was
+    therefore approved without being looked at and then sent.
+    """
+
+    @pytest.mark.parametrize("authority", [
+        HEX_TOKEN + "@moodle.example.com",
+        "reader:hunter2-hunter2@moodle.example.com",
+        "@moodle.example.com",
+        "moodle.example.com:443@moodle.example.com",
+    ])
+    def test_user_info_ahead_of_the_right_host_is_refused_unsent(
+        self, hex_token_client, authority,
+    ):
+        forget_secrets()
+        with patch(
+            "worsaga.client._open_url",
+            side_effect=AssertionError("the request was sent"),
+        ):
+            with pytest.raises(DownloadError) as exc_info:
+                hex_token_client.download_file(
+                    f"https://{authority}/pluginfile.php/1/a.pdf",
+                )
+        error = exc_info.value
+        assert error.code == "invalid_url"
+        assert "user-info" in str(error)
+        text = _readable_text(error)
+        assert not _holds_token(text) and "hunter2" not in text
+        _assert_nothing_chained(error)
+
+    def test_a_request_that_would_use_another_authority_is_never_sent(
+        self, hex_token_client, monkeypatch,
+    ):
+        monkeypatch.setattr(
+            urllib.request, "Request", _request_that_misreads("moodle.example.com"),
+        )
+        with patch(
+            "worsaga.client._open_url",
+            side_effect=AssertionError("the request was sent"),
+        ):
+            with pytest.raises(DownloadError) as exc_info:
+                hex_token_client.download_file(MOODLE_FILE)
+        error = exc_info.value
+        assert error.code == "invalid_url"
+        assert "not the one that was checked" in str(error)
+        assert not _holds_token(_readable_text(error))
+        _assert_nothing_chained(error)
+
+    @pytest.mark.parametrize("fileurl", [
+        MOODLE_FILE,
+        "https://moodle.example.com:443/pluginfile.php/123/file.txt",
+        "https://MOODLE.example.com/pluginfile.php/123/file.txt?forcedownload=1",
+        "/pluginfile.php/123/file.txt",
+        "pluginfile.php/123/lecture%20notes.pdf",
+    ])
+    def test_an_ordinary_file_url_is_requested_as_before(
+        self, hex_token_client, fileurl,
+    ):
+        """Guards the guard."""
+        transport = _HopTransport([_FakeResponse(b"ok")])
+        with patch("worsaga.client._open_url", side_effect=transport):
+            assert hex_token_client.download_file(fileurl) == b"ok"
+        sent = urllib.parse.urlsplit(transport.urls[0])
+        assert sent.hostname == "moodle.example.com"
+        assert ("token", HEX_TOKEN) in urllib.parse.parse_qsl(sent.query)
+
 
 class TestTheRedirectDecisionReadsEveryDepth:
     """The policy has to see what the report must not print.
@@ -2586,12 +2911,28 @@ class TestTheRedirectDecisionReadsEveryDepth:
     was escaped and then escaped twice more.
     """
 
-    @pytest.mark.parametrize("upper", [False, True])
+    @pytest.mark.parametrize("depth", [d for d in ENCODING_DEPTHS if d])
+    def test_the_letter_case_of_the_escapes_makes_no_difference(
+        self, redirect_client, depth,
+    ):
+        lower, upper = (
+            _escaped(REDIRECT_TOKEN, depth, upper=flag)
+            for flag in (False, True)
+        )
+        assert lower != upper                               # the premise
+        for spelled in (lower, upper):
+            error = _refused_download(
+                redirect_client,
+                f"https://files.cdn-example.net/bucket/file.txt?auth={spelled}",
+            )
+            assert error.code == "redirect"
+            assert not _holds_token(str(error), REDIRECT_TOKEN)
+
     @pytest.mark.parametrize("depth", ENCODING_DEPTHS)
     def test_a_cross_host_target_echoing_the_token_is_never_requested(
-        self, hex_token_client, depth, upper,
+        self, hex_token_client, depth,
     ):
-        spelled = _escaped(HEX_TOKEN, depth, upper=upper)
+        spelled = _escaped(HEX_TOKEN, depth)
         for location in (
             f"https://files.cdn-example.net/bucket/file.txt?auth={spelled}",
             f"https://files.cdn-example.net/bucket/{spelled}/file.txt",
@@ -2602,16 +2943,99 @@ class TestTheRedirectDecisionReadsEveryDepth:
             assert error.code == "redirect"
             assert not _holds_token(str(error))
 
+    @pytest.mark.parametrize("upper", [False, True])
     @pytest.mark.parametrize("name", ["token", "wstoken"])
     @pytest.mark.parametrize("depth", ENCODING_DEPTHS)
     def test_an_escaped_credential_parameter_name_is_refused_at_any_depth(
-        self, hex_token_client, name, depth,
+        self, hex_token_client, name, depth, upper,
     ):
+        if depth:
+            # The premise of sweeping both cases: the name has letters
+            # whose escapes are written differently in each.
+            assert _escaped(name, depth) != _escaped(name, depth, upper=True)
         location = (
             "https://files.cdn-example.net/bucket/file.txt"
-            f"?{_escaped(name, depth)}=somebody-elses"
+            f"?{_escaped(name, depth, upper=upper)}=somebody-elses"
         )
         assert _refused_download(hex_token_client, location).code == "redirect"
+
+    @pytest.mark.parametrize("query", [
+        # An escaped ``#`` in one value, ahead of an escaped name. Decoded
+        # as a whole, the first becomes a fragment and hides the second.
+        "x=%23&%2574oken=somebody-elses",
+        "x=%2523&%252574oken=somebody-elses",
+        "x=1%23y&a=2&ws%2574oken=somebody-elses",
+        # A name the far end trims back into the one it was hiding.
+        "a=1&+token=somebody-elses",
+        "a=1&%20wstoken%20=somebody-elses",
+    ])
+    def test_a_credential_parameter_no_whole_url_decoding_finds(
+        self, hex_token_client, query,
+    ):
+        error = _refused_download(
+            hex_token_client,
+            f"https://files.cdn-example.net/bucket/file.txt?{query}",
+        )
+        assert error.code == "redirect"
+        assert "echo an authentication credential" in str(error)
+
+    @pytest.mark.parametrize("query", [
+        "%74oken%3Dsomebody-elses",
+        "a=1&%2574oken%253Dsomebody-elses",
+        "a%26token=somebody-elses",
+    ])
+    def test_a_name_that_decodes_to_more_than_a_name_is_read_in_pieces(
+        self, hex_token_client, query,
+    ):
+        """Guards the change: these were refused before, and still are."""
+        error = _refused_download(
+            hex_token_client,
+            f"https://files.cdn-example.net/bucket/file.txt?{query}",
+        )
+        assert "echo an authentication credential" in str(error)
+
+    @pytest.mark.parametrize("extra", [
+        # A download name, signed along with everything else, that
+        # happens to contain ``&token=`` three escapes down.
+        "&response-content-disposition=attachment%3B%20filename%3D"
+        "%22week%252526token%25253Dnotes.pdf%22",
+        # A return address carrying a parameter of that name for the
+        # *other* site to read.
+        "&next=" + urllib.parse.quote(
+            "https://files.cdn-example.net/a?b=" + urllib.parse.quote(
+                "https://files.cdn-example.net/c?token=theirs", safe="",
+            ),
+            safe="",
+        ),
+    ])
+    def test_a_parameter_name_inside_a_signed_value_is_not_a_parameter(
+        self, hex_token_client, extra,
+    ):
+        """A real object store was refused for what one of its values said."""
+        presigned = (
+            f"https://files.cdn-example.net/bucket/123/file.txt?{PRESIGNED_QUERY}"
+            f"{extra}"
+        )
+        transport = _HopTransport([_redirect(302, presigned), _FakeResponse(b"pdf")])
+        with patch("worsaga.client._open_url", side_effect=transport):
+            assert hex_token_client.download_file(MOODLE_FILE) == b"pdf"
+        assert transport.urls[1] == presigned
+
+    @pytest.mark.parametrize("spelled", [
+        "alpha+beta%20gamma+delta",
+        "alpha%2Bbeta%2520gamma%2Bdelta",
+    ])
+    def test_a_token_with_a_space_in_it_is_found_behind_a_plus(self, spelled):
+        """No Moodle issues one; the client takes whatever it is given."""
+        client = MoodleClient(config=MoodleConfig(
+            url="https://moodle.example.com",
+            token="alpha beta gamma delta",
+            userid=1,
+        ))
+        error = _refused_download(
+            client, f"https://files.cdn-example.net/bucket/file.txt?k={spelled}",
+        )
+        assert "echo an authentication credential" in str(error)
 
     def test_a_target_still_changing_at_the_bound_is_refused_as_unreadable(
         self, hex_token_client,
