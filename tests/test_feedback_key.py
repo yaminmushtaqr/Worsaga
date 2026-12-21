@@ -187,6 +187,30 @@ class TestTheStoredDigestNeedsTheKey:
         assert feedback_hash(FIRST, one) == feedback_hash(FIRST, one)
         assert feedback_hash(FIRST, one) != feedback_hash(SECOND, one)
 
+    def test_it_is_an_hmac_sha256_under_the_key(self):
+        """Worked out here with the standard library alone: the first
+        sixteen hex digits of HMAC-SHA256, keyed, over the first sixteen
+        of the words' SHA-256."""
+        import hashlib
+        import hmac
+
+        key = bytes(range(32))
+        plain = hashlib.sha256(FIRST.encode("utf-8")).hexdigest()[:16]
+        expected = hmac.new(key, plain.encode("utf-8"), hashlib.sha256).hexdigest()[:16]
+
+        assert feedback_hash(FIRST, key) == expected
+        assert feedback_hash("", key) == ""
+
+    def test_a_key_is_exactly_its_hex_and_nothing_else(self):
+        from worsaga.grademeta import parse_feedback_key
+
+        whole = "0f" * 32
+        assert parse_feedback_key(whole) == bytes.fromhex(whole)
+        assert parse_feedback_key(f"  {whole.upper()}\n") == bytes.fromhex(whole)
+        # Sixty-four characters, of which four are hex: two bytes of key.
+        assert parse_feedback_key("ab" + " " * 60 + "cd") is None
+        assert parse_feedback_key("0f " * 21 + "0") is None
+
     def test_a_sync_stores_the_keyed_digest_and_no_plain_one(self, cache_path):
         _sync(_Gradebook(), cache_path)
 

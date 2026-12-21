@@ -142,6 +142,10 @@ def new_feedback_key() -> str:
     return secrets.token_hex(FEEDBACK_KEY_BYTES)
 
 
+#: A stored key: exactly :data:`FEEDBACK_KEY_BYTES` bytes, as hex.
+_KEY_HEX = re.compile(f"[0-9a-fA-F]{{{FEEDBACK_KEY_BYTES * 2}}}")
+
+
 def parse_feedback_key(text: Any) -> bytes | None:
     """Return the key a stored hex text holds, or None if it holds none.
 
@@ -150,12 +154,11 @@ def parse_feedback_key(text: Any) -> bytes | None:
     make them no better than the unkeyed ones it was meant to replace.
     """
     value = str(text or "").strip()
-    if len(value) != FEEDBACK_KEY_BYTES * 2:
+    # Hex digits and nothing else: fromhex() reads past spaces, so a
+    # length check alone let a value of a few bytes through.
+    if not _KEY_HEX.fullmatch(value):
         return None
-    try:
-        return bytes.fromhex(value)
-    except ValueError:
-        return None
+    return bytes.fromhex(value)
 
 
 def feedback_digest(feedback: Any) -> str:
