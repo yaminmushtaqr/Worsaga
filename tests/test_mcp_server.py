@@ -1728,9 +1728,8 @@ class TestAllCoursesSentinel:
     def test_build_search_index_reads_it_the_same_way(self, spelling):
         seen = {}
 
-        def _capture(client, *, course_id=None, week=None, max_files=0,
-                     refusal=None):
-            seen["course_id"] = course_id
+        def _capture(client, *, course=None, week=None, max_files=0):
+            seen["course_id"] = course
             return {}
 
         with patch.object(mcp_server, "_build_text_index", _capture), \

@@ -781,7 +781,7 @@ class TestWhatARecordCarries:
         # The name the file is saved under, extension and all: that is
         # what the search index and the extractors pick a parser by.
         assert record["file_name"] == "download.pdf"
-        assert re.fullmatch(r"[0-9a-f]{16}~.+", record["dedupe_key"])
+        assert re.fullmatch(r"(?:\d{1,20}:)*[0-9a-f]{16}~.+", record["dedupe_key"])
         for field in ("file_name", "dedupe_key"):
             assert not _gives_up(record[field], unreadable), field
 
@@ -852,7 +852,7 @@ class TestWhatARecordCarries:
         records = extract_materials(sections, COURSE_ID)
         assert [record["file_name"] for record in records] == ["slides.pdf", ""]
         for record in records:
-            assert re.fullmatch(r"[0-9a-f]{16}~.+", record["dedupe_key"])
+            assert re.fullmatch(r"(?:\d{1,20}:)*[0-9a-f]{16}~.+", record["dedupe_key"])
             assert not _gives_up(record["dedupe_key"], KEY_SECRET)
         assert records[0]["dedupe_key"] != records[1]["dedupe_key"]
 
