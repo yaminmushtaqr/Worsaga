@@ -288,9 +288,11 @@ def rekey_grade_row(
 ) -> tuple[dict[str, Any], Any] | None:
     """Return ``(payload, fingerprint)`` keyed with *key*, or None to keep it.
 
-    For a grade row written before the digest was keyed, with no
-    feedback text left in it (the scrub has run). The payload's digest is
-    keyed in place. The fingerprint becomes the current shape when it can
+    For a grade row written before the digest was keyed, once the scrub
+    has run. That leaves no feedback text in it, except in a row a 0.8.2
+    sync was told to store the text in (``--store-feedback``), which
+    keeps it: the text is left as it is, and only the digest beside it
+    changes. The payload's digest is keyed in place. The fingerprint becomes the current shape when it can
     be *proved* to have been computed from this very payload — the
     ordinary case, which makes the next sync a straight comparison, so a
     feedback-only edit made across the upgrade is reported on the first

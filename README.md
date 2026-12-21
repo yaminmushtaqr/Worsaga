@@ -683,13 +683,17 @@ want the text cached. Even then it stays out of the recorded change events
 that `worsaga changes` and the MCP `get_changes()` replay.
 
 Upgrading is also designed to clear the feedback an earlier version already
-cached. The first time this version opens an older cache it scrubs the
-stored grade rows *and* the change events `worsaga changes` replays, then
-rebuilds the database file so the words are not left behind in freed pages.
-Those rows are re-fingerprinted to the new shape at the same time, so the
-first sync afterwards is an ordinary comparison: nothing is reported for a
-gradebook that did not change, and an edit made across the upgrade is
-reported once. The unkeyed digests a version before the key stored are
+cached without being asked to. The first time this version opens an older
+cache it scrubs the stored grade rows *and* the change events `worsaga
+changes` replays, then rebuilds the database file so the words are not left
+behind in freed pages. Feedback you asked 0.8.2 to keep, by syncing with
+`--store-feedback` or `WORSAGA_SYNC_STORE_FEEDBACK=1`, is kept: the grade
+rows that sync stored it in still hold it after the upgrade, as rows a sync
+of this version stores with the same option do. The change events are
+scrubbed all the same. The grade rows it scrubs are re-fingerprinted to the
+new shape at the same time, so the first sync afterwards is an ordinary
+comparison: nothing is reported for a gradebook that did not change, and an
+edit made across the upgrade is reported once. The unkeyed digests a version before the key stored are
 keyed the same way, in place, once there is a key: the first time the cache
 is opened after a sync that collects grades has made one (a read such as
 `worsaga changes` makes none, and leaves them as they were until then) —
@@ -717,10 +721,12 @@ what is stored, not by guessing from the words: those stored words are not
 the words Moodle sent, so the row is adopted quietly rather than compared
 and reported as a change nobody made.
 
-The scrub reaches every row it can read, and **deletes the ones it
-cannot**. A grade row whose stored JSON will not parse is removed rather
-than left in place: skipping it would leave its words in the file with the
-migration recorded as done, so nothing would ever come back for them.
+The scrub reaches every row it can read, taking the words out of all but
+the rows you asked 0.8.2 to keep them in, and **deletes the ones it
+cannot read**. A grade row whose stored JSON will not parse is removed
+rather than left in place, whichever sync wrote it: skipping it would leave
+its words in the file with the migration recorded as done, so nothing would
+ever come back for them.
 A read already skipped over such a row, so nothing it showed is lost, but
 its comparison is: the sync still compared the grade against the row's
 fingerprint, and with the row gone the next sync of that course reports
