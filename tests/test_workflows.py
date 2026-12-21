@@ -1315,11 +1315,13 @@ class _Commits:
         parent: int | None = None,
         merge: int | None = None,
         files: dict[str, str] | None = None,
+        removed: tuple[str, ...] = (),
     ) -> int:
         """Add a commit to *ref*; return its mark.
 
         Unless *files* says what the commit writes, it writes a file of its
-        own, so that every commit has a line in it to read.
+        own, so that every commit has a line in it to read. *removed* are
+        files it deletes.
         """
         self.count += 1
         message = f"commit {self.count}"
@@ -1340,6 +1342,7 @@ class _Commits:
         for path, content in files.items():
             data = content.encode()
             self.stream.extend([f"M 644 inline {path}", f"data {len(data)}", content])
+        self.stream.extend(f"D {path}" for path in removed)
         self.stream.append("")
         return self.count
 
@@ -1416,6 +1419,34 @@ def _conflict_resolved(repo: Path, added: str) -> dict[str, str]:
     return {"base": ids[base], "tip": ids[tip]}
 
 
+def _some_with_nothing_to_read(repo: Path) -> dict[str, object]:
+    """Make a branch where some commits add or change no line of text.
+
+    The scanner counts a commit it read a patch of a file in, and a commit
+    with none -- an empty one, one that only deletes a file, one that only
+    adds a binary file, a merge that keeps its first parent's tree -- is
+    not counted, however many of them git lists (gitleaks 8.30.1,
+    detect/detect.go and sources/git.go). Taking a line out of a file
+    that stays is a patch of it, and counts. Returns the two ends, and how
+    many commits between them the scanner would say it read.
+    """
+    made = _Commits()
+    base = made.commit("main", files={"notes.txt": "one\ntwo\n", "old.txt": "old\n"})
+    read = [made.commit("topic", parent=base)]
+    unread = [made.commit("topic", parent=read[-1], files={})]
+    unread.append(made.commit("topic", parent=unread[-1], files={}, removed=("old.txt",)))
+    unread.append(made.commit("topic", parent=unread[-1], files={"blob.bin": "\x00\x01\x02"}))
+    read.append(made.commit("topic", parent=unread[-1], files={"notes.txt": "one\n"}))
+    side = made.commit("side", parent=base)
+    unread.append(made.commit("topic", parent=read[-1], merge=side, files={}))
+    read.append(made.commit("topic", parent=unread[-1]))
+    ids = made.write(repo)
+    return {
+        "base": ids[base], "tip": ids[read[-1]],
+        "listed": len(read) + len(unread) + 1, "read": len(read) + 1,
+    }
+
+
 # Stands in for the scanner: it writes down what it was asked, and what it
 # would have read. The scanner (gitleaks 8.30.1, sources/git.go) runs
 # `git log -p -U0` followed by the options it was handed, split on spaces,
@@ -1432,6 +1463,15 @@ _SCANNER = (
     # --diff-merges asks for patches of its own accord; --no-patch, last,
     # leaves only the list.
     'git log --format=%H $options --no-patch > "$SEEN/commits"\n'
+    # And it ends the way the scanner does: with the number of commits it
+    # read -- every one listed, unless a test says otherwise or asks for
+    # no number at all -- an error line if a test asks for one, and an
+    # exit status.
+    'if [ -z "${SILENT:-}" ]; then\n'
+    '  echo "12:00AM INF ${READ:-$(wc -l < "$SEEN/commits")} commits scanned." >&2\n'
+    "fi\n"
+    'if [ -n "${COMPLAINT:-}" ]; then echo "12:00AM ERR $COMPLAINT" >&2; fi\n'
+    'exit "${VERDICT:-0}"\n'
 )
 
 
@@ -1569,6 +1609,126 @@ class TestTheSecretScan:
         assert f"\n+{added}\n" in patches
         assert len(scanned) == 4
 
+    def test_a_clone_cut_short_is_not_scanned(self, bash, tmp_path):
+        """A shallow clone's history stops at the cut, and a range that
+        reaches past it is quietly shorter than the one that was pushed."""
+        commits = _history(tmp_path / "full")
+        subprocess.run(
+            [
+                "git", "clone", "--quiet", "--depth", "3", "--branch", "topic",
+                (tmp_path / "full").as_uri(), str(tmp_path / "repo"),
+            ],
+            check=True, capture_output=True, env={**os.environ, **_GIT},
+        )
+
+        result = self._scan(
+            bash, tmp_path, tmp_path / "repo",
+            EVENT_NAME="push",
+            PUSH_BEFORE=commits["base"][-1],
+            PUSH_AFTER=commits["tip"][0],
+        )
+
+        assert result.returncode != 0
+        assert "shallow" in result.stderr
+        assert not (tmp_path / "seen" / "arguments").exists()
+
+    def test_a_history_git_cannot_read_stops_the_step_before_the_scan(
+        self, bash, tmp_path,
+    ):
+        """The scanner logs git's failure and carries on.
+
+        gitleaks 8.30.1 reads git's complaints as log lines and stops
+        reading the patch, and git's exit status is only written at debug
+        level (sources/git.go): a range git could not read ends in exit 0
+        and "no leaks found". So the step runs the scanner's git command
+        itself first, and stops on any failure or complaint.
+        """
+        repo = tmp_path / "repo"
+        commits = _history(repo)
+        env = {**os.environ, **_GIT}
+        blob = subprocess.run(
+            ["git", "rev-parse", f"{commits['tip'][0]}:file-10.txt"],
+            cwd=repo, check=True, capture_output=True, text=True, env=env,
+        ).stdout.strip()
+        # One object of the range gone: the commits at both ends are still
+        # there, so the range is still one the step accepts.
+        # Git writes its objects read-only, which on Windows stops even
+        # their deletion.
+        objects = repo / ".git" / "objects"
+        for pack in list((objects / "pack").glob("*.pack")):
+            moved = tmp_path / pack.name
+            pack.replace(moved)
+            index = pack.with_suffix(".idx")
+            index.chmod(0o644)
+            index.unlink()
+            subprocess.run(
+                ["git", "unpack-objects", "-q"],
+                cwd=repo, check=True, capture_output=True, env=env,
+                input=moved.read_bytes(),
+            )
+        loose = objects / blob[:2] / blob[2:]
+        loose.chmod(0o644)
+        loose.unlink()
+
+        result = self._scan(
+            bash, tmp_path, repo,
+            EVENT_NAME="push",
+            PUSH_BEFORE=commits["base"][0],
+            PUSH_AFTER=commits["tip"][0],
+        )
+
+        assert result.returncode != 0
+        assert blob in result.stderr
+        assert not (tmp_path / "seen" / "arguments").exists()
+
+    @pytest.mark.parametrize(
+        ("event", "passes"),
+        [
+            pytest.param({}, True, id="read-them-all"),
+            pytest.param({"READ": "42"}, False, id="read-one-fewer"),
+            pytest.param({"SILENT": "1"}, False, id="said-nothing"),
+            pytest.param(
+                {"COMPLAINT": "[git] fatal: unable to read 1234567"}, False,
+                id="reported-an-error",
+            ),
+            pytest.param({"VERDICT": "1"}, False, id="found-something"),
+        ],
+    )
+    def test_a_scan_passes_only_if_the_scanner_read_every_commit_and_found_nothing(
+        self, bash, tmp_path, event, passes,
+    ):
+        """The scanner's word for how much it read is checked against git's.
+
+        Forty-three commits, every one with a line to read, are pushed.
+        """
+        commits = _history(tmp_path / "repo")
+
+        result = self._scan(
+            bash, tmp_path, tmp_path / "repo",
+            EVENT_NAME="push",
+            PUSH_BEFORE=commits["base"][0],
+            PUSH_AFTER=commits["tip"][0],
+            **event,
+        )
+
+        assert (result.returncode == 0) is passes, result.stderr
+
+    @pytest.mark.parametrize(("short", "passes"), [(0, True), (1, False)])
+    def test_commits_with_no_line_to_read_are_not_held_against_the_scanner(
+        self, bash, tmp_path, short, passes,
+    ):
+        """Git lists eight commits; the scanner reads four and says so."""
+        ends = _some_with_nothing_to_read(tmp_path / "repo")
+
+        result = self._scan(
+            bash, tmp_path, tmp_path / "repo",
+            EVENT_NAME="pull_request", PR_BASE=ends["base"], PR_HEAD=ends["tip"],
+            READ=str(ends["read"] - short),
+        )
+
+        assert (ends["listed"], ends["read"]) == (8, 4)
+        assert (result.returncode == 0) is passes, result.stderr
+
     def test_nothing_but_where_a_finding_is_reaches_the_public_log(
         self, bash, tmp_path,
     ):
@@ -1578,7 +1738,8 @@ class TestTheSecretScan:
         --verbose prints each finding with up to twenty characters of the
         line on either side of the match, and a password written straight
         after a token is not what the rule matched, so it is printed as it
-        stands. The scanner is run without it.
+        stands. The scanner is run without it. (--no-color only keeps its
+        log lines plain enough for the step to read.)
         """
         commits = _history(tmp_path / "repo")
 
@@ -1592,7 +1753,7 @@ class TestTheSecretScan:
         assert [
             argument for argument in arguments
             if not argument.startswith("--log-opts=")
-        ] == ["git", "--redact", "--no-banner", "."]
+        ] == ["git", "--redact", "--no-banner", "--no-color", "."]
 
     def test_every_commit_of_a_push_is_scanned(self, bash, tmp_path):
         commits = _history(tmp_path / "repo")
