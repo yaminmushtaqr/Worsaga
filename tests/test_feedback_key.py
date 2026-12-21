@@ -227,7 +227,9 @@ class TestTheKeyStaysInsideTheTest:
             guard.setattr(config, "write_private_file", _checked)
             config.load_feedback_key()
 
-        assert written == [path]
+        # Written whole under a name of its own beside it, then put in place.
+        assert [dest.parent for dest in written] == [path.parent]
+        assert path.is_file()
 
 
 class TestTheKeyFile:
@@ -263,6 +265,26 @@ class TestTheKeyFile:
 
         assert len(key) == 32
         assert path.read_text().strip() == key.hex()
+
+    def test_two_first_syncs_end_with_one_key(self, monkeypatch):
+        """Another process placed its key while this one wrote its own:
+        both use the one that landed, which stays."""
+        path = config.feedback_key_path()
+        theirs = "5a" * 32
+        real_write = config.write_private_file
+        raced = []
+
+        def another_sync_first(dest, text, *args, **kwargs):
+            if not raced:
+                raced.append(dest)
+                real_write(path, theirs + "\n")
+            return real_write(dest, text, *args, **kwargs)
+
+        monkeypatch.setattr(config, "write_private_file", another_sync_first)
+
+        assert config.load_feedback_key() == bytes.fromhex(theirs)
+        assert path.read_text().strip() == theirs
+        assert sorted(p.name for p in path.parent.iterdir()) == [path.name]
 
     def test_a_config_file_that_cannot_be_read_makes_no_key(self):
         """It says whether the key is in the credential store or beside it,
@@ -369,6 +391,29 @@ class TestTheKeyInTheCredentialStore:
         assert config.load_feedback_key() == old
         assert memory_store.entries[key_entry] == old.hex()
         assert not config.feedback_key_path().exists()
+
+    def test_a_key_another_sync_put_there_meanwhile_is_kept(
+        self, memory_store, monkeypatch,
+    ):
+        """It is looked for again just before one is written."""
+        token_entry, key_entry = self._pointing(monkeypatch)
+        memory_store.entries[token_entry] = self.TOKEN
+        theirs = "5a" * 32
+        real_read = credstore.read_token
+        looks = []
+
+        def another_sync_in_between(service, username, *, what="token"):
+            found = real_read(service, username, what=what)
+            if what == config.FEEDBACK_KEY_WHAT:
+                looks.append(found)
+                if len(looks) == 1:
+                    memory_store.entries[key_entry] = theirs
+            return found
+
+        monkeypatch.setattr(credstore, "read_token", another_sync_in_between)
+
+        assert config.load_feedback_key() == bytes.fromhex(theirs)
+        assert memory_store.entries[key_entry] == theirs
 
     def test_a_store_that_cannot_be_reached_is_said(
         self, unusable_store, monkeypatch,

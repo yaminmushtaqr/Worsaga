@@ -1114,6 +1114,36 @@ def _read_key_file(path: Path) -> str | None:
     return text
 
 
+def _place_key_file(path: Path, text: str) -> None:
+    """Put a new key file at *path*, unless one is there already.
+
+    The installation has one key, and two first syncs (of two sites, say,
+    which hold no lock in common) can both find none. Each writes its key
+    whole to a name of its own and then links that into place, which
+    fails for whichever comes second: both then read back, and use, the
+    one that landed. A filesystem with no hard links gets a rename
+    instead, which on Windows fails the same way and elsewhere replaces.
+    The name written first is an unfinished write of the key for as long
+    as it is there, so a logout finds one a crash left.
+    """
+    staging = path.with_name(f"{path.name}.{os.urandom(6).hex()}.tmp")
+    write_private_file(staging, text)
+    try:
+        os.link(staging, path)
+    except FileExistsError:
+        pass
+    except OSError:
+        try:
+            os.rename(staging, path)
+        except FileExistsError:
+            pass
+    finally:
+        try:
+            os.unlink(staging)
+        except FileNotFoundError:
+            pass
+
+
 def _file_feedback_key(path: Path, *, create: bool) -> bytes | None:
     """Return the key kept in *path*, making one there if it holds none.
 
@@ -1129,15 +1159,18 @@ def _file_feedback_key(path: Path, *, create: bool) -> bytes | None:
     remember_secret(fresh)
     failure = None
     try:
-        write_private_file(path, fresh + "\n")
+        if text is None:
+            _place_key_file(path, fresh + "\n")
+        else:
+            write_private_file(path, fresh + "\n")
     except OSError as exc:
         failure = getattr(exc, "strerror", None) or str(exc)
     if failure is not None:
         raise FeedbackKeyError(
             f"a feedback key could not be written to {path} ({failure})"
         )
-    # Read back rather than trusted: two processes making a key at once
-    # both end up using whichever of them landed.
+    # Read back rather than trusted: a key another process placed first
+    # is the one every process uses.
     key = parse_feedback_key(_read_key_file(path))
     if key is None:
         raise FeedbackKeyError(
@@ -1180,7 +1213,20 @@ def _store_feedback_key(
         value = moving or new_feedback_key()
         remember_secret(value)
         try:
-            credstore.save_token(service, user, value, what=FEEDBACK_KEY_WHAT)
+            # Asked again just before writing, and read back after: two
+            # first syncs (of two sites, which hold no lock in common)
+            # both found none above. The store has no "only if absent",
+            # so two that both write in between still write two keys;
+            # each then uses the one the store kept, and the one that
+            # wrote first has used its own for that run alone.
+            landed = parse_feedback_key(
+                credstore.read_token(service, user, what=FEEDBACK_KEY_WHAT)
+            )
+            if landed is None:
+                credstore.save_token(service, user, value, what=FEEDBACK_KEY_WHAT)
+                landed = parse_feedback_key(
+                    credstore.read_token(service, user, what=FEEDBACK_KEY_WHAT)
+                )
         except credstore.CredentialStoreError as exc:
             failure = str(exc)
         if failure is not None:
@@ -1188,7 +1234,12 @@ def _store_feedback_key(
                 "the feedback key could not be kept in the operating "
                 f"system's credential store: {failure}"
             )
-        key = parse_feedback_key(value)
+        if landed is None:
+            raise FeedbackKeyError(
+                "the feedback key kept in the operating system's credential "
+                "store did not read back"
+            )
+        key = landed
     if _is_key_file(path):
         try:
             path.unlink()
