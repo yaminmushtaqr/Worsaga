@@ -59,6 +59,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import time
 from pathlib import Path, PurePosixPath
@@ -74,6 +75,7 @@ from worsaga.cache import (
     _is_missing_schema,
     _mutates,
     _offline_candidates,
+    _open_for_removal,
     _open_read_only,
     _open_store,
     _principal_stamps,
@@ -219,6 +221,17 @@ CREATE VIRTUAL TABLE IF NOT EXISTS pages USING fts5(
     tokenize = 'porter unicode61'
 );
 """
+
+#: Every table an index this build or an earlier one writes can hold: the
+#: ordinary tables, the full-text table, and the shadow tables FTS5 keeps
+#: for it. Anything else in the file was put there by something other
+#: than Worsaga.
+STORE_TABLES = frozenset(
+    re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", _SCHEMA)
+) | {"pages"} | {
+    f"pages_{shadow}"
+    for shadow in ("data", "idx", "content", "docsize", "config")
+}
 
 
 class TextIndexError(RuntimeError):
@@ -461,6 +474,58 @@ class TextIndexStore:
             return row is not None and int(row[0]) == 1
         except (sqlite3.Error, TypeError, ValueError):
             return False
+
+    @classmethod
+    def open_for_removal(cls, path: str | Path) -> TextIndexStore:
+        """Open an existing index to delete documents from it, and nothing else.
+
+        The index's :meth:`worsaga.cache.CacheStore.open_for_removal`: no
+        table is created and the keying migration does not run. The one
+        thing set, where this SQLite has it and the index does not, is
+        FTS5's ``secure-delete`` option, which the ordinary constructor
+        sets too: without it a removed page's words stay readable in the
+        full-text structures, and removing them is the point.
+        """
+        store = cls.__new__(cls)
+        store.path = Path(path)
+        store.refuses_writes = None
+        try:
+            store._conn, newer = _open_for_removal(store.path, SCHEMA_VERSION)
+        except StoreUnreadableError as exc:
+            raise IndexUnreadableError(
+                _UNREADABLE_INDEX.format(
+                    path=store.path, reason=exc.reason,
+                    remedy=unreadable_remedy(exc, "index"),
+                )
+            ) from exc
+        if newer:
+            store.refuses_writes = _NEWER_SCHEMA_REFUSAL.format(path=store.path)
+            return store
+        try:
+            if (
+                sqlite3.sqlite_version_info >= (3, 42, 0)
+                and store._has_table("pages")
+                and not store._secure_delete_is_on()
+            ):
+                store._conn.execute(
+                    "INSERT INTO pages(pages, rank) VALUES ('secure-delete', 1)"
+                )
+        except BaseException:
+            store._conn.close()
+            raise
+        return store
+
+    def _has_table(self, name: str) -> bool:
+        """Whether this file holds the table *name*.
+
+        An index an older Worsaga wrote and nothing has opened since may
+        lack a table added later, and a file opened for removal is not
+        given one.
+        """
+        return self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (name,),
+        ).fetchone() is not None
 
     def __enter__(self) -> TextIndexStore:
         return self
@@ -821,9 +886,13 @@ class TextIndexStore:
                 self._conn.execute(
                     "DELETE FROM documents WHERE site = ?", (key,),
                 )
-                self._conn.execute(
-                    "DELETE FROM extraction_failures WHERE site = ?", (key,),
-                )
+                # Released indexes predate this table, and one opened
+                # for removal is not given it.
+                if self._has_table("extraction_failures"):
+                    self._conn.execute(
+                        "DELETE FROM extraction_failures WHERE site = ?",
+                        (key,),
+                    )
                 self._conn.execute(
                     "DELETE FROM meta WHERE key IN (?, ?)",
                     (

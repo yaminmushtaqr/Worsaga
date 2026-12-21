@@ -12,12 +12,13 @@ from pathlib import Path
 
 import pytest
 
-from worsaga import autosync, config, purge, secureio
+from worsaga import autosync, config, credstore, purge, secureio
 from worsaga import client as client_module
 from worsaga.cache import CacheStore, default_cache_path
 from worsaga.cli import main
 from worsaga.config import default_downloads_dir
 from worsaga.principal import scope_key
+from worsaga.redact import REDACTED
 
 SITE = "https://moodle.test.invalid"
 STORED_TOKEN = "stored-token-for-logout-tests"
@@ -177,14 +178,53 @@ class TestTheStoredTokenIsRemoved:
         assert unrelated.exists()
         assert "unfinished write" in out
 
-    def test_a_config_that_cannot_be_parsed_is_deleted(self, stored, capsys):
-        """There is no rewriting it without its token, so it goes whole."""
+    def test_a_config_that_cannot_be_parsed_is_refused_not_deleted(
+        self, stored, capsys,
+    ):
+        """No rewriting it without its token, and no deleting the site with it."""
         stored.write_text('{"url": "' + SITE + '", "token": "' + STORED_TOKEN)
+        before = stored.read_bytes()
 
-        code, _, _ = _run(["logout"], capsys)
+        code, out, err = _run(["logout"], capsys)
+
+        assert code == 1
+        assert stored.read_bytes() == before
+        assert "could not be read as a JSON object" in err
+        assert "will not delete the whole file" in " ".join(err.split())
+        # It may still hold a token that works, so where to revoke it is said.
+        assert "still works on the server" in out
+        assert STORED_TOKEN not in out + err
+
+    def test_the_listing_says_a_config_that_cannot_be_parsed_is_refused(
+        self, stored, capsys,
+    ):
+        stored.write_text("{not json")
+
+        code, out, _ = _run(["purge", "--config"], capsys)
 
         assert code == 0
-        assert not stored.exists()
+        assert "would NOT be removed" in out
+        assert "could not be read as a JSON object" in out
+        assert stored.read_text() == "{not json"
+
+    def test_a_config_that_is_a_link_is_refused_not_followed(
+        self, stored, tmp_path, capsys,
+    ):
+        target = tmp_path / "real-config.json"
+        target.write_bytes(stored.read_bytes())
+        stored.unlink()
+        try:
+            os.symlink(target, stored)
+        except (OSError, NotImplementedError):
+            pytest.skip("this platform will not create a symbolic link here")
+        before = target.read_bytes()
+
+        code, _, err = _run(["logout"], capsys)
+
+        assert code == 1
+        assert stored.is_symlink()
+        assert target.read_bytes() == before
+        assert "is a symbolic link" in err
 
     def test_nothing_stored_is_not_an_error(self, monkeypatch, capsys):
         monkeypatch.delenv("WORSAGA_TOKEN")
@@ -290,31 +330,45 @@ class TestTokensThatAreNotWorsagasToRemove:
             ["--creds-path", str(external), "logout"], external, stored, capsys,
         )
 
-    def test_another_file_with_no_token_leaves_nothing_in_use(
+    def test_another_file_in_use_with_no_token_is_still_not_a_logout(
         self, stored, tmp_path, monkeypatch, capsys,
     ):
+        """Worsaga's own file still holds a token, and it is left: exit 1."""
         external = _external_file(tmp_path, token=False)
         monkeypatch.setenv("WORSAGA_CREDS_PATH", str(external))
         ours = stored.read_bytes()
+
+        code, _, err = _run(["logout"], capsys)
+
+        assert code == 1
+        assert stored.read_bytes() == ours
+        assert f"the credentials file in use, {external.resolve()}, holds no token" in err
+        assert "It is not the one in use, so it was left alone" in err
+
+    def test_another_file_in_use_and_no_token_anywhere_is_a_logout(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        monkeypatch.delenv("WORSAGA_TOKEN")
+        external = _external_file(tmp_path, token=False)
+        monkeypatch.setenv("WORSAGA_CREDS_PATH", str(external))
 
         code, out, _ = _run(["logout"], capsys)
 
         assert code == 0
         assert "nothing to remove" in out
-        assert stored.read_bytes() == ours
-        assert "It is not the one in use, so it was left alone" in out
 
     def test_a_named_file_that_is_not_there_is_still_the_only_one_read(
         self, stored, tmp_path, capsys,
     ):
         ours = stored.read_bytes()
 
-        code, _, _ = _run(
+        code, _, err = _run(
             ["--creds-path", str(tmp_path / "missing.json"), "logout"], capsys,
         )
 
-        assert code == 0
+        assert code == 1
         assert stored.read_bytes() == ours
+        assert "is not there" in err
 
     def test_naming_worsagas_own_file_is_not_naming_somebody_elses(
         self, stored, monkeypatch, capsys,
@@ -365,6 +419,141 @@ class TestPurgeConfigIsTheSameOperation:
         assert "would remove the stored token" in out
         assert "cannot be removed from here" in out
         assert "WORSAGA_TOKEN" in out
+
+
+class TestOneOperationOneAnswer:
+    """``logout`` and ``purge --config`` decide, refuse and advise alike."""
+
+    def test_the_token_is_revoked_where_it_was_stored(
+        self, stored, monkeypatch, capsys,
+    ):
+        monkeypatch.setenv("WORSAGA_URL", "https://elsewhere.test.invalid")
+        original = stored.read_bytes()
+
+        _, logout_out, _ = _run(["logout"], capsys)
+        stored.write_bytes(original)
+        _, purge_out, _ = _run(["purge", "--config", "--yes"], capsys)
+
+        for out in (logout_out, purge_out):
+            assert TOKEN_PAGE in out
+            assert "elsewhere.test.invalid/user/managetoken.php" not in out
+
+    def test_a_rewrite_that_fails_still_says_the_token_works(
+        self, stored, monkeypatch, capsys,
+    ):
+        def refuse(path, data, **kwargs):
+            raise PermissionError(13, "Permission denied")
+
+        monkeypatch.setattr(config, "write_private_file", refuse)
+        monkeypatch.setattr(purge, "_ON_WINDOWS", False)
+
+        for argv in (["logout"], ["purge", "--config", "--yes"]):
+            code, out, _ = _run(argv, capsys)
+            assert code == 1, argv
+            assert "still works on the server" in out, argv
+            assert TOKEN_PAGE in out, argv
+
+    def test_a_refused_purge_config_says_where_to_revoke_too(
+        self, stored, tmp_path, monkeypatch, capsys,
+    ):
+        external = _external_file(tmp_path)
+        monkeypatch.setenv("WORSAGA_CREDS_PATH", str(external))
+
+        logout_code, logout_out, _ = _run(["logout"], capsys)
+        purge_code, purge_out, _ = _run(["purge", "--config", "--yes"], capsys)
+
+        assert logout_code == purge_code == 1
+        for out in (logout_out, purge_out):
+            assert "https://other.test.invalid/user/managetoken.php" in out
+
+
+class TestNoTokenIsPrinted:
+    def test_a_credentials_file_named_after_its_token(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        """The path is displayed everywhere; the token in it never is."""
+        token = "0123456789abcdef" * 2
+        monkeypatch.delenv("WORSAGA_TOKEN")
+        creds = tmp_path / f"{token}.json"
+        creds.write_text(json.dumps({"url": SITE, "token": token}))
+        monkeypatch.setenv("WORSAGA_CREDS_PATH", str(creds))
+
+        shown = []
+        for argv in (
+            ["--json", "config"], ["config"], ["--demo", "--json", "doctor"],
+            ["logout"], ["--json", "logout"], ["purge", "--config"],
+        ):
+            _, out, err = _run(argv, capsys)
+            shown.append(out + err)
+
+        assert all(token not in text for text in shown)
+        assert REDACTED in shown[0]
+
+
+class TestTheTokenInTheCredentialStore:
+    """The same rules when ``setup`` put the token in the system's store.
+
+    Only the in-memory stand-in the suite provides is ever used here.
+    """
+
+    TOKEN = "0123456789abcdef" * 2
+
+    def _pointing(self, monkeypatch, *, url=SITE):
+        monkeypatch.delenv("WORSAGA_TOKEN")
+        path = Path(config.DEFAULT_CONFIG_PATH)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(
+            {"url": url, "userid": 42, "token_store": "keyring"},
+        ))
+        return path
+
+    def _entry(self, url=SITE):
+        return credstore.entry_name(config.canonical_moodle_url(url), 42)
+
+    @pytest.mark.parametrize("argv", [["logout"], ["purge", "--config", "--yes"]])
+    def test_both_remove_it_from_the_store_and_drop_the_note(
+        self, argv, memory_store, monkeypatch, capsys,
+    ):
+        path = self._pointing(monkeypatch)
+        memory_store.entries[self._entry()] = self.TOKEN
+
+        code, out, err = _run(argv, capsys)
+
+        assert code == 0
+        assert memory_store.entries == {}
+        assert json.loads(path.read_text()) == {"url": SITE, "userid": 42}
+        assert TOKEN_PAGE in out
+        assert self.TOKEN not in out + err
+
+    @pytest.mark.parametrize("argv", [["logout"], ["purge", "--config", "--yes"]])
+    def test_a_store_that_cannot_be_reached_fails_both_alike(
+        self, argv, unusable_store, monkeypatch, capsys,
+    ):
+        path = self._pointing(monkeypatch)
+        before = path.read_bytes()
+
+        code, out, err = _run(argv, capsys)
+
+        assert code == 1
+        assert path.read_bytes() == before
+        assert "cannot be reached" in " ".join((out + err).split())
+        assert "still works on the server" in out
+        assert TOKEN_PAGE in out
+
+    def test_a_token_only_the_store_holds_is_never_printed(
+        self, memory_store, monkeypatch, capsys,
+    ):
+        url = f"{SITE}/{self.TOKEN}"
+        self._pointing(monkeypatch, url=url)
+        memory_store.entries[self._entry(url)] = self.TOKEN
+
+        shown = []
+        for argv in (["purge", "--cache"], ["--json", "purge"], ["logout"]):
+            _, out, err = _run(argv, capsys)
+            shown.append(out + err)
+
+        assert "Current account:" in shown[0]
+        assert all(self.TOKEN not in text for text in shown)
 
 
 class TestDemoMode:

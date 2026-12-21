@@ -809,10 +809,24 @@ def demo_routed_path(
     wins: a caller naming a file has said that file is fine, and tests
     rely on that. Only the default is redirected, and only for demo
     mode, to whatever *sibling* answers.
+
+    A sibling that overrides have made into another of Worsaga's files —
+    ``WORSAGA_INDEX_PATH`` naming what is also the cache's demo sibling,
+    say — is refused with :class:`StoreRefusedError` before anything
+    opens it: demo mode must never write fabricated rows into a real
+    store, nor have a demo purge remove one.
     """
     if path is not None or not demo:
         return path
-    return sibling()
+    chosen = sibling()
+    # Imported here: the inventory that knows every location imports this
+    # module.
+    from worsaga.purge import demo_store_refusal
+
+    refusal = demo_store_refusal(chosen)
+    if refusal is not None:
+        raise StoreRefusedError(refusal)
+    return chosen
 
 
 def is_demo_site(site: str) -> bool:
@@ -1301,6 +1315,104 @@ def stored_row_counts(
     return _count_read_only(target, _SCOPED_TABLES, _row_counts)
 
 
+#: Every table a cache this build or an earlier one writes can hold. No
+#: release has ever dropped one, so a table outside this set was put there
+#: by something other than Worsaga.
+STORE_TABLES = frozenset(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", _SCHEMA))
+
+
+def store_schema(path: str | Path) -> dict[str, Any] | None:
+    """Say what the SQLite file at *path* is made of, read-only.
+
+    ``{"objects": [...], "version": ...}``: the name of every table, view
+    and trigger the file's schema holds, SQLite's own bookkeeping tables
+    left out, and the schema version its ``meta`` table records (``None``
+    when it records none). For a caller that has to tell one of Worsaga's
+    stores from some other database before removing anything from it.
+    Shared with the search index.
+
+    ``None`` when there is no file. Raises :class:`StoreUnreadableError`
+    when there is one and its schema cannot be read.
+    """
+    target = Path(path)
+    try:
+        conn = _open_read_only(target)
+        if conn is None:
+            return None
+        try:
+            objects = sorted(
+                str(row[0]) for row in conn.execute(
+                    "SELECT name FROM sqlite_master"
+                    " WHERE type IN ('table', 'view', 'trigger')"
+                    " AND name NOT LIKE 'sqlite!_%' ESCAPE '!'"
+                )
+            )
+            return {
+                "objects": objects,
+                "version": _stored_version(conn, "schema_version"),
+            }
+        finally:
+            conn.close()
+    except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+        reason = str(exc) or type(exc).__name__
+        raise StoreUnreadableError(
+            f"the store at {target} could not be read: {reason}",
+            reason=reason,
+            needs_writable_open=_needs_writable_open(exc),
+            damaged=_is_damage(exc),
+        ) from exc
+
+
+def _open_for_removal(
+    path: Path, known_version: int,
+) -> tuple[sqlite3.Connection, bool]:
+    """Open an existing store to remove rows from it: ``(connection, newer)``.
+
+    Unlike :func:`_open_store`, nothing is created and nothing is
+    migrated. The file has to be there already (``mode=rw`` never makes
+    one), no table is added to it, its permissions are left as they are,
+    and none of the one-time migrations runs, because each of them can
+    delete or move rows, and a removal has to act on the rows it was
+    shown and no others. The version marker is read first, read-only, and
+    again under the write lock; a store a newer Worsaga wrote comes back
+    on a read-only connection with *newer* True, exactly as
+    :func:`_open_store` returns one.
+    """
+    _refuse_unsafe_destination(path)
+    version = stored_schema_version(path)
+    if version is None and not path.exists():
+        raise StoreUnreadableError(
+            f"the store at {path} is no longer there",
+            reason="it is no longer there",
+        )
+    if version is not None and version > known_version:
+        return _read_only_connection(path), True
+    conn: sqlite3.Connection | None = None
+    try:
+        uri = _read_only_uri(path.resolve())[: -len("mode=ro")] + "mode=rw"
+        conn = sqlite3.connect(
+            uri, uri=True, timeout=_BUSY_TIMEOUT_MS / 1000,
+            isolation_level=None,
+        )
+        conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
+        conn.execute("PRAGMA secure_delete = ON")
+        conn.execute("BEGIN IMMEDIATE")
+        version = _stored_version(conn, "schema_version")
+        conn.execute("COMMIT")
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        if conn is not None:
+            _abandon(conn)
+        reason = str(exc) or type(exc).__name__
+        raise StoreUnreadableError(
+            f"the store at {path} could not be read: {reason}", reason=reason,
+            damaged=_is_damage(exc),
+        ) from exc
+    if version is not None and version > known_version:
+        conn.close()
+        return _read_only_connection(path), True
+    return conn, False
+
+
 def _count_read_only(
     path: Path,
     tables: tuple[str, ...],
@@ -1549,6 +1661,33 @@ class CacheStore:
                 "deferred the keying migration for %s until the stored-"
                 "feedback scrub lands", self.path,
             )
+
+    @classmethod
+    def open_for_removal(cls, path: str | Path) -> CacheStore:
+        """Open an existing cache to delete rows from it, and do nothing else.
+
+        For ``worsaga purge``. The ordinary constructor creates the schema
+        and runs the one-time migrations, and those can delete or re-key
+        rows of accounts the purge was told to keep; this opens the file
+        as it is (see :func:`_open_for_removal`). ``refuses_writes`` is set
+        for a cache a newer Worsaga wrote, as it is by the constructor.
+        """
+        store = cls.__new__(cls)
+        store.path = Path(path)
+        store.refuses_writes = None
+        try:
+            store._conn, newer = _open_for_removal(store.path, SCHEMA_VERSION)
+        except StoreUnreadableError as exc:
+            raise StoreUnreadableError(
+                _UNREADABLE_STORE.format(
+                    path=store.path, reason=exc.reason,
+                    remedy=unreadable_remedy(exc, "sync"),
+                ),
+                reason=exc.reason, damaged=exc.damaged,
+            ) from exc
+        if newer:
+            store.refuses_writes = _NEWER_SCHEMA_REFUSAL.format(path=store.path)
+        return store
 
     def __enter__(self) -> CacheStore:
         return self

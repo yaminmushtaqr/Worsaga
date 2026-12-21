@@ -280,6 +280,36 @@ class TestTheDemoFlagReachesNothingReal:
         assert status.get("last_sync_at")
         assert not real_cache.exists()
 
+    def test_a_demo_purge_reads_no_credentials_and_walks_no_downloads(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        from worsaga import config, purge
+
+        external = tmp_path / "elsewhere" / "credentials.json"
+        external.parent.mkdir()
+        external.write_text(json.dumps({"url": REAL_SITE, "token": "t" * 24}))
+        monkeypatch.setenv("WORSAGA_CREDS_PATH", str(external))
+        downloads = tmp_path / "downloads"
+        downloads.mkdir()
+        (downloads / "slides.pdf").write_bytes(b"a download")
+
+        def read(path):
+            raise AssertionError(f"a demo purge read {path}")
+
+        def walk(top):
+            raise AssertionError(f"a demo purge walked {top}")
+
+        monkeypatch.setattr(config, "_load_config_file", read)
+        monkeypatch.setattr(purge, "_scan_tree", walk)
+
+        main(["--demo", "--json", "purge", "--all", "--config"])
+        out = capsys.readouterr().out
+
+        assert "elsewhere" not in out
+        assert str(downloads) not in out
+        statuses = {t["name"]: t["status"] for t in json.loads(out)["targets"]}
+        assert statuses["config"] == statuses["downloads"] == "skipped"
+
 
 class TestOneRuleForBothStores:
     def test_the_cache_and_the_index_derive_their_sibling_the_same_way(

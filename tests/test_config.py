@@ -1122,13 +1122,16 @@ class TestRemoveStoredToken:
         '["token-that-logout-removes"]',
         "",
     ])
-    def test_a_file_that_is_not_a_config_is_deleted(self, tmp_path, content):
-        """It cannot be rewritten without a token nobody can locate in it."""
+    def test_a_file_that_is_not_a_config_is_refused_and_kept(
+        self, tmp_path, content,
+    ):
+        """No rewriting it without the token, and no deleting the rest with it."""
         dest = tmp_path / "config.json"
         dest.write_text(content)
 
-        assert remove_stored_token(dest) is True
-        assert not dest.exists()
+        with pytest.raises(ValueError, match="could not be read as a JSON object"):
+            remove_stored_token(dest)
+        assert dest.read_text() == content
 
     def test_the_removed_token_is_struck_from_later_output(self, tmp_path):
         from worsaga.redact import known_secrets

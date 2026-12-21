@@ -24,6 +24,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import stat
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -33,7 +34,7 @@ import platformdirs
 
 from worsaga import credstore
 from worsaga.redact import redact_server_text, remember_secret
-from worsaga.secureio import write_private_file
+from worsaga.secureio import SecureWriteError, write_private_file
 
 _APP_NAME = "worsaga"
 _PLATFORM_CONFIG_DIR = Path(platformdirs.user_config_dir(_APP_NAME))
@@ -615,10 +616,13 @@ def remove_stored_token(
     Without it the note stays, so a token the store still holds can be
     found again.
 
-    A file that does not parse as a JSON object is **deleted** instead.
-    It cannot be rewritten without its token, because there is no saying
-    where in it the token is, and a logout that leaves it there has not
-    logged anybody out.
+    A file this cannot rewrite is **left exactly as it is**. One that
+    does not parse as a JSON object raises ``ValueError``, since there is
+    no saying where in it the token is; one that is a symbolic link, or
+    not a regular file at all, raises :class:`SecureWriteError` as the
+    writer itself would. Deleting such a file instead would take the site
+    address and user id with it, and deleting a link would leave the file
+    it points at, token and all, while reporting the token gone.
 
     This removes the copy on this machine and nothing else. The old
     bytes are not overwritten in place, and the token goes on working on
@@ -626,10 +630,19 @@ def remove_stored_token(
 
     Missing file, or no token in it: ``False``, and nothing is written.
     An ``OSError`` (a file that cannot be read, a destination that is a
-    symbolic link, a rename the system refused) propagates, because a
-    token that could not be removed must not be reported as removed.
+    link, a rename the system refused) propagates, because a token that
+    could not be removed must not be reported as removed.
     """
-    dest = path or DEFAULT_CONFIG_PATH
+    dest = Path(path or DEFAULT_CONFIG_PATH)
+    try:
+        info = os.lstat(dest)
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(info.st_mode):
+        raise SecureWriteError(
+            f"{dest} is a symbolic link or not a regular file, so the token "
+            "was not taken out of it and nothing was deleted"
+        )
     try:
         stored = _load_config_file(dest)
     except FileNotFoundError:
@@ -637,8 +650,10 @@ def remove_stored_token(
     except ValueError:
         stored = None
     if not isinstance(stored, dict):
-        os.unlink(dest)
-        return True
+        raise ValueError(
+            f"{dest} could not be read as a JSON object, so the token could "
+            "not be taken out of it on its own; the file was left as it is"
+        )
     token = stored.get("token")
     dropped = {"token", TOKEN_STORE_FIELD} if forget_store else {"token"}
     if not token and not (forget_store and TOKEN_STORE_FIELD in stored):

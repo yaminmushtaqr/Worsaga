@@ -267,6 +267,90 @@ class TestConfigListsEveryLocation:
         assert out.startswith("Config file:") or out.startswith("No config file")
 
 
+class TestABrokenConfigurationStillGetsAnAnswer:
+    """One location that cannot be worked out costs that entry, not the list."""
+
+    @pytest.mark.parametrize("argv", [
+        ("--json", "config"), ("--demo", "--json", "doctor"),
+    ])
+    def test_a_store_override_naming_a_drive_root(
+        self, argv, tmp_path, monkeypatch, capsys,
+    ):
+        monkeypatch.setenv("WORSAGA_CACHE_PATH", tmp_path.anchor)
+
+        code, out, _ = _run(list(argv), capsys)
+
+        assert code == 0
+        found = {entry["name"]: entry for entry in json.loads(out)["locations"]}
+        assert list(found) == EVERY_LOCATION
+        assert "error" in found["cache_demo"]
+        assert "error" not in found["index"]
+
+    def test_the_human_listing_names_the_problem(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        monkeypatch.setenv("WORSAGA_CACHE_PATH", tmp_path.anchor)
+
+        code, out, _ = _run(["config"], capsys)
+
+        assert code == 0
+        assert "problem: could not be worked out" in out
+        assert "Search index:" in out
+
+    def test_a_credentials_file_that_cannot_be_read(self, monkeypatch, capsys):
+        monkeypatch.delenv("WORSAGA_TOKEN")
+        stored = Path(config.DEFAULT_CONFIG_PATH)
+        stored.parent.mkdir(parents=True)
+        stored.write_text("{}")
+
+        def unreadable(path):
+            raise PermissionError(13, "Permission denied")
+
+        monkeypatch.setattr(config, "_load_config_file", unreadable)
+
+        code, out, _ = _run(["--json", "doctor"], capsys)
+
+        payload = json.loads(out)
+        assert code == 1
+        assert payload["ok"] is False
+        assert "Permission denied" in payload["error"]
+        assert [e["name"] for e in payload["locations"]] == EVERY_LOCATION
+
+    def test_a_credential_store_that_cannot_be_used(
+        self, unusable_store, monkeypatch, capsys,
+    ):
+        monkeypatch.delenv("WORSAGA_TOKEN")
+        stored = Path(config.DEFAULT_CONFIG_PATH)
+        stored.parent.mkdir(parents=True)
+        stored.write_text(json.dumps(
+            {"url": SITE, "userid": 42, "token_store": "keyring"},
+        ))
+
+        _, config_out, _ = _run(["--json", "config"], capsys)
+        code, doctor_out, _ = _run(["--json", "doctor"], capsys)
+        listing_code, listing, _ = _run(["purge", "--config"], capsys)
+
+        found = {e["name"]: e for e in json.loads(config_out)["locations"]}
+        assert list(found) == EVERY_LOCATION
+        assert "credential store" in found["config"]["note"]
+        payload = json.loads(doctor_out)
+        assert code == 1
+        assert payload["ok"] is False
+        assert [e["name"] for e in payload["locations"]] == EVERY_LOCATION
+        assert listing_code == 0
+        assert "cannot be reached" in " ".join(listing.split())
+
+    def test_two_locations_that_are_one_file_are_named(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        monkeypatch.setenv("WORSAGA_INDEX_PATH", str(tmp_path / "cache-demo.db"))
+
+        found = _locations(capsys)
+
+        assert "are the same file" in found["index"]["error"]
+        assert "are the same file" in found["cache_demo"]["error"]
+
+
 class TestDoctorListsThemToo:
     def test_demo(self, capsys):
         found = _locations(capsys, argv=("--demo", "doctor"))

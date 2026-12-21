@@ -910,13 +910,17 @@ def _build_parser() -> argparse.ArgumentParser:
             "--downloads and --state; it never includes the stored token, "
             "which only --config or 'worsaga logout' removes. Only "
             "Worsaga's own locations are touched: never a directory chosen "
-            "with --output, never the working directory, and never the "
-            "scheduled auto-sync (see 'worsaga auto-sync remove'). When "
+            "with --output outside the downloads directory, never the "
+            "working directory, never a file that is not one of Worsaga's "
+            "stores, and never the scheduled auto-sync (see 'worsaga "
+            "auto-sync remove'). Anything that cannot be shown to be what "
+            "the listing named is refused, and the command exits 1. When "
             "a store still holds another account's rows, the selected "
             "rows are deleted and the file is rebuilt with SQLite's "
             "VACUUM, which is best-effort space reclamation. Deleting "
             "here is not secure erasure, and backups, snapshots and "
-            "file-sync folders may keep earlier copies."
+            "file-sync folders may keep earlier copies. Stop an index "
+            "build that is running before purging the index."
         ),
     )
     pg.add_argument(
@@ -940,10 +944,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--downloads", action="store_true",
         help=(
             "Everything in Worsaga's downloads directory: downloaded "
-            "files, study packs, and unfinished downloads. Refused if "
-            "WORSAGA_DOWNLOADS_DIR points at a home directory, a drive "
-            "root, a directory with a git repository in it, or one that "
-            "holds another Worsaga store"
+            "files, study packs, unfinished downloads, and anything saved "
+            "into it with --output. Refused if WORSAGA_DOWNLOADS_DIR "
+            "points at a home directory, the working directory, a drive "
+            "root or mount point, a directory with a git repository in "
+            "it, one holding any other file Worsaga keeps, or one it "
+            "cannot read all of"
         ),
     )
     pg.add_argument(
@@ -973,15 +979,19 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "With --cache or --index: also remove the older rows no "
             "account can read (written before per-account storage, and "
-            "kept quarantined until asked for)"
+            "kept quarantined until asked for). Only this flag removes "
+            "them"
         ),
     )
     pg.add_argument(
         "--all-accounts", action="store_true",
         help=(
-            "With --cache or --index: delete the whole file, whatever "
-            "accounts it holds. Without this, another account's rows are "
-            "listed and left alone"
+            "With --cache or --index: remove every account's rows, not "
+            "only the current one's; with --quarantined as well, the "
+            "whole file. A store this build cannot read is removed whole, "
+            "with a warning that whose data it held could not be told. "
+            "Without this, another account's rows are listed and left "
+            "alone"
         ),
     )
     pg.add_argument(
@@ -1000,8 +1010,10 @@ def _build_parser() -> argparse.ArgumentParser:
             "server until you revoke it on your Moodle site's Security "
             "keys page, which this command prints the address of. A token "
             "supplied by WORSAGA_TOKEN, or by a credentials file Worsaga "
-            "did not write, cannot be removed from here; logout says so "
-            "and exits 1. Cached data is left alone (see 'worsaga purge')."
+            "did not write, cannot be removed from here, and neither can "
+            "one in a config file that is a link or does not parse; "
+            "logout says so and exits 1. Cached data is left alone (see "
+            "'worsaga purge')."
         ),
     )
 
@@ -3360,6 +3372,8 @@ def _print_locations(locations: list[dict]) -> None:
         print(f"      holds: {location['holds']}")
         if location.get("note"):
             print(f"      note: {location['note']}")
+        if location.get("error"):
+            print(f"      problem: {location['error']}")
         files = location.get("files") or []
         # A location that is one file has already said everything; one
         # made of several names each, present or not.
@@ -3431,7 +3445,9 @@ def cmd_doctor(args: argparse.Namespace) -> None:
             userid=args.userid,
             creds_path=getattr(args, "creds_path", None),
         )
-    except ValueError as e:
+    except (ValueError, OSError) as e:
+        # A credentials file that cannot be read is a finding like any
+        # other, and the answer stays the structured one.
         if wants_structured(args):
             _emit_data(args, {
                 "ok": False, "error": str(e), "token": token_report,
@@ -3581,16 +3597,20 @@ def _counted(number: int, unit: str) -> str:
     return f"{number} {unit if number != 1 else unit[:-1]}"
 
 
-def _purge_fate(group: dict, target: dict, *, done: bool) -> str:
-    """Say what happens to one owner's rows in a store, and why not if not."""
+def _purge_fate(group: dict, *, done: bool) -> str:
+    """Say what happens to one owner's rows in a store, and why not if not.
+
+    After a run, what actually became of this owner's rows: a failure
+    part-way through a store leaves the owners already removed removed,
+    and says so, rather than reporting the whole store's outcome for each.
+    """
     if group["selected"]:
         if not done:
             return "would be removed"
-        removed = target["status"] in ("deleted", "purged")
-        return "removed" if removed else "NOT removed"
+        return "removed" if group.get("result") == "removed" else "NOT removed"
     if group["kind"] == "quarantined":
         return "kept (add --quarantined to remove it)"
-    return "kept (--all-accounts removes the whole file)"
+    return "kept (--all-accounts removes every account's rows)"
 
 
 def _purge_action_line(
@@ -3648,11 +3668,28 @@ def _purge_action_line(
             f"would remove the stored token from {action['remove_token']} "
             "(the site address stays)"
         )
+    if "remove_dir" in action:
+        if not done:
+            return (
+                f"would remove the directory itself, left empty: "
+                f"{action['remove_dir']}"
+            )
+        if result == "deleted":
+            return f"removed the directory itself: {action['remove_dir']}"
+        if result == "kept":
+            return f"kept the directory {action['remove_dir']}: {action['note']}"
+        if result == "not attempted":
+            return f"not attempted: the directory {action['remove_dir']}"
+        return f"not removed: the directory {action['remove_dir']}{failed}"
     return json.dumps(action, default=str)  # pragma: no cover - unknown verb
 
 
-def _print_purge(result: dict) -> None:
-    """Print a purge preview or result, grouped by the flag that selects it."""
+def _print_purge(result: dict, *, rerun: str | None = None) -> None:
+    """Print a purge preview or result, grouped by the flag that selects it.
+
+    *rerun* is the command that carries out a preview, when it can be
+    written out (see :func:`_purge_rerun`).
+    """
     done = not result["dry_run"]
     if done:
         print("Purged." if result["ok"] else "Purge finished with problems.")
@@ -3666,6 +3703,8 @@ def _print_purge(result: dict) -> None:
     account = result.get("account")
     if result.get("demo_mode"):
         print("Demo mode: only demo's own cache and index are in reach.")
+    elif result.get("account_error"):
+        print(f"Current account: not known: {result['account_error']}.")
     elif account is None:
         print("Current account: none (no Moodle site is configured).")
     else:
@@ -3681,6 +3720,9 @@ def _print_purge(result: dict) -> None:
             continue
         print(f"\n{flag}")
         for target in targets:
+            if target["status"] == "skipped":
+                print(f"  {target['label']}: {target.get('note', 'skipped')}")
+                continue
             if not target["exists"]:
                 size = "not there"
             elif target.get("measured") is False:
@@ -3702,8 +3744,10 @@ def _print_purge(result: dict) -> None:
                 count = _counted(group["rows"], target["unit"])
                 if "pages" in group:
                     count += f", {_counted(group['pages'], 'pages')}"
-                fate = _purge_fate(group, target, done=done)
+                fate = _purge_fate(group, done=done)
                 print(f"      {_purge_owner(group)}: {count} - {fate}")
+            if target.get("warning"):
+                print(f"      warning: {target['warning']}")
             for action in target.get("actions") or []:
                 # The lines above already say whose rows go.
                 if "delete_rows" in action:
@@ -3737,20 +3781,10 @@ def _print_purge(result: dict) -> None:
     if done:
         return
     if result["selected"]:
-        flags = [f"--{name}" for name in result["selection"]]
-        if set(ALL_SELECTIONS) <= set(result["selection"]):
-            flags = ["--all"] + [
-                f"--{name}" for name in result["selection"]
-                if name not in ALL_SELECTIONS
-            ]
-        if result.get("quarantined"):
-            flags.append("--quarantined")
-        if result.get("all_accounts"):
-            flags.append("--all-accounts")
-        demo = "--demo " if result.get("demo_mode") else ""
         print(
-            "Nothing was deleted. To delete the above, run it again with "
-            f"--yes:\n  worsaga {demo}purge {' '.join(flags)} --yes"
+            "Nothing was deleted. To delete the above, run the same command "
+            "again with --yes added"
+            + (f":\n  {rerun}" if rerun else ".")
         )
     else:
         print(
@@ -3761,8 +3795,86 @@ def _print_purge(result: dict) -> None:
         )
         print(
             "Nothing was deleted. To delete, name what to remove and add "
-            "--yes, for example:\n  worsaga purge --all --yes"
+            "--yes to the command you ran"
+            + (f", for example:\n  {rerun}" if rerun else ".")
         )
+
+
+def _purge_flags(result: dict) -> list[str]:
+    """The purge flags that select what *result* covers."""
+    if not result["selected"]:
+        return ["--all"]
+    flags = [f"--{name}" for name in result["selection"]]
+    if set(ALL_SELECTIONS) <= set(result["selection"]):
+        flags = ["--all"] + [
+            f"--{name}" for name in result["selection"]
+            if name not in ALL_SELECTIONS
+        ]
+    if result.get("quarantined"):
+        flags.append("--quarantined")
+    if result.get("all_accounts"):
+        flags.append("--all-accounts")
+    return flags
+
+
+#: A word a shell reads as itself, unquoted, in POSIX shells, cmd.exe and
+#: PowerShell alike.
+_PLAIN_WORD = re.compile(r"[A-Za-z0-9_+=:,./\\-]+")
+
+
+def _shell_word(word: str) -> str | None:
+    """Return *word* as a shell reads it back, or None if that is not safe.
+
+    POSIX shells take single quotes literally. Windows has two shells
+    with different rules, and double quotes are the one form both read
+    literally — as long as the word holds nothing either expands inside
+    them, so a word that does is not offered at all.
+    """
+    if _PLAIN_WORD.fullmatch(word):
+        return word
+    if os.name != "nt":
+        import shlex
+
+        return shlex.quote(word)
+    if any(char in word for char in '"`$%!\r\n'):
+        return None
+    return f'"{word}"'
+
+
+def _purge_rerun(args: argparse.Namespace, flags: list[str]) -> str | None:
+    """The command that carries out the preview *args* produced, or None.
+
+    Built from every option that decided what the preview covered: demo
+    mode, the site, the user id and the credentials file the current
+    account was read from, then the selection, its modifiers and
+    ``--yes``. Leaving any of them out made the suggested command act on
+    a different account than the one shown, and a demo preview suggest a
+    purge of the real data. A token option is never repeated, since a
+    purge needs none.
+
+    None when an option cannot be written back safely — it holds a
+    secret, or a character no quoting carries into every shell — and the
+    person is then told to add ``--yes`` to the command they ran.
+    """
+    words = ["worsaga"]
+    if _demo_mode(args):
+        words.append("--demo")
+    if args.url:
+        words += ["--url", str(args.url)]
+    if args.userid is not None:
+        words += ["--userid", str(args.userid)]
+    creds_path = getattr(args, "creds_path", None)
+    if creds_path:
+        # Absolute, so the copied command names the same file wherever
+        # it is run from.
+        words += ["--creds-path", os.path.abspath(str(creds_path))]
+    words += ["purge", *flags, "--yes"]
+    if any(redact_text(word) != word for word in words):
+        return None
+    quoted = [_shell_word(word) for word in words]
+    if any(word is None for word in quoted):
+        return None
+    return " ".join(word for word in quoted if word is not None)
 
 
 def _print_revocation(result: dict) -> None:
@@ -3780,6 +3892,18 @@ def _print_revocation(result: dict) -> None:
             "  (your Moodle site) > profile menu > Preferences > Security "
             "keys"
         )
+
+
+def _wants_revocation(result: dict) -> bool:
+    """Whether a logout found a token to be revoked: removed, or still there.
+
+    A removal that failed, and a refusal, leave a token that works as
+    much as one that was removed does, so they get the same advice.
+    """
+    return bool(
+        result.get("token_removed") or result.get("remaining")
+        or result.get("token_stored")
+    )
 
 
 def _print_logout(result: dict) -> None:
@@ -3817,7 +3941,7 @@ def _print_logout(result: dict) -> None:
             f"{result['error']}",
             file=sys.stderr,
         )
-    if result["token_removed"] or result["remaining"]:
+    if _wants_revocation(result):
         _print_revocation(result)
     print(
         "\nCached course data, the search index and downloads were left "
@@ -3848,13 +3972,22 @@ def cmd_purge(args: argparse.Namespace) -> None:
             "its own to see what each would remove."
         )
     # Configuration only, and no token needed: a purge has to work for
-    # somebody whose token is gone, and it asks Moodle nothing.
-    account = configured_account(
-        url=args.url, userid=args.userid, creds_path=creds_path, demo=demo,
-    )
+    # somebody whose token is gone, and it asks Moodle nothing. An account
+    # that cannot be worked out is not an error for the whole command —
+    # --downloads does not need one — but every store holding a real
+    # account's rows is then refused with the reason.
+    account_error = None
+    try:
+        account = configured_account(
+            url=args.url, userid=args.userid, creds_path=creds_path,
+            demo=demo,
+        )
+    except ValueError as exc:
+        account, account_error = None, str(exc)
     result = preview_purge(
         selection,
         account=account,
+        account_error=account_error,
         quarantined=args.quarantined,
         all_accounts=args.all_accounts,
         demo=demo,
@@ -3867,9 +4000,9 @@ def cmd_purge(args: argparse.Namespace) -> None:
         if not result["ok"]:
             sys.exit(1)
         return
-    _print_purge(result)
+    _print_purge(result, rerun=_purge_rerun(args, _purge_flags(result)))
     for target in result["targets"]:
-        if (target.get("logout") or {}).get("token_removed"):
+        if target.get("logout") and _wants_revocation(target["logout"]):
             _print_revocation(target["logout"])
     if not result["ok"]:
         failed = sum(

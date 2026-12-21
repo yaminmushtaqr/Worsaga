@@ -14,25 +14,38 @@ One inventory serves all three, so nothing can be listed that the purge
 does not know how to remove, and nothing is removed that was never
 listed.
 
+**The rule every decision here follows.** No plausible mistake — a wrong
+override, a copied command, an odd configuration, an old store — may make
+a purge delete or empty anything other than what its preview named, and
+every failure is reported as one. Where that cannot be shown, the purge
+refuses and says why. So it is run against the preview, not instead of
+it: each store is looked at again when it is about to change, and a
+store that is not what the preview described is left alone.
+
 **What a purge will and will not touch.** Only locations that are
 Worsaga's own: the sync cache and the search index (each with its SQLite
 sidecars, its demo-mode sibling, and the sync lock files beside the
 cache), the downloads directory, and the small records in the state
 directory. Never a directory chosen with ``--output``, never the working
-directory, never the scheduler registration (``worsaga auto-sync
-remove`` owns that, and a purge only says when one is installed), and
-never the credentials unless ``--config`` asks for exactly that: a
-cleanup sweep must not log anybody out.
+directory or anything holding it, never the scheduler registration
+(``worsaga auto-sync remove`` owns that, and a purge only says when one
+is installed), and never the credentials unless ``--config`` asks for
+exactly that: a cleanup sweep must not log anybody out. A file that is
+not a Worsaga store — not SQLite at all, or a database holding tables
+Worsaga never creates — is not removed whatever is asked, and neither is
+anything two locations both claim.
 
 **Whose data.** The cache and the index can each hold several Moodle
 accounts' rows in one file (:mod:`worsaga.principal`). A purge acts on
 the *current* account — the site and user id this machine is configured
 for — plus the fabricated rows demo mode writes. Another account's rows
-are counted, named and left alone, and so are the older rows no account
-can read (the quarantined ones), until ``--quarantined`` or
-``--all-accounts`` says otherwise. When nothing would be left in a file
-it is deleted outright, sidecars and all, so the ordinary single-account
-user gets a file that is gone rather than a database that is empty.
+stay until ``--all-accounts``, and the older rows no account can read
+(the quarantined ones) until ``--quarantined``; both together are the
+whole file. When nothing would be left in a file it is deleted outright,
+sidecars and all, so the ordinary single-account user gets a file that
+is gone rather than a database that is empty. A store is opened for this
+as it is, without the one-time migrations an ordinary open runs, so the
+rows removed are the rows the preview counted and no others.
 
 **What deletion means here.** Rows are deleted with SQLite's
 ``secure_delete`` on and the file is then rebuilt (``VACUUM``) so the
@@ -44,12 +57,15 @@ bytes, and nothing here can reach those.
 **Nothing is half-removed on purpose.** A store's database file is
 deleted before its sidecars, so the one failure that is common — the
 file is open in another process, which Windows refuses outright — stops
-the purge of that store before anything of it has gone. A sync holds a
-lock beside the cache for as long as it runs; the purge takes the same
-lock, so it never removes a cache a sync is in the middle of filling,
-and a sync that starts meanwhile is skipped rather than writing into a
-file that is being removed. Every failure is reported for the item it
-happened to; none is raised past :func:`run_purge`.
+the purge of that store before anything of it has gone. POSIX lets a
+file another process has open be deleted, so there the look for a
+connection in the middle of a write (:func:`_in_use`) is what holds a
+purge off, and an idle connection is not seen. A sync holds a lock
+beside the cache for as long as it runs; the purge takes the same lock,
+and refuses when it cannot, so it never removes a cache a sync is in the
+middle of filling. An index build takes no such lock, so one in progress
+should be stopped before the index is purged. Every failure is reported
+for the item it happened to; none is raised past :func:`run_purge`.
 """
 
 from __future__ import annotations
@@ -60,8 +76,9 @@ import os
 import re
 import sqlite3
 import stat
+import time
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator
+from typing import Any, Iterable, Iterator
 
 from worsaga import autosync
 from worsaga import cache as cache_store
@@ -77,7 +94,8 @@ from worsaga.principal import (
     scope_origin,
     scope_principal,
 )
-from worsaga.synclock import SyncLock, lock_path
+from worsaga.redact import remember_secret
+from worsaga.synclock import SKIPPED_UNAVAILABLE, SyncLock, lock_path
 
 #: What ``--all`` selects, in the order it is listed and carried out.
 #: Credentials are deliberately not in it.
@@ -103,11 +121,23 @@ _SQLITE_SIDECARS = (
     ("-shm", "SQLite shared-memory index"),
 )
 
+#: The first sixteen bytes of every SQLite database file.
+_SQLITE_HEADER = b"SQLite format 3\x00"
+
 #: What :func:`worsaga.secureio.write_private_file` names its temporary
 #: sibling, after the destination's own name. One is left behind only by
 #: a process that died mid-write, and it holds whatever was being
 #: written — for the config file, the token.
 _TEMP_SUFFIX_RE = r"\.[0-9a-f]{12}\.tmp"
+
+#: What :func:`worsaga.synclock.lock_path` names a sync lock, after the
+#: cache's own name: sixteen hex digits of the site's digest.
+_SYNC_LOCK_SUFFIX_RE = r"\.sync-[0-9a-f]{16}\.lock"
+
+#: How recently an unfinished write of a state record may have been
+#: touched and still belong to a writer that is alive. A write takes
+#: milliseconds; the state locks are judged stale after the same minute.
+_WRITE_IN_PROGRESS_SECONDS = syncstate.STATE_LOCK_TTL_SECONDS
 
 #: Windows error codes for "another process has this file open".
 _WINDOWS_SHARING_ERRORS = (32, 33)
@@ -130,19 +160,36 @@ _ON_WINDOWS = os.name == "nt"
 # ── Small filesystem helpers ──────────────────────────────────────
 
 
+def _lstat(path: Path) -> os.stat_result | None:
+    """Return *path*'s own status, or None when nothing is there.
+
+    Only absence is None. A path that could not be looked at — a folder
+    that may not be listed, an I/O error — raises, because "could not
+    look" is not "nothing there", and deciding what to delete on the
+    second answer when the first was true is how a failure turns into a
+    success.
+    """
+    try:
+        return os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
 def _size(path: Path) -> int | None:
     """Return the size of the file at *path*, or None if there is none."""
-    try:
-        info = os.lstat(path)
-    except OSError:
-        return None
-    return int(info.st_size)
+    info = _lstat(path)
+    return None if info is None else int(info.st_size)
+
+
+def _reason(exc: BaseException) -> str:
+    """The system's own words for *exc*, without the path it repeats."""
+    return getattr(exc, "strerror", None) or str(exc) or type(exc).__name__
 
 
 def _resolved(path: Path) -> Path:
     try:
         return path.resolve()
-    except OSError:
+    except (OSError, RuntimeError):
         return path
 
 
@@ -153,35 +200,80 @@ def _same_path(left: Path, right: Path) -> bool:
 
 
 def _holds(parent: Path, child: Path) -> bool:
-    """Whether *child* is *parent* itself or somewhere beneath it."""
+    """Whether *child* is *parent* itself or somewhere beneath it, by name."""
     outer = Path(os.path.normcase(str(_resolved(parent))))
     inner = Path(os.path.normcase(str(_resolved(child))))
     return inner == outer or outer in inner.parents
 
 
-def _temp_leftovers(path: Path) -> list[Path]:
-    """Return the abandoned temporary siblings of the file at *path*."""
-    pattern = re.compile(re.escape(path.name) + _TEMP_SUFFIX_RE)
+def _identity(path: Path) -> tuple[int, int] | None:
+    """The filesystem's own name for what *path* leads to, if it can say."""
+    try:
+        info = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    if not info.st_ino:
+        # Some filesystems report no file numbers at all, and two things
+        # that both have none are not thereby the same thing.
+        return None
+    return int(info.st_dev), int(info.st_ino)
+
+
+def _encloses(outer: Path, inner: Path) -> bool:
+    """Whether *inner* is *outer* or somewhere beneath it.
+
+    By name, and then by what the filesystem says the directories are:
+    a home directory spelled in another case on a filesystem that
+    ignores case, or reached through a link, is the same directory
+    whatever its spelling, and only its identity says so.
+    """
+    if _holds(outer, inner):
+        return True
+    mark = _identity(outer)
+    if mark is None:
+        return False
+    candidate = Path(os.path.abspath(inner))
+    return any(
+        _identity(step) == mark for step in (candidate, *candidate.parents)
+    )
+
+
+def _file_key(path: Path) -> tuple[Any, ...]:
+    """What makes two paths the same file: identity, else the normal name."""
+    mark = _identity(path)
+    if mark is not None:
+        return ("file", *mark)
+    return ("name", os.path.normcase(str(_resolved(Path(os.path.abspath(path))))))
+
+
+def _siblings(path: Path, suffix_re: str) -> list[Path]:
+    """Return the files beside *path* named *path*'s name plus *suffix_re*.
+
+    A folder that is not there holds none; one that could not be listed
+    raises, for the reason :func:`_lstat` gives.
+    """
+    pattern = re.compile(re.escape(path.name) + suffix_re)
     try:
         names = os.listdir(path.parent)
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         return []
     return sorted(
         path.parent / name for name in names if pattern.fullmatch(name)
     )
 
 
+def _temp_leftovers(path: Path) -> list[Path]:
+    """Return the abandoned temporary siblings of the file at *path*."""
+    return _siblings(path, _TEMP_SUFFIX_RE)
+
+
 def _sync_lock_files(store: Path) -> list[Path]:
-    """Return the sync lock files that exist beside the cache at *store*."""
-    prefix, suffix = f"{store.name}.sync-", ".lock"
-    try:
-        names = os.listdir(store.parent)
-    except OSError:
-        return []
-    return sorted(
-        store.parent / name for name in names
-        if name.startswith(prefix) and name.endswith(suffix)
-    )
+    """Return the sync lock files that exist beside the cache at *store*.
+
+    Only names the sync lock itself writes: a file beside the cache that
+    merely begins and ends the same way is somebody else's.
+    """
+    return _siblings(store, _SYNC_LOCK_SUFFIX_RE)
 
 
 def _why(exc: OSError) -> str:
@@ -217,141 +309,20 @@ def _remove_file(path: Path) -> str | None:
 
 
 def _file_entry(path: Path, what: str) -> dict[str, Any]:
-    size = _size(path)
-    return {
-        "path": str(path),
-        "what": what,
-        "exists": size is not None,
-        "size_bytes": size or 0,
+    """Describe one file: whether it is there, its size, or why not known."""
+    entry: dict[str, Any] = {
+        "path": str(path), "what": what, "exists": False, "size_bytes": 0,
     }
-
-
-# ── Inventory ─────────────────────────────────────────────────────
-
-
-def _store_files(store: Path, *, locks: bool) -> list[dict[str, Any]]:
-    """Return a store's database file and everything that exists beside it."""
-    files = [_file_entry(store, "SQLite database")]
-    for suffix, what in _SQLITE_SIDECARS:
-        sidecar = store.with_name(store.name + suffix)
-        if _size(sidecar) is not None:
-            files.append(_file_entry(sidecar, what))
-    if locks:
-        for lock in _sync_lock_files(store):
-            files.append(_file_entry(lock, "sync lock (held while a sync runs)"))
-    return files
-
-
-def _state_files() -> list[dict[str, Any]]:
-    """Return every record Worsaga keeps in the state directory."""
-    records = (
-        (ratelimit.backpressure_state_path(),
-         "cooldown a site asked for, shared between processes", True),
-        (syncstate.sync_state_path(),
-         "last sync outcome, failure count and paused-sync state per site",
-         True),
-        (syncstate.state_lock_path(),
-         "lock held while the sync state is written", False),
-        (notices.notices_path(),
-         "which sites have been shown the third-party-content notice", True),
-        (notices.notices_lock_path(),
-         "lock held while the notice record is written", False),
-    )
-    files: list[dict[str, Any]] = []
-    for path, what, atomic in records:
-        files.append(_file_entry(path, what))
-        if atomic:
-            for leftover in _temp_leftovers(path):
-                files.append(_file_entry(
-                    leftover, f"unfinished write of {path.name}",
-                ))
-    return files
-
-
-def _autosync_files() -> list[dict[str, Any]]:
-    """Return the files a scheduled sync's installation leaves."""
-    record = autosync.autosync_record_path()
-    files = [
-        _file_entry(record, "scheduled command line and install details"),
-    ]
-    stale = record.with_name(f"{record.name}.stale")
-    if _size(stale) is not None:
-        files.append(_file_entry(stale, "record set aside by a reinstall"))
-    for leftover in _temp_leftovers(record):
-        files.append(_file_entry(leftover, f"unfinished write of {record.name}"))
-    platform = autosync.autosync_platform()
-    if platform == "macos":
-        files.append(_file_entry(
-            autosync._macos_plist_path(), "launchd agent for the scheduled sync",
-        ))
-    elif platform == "linux":
-        unit_dir = autosync._linux_unit_dir()
-        for suffix in ("service", "timer"):
-            files.append(_file_entry(
-                unit_dir / f"{autosync.LINUX_UNIT}.{suffix}",
-                f"systemd user {suffix} for the scheduled sync",
-            ))
-    return files
-
-
-def _scan_tree(top: Path) -> dict[str, Any]:
-    """Measure a directory tree without following a link out of it."""
-    found = {"files": 0, "bytes": 0, "partial": 0, "repository": None}
-    for path, kind in _tree_entries(top, errors=[]):
-        if path.name == ".git" and found["repository"] is None:
-            found["repository"] = str(path.parent)
-        if kind == "dir":
-            continue
-        found["files"] += 1
-        found["bytes"] += _size(path) or 0
-        if kind == "file" and path.suffix == ".part":
-            found["partial"] += 1
-    return found
-
-
-def _is_link(entry: os.DirEntry) -> bool:
-    """Whether *entry* leads somewhere else: a symlink or a junction.
-
-    Such an entry is removed as itself and never entered. A Windows
-    junction is not a symbolic link to ``is_symlink`` on every supported
-    Python, and walking into one would delete whatever it points at.
-    """
-    if entry.is_symlink():
-        return True
     try:
-        info = entry.stat(follow_symlinks=False)
-    except OSError:
-        return False
-    return getattr(info, "st_reparse_tag", 0) == getattr(
-        stat, "IO_REPARSE_TAG_MOUNT_POINT", -1,
-    )
-
-
-def _tree_entries(
-    top: Path, *, errors: list[tuple[Path, OSError]],
-) -> Iterator[tuple[Path, str]]:
-    """Yield ``(path, kind)`` for everything under *top*, children first.
-
-    *kind* is ``file``, ``link`` or ``dir``. A directory is yielded after
-    its contents, so a caller deleting as it goes always meets it empty.
-    A directory that cannot be listed is recorded in *errors* and
-    skipped.
-    """
-    try:
-        with os.scandir(top) as listing:
-            entries = sorted(listing, key=lambda entry: entry.name)
+        size = _size(path)
     except OSError as exc:
-        errors.append((top, exc))
-        return
-    for entry in entries:
-        path = Path(entry.path)
-        if _is_link(entry):
-            yield path, "link"
-        elif entry.is_dir(follow_symlinks=False):
-            yield from _tree_entries(path, errors=errors)
-            yield path, "dir"
-        else:
-            yield path, "file"
+        entry.update(exists=True, error=f"could not be looked at: {_reason(exc)}")
+        return entry
+    entry.update(exists=size is not None, size_bytes=size or 0)
+    return entry
+
+
+# ── Credentials, read only to be kept out of the output ──────────
 
 
 def _owned_config_path() -> Path:
@@ -399,6 +370,380 @@ def _external_credentials_file(
     return _active_credentials(creds_path)[0]
 
 
+def _read_stored(path: Path) -> dict[str, Any] | None:
+    """Return a credentials file's contents, or None if it has none to give."""
+    try:
+        loaded = config._load_config_file(path)
+    except (OSError, ValueError):
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+#: A token written as JSON, for a file that will not parse as a whole.
+_TOKEN_FIELD_RE = re.compile(r'"token"\s*:\s*"([^"\\\r\n]+)"')
+
+
+def _remember_stored_tokens(
+    creds_path: str | Path | None = None, *, look_in_store: bool = False,
+) -> None:
+    """Register every token a credentials file within reach holds.
+
+    Before anything is listed or printed. A token reaches the output
+    boundary's redactor when a configuration is loaded, and these
+    commands mostly load none — a listing, a purge and a logout all work
+    without a token — so without this a credentials file whose own name
+    holds its token, or a site address with the token pasted into its
+    path, would be printed back as written. A file that will not parse
+    still has its ``"token"`` field looked for, since it is no less
+    likely to hold one.
+
+    *look_in_store* also reads a token a file keeps in the operating
+    system's credential store. For the commands that act on the token
+    there anyway (a purge, a logout); a listing of where things are does
+    not ask the store anything.
+    """
+    for path in (_owned_config_path(), _external_credentials_file(creds_path)):
+        if path is None:
+            continue
+        stored = _read_stored(path)
+        if stored is not None:
+            remember_secret(stored.get("token"))
+            if look_in_store:
+                _remember_store_token(stored)
+            continue
+        try:
+            text = Path(path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for found in _TOKEN_FIELD_RE.findall(text[:1_000_000]):
+            remember_secret(found)
+
+
+def _remember_store_token(stored: dict[str, Any]) -> None:
+    """Register the token *stored* keeps in the credential store, if it can be read."""
+    if not config.points_to_store(stored):
+        return
+    try:
+        entry = config.store_entry(stored)
+    except ValueError:
+        return
+    if not credstore.status().ready:
+        return
+    try:
+        remember_secret(credstore.read_token(*entry))
+    except credstore.CredentialStoreError:
+        pass
+
+
+# ── Inventory ─────────────────────────────────────────────────────
+
+
+def _store_files(store: Path, *, locks: bool) -> list[dict[str, Any]]:
+    """Return a store's database file and everything that exists beside it."""
+    files = [_file_entry(store, "SQLite database")]
+    for suffix, what in _SQLITE_SIDECARS:
+        sidecar = store.with_name(store.name + suffix)
+        entry = _file_entry(sidecar, what)
+        if entry["exists"]:
+            files.append(entry)
+    if locks:
+        for lock in _sync_lock_files(store):
+            files.append(_file_entry(lock, "sync lock (held while a sync runs)"))
+    return files
+
+
+def _state_records() -> tuple[tuple[Path, str, bool], ...]:
+    """Each record in the state directory: path, what it is, atomic or not."""
+    return (
+        (ratelimit.backpressure_state_path(),
+         "cooldown a site asked for, shared between processes", True),
+        (syncstate.sync_state_path(),
+         "last sync outcome, failure count and paused-sync state per site",
+         True),
+        (syncstate.state_lock_path(),
+         "lock held while the sync state is written", False),
+        (notices.notices_path(),
+         "which sites have been shown the third-party-content notice", True),
+        (notices.notices_lock_path(),
+         "lock held while the notice record is written", False),
+    )
+
+
+def _state_files() -> list[dict[str, Any]]:
+    """Return every record Worsaga keeps in the state directory."""
+    files: list[dict[str, Any]] = []
+    for path, what, atomic in _state_records():
+        files.append(_file_entry(path, what))
+        if atomic:
+            for leftover in _temp_leftovers(path):
+                entry = _file_entry(leftover, f"unfinished write of {path.name}")
+                entry["unfinished_write"] = True
+                files.append(entry)
+    return files
+
+
+def _scheduler_files() -> list[Path]:
+    """Every file a scheduled sync's installation can leave, on any platform.
+
+    Every platform's, not only this one's: the question asked of them is
+    "is this inside a directory about to be emptied", and a launch agent
+    folder is no less somebody else's on a machine that is not a Mac.
+    """
+    record = autosync.autosync_record_path()
+    unit_dir = autosync._linux_unit_dir()
+    return [
+        record,
+        record.with_name(f"{record.name}.stale"),
+        autosync._macos_plist_path(),
+        unit_dir / f"{autosync.LINUX_UNIT}.service",
+        unit_dir / f"{autosync.LINUX_UNIT}.timer",
+    ]
+
+
+def _autosync_files() -> list[dict[str, Any]]:
+    """Return the files a scheduled sync's installation leaves."""
+    record = autosync.autosync_record_path()
+    files = [
+        _file_entry(record, "scheduled command line and install details"),
+    ]
+    stale = _file_entry(
+        record.with_name(f"{record.name}.stale"), "record set aside by a reinstall",
+    )
+    if stale["exists"]:
+        files.append(stale)
+    for leftover in _temp_leftovers(record):
+        files.append(_file_entry(leftover, f"unfinished write of {record.name}"))
+    platform = autosync.autosync_platform()
+    if platform == "macos":
+        files.append(_file_entry(
+            autosync._macos_plist_path(), "launchd agent for the scheduled sync",
+        ))
+    elif platform == "linux":
+        unit_dir = autosync._linux_unit_dir()
+        for suffix in ("service", "timer"):
+            files.append(_file_entry(
+                unit_dir / f"{autosync.LINUX_UNIT}.{suffix}",
+                f"systemd user {suffix} for the scheduled sync",
+            ))
+    return files
+
+
+def _inventory(
+    creds_path: str | Path | None = None,
+) -> list[tuple[str, str, Path]]:
+    """Every file a Worsaga location names: ``(owner, what it is, path)``.
+
+    *owner* is the location it belongs to, as the purge names it. Built to
+    be compared: no two of these may be one file. A store whose place
+    cannot be worked out at all (an override naming a drive root has no
+    file name to put a sibling beside) is left out here and refused on
+    its own target.
+    """
+    entries: list[tuple[str, str, Path]] = [
+        ("config", "Worsaga's config file", _owned_config_path()),
+    ]
+    external = _external_credentials_file(creds_path)
+    if external is not None:
+        entries.append(
+            ("credentials_file", "the credentials file in use", external),
+        )
+    stores = (
+        ("cache", "the sync cache", cache_store.default_cache_path),
+        ("cache_demo", "the demo sync cache", cache_store.demo_cache_path),
+        ("index", "the search index", textindex.default_index_path),
+        ("index_demo", "the demo search index", textindex.demo_index_path),
+    )
+    for owner, label, path_of in stores:
+        try:
+            path = path_of()
+            sidecars = [
+                (f"{label}'s {what.removeprefix('SQLite ')}",
+                 path.with_name(path.name + suffix))
+                for suffix, what in _SQLITE_SIDECARS
+            ]
+        except (OSError, ValueError):
+            continue
+        entries.append((owner, label, path))
+        entries.extend((owner, what, sidecar) for what, sidecar in sidecars)
+    for path, _, _ in _state_records():
+        entries.append(("state", f"the state record {path.name}", path))
+    entries.append(
+        ("autosync", "the auto-sync record", autosync.autosync_record_path()),
+    )
+    return entries
+
+
+def _collisions(
+    entries: list[tuple[str, str, Path]],
+) -> list[tuple[tuple[str, str, Path], tuple[str, str, Path]]]:
+    """Return each pair of *entries* that are one file, by two names.
+
+    The same file by identity where it exists — two spellings, a link, a
+    hard link — and by its normalised name where it does not yet.
+    """
+    seen: dict[tuple[Any, ...], tuple[str, str, Path]] = {}
+    found = []
+    for entry in entries:
+        key = _file_key(entry[2])
+        first = seen.setdefault(key, entry)
+        if first is not entry and first[0] != entry[0]:
+            found.append((first, entry))
+    return found
+
+
+def _collision_text(
+    first: tuple[str, str, Path], second: tuple[str, str, Path],
+) -> str:
+    return (
+        f"{first[1]} and {second[1]} are the same file ({second[2]}), so "
+        "removing one would remove the other. Nothing was touched. Point "
+        "the variable that moved one of them at a place of its own"
+    )
+
+
+def _colliding_targets(
+    creds_path: str | Path | None = None,
+) -> dict[str, str]:
+    """Map each location that shares a file with another to why that matters."""
+    clashes: dict[str, str] = {}
+    for first, second in _collisions(_inventory(creds_path)):
+        text = _collision_text(first, second)
+        clashes.setdefault(first[0], text)
+        clashes.setdefault(second[0], text)
+    return clashes
+
+
+def demo_store_refusal(path: str | Path) -> str | None:
+    """Why demo mode must not open the store at *path*, or None.
+
+    Demo mode writes fabricated rows into a sibling of each real store,
+    named after it. Overrides can make that sibling another location
+    altogether — the real index, the config file — and then a demo sync
+    would write into it and a demo purge would delete it. Asked before
+    any demo-mode read or write of a store.
+    """
+    try:
+        entries = _inventory()
+        clashes = _collisions(entries)
+    except (OSError, ValueError):
+        return None
+    key = _file_key(Path(path))
+    for first, second in clashes:
+        for side in (first, second):
+            if side[0].endswith("_demo") and _file_key(side[2]) == key:
+                return (
+                    f"demo mode will not use {path}: "
+                    f"{_collision_text(first, second)}"
+                )
+    return None
+
+
+def _other_locations(
+    creds_path: str | Path | None = None,
+) -> list[tuple[str, Path]]:
+    """Return every file Worsaga knows about outside the downloads tree."""
+    others = [
+        (what.removeprefix("the "), path)
+        for _, what, path in _inventory(creds_path)
+    ]
+    others.extend(
+        ("scheduled sync's files", path) for path in _scheduler_files()
+    )
+    return others
+
+
+def _scan_tree(top: Path) -> dict[str, Any]:
+    """Measure a directory tree without following a link out of it.
+
+    Also what tells whether the tree is safe to empty: a git repository
+    anywhere in it (in any case, since a filesystem that ignores case
+    finds ``.GIT`` as readily), another filesystem mounted inside it, and
+    any part that could not be read — an unread part has not been shown
+    to hold neither.
+    """
+    found: dict[str, Any] = {
+        "files": 0, "bytes": 0, "partial": 0, "repository": None,
+        "mount": None, "unreadable": None,
+    }
+    errors: list[tuple[Path, OSError]] = []
+    device = _identity(top)
+    for path, kind in _tree_entries(top, errors=errors):
+        if path.name.lower() == ".git" and found["repository"] is None:
+            found["repository"] = str(path.parent)
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            errors.append((path, exc))
+            continue
+        if kind == "dir":
+            if (
+                device is not None and found["mount"] is None
+                and info.st_dev != device[0]
+            ):
+                found["mount"] = str(path)
+            continue
+        found["files"] += 1
+        found["bytes"] += int(info.st_size)
+        if kind == "file" and path.suffix == ".part":
+            found["partial"] += 1
+    if errors:
+        where, exc = errors[0]
+        found["unreadable"] = f"{where}: {_reason(exc)}"
+    return found
+
+
+def _is_link(entry: os.DirEntry) -> bool:
+    """Whether *entry* leads somewhere else: a symlink or a junction.
+
+    Such an entry is removed as itself and never entered. A Windows
+    junction is not a symbolic link to ``is_symlink`` on every supported
+    Python, and walking into one would delete whatever it points at. An
+    entry that cannot be looked at is treated the same way: removing it
+    as itself can only fail, and entering it might not be safe.
+    """
+    if entry.is_symlink():
+        return True
+    is_junction = getattr(entry, "is_junction", None)
+    if is_junction is not None and is_junction():
+        return True
+    try:
+        info = entry.stat(follow_symlinks=False)
+    except OSError:
+        return True
+    return getattr(info, "st_reparse_tag", 0) == getattr(
+        stat, "IO_REPARSE_TAG_MOUNT_POINT", -1,
+    )
+
+
+def _tree_entries(
+    top: Path, *, errors: list[tuple[Path, OSError]],
+) -> Iterator[tuple[Path, str]]:
+    """Yield ``(path, kind)`` for everything under *top*, children first.
+
+    *kind* is ``file``, ``link`` or ``dir``. A directory is yielded after
+    its contents, so a caller deleting as it goes always meets it empty.
+    A directory that cannot be listed is recorded in *errors* and
+    skipped.
+    """
+    try:
+        with os.scandir(top) as listing:
+            entries = sorted(listing, key=lambda entry: entry.name)
+    except OSError as exc:
+        errors.append((top, exc))
+        return
+    for entry in entries:
+        path = Path(entry.path)
+        if _is_link(entry):
+            yield path, "link"
+        elif entry.is_dir(follow_symlinks=False):
+            yield from _tree_entries(path, errors=errors)
+            yield path, "dir"
+        else:
+            yield path, "file"
+
+
 def storage_locations(
     *, creds_path: str | Path | None = None,
 ) -> list[dict[str, Any]]:
@@ -413,135 +758,277 @@ def storage_locations(
     its own ``exists`` and ``size_bytes``). A directory of downloads
     reports ``file_count`` instead of listing them.
 
+    A location that cannot be worked out or looked at — an override that
+    names a drive root, a folder that may not be listed — carries an
+    ``error`` and is otherwise reported as empty; so does one that is the
+    same file as another location. One broken entry never costs the rest
+    of the list.
+
     Read-only: nothing is created, opened for writing, or asked of the
     scheduler.
     """
+    _remember_stored_tokens(creds_path)
     locations: list[dict[str, Any]] = []
+    try:
+        clashes = _colliding_targets(creds_path)
+    except (OSError, ValueError):
+        clashes = {}
 
     def _add(
-        name: str, label: str, path: Path, *, env: str | None, holds: str,
-        remove_with: str, files: list[dict[str, Any]], note: str = "",
-        **extra: Any,
+        name: str, label: str, path_of: Any, *, env: str | None, holds: str,
+        remove_with: str, files_of: Any, note: str = "", **extra: Any,
     ) -> None:
         entry: dict[str, Any] = {
             "name": name,
             "label": label,
-            "path": str(path),
-            "exists": any(item["exists"] for item in files) or path.is_dir(),
-            "size_bytes": sum(item["size_bytes"] for item in files),
+            "path": "",
+            "exists": False,
+            "size_bytes": 0,
             "env": env,
             "holds": holds,
             "remove_with": remove_with,
-            "files": files,
+            "files": [],
         }
+        try:
+            path = path_of()
+            entry["path"] = str(path)
+            files = files_of(path)
+            entry["files"] = files
+            entry["exists"] = (
+                any(item["exists"] for item in files) or path.is_dir()
+            )
+            entry["size_bytes"] = sum(item["size_bytes"] for item in files)
+            problems = [item["error"] for item in files if item.get("error")]
+        except (OSError, ValueError) as exc:
+            problems = [f"could not be worked out or looked at: {exc}"]
+        if name in clashes:
+            problems.append(clashes[name])
         if note:
             entry["note"] = note
+        if problems:
+            entry["error"] = "; ".join(problems)
         entry.update(extra)
         locations.append(entry)
 
     owned = _owned_config_path()
-    config_files = [_file_entry(owned, "Moodle URL, API token, user id")]
-    for leftover in _temp_leftovers(owned):
-        config_files.append(_file_entry(
-            leftover, "unfinished write of the config file (may hold the token)",
-        ))
+
+    def _config_files(path: Path) -> list[dict[str, Any]]:
+        files = [_file_entry(
+            path,
+            "Moodle URL, user id, and the API token or a note that it is in "
+            "the operating system's credential store",
+        )]
+        files.extend(
+            _file_entry(
+                leftover,
+                "unfinished write of the config file (may hold the token)",
+            )
+            for leftover in _temp_leftovers(path)
+        )
+        return files
+
     _add(
-        "config", "Config file", owned, env="WORSAGA_CREDS_PATH",
-        holds="Moodle site address, API token, user id",
+        "config", "Config file", lambda: owned, env="WORSAGA_CREDS_PATH",
+        holds=(
+            "Moodle site address and user id, and the API token unless it "
+            "is kept in the operating system's credential store"
+        ),
         remove_with="worsaga logout",
-        files=config_files,
+        files_of=_config_files,
         note=(
             "written by 'worsaga setup'. WORSAGA_CREDS_PATH or --creds-path "
             "makes Worsaga read another file instead, which it never writes"
+            + _store_note(owned)
         ),
     )
     external = _external_credentials_file(creds_path)
     if external is not None:
         _add(
-            "credentials_file", "Credentials file (yours)", external,
+            "credentials_file", "Credentials file (yours)", lambda: external,
             env="WORSAGA_CREDS_PATH",
             holds="Moodle site address, API token, user id",
             remove_with="edit or delete it yourself",
-            files=[_file_entry(external, "credentials file Worsaga reads")],
+            files_of=lambda path: [
+                _file_entry(path, "credentials file Worsaga reads"),
+            ],
             note="read, never written or removed, by Worsaga",
         )
 
-    cache_path = cache_store.default_cache_path()
-    index_path = textindex.default_index_path()
     stores = (
-        ("cache", "Sync cache", cache_path, "WORSAGA_CACHE_PATH",
+        ("cache", "Sync cache", cache_store.default_cache_path,
+         "WORSAGA_CACHE_PATH",
          "deadlines, file metadata, grades, forum discussion metadata, "
          "recorded changes", "worsaga purge --cache", True),
-        ("cache_demo", "Demo sync cache", cache_store.demo_cache_path(),
+        ("cache_demo", "Demo sync cache", cache_store.demo_cache_path,
          "WORSAGA_CACHE_PATH",
          "fabricated demo-mode rows only", "worsaga purge --cache", False),
-        ("index", "Search index", index_path, "WORSAGA_INDEX_PATH",
+        ("index", "Search index", textindex.default_index_path,
+         "WORSAGA_INDEX_PATH",
          "extracted page text of course materials",
          "worsaga purge --index", False),
-        ("index_demo", "Demo search index", textindex.demo_index_path(),
+        ("index_demo", "Demo search index", textindex.demo_index_path,
          "WORSAGA_INDEX_PATH",
          "fabricated demo-mode documents only", "worsaga purge --index",
          False),
     )
-    for name, label, path, env, holds, remove_with, locks in stores:
+    for name, label, path_of, env, holds, remove_with, locks in stores:
         note = ""
         if name.endswith("_demo"):
             note = "always beside the real one, so it moves with it"
         _add(
-            name, label, path, env=env, holds=holds, remove_with=remove_with,
-            files=_store_files(path, locks=locks), note=note,
+            name, label, path_of, env=env, holds=holds,
+            remove_with=remove_with,
+            files_of=lambda path, locks=locks: _store_files(path, locks=locks),
+            note=note,
         )
 
-    downloads = config.default_downloads_dir()
-    there = downloads.is_dir()
-    # Measuring means walking the whole tree. An override that names a
-    # home directory or a drive is not walked to answer "where are
-    # things": it is reported as not Worsaga's, which is the useful part.
-    unsafe = (
-        downloads_refusal(downloads, others=_other_locations())
-        if there else None
-    )
-    tree = _scan_tree(downloads) if there and unsafe is None else None
-    note = (
-        "a download or study pack written with --output is wherever you "
-        "sent it, and is yours to remove"
-    )
-    if unsafe is not None:
-        note = f"not measured. 'worsaga purge --downloads' answers: {unsafe}"
-    locations.append({
-        "name": "downloads",
-        "label": "Downloads",
-        "path": str(downloads),
-        "exists": there,
-        "measured": tree is not None or not there,
-        "size_bytes": tree["bytes"] if tree else 0,
-        "file_count": tree["files"] if tree else 0,
-        "env": "WORSAGA_DOWNLOADS_DIR",
-        "holds": "downloaded course files and study packs",
-        "remove_with": "worsaga purge --downloads",
-        "files": [],
-        "note": note,
-    })
+    locations.append(_downloads_location(creds_path))
 
     _add(
-        "state", "State directory", config.default_state_dir(),
+        "state", "State directory", config.default_state_dir,
         env="WORSAGA_STATE_DIR",
         holds="small records Worsaga's processes leave for each other",
         remove_with="worsaga purge --state",
-        files=_state_files(),
+        files_of=lambda path: _state_files(),
     )
     _add(
-        "autosync", "Auto-sync record", autosync.autosync_record_path(),
+        "autosync", "Auto-sync record", autosync.autosync_record_path,
         env=None,
         holds="the scheduled sync's command line; never credentials",
         remove_with="worsaga auto-sync remove",
-        files=_autosync_files(),
+        files_of=lambda path: _autosync_files(),
         note="has no override: it describes this machine's one scheduler entry",
     )
     return locations
 
 
+def _store_note(owned: Path) -> str:
+    """Say where the token is when the config file keeps it in the store.
+
+    From the file alone: listing where things are never asks the store,
+    which may be locked or may prompt. The entry's name is not given,
+    because it is built from the site address, and a token pasted into
+    that address is one this listing has had no chance to learn.
+    """
+    stored = _read_stored(owned)
+    if not config.points_to_store(stored):
+        return ""
+    if _store_entry_of(stored) is None:
+        return (
+            ". It says the token is in the operating system's credential "
+            "store, but names no site or user id to find it by"
+        )
+    return (
+        ". The token itself is in the operating system's credential store, "
+        "under this file's site and user id; 'worsaga logout' removes it "
+        "from there"
+    )
+
+
+def _downloads_location(creds_path: str | Path | None) -> dict[str, Any]:
+    """The downloads directory's entry in :func:`storage_locations`."""
+    entry: dict[str, Any] = {
+        "name": "downloads",
+        "label": "Downloads",
+        "path": "",
+        "exists": False,
+        "measured": False,
+        "size_bytes": 0,
+        "file_count": 0,
+        "env": "WORSAGA_DOWNLOADS_DIR",
+        "holds": "downloaded course files and study packs",
+        "remove_with": "worsaga purge --downloads",
+        "files": [],
+        "note": (
+            "a download or study pack written with --output outside this "
+            "directory is wherever you sent it, and is yours to remove"
+        ),
+    }
+    try:
+        downloads = config.default_downloads_dir()
+        entry["path"] = str(downloads)
+        there = downloads.is_dir()
+        entry["exists"] = there
+        # Measuring means walking the whole tree. An override that names a
+        # home directory or a drive is not walked to answer "where are
+        # things": it is reported as not Worsaga's, which is the useful
+        # part.
+        unsafe = (
+            downloads_refusal(downloads, others=_other_locations(creds_path))
+            if there else None
+        )
+        if unsafe is not None:
+            entry["note"] = (
+                f"not measured. 'worsaga purge --downloads' answers: {unsafe}"
+            )
+            return entry
+        tree = _scan_tree(downloads) if there else None
+    except (OSError, ValueError) as exc:
+        entry["error"] = f"could not be worked out or looked at: {exc}"
+        return entry
+    entry["measured"] = True
+    if tree is not None:
+        entry["size_bytes"] = tree["bytes"]
+        entry["file_count"] = tree["files"]
+        if tree["unreadable"]:
+            entry["error"] = f"part of it could not be read: {tree['unreadable']}"
+    return entry
+
+
 # ── The current account ───────────────────────────────────────────
+
+
+def _user_id(value: Any, source: str) -> int | None:
+    """Read a user id somebody gave. None only where none was given.
+
+    Absent, empty and ``0`` — the value Worsaga itself writes for "not
+    known" — are "not given", and leave the account to be worked out
+    from what a store holds. Anything else must be a whole number above
+    zero. A malformed or negative id is somebody naming an account and
+    getting it wrong, and treating it as unnamed would hand the choice
+    to the store, which then picks whichever single account it holds.
+    """
+    if value is None or isinstance(value, bool):
+        number: Any = None if value is None else "not a number"
+    elif isinstance(value, int):
+        number = value
+    elif isinstance(value, float) and value.is_integer():
+        number = int(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        try:
+            number = int(text) if text else None
+        except ValueError:
+            number = "not a number"
+    else:
+        number = "not a number"
+    if number is None or number == 0:
+        return None
+    if isinstance(number, int) and number > 0:
+        return number
+    raise ValueError(
+        f"{source} is not a Moodle user id: it must be a whole number above "
+        "0 (leave it unset to let Worsaga work the account out). The value "
+        "it holds is not repeated here"
+    )
+
+
+def _credentials_for_account(path: Path) -> dict[str, Any]:
+    """Read the credentials file the account is configured in, or say why not."""
+    try:
+        loaded = config._load_config_file(path)
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            f"the credentials file {path} could not be read "
+            f"({_reason(exc)}), so the account this machine is set up for "
+            "is not known"
+        ) from None
+    if not isinstance(loaded, dict):
+        raise ValueError(
+            f"the credentials file {path} does not hold a JSON object, so "
+            "the account this machine is set up for is not known"
+        )
+    return loaded
 
 
 def configured_account(
@@ -559,34 +1046,41 @@ def configured_account(
     then the environment, then the credentials file — except that
     **no token is needed**: a purge has to work for somebody who has
     just logged out, or whose token was revoked, and it makes no request
-    to find anything out. A user id that is missing or not a number is
-    ``None``; see :func:`_current_owner` for what that means.
+    to find anything out. A user id that is not set is ``None``; see
+    :func:`_current_owner` for what that means.
+
+    Raises ``ValueError`` for a user id that was given and is not one,
+    and for a credentials file that was needed and could not be read:
+    both leave the current account unknown, and a purge must not guess.
+    Demo mode reads nothing: its account is the demo one.
     """
     if demo:
         return {"site": canonical_origin(DEMO_BASE_URL), "user_id": DEMO_USERID}
-    stored: dict[str, Any] = {}
-    path = config._find_config_file(creds_path)
-    if path is not None:
-        try:
-            loaded = config._load_config_file(path)
-        except (OSError, ValueError):
-            loaded = None
-        if isinstance(loaded, dict):
-            stored = loaded
-    site = url or os.environ.get("WORSAGA_URL", "") or stored.get("url") or ""
+    site: Any = url or os.environ.get("WORSAGA_URL", "")
+    chosen: int | None = None
+    need_user = False
+    if userid is not None:
+        chosen = _user_id(userid, "--userid")
+    elif os.environ.get("WORSAGA_USERID", ""):
+        chosen = _user_id(os.environ["WORSAGA_USERID"], "WORSAGA_USERID")
+    else:
+        need_user = True
+    if not site or need_user:
+        path = config._find_config_file(creds_path)
+        if path is not None:
+            stored = _credentials_for_account(path)
+            if not site:
+                site = stored.get("url") or ""
+                if not isinstance(site, str):
+                    raise ValueError(
+                        f"the 'url' in {path} is not a site address, so the "
+                        "account this machine is set up for is not known"
+                    )
+            if need_user:
+                chosen = _user_id(stored.get("userid"), f"the 'userid' in {path}")
     if not isinstance(site, str) or not site.strip():
         return None
-    chosen: Any = userid
-    if chosen is None:
-        chosen = os.environ.get("WORSAGA_USERID", "") or stored.get("userid")
-    try:
-        number = int(chosen) if chosen not in (None, "") else 0
-    except (TypeError, ValueError):
-        number = 0
-    return {
-        "site": canonical_origin(site),
-        "user_id": number if number > 0 else None,
-    }
+    return {"site": canonical_origin(site), "user_id": chosen}
 
 
 # ── What a store holds, and for whom ──────────────────────────────
@@ -639,8 +1133,7 @@ def _current_owner(
     often not configured at all (credentials from the environment need
     none), and then the store answers as it answers every offline read:
     the one account it holds for that site is the account, and several
-    are nobody's, because choosing between them would be a guess about
-    whose data to delete.
+    are nobody's (:func:`_account_problem` refuses that case).
     """
     if account is None:
         return None
@@ -656,6 +1149,45 @@ def _current_owner(
     return None
 
 
+def _account_problem(
+    groups: list[dict[str, Any]],
+    account: dict[str, Any] | None,
+    account_error: str | None,
+) -> str | None:
+    """Why this store's current account cannot be told, or None.
+
+    Asked whatever else is selected. A store holding real accounts' rows
+    where the current one cannot be named is a request that cannot be
+    carried out, and removing the demo rows or the quarantined ones
+    beside it while reporting success would hide that.
+    """
+    real = [
+        group for group in groups
+        if group["kind"] == "account" and group["site"] != _DEMO_ORIGIN
+    ]
+    if not real:
+        return None
+    remedy = (
+        "Nothing in it was touched. Pass --url and --userid to name the "
+        "account, or --all-accounts to remove every account's rows."
+    )
+    if account_error:
+        return f"the current account could not be worked out: {account_error}. {remedy}"
+    if account is None:
+        return (
+            "no Moodle site is configured, so there is no current account "
+            f"whose rows these could be. {remedy}"
+        )
+    held = [group for group in real if group["site"] == account["site"]]
+    if account.get("user_id") is None and len(held) > 1:
+        return (
+            f"it holds more than one account for {account['site']} and no "
+            "user id is configured, so there is no telling which is the "
+            f"current one. {remedy}"
+        )
+    return None
+
+
 def _mark(
     groups: list[dict[str, Any]],
     *,
@@ -663,7 +1195,11 @@ def _mark(
     quarantined: bool,
     all_accounts: bool,
 ) -> list[dict[str, Any]]:
-    """Say, for each owner in a store, whether this purge removes it."""
+    """Say, for each owner in a store, whether this purge removes it.
+
+    ``--all-accounts`` is every account; the rows no account can read are
+    a separate choice, ``--quarantined``, whatever else is asked.
+    """
     current = _current_owner(groups, account)
     for group in groups:
         owner = (
@@ -673,7 +1209,7 @@ def _mark(
         group["current"] = owner is not None and owner == current
         group["demo"] = owner is not None and owner[0] == _DEMO_ORIGIN
         if group["kind"] == "quarantined":
-            group["selected"] = bool(quarantined or all_accounts)
+            group["selected"] = bool(quarantined)
         else:
             group["selected"] = bool(
                 all_accounts or group["current"] or group["demo"]
@@ -696,13 +1232,13 @@ def _kept_lines(groups: list[dict[str, Any]], unit: str) -> list[str]:
             lines.append(
                 f"{group['rows']} {unit} of another account stay: "
                 f"{group['site']}, user id {group['user_id']} (add "
-                "--all-accounts to remove the whole file)"
+                "--all-accounts to remove every account's rows)"
             )
     return lines
 
 
 #: Per store: its label, what it counts, and the functions that read,
-#: open and judge it. ``demo`` names the sibling that holds demo data.
+#: open and judge it.
 _STORES: dict[str, dict[str, Any]] = {
     "cache": {
         "label": "Sync cache",
@@ -711,7 +1247,9 @@ _STORES: dict[str, dict[str, Any]] = {
         "demo_path": cache_store.demo_cache_path,
         "counts": cache_store.stored_row_counts,
         "refusal": cache_store.write_refusal,
-        "open": cache_store.CacheStore,
+        "open": cache_store.CacheStore.open_for_removal,
+        "tables": cache_store.STORE_TABLES,
+        "version": cache_store.SCHEMA_VERSION,
         "locks": True,
     },
     "index": {
@@ -721,10 +1259,90 @@ _STORES: dict[str, dict[str, Any]] = {
         "demo_path": textindex.demo_index_path,
         "counts": textindex.stored_row_counts,
         "refusal": textindex.write_refusal,
-        "open": textindex.TextIndexStore,
+        "open": textindex.TextIndexStore.open_for_removal,
+        "tables": textindex.STORE_TABLES,
+        "version": textindex.SCHEMA_VERSION,
         "locks": False,
     },
 }
+
+
+def _survey(path: Path, kind: str) -> dict[str, Any]:
+    """Say what the file at a store's path is, reading nothing but that.
+
+    ``state`` is one of:
+
+    - ``empty`` — a database with nothing in it, or a file of no bytes;
+    - ``readable`` — a Worsaga store this build can count (``counts``);
+    - ``newer`` / ``unreadable`` — Worsaga's, or damaged past telling,
+      and either way whose rows it holds cannot be counted;
+    - ``foreign`` — not a Worsaga store at all: a link, a directory, a
+      file that is not SQLite, or a database with tables Worsaga does
+      not create;
+    - ``unreachable`` / ``busy`` — it could not be looked at.
+    """
+    spec = _STORES[kind]
+    info = _lstat(path)
+    if info is None:
+        return {"state": "unreachable", "reason": "it is no longer there"}
+    if stat.S_ISLNK(info.st_mode):
+        return {
+            "state": "foreign",
+            "reason": "it is a symbolic link, and Worsaga neither follows a "
+                      "link to a store nor removes one in its place",
+        }
+    if not stat.S_ISREG(info.st_mode):
+        return {"state": "foreign", "reason": "it is not a regular file"}
+    if info.st_size == 0:
+        return {"state": "empty"}
+    try:
+        with open(path, "rb") as handle:
+            header = handle.read(len(_SQLITE_HEADER))
+    except OSError as exc:
+        return {"state": "unreachable", "reason": _reason(exc)}
+    if header != _SQLITE_HEADER:
+        return {
+            "state": "foreign",
+            "reason": "it is not a SQLite database at all, so it is not one "
+                      "of Worsaga's stores",
+        }
+    try:
+        schema = cache_store.store_schema(path)
+        if schema is None:
+            return {"state": "unreachable", "reason": "it is no longer there"}
+        foreign = [name for name in schema["objects"] if name not in spec["tables"]]
+        version = schema["version"]
+        if version is not None and version > spec["version"]:
+            return {
+                "state": "newer",
+                "reason": spec["refusal"](path) or (
+                    f"{path} was written by a newer Worsaga than this one"
+                ),
+            }
+        if foreign:
+            shown = ", ".join(foreign[:5]) + (", ..." if len(foreign) > 5 else "")
+            return {
+                "state": "foreign",
+                "reason": f"it holds tables Worsaga never creates ({shown}), "
+                          "so it is not one of Worsaga's stores",
+            }
+        if "meta" not in schema["objects"]:
+            if not schema["objects"]:
+                return {"state": "empty"}
+            return {
+                "state": "unreadable",
+                "reason": "it has Worsaga's tables but no record of which "
+                          "Worsaga wrote it",
+            }
+        counts = spec["counts"](path) or []
+    except cache_store.StoreUnreadableError as exc:
+        reason = exc.reason or str(exc)
+        if _is_lock_error(exc):
+            return {"state": "busy", "reason": reason}
+        if exc.damaged or exc.needs_writable_open:
+            return {"state": "unreadable", "reason": reason}
+        return {"state": "unreachable", "reason": reason}
+    return {"state": "readable", "counts": counts}
 
 
 def _store_target(
@@ -732,12 +1350,14 @@ def _store_target(
 ) -> dict[str, Any]:
     """Describe one store file and what the purge would do to it.
 
-    Read-only: the store is counted through a read-only connection, so a
+    Read-only: the store is looked at through a read-only connection, so a
     listing never creates, migrates or re-permissions the file it is
-    describing.
+    describing. ``plan`` says what is to happen — ``whole_file`` (the file
+    and what is beside it), ``litter`` (no database, but what a crash left
+    beside one), or ``rows`` (the selected owners' rows) — and is what
+    :func:`run_purge` checks the store against before it acts.
     """
     spec = _STORES[kind]
-    files = _store_files(path, locks=spec["locks"])
     label = f"Demo {spec['label'].lower()}" if demo_file else spec["label"]
     target: dict[str, Any] = {
         "name": f"{kind}_demo" if demo_file else kind,
@@ -746,14 +1366,27 @@ def _store_target(
         "store": kind,
         "label": label,
         "path": str(path),
-        "exists": files[0]["exists"],
-        "size_bytes": sum(item["size_bytes"] for item in files),
+        "exists": False,
+        "size_bytes": 0,
         "unit": spec["unit"],
         "contents": [],
         "kept": [],
         "actions": [],
         "status": "planned",
+        "plan": None,
     }
+    try:
+        files = _store_files(path, locks=spec["locks"])
+    except (OSError, ValueError) as exc:
+        return _refused(target, (
+            f"{path} and what is beside it could not be looked at "
+            f"({_reason(exc)}). Nothing was touched."
+        ))
+    target["exists"] = files[0]["exists"]
+    target["size_bytes"] = sum(item["size_bytes"] for item in files)
+    problems = [f"{item['path']} {item['error']}" for item in files if item.get("error")]
+    if problems:
+        return _refused(target, f"{problems[0]}. Nothing was touched.")
     present = [item for item in files if item["exists"]]
     whole_file = [
         {"delete": item["path"], "what": item["what"],
@@ -764,48 +1397,74 @@ def _store_target(
         # No database. Anything still beside it — a journal a crash left,
         # a lock nobody released — is Worsaga's litter and goes.
         target["actions"] = whole_file
-        if not whole_file:
+        if whole_file:
+            target["plan"] = "litter"
+        else:
             target["status"] = "absent"
         return target
 
-    unreadable = None
-    try:
-        counts = spec["counts"](path) or []
-    except cache_store.StoreUnreadableError as exc:
-        counts, unreadable = [], exc.reason or str(exc)
+    survey = _survey(path, kind)
+    state = survey["state"]
+    if state == "busy":
+        target.update(status="busy", error=(
+            f"{path} is in use by another Worsaga process "
+            f"({survey['reason']}). Let it finish and run the purge again. "
+            "Nothing in it was touched."
+        ))
+        return target
+    if state in ("foreign", "unreachable"):
+        return _refused(target, (
+            f"{path} was not touched: {survey['reason']}. Worsaga removes "
+            "only a store it can tell is its own, and --all-accounts does "
+            "not change that. Point the variable that moved it somewhere "
+            "else, or remove the file yourself if you are sure what it is."
+        ))
+    if state in ("newer", "unreadable"):
+        what = (
+            survey["reason"] if state == "newer"
+            else f"its contents could not be read ({survey['reason']})"
+        )
+        if options["all_accounts"]:
+            target["plan"] = "whole_file"
+            target["actions"] = whole_file
+            target["warning"] = (
+                f"{what}, so whose data it holds could not be determined. "
+                "--all-accounts removes the whole file regardless"
+            )
+            return target
+        return _refused(target, (
+            f"{what}, so there is no telling whose rows are in it. Nothing "
+            "in it was touched. --all-accounts removes the file whole, "
+            "whatever it holds."
+        ))
+    if state == "empty":
+        target["plan"] = "whole_file"
+        target["actions"] = whole_file
+        return target
+
+    groups = _groups(survey["counts"])
+    problem = _account_problem(
+        groups, options["account"], options.get("account_error"),
+    )
     groups = _mark(
-        _groups(counts),
+        groups,
         account=options["account"],
         quarantined=options["quarantined"],
         all_accounts=options["all_accounts"],
     )
     target["contents"] = groups
-    if options["all_accounts"]:
-        target["actions"] = whole_file
-        return target
-
-    refusal = unreadable and (
-        f"its contents could not be read ({unreadable}), so there is no "
-        "telling whose rows are in it"
-    )
-    if refusal is None:
-        newer = spec["refusal"](path)
-        if newer is not None:
-            refusal = newer
-    if refusal is not None:
-        target["status"] = "refused"
-        target["error"] = (
-            f"{refusal}. Nothing in it was touched. --all-accounts removes "
-            "the file whole, whatever it holds."
-        )
-        return target
-
+    target["kept"] = _kept_lines(groups, spec["unit"])
+    if problem is not None and not options["all_accounts"]:
+        for group in groups:
+            group["selected"] = False
+        return _refused(target, problem)
     selected = [group for group in groups if group["selected"]]
     remaining = [group for group in groups if not group["selected"]]
-    target["kept"] = _kept_lines(groups, spec["unit"])
     if not remaining:
+        target["plan"] = "whole_file"
         target["actions"] = whole_file
     elif selected:
+        target["plan"] = "rows"
         for group in selected:
             target["actions"].append(_row_action(path, group, spec["unit"]))
         target["actions"].append({
@@ -813,7 +1472,13 @@ def _store_target(
             "what": "best-effort space reclamation, not secure erasure",
         })
     else:
-        _leave_alone(target, options["account"], groups)
+        target["status"] = "nothing"
+        target["note"] = "it holds nothing for the current account"
+    return target
+
+
+def _refused(target: dict[str, Any], why: str) -> dict[str, Any]:
+    target.update(status="refused", error=why, actions=[], plan=None)
     return target
 
 
@@ -835,84 +1500,72 @@ def _row_action(
     return action
 
 
-def _leave_alone(
-    target: dict[str, Any],
-    account: dict[str, Any] | None,
-    groups: list[dict[str, Any]],
-) -> None:
-    """Record why a store that holds data has nothing this purge removes.
-
-    Two different things. The store may simply hold nothing of the
-    current account's, which is a purge with nothing to do. Or there may
-    be no telling which account is the current one — no site configured,
-    or several accounts for it and no user id — and then the request
-    could not be carried out, and is reported as one that was not.
-    """
-    target["actions"] = []
-    held = [
-        group for group in groups
-        if account is not None and group["kind"] == "account"
-        and group["site"] == account["site"]
-    ]
-    if account is None:
-        target["status"] = "refused"
-        target["error"] = (
-            "no Moodle site is configured, so there is no current account "
-            "whose rows these could be. Nothing in it was touched. Pass "
-            "--url and --userid to name the account, or --all-accounts to "
-            "remove the whole file."
-        )
-    elif account.get("user_id") is None and len(held) > 1:
-        target["status"] = "refused"
-        target["error"] = (
-            f"it holds more than one account for {account['site']} and no "
-            "user id is configured, so there is no telling which is the "
-            "current one. Nothing in it was touched. Pass --userid to name "
-            "the account, or --all-accounts to remove the whole file."
-        )
-    else:
-        target["status"] = "nothing"
-        target["note"] = "it holds nothing for the current account"
-
-
 # ── Downloads ─────────────────────────────────────────────────────
 
 
 def downloads_refusal(
     path: Path, *, repository: str | None = None,
     others: Iterable[tuple[str, Path]] = (),
+    unreadable: str | None = None, mount: str | None = None,
 ) -> str | None:
     """Why the downloads directory at *path* will not be emptied, or None.
 
     The purge deletes everything under this directory, so it has to be
     Worsaga's. The default always is. ``WORSAGA_DOWNLOADS_DIR`` can name
     anything, and a value that names something else is refused rather
-    than emptied: a home directory, anything containing one, the root of
-    a drive or filesystem, a directory with a git repository anywhere in
-    it (Worsaga never creates one, so somebody else's work is in there),
-    or a directory that also holds another of Worsaga's own stores,
-    which ``--downloads`` did not ask to remove.
+    than emptied: the root of a drive or filesystem or any mount point,
+    a home directory or anything containing one, the directory the
+    command is running in or anything containing it, a directory that
+    holds a file Worsaga keeps somewhere else (its config, a credentials
+    file in use, a store or its sidecars, a state record, the scheduled
+    sync's files), a directory with a git repository anywhere in it
+    (Worsaga never creates one, so somebody else's work is in there), one
+    with another filesystem mounted inside it, and one whose every part
+    could not be read, since an unread part has not been shown to be
+    none of those. Home and working directories are compared by what the
+    filesystem says they are, not by how they are spelled.
     """
     reason = None
     resolved = _resolved(path)
     if resolved.parent == resolved:
         reason = "it is the root of a drive or filesystem"
+    elif os.path.ismount(resolved):
+        reason = "it is a mount point, the root of a filesystem of its own"
     if reason is None:
         try:
-            home = _resolved(Path.home())
+            home: Path | None = Path.home()
         except (RuntimeError, OSError):
             home = None
-        if home is not None and _same_path(resolved, home):
-            reason = "it is your home directory"
-        elif home is not None and _holds(resolved, home):
-            reason = "your home directory is inside it"
+        if home is not None and _encloses(resolved, home):
+            reason = (
+                "it is your home directory" if _encloses(home, resolved)
+                else "your home directory is inside it"
+            )
+    if reason is None:
+        try:
+            here: Path | None = Path.cwd()
+        except OSError:
+            here = None
+        if here is not None and _encloses(resolved, here):
+            reason = (
+                "it is the directory this command is running in"
+                if _encloses(here, resolved)
+                else "the directory this command is running in is inside it"
+            )
     if reason is None:
         for label, other in others:
-            if _holds(resolved, other):
+            if _encloses(resolved, other):
                 reason = f"it also holds Worsaga's {label} ({other})"
                 break
     if reason is None and repository is not None:
         reason = f"it contains a git repository ({repository})"
+    if reason is None and mount is not None:
+        reason = f"another filesystem is mounted inside it ({mount})"
+    if reason is None and unreadable is not None:
+        reason = (
+            f"part of it could not be read ({unreadable}), so it has not "
+            "been shown to hold nothing that is not Worsaga's"
+        )
     if reason is None:
         return None
     return (
@@ -924,117 +1577,187 @@ def downloads_refusal(
     )
 
 
-def _other_locations() -> list[tuple[str, Path]]:
-    """Return every Worsaga location that is not the downloads directory."""
-    others = [
-        ("config file", _owned_config_path()),
-        ("sync cache", cache_store.default_cache_path()),
-        ("demo sync cache", cache_store.demo_cache_path()),
-        ("search index", textindex.default_index_path()),
-        ("demo search index", textindex.demo_index_path()),
-        ("auto-sync record", autosync.autosync_record_path()),
-    ]
-    others.extend(
-        ("state records", Path(item["path"])) for item in _state_files()
-    )
-    return others
-
-
-def _downloads_target() -> dict[str, Any]:
-    path = config.default_downloads_dir()
+def _downloads_target(creds_path: str | Path | None = None) -> dict[str, Any]:
     target: dict[str, Any] = {
         "name": "downloads",
         "flag": "--downloads",
         "kind": "tree",
         "label": "Downloads",
-        "path": str(path),
-        "exists": path.is_dir(),
+        "path": "",
+        "exists": False,
         "size_bytes": 0,
         "file_count": 0,
         "partial_downloads": 0,
         "actions": [],
         "status": "planned",
     }
-    if not target["exists"]:
-        if os.path.lexists(path):
-            target["status"] = "refused"
-            target["error"] = (
-                f"{path} exists and is not a directory, so it is not "
-                "Worsaga's downloads directory. Nothing was touched."
-            )
-        else:
+    try:
+        path = config.default_downloads_dir()
+        target["path"] = str(path)
+        target["exists"] = path.is_dir()
+        if not target["exists"]:
+            if os.path.lexists(path):
+                return _refused(target, (
+                    f"{path} exists and is not a directory, so it is not "
+                    "Worsaga's downloads directory. Nothing was touched."
+                ))
             target["status"] = "absent"
-        return target
-    # What can be told without walking the tree is told first, so a
-    # directory that is plainly not Worsaga's is refused without reading
-    # all of it.
-    refusal = downloads_refusal(path, others=_other_locations())
-    if refusal is None:
+            return target
+        # What can be told without walking the tree is told first, so a
+        # directory that is plainly not Worsaga's is refused without
+        # reading all of it.
+        refusal = downloads_refusal(path, others=_other_locations(creds_path))
+        if refusal is not None:
+            target["measured"] = False
+            return _refused(target, refusal)
         tree = _scan_tree(path)
-        target["size_bytes"] = tree["bytes"]
-        target["file_count"] = tree["files"]
-        target["partial_downloads"] = tree["partial"]
-        refusal = downloads_refusal(path, repository=tree["repository"])
-    else:
-        target["measured"] = False
+    except (OSError, ValueError) as exc:
+        return _refused(target, (
+            f"the downloads directory could not be looked at ({exc}). "
+            "Nothing was touched."
+        ))
+    target["size_bytes"] = tree["bytes"]
+    target["file_count"] = tree["files"]
+    target["partial_downloads"] = tree["partial"]
+    refusal = downloads_refusal(
+        path, repository=tree["repository"], mount=tree["mount"],
+        unreadable=tree["unreadable"],
+    )
     if refusal is not None:
-        target["status"] = "refused"
-        target["error"] = refusal
-        return target
+        return _refused(target, refusal)
     target["actions"] = [{
         "delete_tree": str(path),
-        "what": "every downloaded file, study pack and unfinished download",
+        "what": (
+            "every downloaded file, study pack and unfinished download, and "
+            "anything else saved inside it"
+        ),
         "files": tree["files"],
         "bytes": tree["bytes"],
     }]
     return target
 
 
-# ── State, and the token ──────────────────────────────────────────
+# ── State ─────────────────────────────────────────────────────────
 
 
 def _state_target() -> dict[str, Any]:
-    files = [item for item in _state_files() if item["exists"]]
-    return {
+    directory = config.default_state_dir()
+    target: dict[str, Any] = {
         "name": "state",
         "flag": "--state",
         "kind": "files",
         "label": "State records",
-        "path": str(config.default_state_dir()),
-        "exists": bool(files),
-        "size_bytes": sum(item["size_bytes"] for item in files),
-        "actions": [
-            {"delete": item["path"], "what": item["what"],
-             "bytes": item["size_bytes"]}
-            for item in files
-        ],
-        "status": "planned" if files else "absent",
+        "path": str(directory),
+        "exists": False,
+        "size_bytes": 0,
+        "actions": [],
+        "status": "planned",
         "note": (
             "removing these forgets a pause a site asked for and a pause on "
             "unattended syncs, so the next run starts as if neither had "
             "been recorded"
         ),
     }
-
-
-def _read_stored(path: Path) -> dict[str, Any] | None:
-    """Return a credentials file's contents, or None if it has none to give."""
     try:
-        loaded = config._load_config_file(path)
-    except (OSError, ValueError):
-        return None
-    return loaded if isinstance(loaded, dict) else None
+        files = [item for item in _state_files() if item["exists"]]
+    except OSError as exc:
+        return _refused(target, (
+            f"{directory} could not be listed ({_reason(exc)}). Nothing was "
+            "touched."
+        ))
+    target["exists"] = bool(files)
+    target["size_bytes"] = sum(item["size_bytes"] for item in files)
+    problems = [f"{item['path']} {item['error']}" for item in files if item.get("error")]
+    if problems:
+        return _refused(target, f"{problems[0]}. Nothing was touched.")
+    target["actions"] = [
+        {"delete": item["path"], "what": item["what"],
+         "bytes": item["size_bytes"],
+         **({"unfinished_write": True} if item.get("unfinished_write") else {})}
+        for item in files
+    ]
+    if not files:
+        target["status"] = "absent"
+        return target
+    writing = _write_in_progress(target["actions"])
+    if writing is not None:
+        target.update(status="busy", error=writing, actions=[])
+    return target
+
+
+def _write_in_progress(actions: list[dict[str, Any]]) -> str | None:
+    """Say which unfinished write may belong to a writer still at it, or None.
+
+    A state write is a temporary file renamed into place, so one that is
+    still there is either abandoned or in the middle of being written.
+    Only its age tells them apart, and a young one is left for its
+    writer: deleting it from under a live process would make that
+    process's rename fail.
+    """
+    now = time.time()
+    for action in actions:
+        if not action.get("unfinished_write"):
+            continue
+        try:
+            info = _lstat(Path(action["delete"]))
+        except OSError:
+            info = None
+        if info is not None and now - info.st_mtime < _WRITE_IN_PROGRESS_SECONDS:
+            return (
+                f"{action['delete']} is being written by another Worsaga "
+                "process right now. Nothing was touched; run the purge again "
+                "in a minute"
+            )
+    return None
+
+
+def _state_dir_action(
+    target: dict[str, Any], targets: list[dict[str, Any]],
+) -> None:
+    """List the state directory itself, if this purge leaves it empty.
+
+    Only then, and only as a listed action: a directory is removed when
+    the preview said it would be. Everything in it has to be on the way
+    out already — a state record, or a store or a downloads directory
+    this same purge removes whole — and nothing else may be there.
+    """
+    if target["status"] != "planned":
+        return
+    directory = Path(target["path"])
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return
+    going = set()
+    for each in targets:
+        if each["status"] != "planned":
+            continue
+        for action in each.get("actions") or []:
+            for key in ("delete", "delete_tree"):
+                if key in action:
+                    going.add(os.path.normcase(str(Path(action[key]))))
+    if all(os.path.normcase(str(directory / name)) in going for name in names):
+        target["actions"].append({
+            "remove_dir": str(directory),
+            "what": "the state directory itself, which this leaves empty",
+        })
+
+
+# ── The token ─────────────────────────────────────────────────────
 
 
 def _holds_token(path: Path) -> bool:
     """Whether the file at *path* may still hand Worsaga a token.
 
-    A file that cannot be parsed counts: it is not known to be clean. So
-    does one that points to a token in the credential store, which a run
-    reading it would use.
+    A file that cannot be parsed, or looked at, counts: it is not known
+    to be clean. So does one that points to a token in the credential
+    store, which a run reading it would use.
     """
-    if _size(path) is None:
-        return False
+    try:
+        if _size(path) is None:
+            return False
+    except OSError:
+        return True
     stored = _read_stored(path)
     return (
         stored is None
@@ -1067,7 +1790,8 @@ def _store_preview(
     there, the reason when the configuration keeps its token there and
     the store cannot be reached. A file that does not point to the store
     is checked for an entry all the same, because a logout removes one
-    from wherever Worsaga put it.
+    from wherever Worsaga put it. A token read on the way is registered
+    with the output redactor before anything can print it.
     """
     entry = _store_entry_of(stored)
     pointed = config.points_to_store(stored)
@@ -1088,13 +1812,13 @@ def _store_preview(
                 f"{status.reason}"
             )
         return None, None
-    if not pointed:
-        try:
-            there = credstore.read_token(*entry) is not None
-        except credstore.CredentialStoreError:
-            there = False
-        if not there:
-            return None, None
+    try:
+        found = credstore.read_token(*entry)
+    except credstore.CredentialStoreError:
+        found = None
+    remember_secret(found)
+    if not pointed and found is None:
+        return None, None
     return {
         "remove_token": f"{_store_label(status.backend)} as '{service}' for '{user}'",
         "what": "the stored token, kept in the operating system's credential store",
@@ -1162,80 +1886,210 @@ def _shadowed_note(owned: Path) -> str:
     )
 
 
-def _cannot_log_out(
-    remaining: list[dict[str, Any]], *, shadowed: bool, owned: Path,
-) -> str:
-    """Word the refusal for a token Worsaga has no way to remove.
+def _config_problem(owned: Path) -> str | None:
+    """Why the token cannot be taken out of Worsaga's own config, or None.
 
-    *shadowed* adds that Worsaga's own config file holds a token too and
-    was left alone, which is only so while another file is being read.
+    The token is removed by rewriting the file without it. That needs a
+    regular file holding a JSON object: a link would be rewritten in
+    place of what it points at, and a file that does not parse cannot be
+    rewritten without the token, because there is no saying where in it
+    the token is. Neither is deleted instead — the address and user id
+    beside the token would go with it, and a link's removal leaves the
+    file it points at, token and all.
     """
-    text = "; ".join(item["detail"] for item in remaining)
-    if shadowed:
-        text += f". Besides that, {_shadowed_note(owned)}"
-    return text + "."
+    try:
+        info = _lstat(owned)
+    except OSError as exc:
+        return f"{owned} could not be looked at ({_reason(exc)})"
+    if info is None:
+        return None
+    if stat.S_ISLNK(info.st_mode):
+        return (
+            f"{owned} is a symbolic link. Worsaga rewrites only the regular "
+            "file it wrote, and neither follows a link nor removes one in "
+            "its place. Remove the token from the file it points at yourself"
+        )
+    if not stat.S_ISREG(info.st_mode):
+        return f"{owned} is not a regular file, so there is no token in it to remove"
+    try:
+        loaded = config._load_config_file(owned)
+    except ValueError:
+        loaded = None
+    except OSError as exc:
+        return f"{owned} could not be read ({_reason(exc)})"
+    if not isinstance(loaded, dict):
+        return (
+            f"{owned} could not be read as a JSON object, so the token cannot "
+            "be taken out of it on its own, and Worsaga will not delete the "
+            "whole file for it. It may still hold the token: fix the file, "
+            "or delete it yourself"
+        )
+    return None
 
 
-def _config_target(creds_path: str | Path | None = None) -> dict[str, Any]:
+def _logout_plan(
+    *, url: str | None = None, creds_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Work out what a logout would do, changing nothing.
+
+    The one decision behind both ``worsaga logout`` and ``worsaga purge
+    --config``, so the two cannot disagree about what is removed, what is
+    refused, or where the token is revoked. ``refusal`` is set when there
+    is nothing this request can do and a token is still stored or in use
+    somewhere; ``remove_token`` and ``leftovers`` are what it would do
+    otherwise.
+    """
     owned = _owned_config_path()
-    stored = _holds_token(owned)
-    target: dict[str, Any] = {
-        "name": "config",
-        "flag": "--config",
-        "kind": "token",
-        "label": "Stored token",
-        "path": str(owned),
-        "exists": _size(owned) is not None,
-        "size_bytes": _size(owned) or 0,
-        "actions": [],
-        "status": "planned",
-        "note": "the same operation as 'worsaga logout'; never part of --all",
-    }
+    external, owned_in_use = _active_credentials(creds_path)
     remaining = _token_sources(creds_path)
-    if remaining:
-        target["remaining"] = remaining
-    if not _active_credentials(creds_path)[1]:
-        # Another credentials file is the one being read, so Worsaga's
-        # own is not what this request is about and is left alone.
-        if remaining:
-            target["status"] = "refused"
-            target["error"] = _cannot_log_out(
-                remaining, shadowed=stored, owned=owned,
-            )
-        else:
-            target["status"] = "nothing"
-            target["note"] = (
-                _shadowed_note(owned) if stored
-                else "the credentials file in use holds no token"
-            )
-        return target
-    contents = _read_stored(owned)
-    store_action, store_problem = _store_preview(contents)
-    if store_action is not None:
-        target["actions"].append(store_action)
-    if stored and (contents is None or contents.get("token")):
-        target["actions"].append({
-            "remove_token": str(owned),
-            "what": "the stored token; the site address stays",
-        })
-    target["actions"].extend(
-        {"delete": str(path), "what": "unfinished write of the config file",
-         "bytes": _size(path) or 0}
-        for path in _temp_leftovers(owned)
+    plan: dict[str, Any] = {
+        "config_path": str(owned),
+        "remaining": remaining,
+        "remove_token": False,
+        "store_action": None,
+        "leftovers": [],
+        "refusal": None,
+        "note": None,
+        "token_stored": bool(remaining),
+    }
+    in_use = external if external is not None else (
+        owned if owned_in_use else None
     )
+    stored = (_read_stored(in_use) if in_use is not None else None) or {}
+    stored_url = stored.get("url") if isinstance(stored.get("url"), str) else ""
+    # The site the token belongs to: the address stored beside it, when
+    # the file in use holds one or points to the credential store (setup
+    # writes the two together); else the one named now, or the one the
+    # environment configures, which is where a token from the environment
+    # is used.
+    site = (
+        (stored_url if stored.get("token") or config.points_to_store(stored)
+         else "")
+        or url
+        or os.environ.get("WORSAGA_URL", "")
+        or stored_url
+    )
+    plan["revoke_url"] = token_page_url(site)
+    plan["site"] = (
+        plan["revoke_url"][: -len(MOODLE_TOKEN_PAGE)] if plan["revoke_url"] else ""
+    )
+
+    try:
+        clash = _colliding_targets(creds_path).get("config")
+    except (OSError, ValueError):
+        clash = None
+    if clash is not None:
+        plan["refusal"] = clash
+        plan["token_stored"] = True
+        return plan
+
+    if not owned_in_use:
+        # The file being read is not Worsaga's. Worsaga's own is not what
+        # a run reads here, and is left exactly as it is — so a token in
+        # it is still on this machine, and that is said.
+        shadowed = _holds_token(owned)
+        plan["token_stored"] = plan["token_stored"] or shadowed
+        if remaining:
+            text = "; ".join(item["detail"] for item in remaining)
+            if shadowed:
+                text += f". Besides that, {_shadowed_note(owned)}"
+            plan["refusal"] = text + "."
+        elif shadowed:
+            in_use_text = (
+                f"the credentials file in use, {external}, holds no token"
+                if external is not None
+                else f"the credentials file named, {creds_path}, is not there"
+            )
+            plan["refusal"] = f"{in_use_text}, but {_shadowed_note(owned)}."
+        else:
+            plan["note"] = "the credentials file in use holds no token"
+        return plan
+
+    problem = _config_problem(owned)
+    if problem is not None:
+        plan["refusal"] = problem + "."
+        plan["token_stored"] = True
+        return plan
+    holds = bool(stored.get("token"))
+    store_action, store_problem = _store_preview(stored)
+    plan["remove_token"] = holds
+    plan["store_action"] = store_action
+    plan["token_stored"] = (
+        plan["token_stored"] or holds or store_action is not None
+        or config.points_to_store(stored)
+    )
+    try:
+        plan["leftovers"] = [str(path) for path in _temp_leftovers(owned)]
+    except OSError as exc:
+        plan["refusal"] = (
+            f"the folder holding {owned} could not be listed "
+            f"({_reason(exc)}), so an unfinished write of it, which may "
+            "hold the token, could not be looked for."
+        )
+        return plan
+    if plan["leftovers"]:
+        plan["token_stored"] = True
     if store_problem:
         # Said the way a token the environment supplies is said: in use,
         # and beyond what this run can remove.
         remaining = [*remaining, {
             "source": "credential_store", "detail": store_problem,
         }]
-        target["remaining"] = remaining
-    if remaining and not target["actions"]:
-        target["status"] = "refused"
-        target["error"] = _cannot_log_out(remaining, shadowed=False, owned=owned)
-    elif not target["actions"]:
-        target["status"] = "absent"
+        plan["remaining"] = remaining
+    if remaining and not (holds or plan["leftovers"] or store_action):
+        plan["refusal"] = "; ".join(item["detail"] for item in remaining) + "."
+    return plan
+
+
+def _config_target(creds_path: str | Path | None = None) -> dict[str, Any]:
+    owned = _owned_config_path()
+    try:
+        size = _size(owned)
+    except OSError:
+        size = 0
+    target: dict[str, Any] = {
+        "name": "config",
+        "flag": "--config",
+        "kind": "token",
+        "label": "Stored token",
+        "path": str(owned),
+        "exists": size is not None,
+        "size_bytes": size or 0,
+        "actions": [],
+        "status": "planned",
+        "note": "the same operation as 'worsaga logout'; never part of --all",
+    }
+    plan = _logout_plan(creds_path=creds_path)
+    if plan["remaining"]:
+        target["remaining"] = plan["remaining"]
+    if plan["refusal"]:
+        return _refused(target, plan["refusal"])
+    if plan["store_action"] is not None:
+        target["actions"].append(plan["store_action"])
+    if plan["remove_token"]:
+        target["actions"].append({
+            "remove_token": str(owned),
+            "what": "the stored token; the site address stays",
+        })
+    target["actions"].extend(
+        {"delete": path, "what": "unfinished write of the config file",
+         "bytes": _size_or_zero(Path(path))}
+        for path in plan["leftovers"]
+    )
+    if not target["actions"]:
+        if plan["note"]:
+            target["status"] = "nothing"
+            target["note"] = plan["note"]
+        else:
+            target["status"] = "absent"
     return target
+
+
+def _size_or_zero(path: Path) -> int:
+    try:
+        return _size(path) or 0
+    except OSError:
+        return 0
 
 
 # ── Previewing ────────────────────────────────────────────────────
@@ -1254,11 +2108,15 @@ def autosync_summary() -> dict[str, Any]:
     except Exception as exc:  # the scheduler query must never fail a purge
         status = {"state": "unknown", "error": str(exc)}
     state = str(status.get("state") or "unknown")
+    try:
+        record_exists = _size(record) is not None
+    except OSError:
+        record_exists = True
     return {
         "state": state,
         "installed": state == "installed",
         "record_path": str(record),
-        "record_exists": _size(record) is not None,
+        "record_exists": record_exists,
         "remove_with": "worsaga auto-sync remove",
     }
 
@@ -1285,11 +2143,58 @@ _DEMO_SKIP = (
     "and this is the real one. Run the purge without --demo to remove it"
 )
 
+#: The selections demo mode never reaches, as a skipped target describes
+#: each: ``(flag name, kind, label)``.
+_DEMO_SKIPPED = {
+    "downloads": ("tree", "Downloads"),
+    "state": ("files", "State records"),
+    CONFIG_SELECTION: ("token", "Stored token"),
+}
+
+
+def _skipped_in_demo(name: str) -> dict[str, Any]:
+    """A target demo mode leaves alone, built without looking at it.
+
+    Demo mode does not read the real credentials, walk the real
+    downloads or list the real state records even to say it is skipping
+    them, so nothing about them reaches its output.
+    """
+    kind, label = _DEMO_SKIPPED[name]
+    return {
+        "name": name, "flag": f"--{name}", "kind": kind, "label": label,
+        "path": "", "exists": False, "size_bytes": 0, "actions": [],
+        "status": "skipped", "note": _DEMO_SKIP,
+    }
+
+
+def _store_target_for(
+    kind: str, *, demo_file: bool, options: dict[str, Any],
+) -> dict[str, Any]:
+    """:func:`_store_target` for the configured path, or why there is none."""
+    spec = _STORES[kind]
+    try:
+        path = spec["demo_path"]() if demo_file else spec["path"]()
+    except (OSError, ValueError) as exc:
+        label = f"Demo {spec['label'].lower()}" if demo_file else spec["label"]
+        return {
+            "name": f"{kind}_demo" if demo_file else kind,
+            "flag": f"--{kind}", "kind": "store", "store": kind,
+            "label": label, "path": "", "exists": False, "size_bytes": 0,
+            "unit": spec["unit"], "contents": [], "kept": [], "actions": [],
+            "status": "refused", "plan": None,
+            "error": (
+                f"where it is could not be worked out ({exc}). Nothing was "
+                "touched."
+            ),
+        }
+    return _store_target(kind, path, demo_file=demo_file, options=options)
+
 
 def preview_purge(
     selection: Iterable[str] = (),
     *,
     account: dict[str, Any] | None = None,
+    account_error: str | None = None,
     quarantined: bool = False,
     all_accounts: bool = False,
     demo: bool = False,
@@ -1297,62 +2202,75 @@ def preview_purge(
 ) -> dict[str, Any]:
     """Describe what a purge of *selection* would remove. Changes nothing.
 
-    *selection* is any of :data:`SELECTIONS`. Empty means "show me
-    everything": the preview then covers every selection, so the listing
-    says what each flag would do, and ``selected`` is ``False`` to mark
-    that nothing was actually chosen.
+    *selection* is any of :data:`SELECTIONS`, read once. Empty means "show
+    me everything": the preview then covers every selection, so the
+    listing says what each flag would do, and ``selected`` is ``False``
+    to mark that nothing was actually chosen.
+
+    *account* is the current account (:func:`configured_account`);
+    *account_error* says why it could not be worked out, and then a store
+    holding any real account's rows is refused unless ``all_accounts``.
 
     The result follows the pattern of the ``auto-sync`` previews: a
     ``dry_run`` flag and an ``actions`` list of exactly what would be (or,
     from :func:`run_purge`, was) done. Each action is a dict with one
     verb key — ``delete`` (a file), ``delete_tree`` (a directory's
     contents), ``delete_rows`` (one account's rows in a store that keeps
-    others), ``vacuum``, ``remove_token`` — and a ``target`` naming the
-    entry of ``targets`` it belongs to. ``targets`` carries the detail a
-    person wants first: each location, its size, what it holds per
-    account, what stays and which flag would remove that.
+    others), ``vacuum``, ``remove_token``, ``remove_dir`` — and a
+    ``target`` naming the entry of ``targets`` it belongs to. ``targets``
+    carries the detail a person wants first: each location, its size,
+    what it holds per account, what stays and which flag would remove
+    that.
 
     In demo mode only demo's own cache and index are in reach; the real
-    downloads, state and token are reported as left alone.
+    downloads, state and token are reported as left alone, without being
+    looked at.
     """
-    chosen = tuple(name for name in SELECTIONS if name in set(selection))
-    unknown = sorted(set(selection) - set(SELECTIONS))
+    requested = list(selection)
+    unknown = sorted(set(requested) - set(SELECTIONS))
     if unknown:
         raise ValueError(
             f"unknown purge selection: {', '.join(unknown)}. Valid: "
             f"{', '.join(SELECTIONS)}"
         )
+    chosen = tuple(name for name in SELECTIONS if name in requested)
     covered = chosen or SELECTIONS
+    if not demo:
+        _remember_stored_tokens(creds_path, look_in_store=True)
     options = {
         "account": account,
+        "account_error": account_error,
         "quarantined": bool(quarantined),
         "all_accounts": bool(all_accounts),
     }
+    try:
+        clashes = _colliding_targets(None if demo else creds_path)
+    except (OSError, ValueError):
+        # A location that cannot be worked out says so on its own target.
+        clashes = {}
     targets: list[dict[str, Any]] = []
     for kind in ("cache", "index"):
         if kind not in covered:
             continue
-        spec = _STORES[kind]
-        if not demo:
-            targets.append(_store_target(
-                kind, spec["path"](), demo_file=False, options=options,
+        for demo_file in ((True,) if demo else (False, True)):
+            targets.append(_with_clash(
+                _store_target_for(kind, demo_file=demo_file, options=options),
+                clashes,
             ))
-        targets.append(_store_target(
-            kind, spec["demo_path"](), demo_file=True, options=options,
-        ))
-    builders: dict[str, Callable[[], dict[str, Any]]] = {
-        "downloads": _downloads_target,
-        "state": _state_target,
-        CONFIG_SELECTION: lambda: _config_target(creds_path),
-    }
-    for name, build in builders.items():
-        if name not in covered:
-            continue
-        target = build()
-        if demo:
-            target.update(status="skipped", note=_DEMO_SKIP, actions=[])
-            target.pop("error", None)
-        targets.append(target)
+    if demo:
+        targets.extend(
+            _skipped_in_demo(name) for name in _DEMO_SKIPPED if name in covered
+        )
+    else:
+        if "downloads" in covered:
+            targets.append(_downloads_target(creds_path))
+        if "state" in covered:
+            targets.append(_with_clash(_state_target(), clashes))
+        if CONFIG_SELECTION in covered:
+            targets.append(_config_target(creds_path))
+        for target in targets:
+            if target["name"] == "state":
+                _state_dir_action(target, targets)
 
     warnings: list[str] = []
     summary = None
@@ -1381,9 +2299,20 @@ def preview_purge(
             "copies, and nothing Worsaga does reaches those.",
         ],
     }
+    if account_error:
+        preview["account_error"] = account_error
     if summary is not None:
         preview["autosync"] = summary
     return preview
+
+
+def _with_clash(target: dict[str, Any], clashes: dict[str, str]) -> dict[str, Any]:
+    """Refuse *target* if one of its files is also another location's."""
+    if target["name"] in clashes and target["status"] != "skipped":
+        _refused(target, clashes[target["name"]] + ".")
+        for group in target.get("contents") or []:
+            group["selected"] = False
+    return target
 
 
 def _flat_actions(targets: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1418,13 +2347,17 @@ def run_purge(
     - ``absent`` / ``nothing`` — there was nothing there, or nothing in
       it this purge removes;
     - ``skipped`` — left alone on purpose (demo mode);
-    - ``busy``, ``refused``, ``failed`` — not done, with ``error`` saying
-      why. Any of these makes the result's ``ok`` False.
+    - ``busy``, ``refused``, ``failed`` — not done, or not all done, with
+      ``error`` saying why. Any of these makes the result's ``ok`` False.
 
-    Stores are decided again from the store itself, under the sync lock,
-    rather than from the counts the preview was shown with: what matters is
-    what is in the file at the moment it is changed. Nothing here
-    raises for a file that could not be removed.
+    Each store's owners carry a ``result`` too: what actually became of
+    their rows, which a failure part-way through does not undo.
+
+    Every target is checked against the store, directory or file as it is
+    now, under the same locks the writers take, and one that is no
+    longer what the preview described is refused rather than carried out
+    on what it has become. Nothing here raises for a file that could not
+    be removed.
     """
     if not preview.get("selected"):
         raise ValueError(
@@ -1433,29 +2366,32 @@ def run_purge(
         )
     options = {
         "account": preview.get("account"),
+        "account_error": preview.get("account_error"),
         "quarantined": bool(preview.get("quarantined")),
         "all_accounts": bool(preview.get("all_accounts")),
     }
     for target in preview["targets"]:
+        if target["kind"] == "token":
+            # Logout decides for itself, the refused cases included, so
+            # that its answer and its exit status are logout's.
+            if target["status"] != "skipped":
+                _purge_token(target, creds_path)
+            continue
         if target["status"] != "planned":
+            for group in target.get("contents") or []:
+                if group.get("selected"):
+                    group["result"] = "not removed"
             continue
         if target["kind"] == "store":
             _purge_store(target, options)
         elif target["kind"] == "tree":
-            _purge_tree(target)
-        elif target["kind"] == "token":
-            _purge_token(target, creds_path, options["account"])
+            _purge_tree(target, creds_path)
         else:
-            _purge_files(target)
+            _purge_state(target)
     for target in preview["targets"]:
-        if target["name"] == "state" and target["status"] in ("deleted", "absent"):
-            # The directory too, if it is now empty: Worsaga made it for
-            # these records. ``rmdir`` only ever removes an empty one, so
-            # a directory that still holds the cache, or anything of
-            # anybody's, stays. Last, because by default it is also where
-            # the stores were.
-            with contextlib.suppress(OSError):
-                os.rmdir(target["path"])
+        for action in target.get("actions") or []:
+            if "remove_dir" in action:
+                _remove_listed_dir(target, action)
     preview["dry_run"] = False
     preview["actions"] = _flat_actions(preview["targets"])
     preview["ok"] = not any(
@@ -1473,7 +2409,7 @@ def _delete_actions(
     first, so a file another process holds open fails before anything
     of that store has been removed.
     """
-    failures: list[str] = []
+    failures: list[tuple[dict[str, Any], str]] = []
     for action in actions:
         if failures:
             action["result"] = "not attempted"
@@ -1484,49 +2420,177 @@ def _delete_actions(
         else:
             action["result"] = "failed"
             action["error"] = why
-            failures.append(f"{action['delete']} could not be deleted: {why}")
-    target["actions"] = actions
-    if failures:
-        done = sum(1 for action in actions if action.get("result") == "deleted")
-        target["status"] = "failed"
-        target["error"] = failures[0] + (
+            failures.append((action, why))
+    if not failures:
+        target["status"] = "deleted"
+        return
+    action, why = failures[0]
+    target["status"] = "failed"
+    first = actions[0] if actions else None
+    if (
+        first is not None and first is not action
+        and first.get("what") == "SQLite database"
+        and first.get("result") == "deleted"
+    ):
+        # The database is gone, so its rows are; what is left is a file
+        # SQLite kept beside it, which can hold pages of the old contents.
+        target["error"] = (
+            f"{first['delete']} was deleted, but {action['delete']} beside "
+            f"it could not be: {why}. It may still hold part of what the "
+            "store held; delete it once nothing has it open, or run the "
+            "purge again."
+        )
+        return
+    done = sum(1 for each in actions if each.get("result") == "deleted")
+    target["error"] = (
+        f"{action['delete']} could not be deleted: {why}"
+        + (
             f". {done} file(s) beside it had already been removed"
             if done else ". Nothing of it was removed"
         ) + "."
-    else:
-        target["status"] = "deleted"
+    )
 
 
-def _purge_files(target: dict[str, Any]) -> None:
-    """Delete a flat list of files, each on its own."""
-    failures = 0
-    for action in target["actions"]:
-        why = _remove_file(Path(action["delete"]))
-        if why is None:
-            action["result"] = "deleted"
-        else:
-            action["result"] = "failed"
-            action["error"] = why
-            failures += 1
-    if failures:
+def _remove_listed_dir(target: dict[str, Any], action: dict[str, Any]) -> None:
+    """Remove a directory the preview listed, if it is empty now.
+
+    Only after everything in the same target went: a directory whose
+    contents were not all removed is not attempted. One that has gained
+    something since is kept and said to be. Reported removed only once
+    it is seen to be gone.
+    """
+    if target["status"] != "deleted":
+        action["result"] = "not attempted"
+        return
+    path = action["remove_dir"]
+    try:
+        os.rmdir(path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        if exc.errno in (errno.ENOTEMPTY, errno.EEXIST):
+            action["result"] = "kept"
+            action["note"] = "something else is in it now, so it stays"
+            return
+        action["result"] = "failed"
+        action["error"] = _why(exc)
         target["status"] = "failed"
-        first = next(a for a in target["actions"] if a["result"] == "failed")
+        target["error"] = f"{path} could not be removed: {action['error']}."
+        return
+    if os.path.lexists(path):
+        action["result"] = "failed"
+        action["error"] = "it is still there"
+        target["status"] = "failed"
+        target["error"] = f"{path} could not be removed: it is still there."
+        return
+    action["result"] = "deleted"
+
+
+def _purge_state(target: dict[str, Any]) -> None:
+    """Delete the state records, holding the locks their writers take.
+
+    A writer that holds its lock is a live one, so the purge waits for
+    nothing and refuses instead; the lock files themselves go when the
+    purge lets go of them. A temporary file written in the last minute
+    may still be a writer's, and is left with everything else.
+    """
+    locks = (
+        SyncLock(
+            "worsaga-syncstate", syncstate.sync_state_path(),
+            path=syncstate.state_lock_path(),
+            ttl_seconds=syncstate.STATE_LOCK_TTL_SECONDS, required=True,
+        ),
+        SyncLock(
+            "worsaga-notices", notices.notices_path(),
+            path=notices.notices_lock_path(),
+            ttl_seconds=notices.NOTICE_LOCK_TTL_SECONDS, required=True,
+        ),
+    )
+    lock_files = {os.path.normcase(str(lock.path)) for lock in locks}
+    files = [action for action in target["actions"] if "delete" in action]
+    held: list[SyncLock] = []
+    try:
+        for lock in locks:
+            if lock.acquire():
+                held.append(lock)
+                continue
+            if lock.skipped_reason == SKIPPED_UNAVAILABLE:
+                target.update(status="refused", error=(
+                    f"the lock at {lock.path} could not be created "
+                    f"({lock._error_text()}), and the state records are not "
+                    "removed without it. Nothing was touched."
+                ))
+            else:
+                target.update(status="busy", error=(
+                    f"another Worsaga process is writing its state right now "
+                    f"(it holds {lock.path}). Nothing was touched; run the "
+                    "purge again once it has finished. If no Worsaga process "
+                    "is running, that lock was left by one that crashed: "
+                    "delete it and run the purge again."
+                ))
+            _not_attempted(target)
+            return
+        writing = _write_in_progress(files)
+        if writing is not None:
+            target.update(status="busy", error=writing + ".")
+            _not_attempted(target)
+            return
+        failures = 0
+        for action in files:
+            if os.path.normcase(str(Path(action["delete"]))) in lock_files:
+                continue  # ours now: letting go removes it
+            why = _remove_file(Path(action["delete"]))
+            action["result"] = "deleted" if why is None else "failed"
+            if why is not None:
+                action["error"] = why
+                failures += 1
+    finally:
+        for lock in held:
+            lock.release()
+    for action in files:
+        if os.path.normcase(str(Path(action["delete"]))) not in lock_files:
+            continue
+        if os.path.lexists(action["delete"]):
+            action["result"] = "failed"
+            action["error"] = "it is still there after the lock was let go"
+            failures += 1
+        else:
+            action["result"] = "deleted"
+    if failures:
+        first = next(a for a in files if a.get("result") == "failed")
+        target["status"] = "failed"
         target["error"] = (
-            f"{failures} of {len(target['actions'])} file(s) could not be "
-            f"deleted; first: {first['delete']}: {first['error']}."
+            f"{failures} of {len(files)} file(s) could not be deleted; "
+            f"first: {first['delete']}: {first['error']}."
         )
         return
     target["status"] = "deleted"
 
 
-def _purge_tree(target: dict[str, Any]) -> None:
+def _not_attempted(target: dict[str, Any]) -> None:
+    for action in target.get("actions") or []:
+        action.setdefault("result", "not attempted")
+
+
+def _purge_tree(
+    target: dict[str, Any], creds_path: str | Path | None = None,
+) -> None:
     """Empty the downloads directory, then remove it if that leaves it bare.
 
     Looked at again first: the preview may be minutes old, and what makes a
-    directory not Worsaga's to empty can appear in that time.
+    directory not Worsaga's to empty can appear in that time. Afterwards
+    the directory is looked at once more, so a subdirectory that would
+    not go is reported, not taken for gone.
     """
     top = Path(target["path"])
-    fresh = _downloads_target()
+    fresh = _downloads_target(creds_path)
+    if fresh["path"] != target["path"]:
+        _refused(target, (
+            f"the downloads directory is now {fresh['path'] or 'unknown'}, "
+            f"not {target['path']} as the preview showed. Nothing was "
+            "touched; run the purge again."
+        ))
+        return
     if fresh["status"] != "planned":
         target.update(
             status=fresh["status"], actions=[],
@@ -1535,6 +2599,7 @@ def _purge_tree(target: dict[str, Any]) -> None:
         return
     errors: list[tuple[Path, OSError]] = []
     failed: list[dict[str, str]] = []
+    dir_errors: dict[str, str] = {}
     removed = 0
     for path, kind in _tree_entries(top, errors=errors):
         try:
@@ -1553,13 +2618,36 @@ def _purge_tree(target: dict[str, Any]) -> None:
         except FileNotFoundError:
             continue
         except OSError as exc:
-            # A directory that still has something in it is not a second
-            # failure: the file that would not go has already been named.
-            if kind != "dir":
+            if kind == "dir":
+                # Usually because something in it would not go, and that
+                # has been named already; checked once the walk is over.
+                dir_errors[str(path)] = _why(exc)
+            else:
                 failed.append({"path": str(path), "error": _why(exc)})
     failed.extend(
         {"path": str(path), "error": _why(exc)} for path, exc in errors
     )
+    if not failed:
+        # A directory that refused to go with nothing left in it is a
+        # failure of its own; one holding a failure is not a second one.
+        for path, why in sorted(dir_errors.items()):
+            try:
+                empty = not os.listdir(path)
+            except OSError:
+                continue
+            if empty:
+                failed.append({"path": path, "error": why})
+    if not failed:
+        try:
+            left = sorted(entry.path for entry in os.scandir(top))
+        except FileNotFoundError:
+            left = []
+        except OSError as exc:
+            left = []
+            failed.append({"path": str(top), "error": _why(exc)})
+        failed.extend(
+            {"path": path, "error": "it is still there"} for path in left
+        )
     action = target["actions"][0]
     action["files_deleted"] = removed
     if failed:
@@ -1569,7 +2657,7 @@ def _purge_tree(target: dict[str, Any]) -> None:
         target["status"] = "failed"
         target["error"] = (
             f"{len(failed)} item(s) in {top} could not be deleted "
-            f"({removed} were); first: {failed[0]['path']}: "
+            f"({removed} file(s) were); first: {failed[0]['path']}: "
             f"{failed[0]['error']}."
         )
         return
@@ -1577,20 +2665,22 @@ def _purge_tree(target: dict[str, Any]) -> None:
     target["status"] = "deleted"
     try:
         os.rmdir(top)
-    except OSError:
-        # Empty, and still there: it is somebody's working directory, or
-        # a mount point. What was in it is gone, which was the request.
-        target["note"] = "the empty directory itself was left in place"
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        # Everything in it is gone, which was the request; the directory
+        # itself staying is said, with why.
+        target["note"] = (
+            f"everything in it was deleted; the empty directory itself was "
+            f"left in place ({_why(exc)})"
+        )
 
 
 def _purge_token(
     target: dict[str, Any], creds_path: str | Path | None,
-    account: dict[str, Any] | None,
 ) -> None:
     """Remove the stored token; ``purge --config`` is ``logout``."""
-    result = logout(
-        url=(account or {}).get("site") or None, creds_path=creds_path,
-    )
+    result = logout(creds_path=creds_path)
     done = []
     for place in result.get("removed_from") or []:
         if place["place"] == "credential_store":
@@ -1617,50 +2707,77 @@ def _purge_token(
     )
     target["actions"] = done
     target["logout"] = result
-    if result.get("error"):
-        target["status"] = "failed"
-        target["error"] = result["error"]
+    if result.get("refused"):
+        target.update(status="refused", error=result["error"])
+    elif result.get("error"):
+        target.update(status="failed", error=result["error"])
     else:
         target["status"] = "deleted" if done else "nothing"
+        target.pop("error", None)
+        if result.get("note"):
+            target["note"] = result["note"]
 
 
 @contextlib.contextmanager
 def _sync_locks(
     store: Path, account: dict[str, Any] | None,
-) -> Iterator[str | None]:
+) -> Iterator[tuple[str, str] | None]:
     """Hold every sync lock beside the cache at *store* while it is purged.
 
-    Yields ``None`` with the locks held, or the reason they could not be
-    had — a sync is running — with none held. The lock for the
-    configured site is taken whether or not its file exists yet, and so
-    is every lock file already there, whichever site it is for: a purge
-    may remove the whole file, and no sync of any site should be writing
-    into it meanwhile. Releasing removes the lock files, which is also
-    how a lock a crashed sync left behind gets cleared.
+    Yields ``None`` with the locks held, or ``(status, why)`` with none
+    held: ``busy`` when a sync is running, ``refused`` when a lock could
+    not be taken at all — the purge never changes a cache it does not
+    hold the locks of. Taken for the configured site, for every site the
+    store holds rows of, and for every lock file already there, whichever
+    site it is for: a purge may remove the whole file, and no sync of any
+    site should be writing into it meanwhile. Releasing removes the lock
+    files, which is also how a lock a crashed sync left behind gets
+    cleared.
     """
-    paths = set(_sync_lock_files(store))
-    site = "" if account is None else str(account.get("site") or "")
-    if site:
-        paths.add(lock_path(site, store))
+    try:
+        paths = set(_sync_lock_files(store))
+    except OSError as exc:
+        yield ("refused", (
+            f"the sync locks beside {store} could not be listed "
+            f"({_reason(exc)})"
+        ))
+        return
+    sites = set()
+    if account is not None and account.get("site"):
+        sites.add(str(account["site"]))
+    try:
+        for entry in cache_store.stored_row_counts(store) or []:
+            key = str(entry["key"])
+            sites.add(scope_origin(key) if is_scoped_key(key) else canonical_origin(key))
+    except cache_store.StoreUnreadableError:
+        pass
+    paths.update(lock_path(site, store) for site in sites if site)
     held: list[SyncLock] = []
-    busy = None
+    problem: tuple[str, str] | None = None
     for path in sorted(paths):
-        lock = SyncLock(site or "worsaga-purge", store, path=path)
+        lock = SyncLock("worsaga-purge", store, path=path, required=True)
         if lock.acquire():
             held.append(lock)
             continue
-        busy = (
-            f"{lock.busy_message()}. If no Worsaga sync is running, the "
-            f"lock at {path} was left by one that crashed: delete that "
-            "file and run the purge again"
-        )
+        if lock.skipped_reason == SKIPPED_UNAVAILABLE:
+            problem = ("refused", (
+                f"the sync lock at {path} could not be created "
+                f"({lock._error_text()}), and the purge does not change the "
+                "cache without holding it"
+            ))
+        else:
+            problem = ("busy", (
+                f"{lock.busy_message()}. If no Worsaga sync is running, the "
+                f"lock at {path} was left by one that crashed: delete that "
+                "file and run the purge again"
+            ))
         break
-    if busy is not None:
+    if problem is not None:
         for lock in held:
             lock.release()
         held = []
     try:
-        yield busy
+        yield problem
     finally:
         for lock in held:
             lock.release()
@@ -1699,111 +2816,222 @@ def _in_use(path: Path) -> str | None:
     return None
 
 
+def _selected_owners(target: dict[str, Any]) -> list[tuple[Any, ...]]:
+    return sorted(
+        (group["kind"], group["site"], group["user_id"] or 0)
+        for group in target.get("contents") or [] if group.get("selected")
+    )
+
+
+def _owners_text(owners: list[tuple[Any, ...]]) -> str:
+    if not owners:
+        return "nobody's"
+    return "; ".join(
+        "older rows no account can read" if kind == "quarantined"
+        else f"{site}, user id {user}"
+        for kind, site, user in owners
+    )
+
+
+def _what_changed(
+    preview: dict[str, Any], fresh: dict[str, Any],
+) -> str | None:
+    """Say how a store differs from what its preview showed, or None.
+
+    What matters is what would be removed: the same plan, the same
+    owners' rows, and for a whole-file removal no file beside the store
+    that the preview did not list. Counts may move — the current account
+    syncing in between is still the current account — but whose rows go
+    may not.
+    """
+    if fresh["status"] != "planned":
+        return fresh.get("error") or fresh.get("note") or f"it is now {fresh['status']}"
+    if fresh["plan"] != preview["plan"]:
+        words = {
+            "whole_file": "removed as a whole file",
+            "rows": "purged row by row, with other rows kept",
+            "litter": "cleared of what a crash left beside it",
+        }
+        return (
+            f"it would now be {words.get(fresh['plan'], fresh['plan'])}, not "
+            f"{words.get(preview['plan'], preview['plan'])} as the preview said"
+        )
+    before, now = _selected_owners(preview), _selected_owners(fresh)
+    if before != now:
+        return (
+            f"the rows it would remove now are {_owners_text(now)}, not "
+            f"{_owners_text(before)} as the preview said"
+        )
+    listed = {
+        os.path.normcase(action["delete"]) for action in preview["actions"]
+        if "delete" in action
+    }
+    extra = [
+        action["delete"] for action in fresh["actions"]
+        if "delete" in action and "sync lock" not in action["what"]
+        and os.path.normcase(action["delete"]) not in listed
+    ]
+    if extra:
+        return f"{extra[0]} is beside it now and was not in the preview"
+    return None
+
+
 def _purge_store(target: dict[str, Any], options: dict[str, Any]) -> None:
-    """Purge one store file: the selected accounts' rows, or all of it."""
+    """Purge one store file: the selected owners' rows, or all of it."""
     spec = _STORES[target["store"]]
     path = Path(target["path"])
     if not spec["locks"]:
-        _purge_store_locked(target, options, spec, path)
+        _purge_store_checked(target, options, path)
         return
-    with _sync_locks(path, options["account"]) as busy:
-        if busy is not None:
-            target["status"] = "busy"
-            target["error"] = busy + ". Nothing of it was removed."
-            target["actions"] = []
+    with _sync_locks(path, options["account"]) as problem:
+        if problem is not None:
+            status, why = problem
+            target.update(status=status, error=f"{why}. Nothing of it was removed.")
+            _mark_owners(target, "not removed")
+            _not_attempted(target)
             return
-        _purge_store_locked(target, options, spec, path)
+        _purge_store_checked(target, options, path)
+    # The lock files the preview listed went when the locks were let go.
+    for action in target["actions"]:
+        if "delete" not in action or "sync lock" not in action.get("what", ""):
+            continue
+        if action.get("result") == "not attempted":
+            continue
+        if os.path.lexists(action["delete"]):
+            action["result"] = "failed"
+            action["error"] = "it is still there after the lock was let go"
+            if target["status"] == "deleted":
+                target["status"] = "failed"
+                target["error"] = (
+                    f"{action['delete']} beside the store could not be "
+                    "removed: it is still there."
+                )
+        else:
+            action["result"] = "deleted"
 
 
-def _delete_store(target: dict[str, Any], spec: dict[str, Any], path: Path) -> None:
-    """Delete a store's database, then what SQLite left beside it."""
-    busy = _in_use(path) if _size(path) is not None else None
+def _mark_owners(target: dict[str, Any], result: str) -> None:
+    for group in target.get("contents") or []:
+        if group.get("selected"):
+            group.setdefault("result", result)
+
+
+def _purge_store_checked(
+    target: dict[str, Any], options: dict[str, Any], path: Path,
+) -> None:
+    """Look at the store again, and carry out the preview only if it still fits."""
+    fresh = _store_target(
+        target["store"], path, demo_file=target["name"].endswith("_demo"),
+        options=options,
+    )
+    changed = _what_changed(target, fresh)
+    if changed is not None:
+        status = "busy" if fresh["status"] == "busy" else "refused"
+        target.update(status=status, error=(
+            f"{path} is not what the preview showed: {changed}. Nothing in "
+            "it was touched; run the purge again to see what it would "
+            "remove now."
+        ))
+        _mark_owners(target, "not removed")
+        _not_attempted(target)
+        return
+    if target["plan"] == "rows":
+        _purge_rows(target, path)
+    else:
+        _delete_store(target, path)
+
+
+def _delete_store(target: dict[str, Any], path: Path) -> None:
+    """Delete a store's database, then what SQLite left beside it.
+
+    Exactly the files the preview listed. The sync locks among them are
+    left to the lock holder: this process holds them, and letting go is
+    what removes them.
+    """
+    try:
+        busy = _in_use(path) if _size(path) is not None else None
+    except OSError:
+        busy = None
     if busy is not None:
         target["status"] = "busy"
         target["error"] = f"{path} was not deleted: {busy}."
-        target["actions"] = []
+        _mark_owners(target, "not removed")
+        _not_attempted(target)
         return
-    # The sync locks are not in this list on purpose: this process holds
-    # them, and releasing them is what removes them.
     files = [
-        item for item in _store_files(path, locks=False) if item["exists"]
+        action for action in target["actions"]
+        if "delete" in action and "sync lock" not in action.get("what", "")
     ]
-    _delete_actions(target, [
-        {"delete": item["path"], "what": item["what"],
-         "bytes": item["size_bytes"]}
-        for item in files
-    ])
+    _delete_actions(target, files)
+    database = next(
+        (action for action in files if action.get("what") == "SQLite database"),
+        None,
+    )
+    gone = database is None or database.get("result") == "deleted"
+    _mark_owners(target, "removed" if gone else "not removed")
 
 
-def _purge_store_locked(
-    target: dict[str, Any], options: dict[str, Any],
-    spec: dict[str, Any], path: Path,
-) -> None:
-    if options["all_accounts"] or _size(path) is None:
-        _delete_store(target, spec, path)
-        return
+def _purge_rows(target: dict[str, Any], path: Path) -> None:
+    """Delete the selected owners' rows from a store that keeps others.
+
+    The store is opened as it is (:meth:`~worsaga.cache.CacheStore.open_for_removal`),
+    and each owner's rows are found the way the preview counted them:
+    an account by its scope and the legacy keys its own stamp gives it,
+    the quarantined rows by having no stamp at all.
+    """
+    spec = _STORES[target["store"]]
     unit = spec["unit"]
+    selected = [group for group in target["contents"] if group["selected"]]
     done: list[dict[str, Any]] = []
-    selected: list[dict[str, Any]] = []
-    delete_file = False
     try:
         with spec["open"](path) as store:
             if store.refuses_writes is not None:
-                target["status"] = "refused"
-                target["error"] = (
+                target.update(status="refused", error=(
                     f"{store.refuses_writes} Nothing in it was touched. "
                     "--all-accounts removes the file whole, whatever it holds."
-                )
-                target["actions"] = []
+                ), actions=[])
+                _mark_owners(target, "not removed")
                 return
-            groups = _mark(_groups(store.row_counts()), **options)
-            target["contents"] = groups
-            target["kept"] = _kept_lines(groups, unit)
-            selected = [group for group in groups if group["selected"]]
-            remaining = [group for group in groups if not group["selected"]]
-            if not remaining:
-                delete_file = True
-            elif not selected:
-                _leave_alone(target, options["account"], groups)
-                return
-            else:
-                for group in selected:
-                    action = _row_action(path, group, unit)
-                    if group["kind"] == "quarantined":
-                        action["rows"] = store.purge_unattributable()
-                    else:
-                        action["rows"] = store.purge_scope(
-                            scope_key(group["site"], group["user_id"])
-                        )
-                    action["result"] = "deleted"
-                    done.append(action)
-                vacuum: dict[str, Any] = {
-                    "vacuum": str(path),
-                    "what": "best-effort space reclamation, not secure erasure",
-                }
-                try:
-                    store.vacuum()
-                    vacuum["result"] = "done"
-                except sqlite3.Error as exc:
-                    # The rows are gone either way; only the space they
-                    # used was not handed back.
-                    vacuum["result"] = "failed"
-                    vacuum["error"] = str(exc)
-                done.append(vacuum)
+            for group in selected:
+                action = _row_action(path, group, unit)
+                if group["kind"] == "quarantined":
+                    action["rows"] = store.purge_unattributable()
+                else:
+                    action["rows"] = store.purge_scope(
+                        scope_key(group["site"], group["user_id"])
+                    )
+                action["result"] = "deleted"
+                group["result"] = "removed"
+                done.append(action)
+            vacuum: dict[str, Any] = {
+                "vacuum": str(path),
+                "what": "best-effort space reclamation, not secure erasure",
+            }
+            try:
+                store.vacuum()
+                vacuum["result"] = "done"
+            except sqlite3.Error as exc:
+                # The rows are gone either way; only the space they
+                # used was not handed back.
+                vacuum["result"] = "failed"
+                vacuum["error"] = str(exc)
+            done.append(vacuum)
     except sqlite3.Error as exc:
         # Each owner's rows go in a transaction of their own, so a stop
         # here leaves whole owners removed and whole owners kept, never
         # part of one. Say which, rather than "nothing" or "everything".
-        target["status"] = "busy" if _is_lock_error(exc) else "failed"
+        locked = _is_lock_error(exc)
+        target["status"] = "busy" if locked else "failed"
         target["error"] = (
             f"{path} could not be changed: {exc}. "
             + ("Another Worsaga process is using it; let it finish and run "
-               "the purge again. " if _is_lock_error(exc) else "")
+               "the purge again. " if locked else "")
             + (f"The rows of {len(done)} of {len(selected)} selected owners "
                "had already been removed; the rest are as they were."
                if done else "Its rows were left as they were.")
         )
         target["actions"] = done
+        _mark_owners(target, "not removed")
         return
     except (RuntimeError, OSError) as exc:
         # The store's own refusal to be opened: held by another process,
@@ -1822,13 +3050,11 @@ def _purge_store_locked(
                 "the file whole, whatever it holds."
             )
         target["actions"] = []
-        return
-    if delete_file:
-        _delete_store(target, spec, path)
+        _mark_owners(target, "not removed")
         return
     target["actions"] = done
     target["status"] = "purged"
-    target["size_bytes_after"] = _size(path) or 0
+    target["size_bytes_after"] = _size_or_zero(path)
 
 
 def _is_lock_error(exc: BaseException) -> bool:
@@ -1870,7 +3096,9 @@ def logout(
     went from. Any unfinished write of the config file a crash left
     behind goes too, since it may hold the token. A token the config file
     says is in the store, when the store cannot be reached, is reported
-    as not removed, and the file keeps saying where it is.
+    as not removed, and the file keeps saying where it is. A config file
+    that is a link, or that does not parse, is refused rather than
+    deleted whole.
 
     Two places a token can come from are not Worsaga's to change: the
     ``WORSAGA_TOKEN`` environment variable, and a credentials file named
@@ -1885,16 +3113,22 @@ def logout(
     the stored copy is the part of the request that can be done. When
     another credentials file is the one being read, Worsaga's own is
     not what the request is about and is left exactly as it is, token
-    and all, with a note saying so.
+    and all — which is a token still on this machine, so that is an
+    error too.
 
-    The result carries ``revoke_url`` whenever a site is known: removing
-    the local copy does not stop the token working, and only the site it
-    belongs to can do that.
+    ``refused`` is True when nothing could be done at all, as opposed to
+    something failing part-way. ``token_stored`` says whether a token was
+    stored or in use anywhere when it started, which is when the token
+    is worth revoking; ``revoke_url`` is where, built from the address
+    stored beside that token. Removing the local copy does not stop it
+    working, and only the site it belongs to can do that.
     """
     owned = _owned_config_path()
     result: dict[str, Any] = {
         "logged_out": False,
         "token_removed": False,
+        "refused": False,
+        "token_stored": False,
         "config_path": str(owned),
         "site": "",
         "revoke_url": "",
@@ -1913,98 +3147,62 @@ def logout(
         )
         return result
 
-    # Which site to revoke it at: the one named now, else the address
-    # stored beside the token in the file being read (``setup`` writes
-    # the two together), else the one the environment configures.
-    external, owned_in_use = _active_credentials(creds_path)
-    in_use = external if external is not None else (
-        owned if owned_in_use else None
+    _remember_stored_tokens(creds_path, look_in_store=True)
+    plan = _logout_plan(url=url, creds_path=creds_path)
+    result.update(
+        site=plan["site"], revoke_url=plan["revoke_url"],
+        remaining=plan["remaining"], token_stored=plan["token_stored"],
     )
-    stored = _read_stored(in_use) if in_use is not None else None
-    beside = (stored or {}).get("url")
-    site = (
-        url
-        or (beside if isinstance(beside, str) else "")
-        or os.environ.get("WORSAGA_URL", "")
-    )
-    result["revoke_url"] = token_page_url(site)
-    result["site"] = (
-        result["revoke_url"][: -len(MOODLE_TOKEN_PAGE)]
-        if result["revoke_url"] else ""
-    )
-
-    result["remaining"] = _token_sources(creds_path)
-    if not _active_credentials(creds_path)[1]:
-        # The file being read is not Worsaga's. Worsaga's own is not what
-        # a run reads here, and is left exactly as it is.
-        shadowed = _holds_token(owned)
-        if result["remaining"]:
-            result["error"] = _cannot_log_out(
-                result["remaining"], shadowed=shadowed, owned=owned,
-            )
-        else:
-            result["logged_out"] = True
-            if shadowed:
-                result["note"] = _shadowed_note(owned)
+    if plan["refusal"]:
+        result["error"] = plan["refusal"]
+        result["refused"] = True
         return result
+    if plan["note"]:
+        result["note"] = plan["note"]
 
     failures: list[str] = []
     removed_from: list[dict[str, Any]] = result["removed_from"]
     # The credential store first, and the note in the file that points
     # there only once the store no longer holds the token: a note dropped
-    # ahead of a failed removal would leave a token nothing can find.
-    store_cleared = True
+    # ahead of a failed removal would leave a token nothing can find. A
+    # store that cannot be reached, or an entry the file does not name,
+    # is already among the plan's ``remaining``.
+    stored = _read_stored(owned) or {}
     entry = _store_entry_of(stored)
     pointed = config.points_to_store(stored)
-    if pointed and entry is None:
-        store_cleared = False
-        failures.append(
-            f"{owned} keeps its token in the operating system's credential "
-            "store but names no site or user id to find it by, so it could "
-            "not be removed from there"
-        )
-    elif entry is not None:
-        service, user = credstore.entry_name(*entry)
+    store_cleared = True
+    if entry is not None and plan["store_action"] is not None:
         status = credstore.status()
-        if status.ready:
-            failure = None
-            removed = False
-            try:
-                removed = credstore.delete_token(*entry)
-            except credstore.CredentialStoreError as exc:
-                failure = str(exc)
-            if failure is not None:
-                store_cleared = False
-                failures.append(
-                    f"the token could not be removed from "
-                    f"{_store_label(status.backend)}: {failure}"
-                )
-            elif removed:
+        service, user = credstore.entry_name(*entry)
+        try:
+            removed = credstore.delete_token(*entry)
+        except credstore.CredentialStoreError as exc:
+            store_cleared = False
+            failures.append(
+                f"the token could not be removed from "
+                f"{_store_label(status.backend)}: {exc}"
+            )
+        else:
+            if removed:
                 removed_from.append({
                     "place": "credential_store",
                     "backend": status.backend,
                     "service": service,
                     "username": user,
                 })
-        elif pointed:
-            store_cleared = False
-            failures.append(
-                "the token is in the operating system's credential store as "
-                f"'{service}' for '{user}', which cannot be reached here "
-                f"({status.reason}), so it was not removed. Run 'worsaga "
-                "logout' again where the store can be reached, or remove "
-                "that entry with your system's credential manager"
-            )
+    elif pointed:
+        store_cleared = False
     try:
         if config.remove_stored_token(owned, forget_store=store_cleared):
             removed_from.append({"place": "config_file", "path": str(owned)})
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         failures.append(
-            f"the token could not be removed from {owned}: {_why(exc)}"
+            f"the token could not be removed from {owned}: "
+            + (_why(exc) if isinstance(exc, OSError) else str(exc))
         )
     result["token_removed"] = bool(removed_from)
-    for leftover in _temp_leftovers(owned):
-        why = _remove_file(leftover)
+    for leftover in plan["leftovers"]:
+        why = _remove_file(Path(leftover))
         if why is None:
             result["leftovers_removed"].append(str(leftover))
         else:
@@ -2030,6 +3228,7 @@ __all__ = [
     "SELECTIONS",
     "autosync_summary",
     "configured_account",
+    "demo_store_refusal",
     "downloads_refusal",
     "logout",
     "preview_purge",
