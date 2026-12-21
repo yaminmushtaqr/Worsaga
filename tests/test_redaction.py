@@ -1826,15 +1826,25 @@ def test_a_token_attached_to_no_name_at_all_is_not_echoed(
 
 
 def test_two_dashes_alone_still_end_the_options():
-    """Guards the guard: a bare ``--`` names nothing and registers nothing."""
+    """Guards the guard: a bare ``--`` names nothing and registers nothing.
+
+    Shown after the command, where every supported Python agrees on what
+    it does. Before the command, ``--demo -- courses`` parses on 3.12 and
+    later only: earlier versions hand the ``--`` on to the choice of
+    command, which refuses it.
+    """
     from worsaga import cli
 
     redact.forget_secrets()
-    cli._remember_argv_tokens(["--demo", "--", HEX_SENTINEL, "courses"])
+    cli._remember_argv_tokens(["--demo", "contents", "--", HEX_SENTINEL])
     cli._remember_argv_tokens(["--", "courses"])
     assert known_secrets() == ()
-    args = cli._build_parser().parse_args(["--demo", "--", "courses"])
-    assert args.command == "courses" and args.demo
+    args = cli._build_parser().parse_args(
+        ["--demo", "contents", "--", "-course_name"],
+    )
+    assert args.command == "contents" and args.demo
+    # Read as a course, not as an option: the two dashes ended them.
+    assert args.course == "-course_name"
 
 
 def test_every_token_option_begins_the_way_the_scan_expects():

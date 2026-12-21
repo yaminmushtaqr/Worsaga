@@ -803,15 +803,29 @@ class TestTheLinePrintedBeforeTheFetch:
 
     @pytest.mark.parametrize("command,line", [
         ("download", "Downloading download.txt..."),
-        ("extract", "Extracting download.txt..."),
+        ("extract", "Extracting material.txt..."),
     ])
+    @pytest.mark.parametrize("depth", [1, 2, 4])
     def test_a_token_hidden_in_a_file_name_is_not_quoted(
-        self, tmp_path, capsys, command, line,
+        self, tmp_path, capsys, command, line, depth,
     ):
+        """Given the name as the server sent it, not as a listing gives it.
+
+        A listing replaces such a name already, so a record that came
+        through one cannot show whether this line scrubs it as well. The
+        line is printed from whatever record selection returns, and has
+        to hold on its own.
+        """
         from worsaga.cli import main
 
-        client = self._client("Slides", f"{_escaped(NAME_TOKEN, 2)}.txt")
-        with patch("worsaga.cli._client", return_value=client):
+        as_sent = {
+            "file_name": f"{_escaped(NAME_TOKEN, depth)}.txt",
+            "module_name": "Slides",
+            "file_url": "https://moodle.example.com/pluginfile.php/0/x.txt",
+            "mime_type": "text/plain",
+        }
+        with patch("worsaga.cli._client", return_value=self._client("Slides")), \
+             patch("worsaga.cli._select_week_material", return_value=as_sent):
             main(self._argv(command, tmp_path))
         captured = capsys.readouterr()
         assert line in captured.err
