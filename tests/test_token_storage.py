@@ -2397,6 +2397,93 @@ class TestAUserIdNoAccountHas:
         site_answers.assert_not_called()
         assert memory_store.entries == {}
 
+    @pytest.mark.parametrize("before_setup", [False, True], ids=["setup-flag", "top-level-flag"])
+    @pytest.mark.parametrize("typed", ["-5", "\u0664\u0662", "4_2"])
+    def test_given_as_a_flag_it_is_checked_as_typed(
+        self, memory_store, site_answers, config_path, capsys, typed,
+        before_setup,
+    ):
+        # int() reads a sign, other scripts' digits and underscores as a
+        # number, so argparse alone would have turned each of these into
+        # an id before setup could look at it.
+        flag = ["--userid", typed]
+        rest = ["--url", SITE, "--token", STORE_TOKEN]
+        argv = [*flag, "setup", *rest] if before_setup else ["setup", *rest, *flag]
+
+        code, _, err = _run(argv, capsys)
+
+        assert code == 1
+        assert "must be a whole number" in err
+        assert typed not in err
+        site_answers.assert_not_called()
+        assert memory_store.entries == {}
+        assert not config_path.exists()
+
+    @pytest.mark.parametrize("before_setup", [False, True], ids=["setup-flag", "top-level-flag"])
+    @pytest.mark.parametrize("typed", ["-5", "\u0664\u0662"])
+    def test_given_as_a_flag_to_guided_setup_it_is_refused_before_any_prompt(
+        self, memory_store, site_answers, config_path, monkeypatch, capsys,
+        typed, before_setup,
+    ):
+        monkeypatch.setattr("worsaga.cli._stdin_is_interactive", lambda: True)
+        asked = []
+        replies = iter([SITE, ""])
+
+        def answer(prompt=""):
+            asked.append(prompt)
+            return next(replies)
+
+        monkeypatch.setattr("builtins.input", answer)
+        monkeypatch.setattr("getpass.getpass", lambda prompt="": FILE_TOKEN)
+        flag = ["--userid", typed]
+        argv = [*flag, "setup"] if before_setup else ["setup", *flag]
+
+        code, _, err = _run(argv, capsys)
+
+        assert code == 1
+        assert "must be a whole number" in err
+        assert asked == []
+        site_answers.assert_not_called()
+        assert memory_store.entries == {}
+        assert not config_path.exists()
+
+    @pytest.mark.parametrize("before_setup", [False, True], ids=["setup-flag", "top-level-flag"])
+    def test_a_whole_number_given_as_a_flag_is_saved(
+        self, memory_store, site_answers, config_path, capsys, before_setup,
+    ):
+        flag = ["--userid", "7"]
+        rest = ["--url", SITE, "--token", STORE_TOKEN]
+        argv = [*flag, "setup", *rest] if before_setup else ["setup", *rest, *flag]
+
+        code, _, err = _run(argv, capsys)
+
+        assert code == 0, err
+        saved = json.loads(config_path.read_text())
+        assert saved["userid"] == 7
+        assert type(saved["userid"]) is int
+
+    def test_the_top_level_flag_still_reaches_other_commands_as_a_number(
+        self, monkeypatch, capsys,
+    ):
+        seen = {}
+
+        def load(**kwargs):
+            seen.update(kwargs)
+            raise ValueError("stop here")
+
+        monkeypatch.setattr("worsaga.cli.MoodleConfig.load", load)
+
+        _run(["--url", SITE, "--userid", "42", "courses"], capsys)
+
+        assert seen["userid"] == 42
+        assert type(seen["userid"]) is int
+
+    def test_the_top_level_flag_still_refuses_what_is_no_number(self, capsys):
+        code, _, err = _run(["--userid", "seven", "courses"], capsys)
+
+        assert code == 2
+        assert "argument --userid: invalid int value" in err
+
     def test_moving_a_token_says_what_is_wrong_with_the_file(
         self, memory_store, config_path, capsys,
     ):

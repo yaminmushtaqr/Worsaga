@@ -217,6 +217,27 @@ def _non_negative_int(value: str) -> int:
     return number
 
 
+class _UserIdOption(argparse.Action):
+    """Store ``--userid`` as a number, and beside it the text as typed.
+
+    Every command but setup takes the number, refused by argparse's own
+    words when it is none. Setup checks the text instead
+    (:func:`_setup_userid`): ``int()`` also reads a sign, an underscore
+    and digits other than 0-9, so ``-5``, ``4_2`` and ``٤٢`` all came
+    out as numbers before setup could see what was typed.
+    """
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        try:
+            number = int(values)
+        except ValueError:
+            raise argparse.ArgumentError(
+                self, f"invalid int value: {values!r}",
+            ) from None
+        setattr(namespace, self.dest, number)
+        setattr(namespace, f"{self.dest}_typed", values)
+
+
 def _sync_category_list(value: str) -> tuple[str, ...]:
     """Parse ``--categories`` at argument time, naming the valid values.
 
@@ -274,7 +295,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Read the Moodle API token from the first line of stdin",
     )
     parser.add_argument(
-        "--userid", default=None, type=int, metavar="ID",
+        "--userid", default=None, action=_UserIdOption, metavar="ID",
         help="Moodle user ID (overrides config/env)",
     )
     parser.add_argument(
@@ -614,7 +635,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "(requires --url); the token never appears in the command line"
         ),
     )
-    sp.add_argument("--userid", dest="setup_userid", default=None, type=int, metavar="ID", help="Moodle user ID")
+    sp.add_argument("--userid", dest="setup_userid", default=None, action=_UserIdOption, metavar="ID", help="Moodle user ID")
     sp.add_argument(
         "--save-to", dest="setup_save_to",
         choices=("auto", "keyring", "file"), default="auto",
@@ -5000,6 +5021,27 @@ def _check_url_and_token(url: str, token: str) -> None:
         _setup_fail(str(exc))
 
 
+def _setup_userid(args: argparse.Namespace) -> int | None:
+    """The user id setup was given by flag, checked as typed; None for none.
+
+    Either ``--userid``, before ``setup`` or after it, as each was typed
+    (:class:`_UserIdOption`): one that is not a whole number in the
+    digits 0-9 ends setup here, before anything is asked or sent. The
+    one before ``setup`` is taken first, unless it is 0, as ever.
+    """
+    given = []
+    for dest in ("userid", "setup_userid"):
+        typed = getattr(args, f"{dest}_typed", getattr(args, dest, None))
+        if typed is None:
+            given.append(None)
+            continue
+        try:
+            given.append(whole_userid(typed))
+        except ValueError as exc:
+            _setup_fail(str(exc))
+    return given[0] or given[1]
+
+
 def cmd_setup(args: argparse.Namespace) -> None:
     # Non-interactive mode: all required args provided on CLI
     setup_url = getattr(args, "url", None) or getattr(args, "setup_url", None)
@@ -5028,6 +5070,11 @@ def cmd_setup(args: argparse.Namespace) -> None:
         _move_token(args)
         return
 
+    # Checked as typed before either way of asking goes on: the guided
+    # prompts would otherwise be answered, and the site asked, before a
+    # user id no account has was refused.
+    setup_userid = _setup_userid(args)
+
     # The setup subcommand has its own --url/--token/--userid that shadow
     # the top-level ones. argparse puts the subcommand's values on args
     # directly, but we also want to honour the top-level flags if the
@@ -5052,12 +5099,7 @@ def cmd_setup(args: argparse.Namespace) -> None:
     if setup_url and setup_token:
         # Fully non-interactive path. Where the token will go is settled
         # first: a store that cannot be used stops setup before a request
-        # is made, rather than after. So is a user id it could not save.
-        if setup_userid is not None:
-            try:
-                setup_userid = whole_userid(setup_userid)
-            except ValueError as exc:
-                _setup_fail(str(exc))
+        # is made, rather than after.
         _check_url_and_token(setup_url, setup_token)
         storage, status, why_file = _setup_storage(args, interactive=False)
         print("worsaga setup (non-interactive)")
