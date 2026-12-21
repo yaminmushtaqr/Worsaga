@@ -178,6 +178,13 @@ SCOPE_MIGRATION_VERSION = 1
 FEEDBACK_KEYED_META_KEY = "grades_feedback_keyed"
 FEEDBACK_KEYED_VERSION = 1
 
+#: The id of the last change event that was there before this build
+#: first recorded one into a store whose digests are still waiting for
+#: that pass. Every event this build records carries keyed digests, so
+#: only events up to this one can hold plain ones; keying a later one
+#: would key it twice.
+FEEDBACK_UNKEYED_THROUGH_META_KEY = "grades_feedback_unkeyed_through"
+
 #: Tables whose ``site`` column holds a scope key, in the order the
 #: migration and the purge walk them.
 _SCOPED_TABLES = ("items", "changes", "category_syncs", "sync_runs")
@@ -2429,7 +2436,9 @@ class CacheStore:
             for kind, ident, site, fingerprint, value in self._unkeyed_digests():
                 key = key_for(site)
                 if kind == "change":
-                    text = self._encode_row(rekey_change_detail(value, key))
+                    keyed = rekey_change_detail(value, key)
+                    # None is "nothing to key", never a detail to store.
+                    text = None if keyed is None else self._encode_row(keyed)
                     if text is None:
                         continue
                     self._conn.execute(
@@ -2499,15 +2508,24 @@ class CacheStore:
             if version is None and not payload.get("feedback_hash"):
                 continue
             found.append(("item", item_key, site, fingerprint, payload))
-        for row_id, site, stored in self._conn.execute(
+        query = (
             "SELECT id, site, CAST(detail AS BLOB) FROM changes"
-            " WHERE category = 'grades' OR kind = 'grade_updated'"
-        ).fetchall():
+            " WHERE (category = 'grades' OR kind = 'grade_updated')"
+        )
+        params: tuple[Any, ...] = ()
+        through = self._meta_version(FEEDBACK_UNKEYED_THROUGH_META_KEY)
+        if through is not None:
+            # Recorded since by this build, and keyed already.
+            query += " AND id <= ?"
+            params = (through,)
+        for row_id, site, stored in self._conn.execute(query, params).fetchall():
             detail = decoded(stored)
             if not isinstance(detail, dict):
                 continue
             if any(
-                isinstance(view, dict) and view.get("feedback_hash")
+                isinstance(view, dict)
+                and isinstance(view.get("feedback_hash"), str)
+                and view["feedback_hash"]
                 for view in (detail.get("before"), detail.get("after"))
             ):
                 found.append(("change", row_id, site, None, detail))
@@ -3083,6 +3101,16 @@ class CacheStore:
         now = int(time.time()) if now is None else int(now)
         item_key = sanitize_key(item_key)
         detail = json.dumps(sanitize_payload(change), sort_keys=True, default=str)
+        done = self._meta_version(FEEDBACK_KEYED_META_KEY)
+        if done is None or done < FEEDBACK_KEYED_VERSION:
+            # The pass that keys older digests has not run here yet, and
+            # this event's are keyed already: say where the older ones
+            # end, once, so that the pass leaves this one alone.
+            self._conn.execute(
+                "INSERT OR IGNORE INTO meta (key, value)"
+                " SELECT ?, COALESCE(MAX(id), 0) FROM changes",
+                (FEEDBACK_UNKEYED_THROUGH_META_KEY,),
+            )
         self._conn.execute(
             "INSERT INTO changes (site, category, item_key, kind, detail,"
             " detected_at) VALUES (?, ?, ?, ?, ?, ?)",

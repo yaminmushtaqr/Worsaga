@@ -414,6 +414,68 @@ class TestACacheFromBeforeTheKey:
 
         assert _raw(cache_path, query) == first
 
+    def test_a_change_whose_digest_is_not_text_is_left_as_it_was(
+        self, cache_path,
+    ):
+        """Nothing to key in it, so nothing is written over it."""
+        _previous_release_cache(cache_path, _Gradebook())
+        odd = json.dumps({"kind": "grade_updated", "after": {"feedback_hash": 123}})
+        conn = sqlite3.connect(cache_path, isolation_level=None)
+        try:
+            conn.execute(
+                "INSERT INTO changes (site, category, item_key, kind, detail,"
+                " detected_at) VALUES (?, 'grades', '101:12', 'grade_updated',"
+                " ?, ?)", (SCOPE, odd, NOW),
+            )
+        finally:
+            conn.close()
+        config.load_feedback_key()
+
+        with CacheStore(cache_path):
+            pass
+
+        assert _raw(
+            cache_path, "SELECT detail FROM changes WHERE item_key = '101:12'",
+        ) == [(odd,)]
+        assert _plain_digests(cache_path) == []
+
+    def test_an_event_recorded_while_the_pass_waited_is_keyed_once(
+        self, cache_path, monkeypatch,
+    ):
+        """A sync that wrote while the pass could not run wrote keyed digests."""
+        from worsaga import cache as cache_module
+
+        _previous_release_cache(cache_path, _Gradebook())
+        key = config.load_feedback_key()
+
+        def _locked(**_):
+            raise config.FeedbackKeyError("the store is locked")
+
+        view = {"grade_display": "81.00", "percentage": "81.00 %",
+                "status": "graded", "feedback_present": True}
+        with monkeypatch.context() as patch:
+            patch.setattr(cache_module, "load_feedback_key", _locked)
+            with CacheStore(cache_path) as cache:
+                cache.record_change(SCOPE, "grades", "101:11", {
+                    "kind": "grade_updated", "title": "Problem Set 11",
+                    "course_id": 101, "course_shortname": "ECON101",
+                    "before": {**view, "feedback_hash": feedback_hash(SECOND, key)},
+                    "after": {**view, "feedback_hash": feedback_hash(FIRST, key)},
+                    "detected_at": NOW,
+                }, now=NOW)
+
+        with CacheStore(cache_path) as cache:
+            events = {
+                event["item_key"]: event
+                for event in cache.get_changes(SCOPE, since_ts=0)
+            }
+
+        assert events["101:11"]["before"]["feedback_hash"] == feedback_hash(SECOND, key)
+        assert events["101:11"]["after"]["feedback_hash"] == feedback_hash(FIRST, key)
+        # The event from before the key is keyed, once, as ever.
+        assert events["101:9"]["after"]["feedback_hash"] == feedback_hash(FIRST, key)
+        assert _plain_digests(cache_path) == []
+
     def test_a_key_that_cannot_be_had_defers_the_pass_and_opens_anyway(
         self, cache_path, monkeypatch,
     ):
