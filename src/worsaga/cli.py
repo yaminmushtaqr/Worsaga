@@ -2871,6 +2871,23 @@ _TOKEN_FLAG_RE = re.compile(r"--[A-Za-z0-9-]*token", re.IGNORECASE)
 _MOODLE_TOKEN_RE = re.compile(r"[a-f0-9]{32}")
 
 
+def _abbreviates_a_token_flag(name: str) -> bool:
+    """Whether *name* is a shortened spelling of a token option.
+
+    Argparse accepts any unambiguous prefix of a long option, and reports
+    an ambiguous one by quoting it — value and all, when the value was
+    attached with ``=``. Both token options begin ``--token``, so every
+    prefix of that is either resolved to one of them or reported against
+    both: ``--tok=SECRET`` contains no "token" for the scan to notice and
+    is printed back whole. (A test holds the parser to the premise that
+    no token option begins any other way.)
+
+    In any letter case, for the reason :data:`_TOKEN_FLAG_RE` gives: a
+    spelling argparse will not accept is the one it quotes.
+    """
+    return len(name) > 2 and "--token".startswith(name.lower())
+
+
 def _remember_argv_tokens(argv: list[str] | None) -> None:
     """Register a token written on the command line, before parsing it.
 
@@ -2890,7 +2907,8 @@ def _remember_argv_tokens(argv: list[str] | None) -> None:
       "token" at all, value-less flags included. ``--token-stdin=SECRET``
       is always an error, and the value is precisely what argparse echoes
       back. Over-registering here can only make this process redact more
-      of its own output.
+      of its own output. A *NAME* that merely abbreviates a token option
+      (:func:`_abbreviates_a_token_flag`) counts as containing it.
     - ``--NAME VALUE`` registers the next item for a flag whose name
       *ends* in "token", which is the shape of a flag that takes one —
       and, for any other token-named flag, only when the next item is
@@ -2930,11 +2948,14 @@ def _remember_argv_tokens(argv: list[str] | None) -> None:
         if not isinstance(item, str) or not item.startswith("--"):
             continue
         name, separator, value = item.partition("=")
+        token_named = (
+            "token" in name.lower() or _abbreviates_a_token_flag(name)
+        )
         if separator:
-            if "token" in name.lower():
+            if token_named:
                 remember_secret(value)
             continue
-        if "token" not in name.lower() or index + 1 >= len(items):
+        if not token_named or index + 1 >= len(items):
             continue
         following = items[index + 1]
         # The isinstance check is what keeps the "cannot fail" above true
@@ -3137,8 +3158,18 @@ def main(argv: list[str] | None = None) -> None:
     ``sys.exit`` here is integer-coded, and argparse's are too), but
     "the boundary redacts" is the property, not "every exit site
     remembered to", so a text-carrying code is rendered and redacted on
-    its way past. ``None`` and integer codes carry no text, exit
-    silently, and are re-raised exactly as they came.
+    its way past. ``None`` and integer codes carry no text and exit
+    silently, with the status they came with.
+
+    Either way what leaves is a *new* ``SystemExit``, raised at the very
+    end, and not the one that arrived. Argparse ends a failed parse from
+    inside the handler of its own error, so the exit it raises carries
+    that error as its context — and the error quotes the argument it
+    could not parse, which for a mistyped token option is the token. The
+    printed line is redacted on its way through the stream; the exception
+    object is not, and a host that calls ``main()`` and catches the exit
+    holds it. A fresh exit raised after every handler has finished has no
+    context to carry.
 
     The drain in the ``finally`` is the last thing that can escape, and
     it escapes latest of all: by then the wrappers are gone, so anything
@@ -3153,13 +3184,16 @@ def main(argv: list[str] | None = None) -> None:
     """
     _reconfigure_streams()
     original_streams, wrappers = _redact_streams(argv)
+    leaving: list[object] = []
     try:
         _main(argv)
     except SystemExit as exc:
+        # Recorded, and raised once the ``finally`` below is done.
         code = exc.code
-        if code is None or isinstance(code, int):
-            raise
-        raise SystemExit(_redacted_exit_message(code)) from None
+        leaving.append(
+            code if code is None or isinstance(code, int)
+            else _redacted_exit_message(code)
+        )
     except KeyboardInterrupt as exc:
         if _disarm_interrupt(exc):
             raise
@@ -3244,6 +3278,8 @@ def main(argv: list[str] | None = None) -> None:
             # flight when the drain failed is already redacted or already
             # silent, but the one *it* was handling need not be either.
             raise RuntimeError(drain_failure) from None
+    if leaving:
+        raise SystemExit(leaving[0])
 
 
 def _main(argv: list[str] | None = None) -> None:

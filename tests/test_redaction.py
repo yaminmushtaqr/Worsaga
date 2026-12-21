@@ -1654,7 +1654,7 @@ def test_an_exit_code_carrying_text_is_redacted(code, monkeypatch):
 
 
 @pytest.mark.parametrize("code", [None, 0, 1, 2, 130])
-def test_an_exit_code_carrying_no_text_is_re_raised_unchanged(
+def test_an_exit_code_carrying_no_text_leaves_with_the_same_status(
     code, monkeypatch,
 ):
     """None exits 0 silently, an int exits with itself, silently.
@@ -1673,8 +1673,150 @@ def test_an_exit_code_carrying_no_text_is_re_raised_unchanged(
     monkeypatch.setattr(cli, "_main", _exit)
     with pytest.raises(SystemExit) as excinfo:
         cli.main(["--demo", "courses"])
-    assert excinfo.value is raised
+    assert type(excinfo.value) is SystemExit
     assert excinfo.value.code == code
+    assert type(excinfo.value.code) is type(code)
+
+
+def _everything_chained(error: BaseException) -> list[BaseException]:
+    """Every exception reachable from *error* through its chain."""
+    found: list[BaseException] = []
+    queue = [error.__cause__, error.__context__]
+    while queue:
+        link = queue.pop()
+        if link is None or link in found:
+            continue
+        found.append(link)
+        queue.extend([link.__cause__, link.__context__])
+    return found
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--TOKEN", SENTINEL, "sync"],
+        [f"--tok={SENTINEL}", "sync"],
+        ["sync", "--days", SENTINEL],
+        [f"--token-stdin={SENTINEL}", "sync"],
+    ],
+    ids=["unknown-flag", "ambiguous-prefix", "invalid-int",
+         "value-less-flag-given-a-value"],
+)
+def test_a_failed_parse_leaves_no_parser_error_on_the_exit(
+    capsys, monkeypatch, argv,
+):
+    """The printed line was clean; the exception object was not.
+
+    Argparse exits from inside the handler of its own error, so the exit
+    carried that error — quoting the argument — as its context, and
+    ``main()`` re-raised it as it stood. A host that calls ``main()`` and
+    catches the exit was holding the token.
+    """
+    from worsaga import cli
+
+    redact.forget_secrets()
+    monkeypatch.delenv("WORSAGA_TOKEN", raising=False)
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(argv)
+    assert excinfo.value.code == 2
+    chained = _everything_chained(excinfo.value)
+    assert chained == []
+    capsys.readouterr()
+
+
+def test_a_text_carrying_exit_leaves_nothing_chained_either(monkeypatch):
+    from worsaga import cli
+
+    def _exit(argv):
+        try:
+            raise ValueError(f"could not use {SENTINEL}")
+        except ValueError:
+            sys.exit(f"failed with {SENTINEL}")
+
+    redact.remember_secret(SENTINEL)
+    monkeypatch.setattr(cli, "_main", _exit)
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--demo", "courses"])
+    assert excinfo.value.code == f"failed with {REDACTED}"
+    assert _everything_chained(excinfo.value) == []
+
+
+#: Every way to cut ``--token`` and ``--token-stdin`` short, and the same
+#: in capitals — which argparse does not accept, and so quotes.
+_SHORTENED_TOKEN_FLAGS = sorted(
+    {flag[:cut] for flag in ("--token", "--token-stdin")
+     for cut in range(3, len(flag))}
+    | {flag[:cut].upper() for flag in ("--token", "--token-stdin")
+       for cut in range(3, len(flag))}
+    # The one spelling that is simply right, and would run the command.
+    - {"--token"}
+)
+
+
+@pytest.mark.parametrize("flag", _SHORTENED_TOKEN_FLAGS)
+def test_a_token_after_a_shortened_flag_is_not_echoed(
+    capsys, monkeypatch, flag,
+):
+    """Argparse resolves a prefix of an option, or reports it by quoting it.
+
+    ``--tok=SECRET`` is ambiguous between the two token options, and the
+    complaint names the whole argument. The scan looked for the word
+    "token", which a shortened spelling of it does not contain.
+    """
+    from worsaga import cli
+
+    redact.forget_secrets()
+    monkeypatch.delenv("WORSAGA_TOKEN", raising=False)
+    for argv in ([f"{flag}={SENTINEL}", "sync"], [flag, HEX_SENTINEL, "sync"]):
+        try:
+            cli.main(["--demo", *argv])
+        except SystemExit:
+            pass
+        captured = capsys.readouterr()
+        for secret in (SENTINEL, HEX_SENTINEL):
+            assert secret not in captured.out, (argv, captured.out)
+            assert secret not in captured.err, (argv, captured.err)
+        redact.forget_secrets()
+
+
+def test_every_token_option_begins_the_way_the_scan_expects():
+    """The premise of the prefix rule, checked against the real parser.
+
+    The scan recognises a shortened token option as a prefix of
+    ``--token``. An option named some other way would have prefixes it
+    cannot see, so adding one has to fail here first.
+    """
+    import argparse
+
+    from worsaga import cli
+
+    seen: set[str] = set()
+    parsers = [cli._build_parser()]
+    while parsers:
+        parser = parsers.pop()
+        for action in parser._actions:
+            seen.update(action.option_strings)
+            if isinstance(action, argparse._SubParsersAction):
+                parsers.extend(action.choices.values())
+    named = {option for option in seen if "token" in option.lower()}
+    assert {"--token", "--token-stdin"} <= named
+    assert all(option.startswith("--token") for option in named), named
+    # And nothing else shares a prefix with them: a third option beginning
+    # "--to" would not change what the scan registers, but it would change
+    # which shortened spellings argparse resolves.
+    assert not [
+        option for option in seen - named if option.startswith("--to")
+    ]
+
+
+@pytest.mark.parametrize("flag", ["--t", "--to", "--timeout", "--json", "--"])
+def test_an_ordinary_word_after_a_short_flag_is_not_registered(flag):
+    """Guards the guard: only a token-shaped value follows a prefix in."""
+    from worsaga import cli
+
+    redact.forget_secrets()
+    cli._remember_argv_tokens([flag, "notifications"])
+    assert known_secrets() == ()
 
 
 def test_help_still_exits_zero(capsys):
