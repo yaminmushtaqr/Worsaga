@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import copy
 import http.client
+import io
 import ipaddress
 import json
 import logging
@@ -848,12 +849,19 @@ def _read_json_response(
 
     None of the messages quote the body — only its size and declared type.
     The declared type is itself a *server-chosen* string that two of those
-    messages reproduce, so it goes through *scrub* first, exactly as the
-    download path's display name does: a proxy or a WAF answering with a
-    header built out of the request it refused is the same shape of leak
-    from a different direction.
+    messages reproduce, so it goes through *scrub* before it is shown,
+    exactly as the download path's display name does: a proxy or a WAF
+    answering with a header built out of the request it refused is the
+    same shape of leak from a different direction.
+
+    Only what is *shown* is scrubbed. Whether the reply is JSON is decided
+    on the type as the server declared it: a scrub that has to withhold
+    the whole value would otherwise turn ``application/json; x=…`` into
+    something that no longer says JSON, and a reply that parses perfectly
+    well would be refused for what its header could not be allowed to
+    print.
     """
-    content_type = scrub((_header_value(response, "Content-Type") or "").strip())
+    declared_type = (_header_value(response, "Content-Type") or "").strip()
     body = response.read(MAX_RESPONSE_BYTES + 1)
     if body is None:
         body = b""
@@ -866,11 +874,11 @@ def _read_json_response(
             "endpoint."
         )
 
-    lowered = content_type.lower()
+    lowered = declared_type.lower()
     if lowered and not any(hint in lowered for hint in _JSON_CONTENT_HINTS):
         raise MoodleResponseError(
             f"Moodle's reply to '{wsfunction}' declared content type "
-            f"'{content_type}' ({len(body)} bytes), not JSON. A sign-in page "
+            f"'{scrub(declared_type)}' ({len(body)} bytes), not JSON. A sign-in page "
             "or a proxy/captive-portal page is the usual cause; check the "
             "configured Moodle URL and that the token is still valid."
         )
@@ -885,7 +893,7 @@ def _read_json_response(
         return json.loads(body)
     except (ValueError, UnicodeDecodeError):
         pass
-    declared = content_type or "no content type"
+    declared = scrub(declared_type) if declared_type else "no content type"
     raise MoodleResponseError(
         f"Moodle's reply to '{wsfunction}' is not valid JSON "
         f"({len(body)} bytes, {declared}). The reply body is not "
@@ -1574,6 +1582,7 @@ class MoodleClient:
         coordinator = coordinator_for(self.base_url)
         followed = 0
         while True:
+            phrase: str | None = None
             try:
                 return self._issue_paced(
                     req,
@@ -1588,16 +1597,14 @@ class MoodleClient:
                 # the download path must report the rest as a broken reply
                 # rather than letting a raw HTTPError out. _next_hop makes
                 # that split; this only decides what it gets to see.
-                if not 300 <= exc.code < 400:
+                status = exc.code
+                if 300 <= status < 400:
+                    location = _header_value(exc, "Location")
+                else:
                     # The reason phrase is the first text a server gets
                     # to choose, and it is the whole of what this
-                    # exception says when a caller prints it. Scrubbed in
-                    # place so the type every caller classifies on stays
-                    # exactly what urllib raised.
-                    exc.msg = self._redact_token(str(exc.msg or ""))
-                    raise
-                status = exc.code
-                location = _header_value(exc, "Location")
+                    # exception says when a caller prints it.
+                    phrase = self._redact_token(str(exc.msg or ""))
                 current_url = req.full_url
                 _close_quietly(exc)
             # Deliberately *outside* the handler. Everything below can
@@ -1605,6 +1612,23 @@ class MoodleClient:
             # HTTPError as the new exception's context — an object whose
             # ``url`` is the authenticated request URL, token and all.
             # Once the handler has exited there is no context to attach.
+            if phrase is not None:
+                # Any other status leaves as the type and the code every
+                # caller classifies on — but as a new object. The one
+                # urllib raised *is* the response: its headers, its body
+                # through ``read()``, the unscrubbed phrase on ``fp`` and
+                # the full request URL all hang off it, and a caller that
+                # chains it carries them along. Cleaning its message
+                # cleaned what it prints and left the rest attached.
+                raise urllib.error.HTTPError(
+                    self._redact_token(
+                        _redirect_origin_label(current_url), withheld="",
+                    ),
+                    status,
+                    phrase,
+                    http.client.HTTPMessage(),
+                    io.BytesIO(),
+                )
             req = self._next_hop(
                 current_url,
                 location,
@@ -2047,9 +2071,16 @@ class MoodleClient:
         #   or encode — a URL, most often, and one spelling of the
         #   complaint quotes its authority, user-info included.
         #
+        # - ``urllib.error.URLError``, when its ``reason`` holds text a
+        #   server wrote. A proxy refusing the tunnel answers with a
+        #   status line of its own choosing, and that line is the reason.
+        #   Only then: an ordinary reason is a socket or TLS error object
+        #   callers classify on, and it leaves exactly as it came.
+        #
         # Recorded in the handler and raised after it, so the original is
         # not carried along on ``__context__`` either.
         unusable: str | None = None
+        unreachable: str | None = None
         try:
             result = self._issue(
                 req,
@@ -2058,6 +2089,14 @@ class MoodleClient:
                 ),
                 what=wsfunction,
             )
+        except urllib.error.HTTPError:
+            # Already rebuilt, scrubbed, by :meth:`_issue`.
+            raise
+        except urllib.error.URLError as exc:
+            reason = str(getattr(exc, "reason", ""))
+            unreachable = self._redact_token(reason)
+            if unreachable == reason:
+                raise
         except http.client.HTTPException as exc:
             if isinstance(exc, OSError):
                 # ``RemoteDisconnected`` is this *and* a connection reset.
@@ -2075,10 +2114,21 @@ class MoodleClient:
                 "because it can quote what the server sent or the URL that "
                 "was requested."
             )
+        if unreachable is not None:
+            raise urllib.error.URLError(unreachable)
 
         if isinstance(result, dict) and "exception" in result:
             errorcode = self._redact_token(str(result.get("errorcode") or ""))
-            message = self._redact_token(str(result.get("message", result)))
+            said = result.get("message")
+            if isinstance(said, str) and said.strip():
+                message = self._redact_token(said)
+            else:
+                # Never the reply itself in its place. The rest of an
+                # error object is ``debuginfo``, a stack trace and whatever
+                # else the site attaches, none of it written to be shown.
+                message = "the site gave no message with the error"
+                if errorcode:
+                    message += f" (error code '{errorcode}')"
             if errorcode.lower() in SERVICE_DISABLED_ERRORCODES:
                 # Raised as its own type here, at the one place Moodle's
                 # errorcode is still in hand, so every surface downstream

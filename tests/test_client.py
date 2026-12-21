@@ -3406,27 +3406,84 @@ class TestServerChosenTextIsReadAtEveryDepth:
 
     @pytest.mark.parametrize("status", [400, 404, 500, 502])
     @pytest.mark.parametrize("depth", ENCODING_DEPTHS)
-    def test_the_reason_phrase_of_an_http_error(
+    def test_an_http_error_keeps_nothing_of_the_response(
         self, hex_token_client, depth, status,
     ):
-        """The one piece of server text on an exception that leaves raw.
+        """The type and the code callers classify on, and nothing else.
 
         A web-service call does not convert an HTTP failure: callers
-        classify on ``urllib.error.HTTPError`` and its ``code``. So the
-        type and the code are left exactly as urllib raised them, and
-        only the phrase the server chose is scrubbed.
+        branch on ``urllib.error.HTTPError`` and its ``code``. But the
+        object urllib raises *is* the response. Scrubbing its message
+        cleaned what it prints and left the server's own reason phrase,
+        its headers, its body and the request URL hanging off it — for
+        any caller that keeps the exception, or chains it.
         """
         forget_secrets()
-        phrase = f"Refused {_escaped(HEX_TOKEN, depth)}"
-        boom = urllib.error.HTTPError(MOODLE_FILE, status, phrase, None, None)
+        spelled = _escaped(HEX_TOKEN, depth)
+        headers = email.message.Message()
+        headers["X-Request-Echo"] = f"/server.php?wstoken={spelled}"
+        headers["Location"] = f"https://files.cdn-example.net/x?{PRESIGNED_QUERY}"
+        body = io.BytesIO(f"refused for {spelled}".encode())
+        boom = urllib.error.HTTPError(
+            f"{MOODLE_FILE}?token={spelled}", status, f"Refused {spelled}",
+            headers, body,
+        )
         with patch("worsaga.client._open_url", side_effect=boom):
             with pytest.raises(urllib.error.HTTPError) as exc_info:
                 hex_token_client.site_info()
         error = exc_info.value
-        assert error is boom
+        assert error is not boom
+        assert type(error) is urllib.error.HTTPError
         assert error.code == status
-        for surface in (str(error), repr(error), str(error.reason)):
+        assert body.closed
+        surfaces = [
+            str(error), repr(error), str(error.reason), str(error.msg),
+            str(error.url), str(error.filename), str(error.geturl()),
+            str(error.headers), str(error.hdrs), repr(error.headers.items()),
+            error.read().decode(), repr(error.fp), repr(vars(error)),
+        ]
+        for surface in surfaces:
             assert not _holds_token(surface), surface
+            assert "X-Amz" not in surface, surface
+        if depth == 0:
+            assert str(error) == f"HTTP Error {status}: Refused {REDACTED}"
+        _assert_nothing_chained(error)
+
+    def test_the_connection_check_chains_nothing_of_the_response(
+        self, hex_token_client,
+    ):
+        """The one caller that deliberately chains what it caught."""
+        from worsaga.doctor import ConnectionCheckError, fetch_site_info
+
+        forget_secrets()
+        headers = email.message.Message()
+        headers["X-Request-Echo"] = f"wstoken={HEX_TOKEN}"
+        boom = urllib.error.HTTPError(
+            MOODLE_FILE, 403, f"Forbidden {_escaped(HEX_TOKEN, 2)}",
+            headers, io.BytesIO(HEX_TOKEN.encode()),
+        )
+        with patch("worsaga.client._open_url", side_effect=boom):
+            with pytest.raises(ConnectionCheckError) as exc_info:
+                fetch_site_info(hex_token_client)
+        cause = exc_info.value.__cause__
+        assert isinstance(cause, urllib.error.HTTPError) and cause is not boom
+        assert cause.code == 403
+        assert cause.read() == b"" and not cause.headers.items()
+        assert not _holds_token(_readable_text(cause) + str(cause.reason))
+        _assert_nothing_chained(cause)
+
+    def test_a_rate_limit_still_reads_its_own_headers(self, hex_token_client):
+        """Guards the guard: ``Retry-After`` is read before the swap."""
+        headers = email.message.Message()
+        headers["Retry-After"] = "1"
+        script = [
+            urllib.error.HTTPError(MOODLE_FILE, 429, "Slow down", headers, None)
+            for _ in range(MAX_ATTEMPTS)
+        ]
+        with patch("worsaga.client._open_url", side_effect=_HopTransport(script)):
+            with pytest.raises(MoodleRequestError) as exc_info:
+                hex_token_client.site_info()
+        assert getattr(exc_info.value, "status", None) == 429
 
     def test_an_ordinary_reason_phrase_is_left_alone(self, hex_token_client):
         boom = urllib.error.HTTPError(
@@ -3471,6 +3528,28 @@ class TestServerChosenTextIsReadAtEveryDepth:
             with pytest.raises(MoodleResponseError) as exc_info:
                 hex_token_client.site_info()
         assert not _holds_token(_readable_text(exc_info.value))
+        # The parser's verdict, at every depth — not the earlier refusal
+        # of a content type the scrub had made unrecognisable.
+        assert "is not valid JSON" in str(exc_info.value)
+
+    @pytest.mark.parametrize("depth", ENCODING_DEPTHS)
+    def test_a_valid_reply_is_accepted_whatever_its_content_type_hides(
+        self, hex_token_client, depth,
+    ):
+        """What may be *shown* of a header does not decide what it *means*.
+
+        The reply is JSON and says so. Classifying it on the scrubbed
+        header refused it, because a header that has to be withheld whole
+        no longer contains the word.
+        """
+        forget_secrets()
+        declared = "application/json; echo=" + _escaped(HEX_TOKEN, depth)
+        response = _FakeResponse(
+            json.dumps({"userid": 42, "sitename": "Example"}).encode(),
+            headers={"Content-Type": declared},
+        )
+        with patch("worsaga.client._open_url", return_value=response):
+            assert hex_token_client.site_info()["userid"] == 42
 
     @pytest.mark.parametrize("depth", ENCODING_DEPTHS)
     def test_moodles_errorcode_and_message(self, hex_token_client, depth):
@@ -3524,6 +3603,112 @@ class TestServerChosenTextIsReadAtEveryDepth:
         assert not _holds_token(_readable_text(error))
         _assert_nothing_chained(error)
 
+    @pytest.mark.parametrize("depth", ENCODING_DEPTHS)
+    def test_a_transport_reason_on_a_web_service_call(
+        self, hex_token_client, depth,
+    ):
+        """A proxy that refuses the tunnel writes this text itself."""
+        forget_secrets()
+        refusal = OSError(
+            f"Tunnel connection failed: 502 Bad {_escaped(HEX_TOKEN, depth)}",
+        )
+        boom = urllib.error.URLError(refusal)
+        with patch("worsaga.client._open_url", side_effect=boom):
+            with pytest.raises(urllib.error.URLError) as exc_info:
+                hex_token_client.site_info()
+        error = exc_info.value
+        assert error is not boom
+        assert type(error) is urllib.error.URLError
+        for surface in (str(error), repr(error), str(error.reason), repr(error.args)):
+            assert not _holds_token(surface), surface
+        if depth == 0:
+            assert str(error.reason) == (
+                f"Tunnel connection failed: 502 Bad {REDACTED}"
+            )
+        _assert_nothing_chained(error)
+
+    @pytest.mark.parametrize("reason", [
+        TimeoutError("timed out"),
+        ConnectionRefusedError(111, "Connection refused"),
+        OSError("Tunnel connection failed: 407 Proxy Authentication Required"),
+        "Name or service not known",
+    ], ids=["timeout", "refused", "plain-proxy-refusal", "text"])
+    def test_an_ordinary_transport_failure_leaves_as_it_came(
+        self, hex_token_client, reason,
+    ):
+        """Guards the guard: callers classify on the reason *object*."""
+        boom = urllib.error.URLError(reason)
+        with patch("worsaga.client._open_url", side_effect=boom):
+            with pytest.raises(urllib.error.URLError) as exc_info:
+                hex_token_client.site_info()
+        assert exc_info.value is boom
+        assert exc_info.value.reason is reason
+
+    @pytest.mark.parametrize("said", [
+        {}, {"message": ""}, {"message": "   "}, {"message": None},
+        {"message": {"debuginfo": "a nested object"}},
+        {"message": ["a", "list"]},
+    ], ids=["absent", "empty", "blank", "null", "object", "list"])
+    def test_an_error_without_a_message_does_not_print_the_reply(
+        self, hex_token_client, said,
+    ):
+        """It used to stand in for the message, ``debuginfo`` and all."""
+        forget_secrets()
+        payload = json.dumps({
+            "exception": "dml_read_exception",
+            "errorcode": "dmlreadexception",
+            "debuginfo": (
+                "SELECT * FROM mdl_external_tokens WHERE token = "
+                f"'{_escaped(HEX_TOKEN, 2)}' -- https://files.cdn-example.net"
+                f"/x?{PRESIGNED_QUERY}"
+            ),
+            "stacktrace": "line 12 of /lib/dml/moodle_database.php",
+            **said,
+        }).encode()
+        with patch("worsaga.client._open_url", return_value=_FakeResponse(payload)):
+            with pytest.raises(MoodleRequestError) as exc_info:
+                hex_token_client.site_info()
+        error = exc_info.value
+        assert str(error) == (
+            "Moodle API error: the site gave no message with the error "
+            "(error code 'dmlreadexception')"
+        )
+        assert error.errorcode == "dmlreadexception"
+        text = _readable_text(error)
+        for piece in ("debuginfo", "SELECT", "stacktrace", "X-Amz", "nested"):
+            assert piece not in text, (piece, text)
+        assert not _holds_token(text)
+
+    def test_an_error_with_neither_message_nor_code_still_says_so(
+        self, hex_token_client,
+    ):
+        payload = json.dumps({"exception": "x", "debuginfo": "secret"}).encode()
+        with patch("worsaga.client._open_url", return_value=_FakeResponse(payload)):
+            with pytest.raises(MoodleRequestError) as exc_info:
+                hex_token_client.site_info()
+        assert str(exc_info.value) == (
+            "Moodle API error: the site gave no message with the error"
+        )
+
+    def test_a_message_too_long_to_read_is_withheld_whole(self, hex_token_client):
+        """A reply may be megabytes; what is quoted from it may not."""
+        from worsaga.redact import MAX_SERVER_TEXT_CHARS
+
+        forget_secrets()
+        half = len(HEX_TOKEN) // 2
+        payload = json.dumps({
+            "exception": "moodle_exception",
+            "errorcode": "x" * (MAX_SERVER_TEXT_CHARS + 1),
+            "message": "%25" * 400_000 + HEX_TOKEN,
+        }).encode()
+        with patch("worsaga.client._open_url", return_value=_FakeResponse(payload)):
+            with pytest.raises(MoodleRequestError) as exc_info:
+                hex_token_client.site_info()
+        error = exc_info.value
+        assert str(error) == f"Moodle API error: {REDACTED}"
+        assert error.errorcode == REDACTED
+        assert HEX_TOKEN[:half] not in _readable_text(error)
+
     @pytest.mark.parametrize("message", [
         "Invalid token - token not found",
         "Your quota is 100% used; 5%25 of it by one file",
@@ -3573,3 +3758,79 @@ class TestADownloadErrorScrubsWhatItIsHanded:
         MoodleConfig(url="https://moodle.example.com", token=HEX_TOKEN)
         message = "'100%25 final (v2).pdf' was not found on Moodle (HTTP 404)."
         assert str(DownloadError("not_found", message)) == message
+
+
+#: A hop that was *followed*, and then failed. Each of these is a way the
+#: standard library reports that, built around the signed URL it was
+#: asked for — as ``url``/``filename`` on the error, or quoted in its text.
+_WAYS_A_HOP_FAILS = {
+    "http-403": lambda url: urllib.error.HTTPError(
+        url, 403, "Forbidden", email.message.Message(), io.BytesIO(b"denied"),
+    ),
+    "http-404": lambda url: urllib.error.HTTPError(
+        url, 404, "Not Found", email.message.Message(), io.BytesIO(b""),
+    ),
+    "http-500": lambda url: urllib.error.HTTPError(
+        url, 500, "Server Error", email.message.Message(), io.BytesIO(b""),
+    ),
+    "http-304": lambda url: urllib.error.HTTPError(
+        url, 304, "Not Modified", email.message.Message(), io.BytesIO(b""),
+    ),
+    "unreachable": lambda url: urllib.error.URLError(
+        OSError(11001, "getaddrinfo failed"),
+    ),
+    "timeout": lambda url: TimeoutError("timed out"),
+    "reset": lambda url: ConnectionResetError(104, "Connection reset by peer"),
+    "invalid-url": lambda url: http.client.InvalidURL(
+        f"URL can't contain control characters. {url!r}",
+    ),
+    "bad-status-line": lambda url: http.client.BadStatusLine(f"GET {url}"),
+    "unparsable": lambda url: ValueError(f"could not parse {url}"),
+}
+
+
+class TestAFailedHopLeavesNothingOfItsUrl:
+    """A presigned URL is a credential Worsaga was handed to use once.
+
+    When the hop it names fails, the standard library's error carries
+    that URL — as an attribute, or in its message. None of it may reach
+    the failure a caller sees, the log, or the chain behind either.
+    """
+
+    SIGNED = f"https://files.cdn-example.net/bucket/123/file.txt?{PRESIGNED_QUERY}"
+
+    @pytest.mark.parametrize("way", sorted(_WAYS_A_HOP_FAILS))
+    def test_no_failure_of_a_followed_hop_repeats_it(
+        self, hex_token_client, caplog, way,
+    ):
+        transport = _HopTransport([
+            _redirect(302, self.SIGNED), _WAYS_A_HOP_FAILS[way](self.SIGNED),
+        ])
+        with caplog.at_level(logging.DEBUG):
+            with patch("worsaga.client._open_url", side_effect=transport):
+                with pytest.raises(DownloadError) as exc_info:
+                    hex_token_client.download_file(MOODLE_FILE)
+        assert transport.urls[1] == self.SIGNED           # it was followed
+        error = exc_info.value
+        text = _readable_text(error, caplog)
+        for piece in ("X-Amz", "9f8e7d6c5b4a39281706", "bucket", "cdn-example"):
+            assert piece not in text, (piece, text)
+        _assert_nothing_chained(error)
+
+    def test_a_hop_that_keeps_asking_for_patience(self, hex_token_client, caplog):
+        headers = email.message.Message()
+        headers["Retry-After"] = "1"
+        script = [_redirect(302, self.SIGNED)] + [
+            urllib.error.HTTPError(self.SIGNED, 429, "Slow down", headers, None)
+            for _ in range(MAX_ATTEMPTS)
+        ]
+        with caplog.at_level(logging.DEBUG):
+            with patch("worsaga.client._open_url", side_effect=_HopTransport(script)):
+                with pytest.raises(DownloadError) as exc_info:
+                    hex_token_client.download_file(MOODLE_FILE)
+        error = exc_info.value
+        assert error.code == "rate_limited"
+        text = _readable_text(error, caplog)
+        for piece in ("X-Amz", "9f8e7d6c5b4a39281706", "bucket", "cdn-example"):
+            assert piece not in text, (piece, text)
+        _assert_nothing_chained(error)
