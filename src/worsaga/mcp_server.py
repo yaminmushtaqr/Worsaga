@@ -122,6 +122,7 @@ import math
 import os
 import sqlite3
 import sys
+import threading
 from typing import Any, Callable, get_origin
 
 from mcp.server.fastmcp import FastMCP
@@ -1424,26 +1425,37 @@ def get_digest(since_days: int = 1) -> dict[str, Any]:
     *since_days* is clamped to 0-365.
     """
     client = _get_client()
-    withheld = withheld_digest_sections()
-    if any(
-        capability is not None and section not in withheld
-        for section, capability in DIGEST_SECTION_CAPABILITIES.items()
-    ):
-        # Only when other people's writing is about to be read. A digest
-        # of deadlines and assignments alone collects none.
-        announce_third_party_collection(
-            client.base_url, is_demo=demo_mode_enabled(),
-        )
+    announced = False
+    one_at_a_time = threading.Lock()
+
+    def _announce() -> None:
+        # The notice is owed once other people's writing is collected,
+        # and it is spent when shown: it is recorded and not shown again.
+        # So it waits for the digest to say such a read is starting. A
+        # digest of deadlines and assignments alone collects none, and
+        # neither does one whose forum section never got as far as a
+        # forum. The forum reads start on several threads at once; the
+        # lock is held while the notice is shown, so none of them begins
+        # before it has been.
+        nonlocal announced
+        with one_at_a_time:
+            if not announced:
+                announced = True
+                announce_third_party_collection(
+                    client.base_url, is_demo=demo_mode_enabled(),
+                )
+
     return _get_digest(
         client,
         since_days=_bounded(
             since_days, default=1, minimum=0, maximum=MAX_SINCE_DAYS,
         ),
-        withheld=withheld,
+        withheld=withheld_digest_sections(),
         forum_posts_withheld=(
             None if "forums" in ACTIVE_CAPABILITIES
             else _needs_capability(_FORUM_NOTIFICATIONS, "forums")
         ),
+        before_protected_read=_announce,
     )
 
 

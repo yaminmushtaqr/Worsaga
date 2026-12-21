@@ -939,6 +939,9 @@ class _ForumWatcher:
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.forum_reads = 0
+        #: Of those, the reads of what people posted, as opposed to the
+        #: forums' names.
+        self.discussion_reads = 0
         self.extra_discussions = []
 
     def get_forums_by_courses(self, course_ids):
@@ -947,6 +950,7 @@ class _ForumWatcher:
 
     def _get_forum_discussions(self, forum_id):
         self.forum_reads += 1
+        self.discussion_reads += 1
         payload = super()._get_forum_discussions(forum_id)
         if self.extra_discussions:
             payload = {
@@ -1172,12 +1176,22 @@ class TestDigestFollowsTheProfile:
     """``digest`` is a way to ask for five things at once, not a way to be
     given three of them without their own capabilities."""
 
+    def _reads(self, client):
+        """How many reads of other people's writing the client has served."""
+        return tuple(
+            getattr(client, counter, None)
+            for counter in (
+                "discussion_reads", "notification_reads", "message_reads",
+            )
+        )
+
     def _digest(self, server, client, **kwargs):
+        """The digest, and what had been read each time the notice was shown."""
         announced = []
         with patch.object(server, "_get_client", return_value=client), \
                 patch.object(
                     server, "announce_third_party_collection",
-                    lambda *a, **k: announced.append(a) or False):
+                    lambda *a, **k: announced.append(self._reads(client)) or False):
             result = server.get_digest(since_days=30, **kwargs)
         return result, announced
 
@@ -1263,7 +1277,63 @@ class TestDigestFollowsTheProfile:
         digest, announced = self._digest(server, _watched_demo())
         assert "withheld" not in digest
         assert digest["updates"] and digest["notifications"] and digest["messages"]
-        assert len(announced) == 1
+        # Once, and ahead of the first of those reads.
+        assert announced == [(0, 0, 0)]
+
+    def _without_a_course_list(self):
+        client = _watched_demo()
+
+        def _unavailable():
+            raise RuntimeError("the course list is unavailable")
+
+        client.get_courses = _unavailable
+        return client
+
+    def _without_a_forum_list(self):
+        client = _watched_demo()
+
+        def _unavailable(course_ids):
+            client.forum_reads += 1
+            raise RuntimeError("the forum list is unavailable")
+
+        client.get_forums_by_courses = _unavailable
+        return client
+
+    @pytest.mark.parametrize("missing", ["course list", "forum list"])
+    def test_the_notice_is_not_spent_on_a_digest_that_read_none_of_it(
+        self, server_with, missing,
+    ):
+        """The forum section starts from the course list and then the
+        forums in it. Without either it asks for no discussion, and a
+        notice shown anyway is recorded as given for a collection that
+        did not happen."""
+        server = server_with("digest,forums")
+        client = (
+            self._without_a_course_list() if missing == "course list"
+            else self._without_a_forum_list()
+        )
+
+        digest, announced = self._digest(server, client)
+
+        assert announced == []
+        assert self._reads(client) == (0, 0, 0)
+        assert digest["updates"] == []
+        if missing == "course list":
+            assert [w for w in digest["warnings"] if w.startswith("updates:")]
+        else:
+            # The forum list was asked for, which is not anybody's post.
+            assert client.forum_reads >= 1
+
+    def test_the_notice_waits_for_the_first_read_that_starts(self, server_with):
+        """No forum read, then a message read: shown once, ahead of that."""
+        server = server_with("digest,forums,messages")
+        client = self._without_a_course_list()
+
+        digest, announced = self._digest(server, client)
+
+        assert announced == [(0, 0, 0)]
+        assert self._reads(client) == (0, 0, 1)
+        assert digest["messages"] and digest["updates"] == []
 
     def test_a_host_given_digest_alone_receives_none_of_it(self, server_with):
         """The same thing, as a real client session is answered."""

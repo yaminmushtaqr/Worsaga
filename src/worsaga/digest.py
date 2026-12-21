@@ -21,6 +21,39 @@ from worsaga.messages import (
 DIGEST_SOURCES = ("deadlines", "assignments", "updates", "notifications", "messages")
 
 
+#: The one request the forum reader makes for what people wrote: a
+#: forum's discussions. What comes before it - the course list, and the
+#: forums' names and descriptions - is not anybody's post.
+_FORUM_POST_REQUEST = "_get_forum_discussions"
+
+
+class _SaysSoBeforeForumPosts:
+    """The client, calling *say_so* ahead of each request for forum posts.
+
+    Everything else is the client's own. The forum reader needs the
+    course list and then the courses' forums before it asks for a single
+    discussion, and either can fail or come back empty; only the reader
+    knows the moment that request begins, and this is how a caller is
+    told at that moment and not on the way in. The reader makes those
+    requests from several threads at once.
+    """
+
+    def __init__(self, client: Any, say_so: Callable[[], None]) -> None:
+        self._client = client
+        self._say_so = say_so
+
+    def __getattr__(self, name: str) -> Any:
+        attribute = getattr(self._client, name)
+        if name != _FORUM_POST_REQUEST:
+            return attribute
+
+        def _request(*args: Any, **kwargs: Any) -> Any:
+            self._say_so()
+            return attribute(*args, **kwargs)
+
+        return _request
+
+
 def _safe_source(
     name: str,
     warnings: list[str],
@@ -43,6 +76,7 @@ def get_digest(
     on_progress: ProgressCallback | None = None,
     withheld: Mapping[str, str] | None = None,
     forum_posts_withheld: str | None = None,
+    before_protected_read: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Return a live digest; partial source failures become warnings.
 
@@ -65,6 +99,17 @@ def get_digest(
     out in front of theirs, so an empty section is never mistaken for a
     quiet week.
 
+    *before_protected_read*, when given, is called immediately before
+    each request for other people's writing - a forum's discussions, the
+    notifications, the messages - and not before that. A caller with
+    something to say once such a read begins says it there, and says
+    nothing for a digest in which none did: a section that is withheld
+    makes no request, and neither does the forum section when the course
+    list or the forum list it starts from cannot be had or holds
+    nothing. It is called once per request, and for the forum section
+    from several threads at once, so a caller that means to act once
+    keeps its own count under a lock.
+
     The enrolled-course list is fetched **once** for the whole digest and
     handed to the three sources that need it. Each of them used to list the
     courses itself, so a digest opened with three identical
@@ -80,7 +125,25 @@ def get_digest(
     }
     left_out: dict[str, str] = dict(not_read)
 
+    def _reading_other_peoples_writing() -> None:
+        if before_protected_read is not None:
+            before_protected_read()
+
+    def _updates() -> list[dict[str, Any]]:
+        # Not on the way in: the reader may still have the course list
+        # to fetch, and the forums to find, and without them it asks for
+        # no discussion at all.
+        reader = client if before_protected_read is None else (
+            _SaysSoBeforeForumPosts(client, before_protected_read)
+        )
+        return get_latest_updates(reader, since_days=since_days, courses=courses)
+
+    def _messages() -> list[dict[str, Any]]:
+        _reading_other_peoples_writing()
+        return get_messages(client, since_days=since_days)
+
     def _notifications() -> list[dict[str, Any]]:
+        _reading_other_peoples_writing()
         if forum_posts_withheld is None:
             return get_notifications(client)
         records, from_forums = get_notifications_without_forum_posts(client)
@@ -101,11 +164,9 @@ def get_digest(
              client, lookahead_days=max(1, since_days), courses=courses,
          )),
         ("assignments", lambda: get_assignments(client, courses=courses)),
-        ("updates", lambda: get_latest_updates(
-            client, since_days=since_days, courses=courses,
-        )),
+        ("updates", _updates),
         ("notifications", _notifications),
-        ("messages", lambda: get_messages(client, since_days=since_days)),
+        ("messages", _messages),
     ]
     collected: dict[str, Any] = {name: [] for name, _ in sources}
     to_read = [(name, fn) for name, fn in sources if name not in not_read]

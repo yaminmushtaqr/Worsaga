@@ -1,5 +1,6 @@
 """Tests for live digest aggregation."""
 
+import threading
 from unittest.mock import patch
 
 import pytest
@@ -114,6 +115,16 @@ class TestWithheldSections:
 
     def _counting(self):
         class _Client(CountingClient):
+            def __init__(self):
+                super().__init__()
+                # The forum reader asks for discussions on several threads.
+                self._one_at_a_time = threading.Lock()
+
+            def _get_forum_discussions(self, forum_id):
+                with self._one_at_a_time:
+                    self._count("get_forum_discussions")
+                return super()._get_forum_discussions(forum_id)
+
             def get_popup_notifications(self, unread_only=False):
                 self._count("get_popup_notifications")
                 return super().get_popup_notifications(unread_only=unread_only)
@@ -123,6 +134,84 @@ class TestWithheldSections:
                 return super().get_messages(since_time=since_time)
 
         return _Client()
+
+    _READS = (
+        "get_forums_by_courses", "get_forum_discussions",
+        "get_popup_notifications", "get_messages",
+    )
+
+    def test_a_caller_is_told_before_each_read_of_other_peoples_writing(self):
+        client = self._counting()
+        told = []
+        one_at_a_time = threading.Lock()
+
+        def _told():
+            with one_at_a_time:
+                told.append(tuple(client.counts.get(name, 0) for name in self._READS))
+
+        get_digest(client, since_days=30, before_protected_read=_told)
+
+        discussions = client.counts["get_forum_discussions"]
+        assert discussions >= 1
+        # Once per request: each forum's discussions, the notifications,
+        # the messages.
+        assert len(told) == discussions + 2
+        # The forum list was read before the first call, and is nobody's
+        # post; no discussion had been asked for yet.
+        assert told[0] == (1, 0, 0, 0)
+        for forums, asked, notifications, messages in told[:discussions]:
+            assert forums == 1 and asked < discussions
+            assert notifications == messages == 0
+        assert told[-2:] == [(1, discussions, 0, 0), (1, discussions, 1, 0)]
+
+    def test_a_caller_is_not_told_of_a_read_that_never_starts(self):
+        """Withheld sections, and a forum section with no course list."""
+        told = []
+        get_digest(
+            self._counting(), since_days=30,
+            withheld={"updates": "x", "notifications": "y", "messages": "z"},
+            before_protected_read=lambda: told.append("read"),
+        )
+        assert told == []
+
+        client = self._counting()
+
+        def _unavailable():
+            raise RuntimeError("the course list is unavailable")
+
+        client.get_courses = _unavailable
+        digest = get_digest(
+            client, since_days=30,
+            withheld={"notifications": "y", "messages": "z"},
+            before_protected_read=lambda: told.append("read"),
+        )
+        assert told == []
+        assert "get_forums_by_courses" not in client.counts
+        assert [w for w in digest["warnings"] if w.startswith("updates:")]
+
+    @pytest.mark.parametrize("forum_list", ["empty", "unavailable"])
+    def test_nor_of_one_whose_forum_list_gives_it_no_forum(self, forum_list):
+        """The courses are there; the forums are not, so no post is asked for."""
+        client = self._counting()
+
+        def _forums(course_ids):
+            client._count("get_forums_by_courses")
+            if forum_list == "unavailable":
+                raise RuntimeError("the forum list is unavailable")
+            return {"forums": []}
+
+        client.get_forums_by_courses = _forums
+        told = []
+        digest = get_digest(
+            client, since_days=30,
+            withheld={"notifications": "y", "messages": "z"},
+            before_protected_read=lambda: told.append("read"),
+        )
+
+        assert told == []
+        assert client.counts["get_forums_by_courses"] >= 1
+        assert "get_forum_discussions" not in client.counts
+        assert digest["updates"] == []
 
     def test_the_default_result_has_the_keys_it_always_had(self):
         digest = get_digest(self._counting(), since_days=30)
