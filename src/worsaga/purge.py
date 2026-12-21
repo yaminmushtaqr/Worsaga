@@ -714,14 +714,20 @@ def _collisions(
     return found
 
 
+#: What two locations made into one file would do to each other, as the
+#: sentence that says so puts it. That sentence quotes the file as an
+#: override spelt it; a caller that must not pass the file on knows the
+#: sentence by these words rather than by a path it may not recognise.
+SAME_FILE_CONSEQUENCE = "so writing or removing either would reach the other"
+
+
 def _collision_text(
     first: tuple[str, str, Path], second: tuple[str, str, Path],
 ) -> str:
     return (
-        f"{first[1]} and {second[1]} are the same file ({second[2]}), so "
-        "writing or removing either would reach the other. Nothing was "
-        "touched. Point the variable that moved one of them at a place of "
-        "its own"
+        f"{first[1]} and {second[1]} are the same file ({second[2]}), "
+        f"{SAME_FILE_CONSEQUENCE}. Nothing was touched. Point the variable "
+        "that moved one of them at a place of its own"
     )
 
 

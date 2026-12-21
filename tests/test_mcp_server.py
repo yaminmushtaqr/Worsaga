@@ -1810,6 +1810,114 @@ class TestUnreadableStores:
         assert _names_no_local_path(result, path, tmp_path)
         assert result["warnings"] == [mcp_server._store_message("index", "newer")]
 
+    @staticmethod
+    def _logged_in_a_session(monkeypatch, caplog, call):
+        """What the store modules log while the server serves *call*.
+
+        Through :func:`worsaga.mcp_server.main`, as a host starts it, so
+        the log is the one a host captures from the server's stderr.
+        """
+        import logging
+
+        monkeypatch.setenv("WORSAGA_DEMO", "1")
+        answers = []
+
+        def _session():
+            with patch.object(mcp_server, "_get_client", return_value=_demo()):
+                answers.append(call())
+
+        monkeypatch.setattr(mcp_server.mcp, "run", _session)
+        with caplog.at_level(logging.DEBUG, logger="worsaga"):
+            caplog.clear()
+            mcp_server.main()
+        (answer,) = answers
+        logged = [
+            record.getMessage() for record in caplog.records
+            if record.name in ("worsaga.sync", "worsaga.textindex", "worsaga.synclock")
+        ]
+        return answer, logged
+
+    @pytest.mark.parametrize("store", ["cache", "index"])
+    def test_what_the_server_logs_of_a_refusal_names_no_place_either(
+        self, tmp_path, monkeypatch, caplog, store,
+    ):
+        """The run logged the store's own sentence, path and all, before
+        the tool put fixed words in the result; a host keeps that log. A
+        call made outside a session still logs it in full, as the command
+        line does."""
+        import logging
+
+        from worsaga.cache import demo_cache_path
+        from worsaga.textindex import demo_index_path
+
+        monkeypatch.setenv("WORSAGA_CACHE_PATH", str(tmp_path / "newer-cache.db"))
+        if store == "cache":
+            path, call = demo_cache_path(), mcp_server.sync_now
+            said = "Nothing was written to the local sync cache"
+        else:
+            path = demo_index_path()
+            call = lambda: mcp_server.build_search_index(max_files=1)  # noqa: E731
+            said = "Nothing was indexed"
+        _store_from_a_newer_worsaga(path)
+
+        answer, logged = self._logged_in_a_session(monkeypatch, caplog, call)
+
+        assert "error_code" in answer or answer["outcome"] == "failed"
+        assert any(line.startswith(said) for line in logged), logged
+        assert _names_no_local_path([answer, logged], path, tmp_path)
+
+        with caplog.at_level(logging.DEBUG, logger="worsaga"):
+            caplog.clear()
+            with patch.object(mcp_server, "_get_client", return_value=_demo()):
+                call()
+        outside = [record.getMessage() for record in caplog.records]
+        assert not _names_no_local_path(outside, path)
+
+    @pytest.mark.parametrize("place", ["/Shared Drive/cache.db", "/cache.db"])
+    def test_a_store_moved_where_no_pattern_sees_a_path_is_not_logged(
+        self, monkeypatch, place,
+    ):
+        """A path at the top of a drive, or under a folder with a space in
+        its name, is no path to a pattern; the store's own file is known
+        however it is spelt."""
+        import logging
+        from pathlib import Path
+
+        monkeypatch.setattr(mcp_server, "default_cache_path", lambda: Path(place))
+        record = logging.LogRecord(
+            "worsaga.sync", logging.WARNING, __file__, 1,
+            "Nothing was written to the local sync cache: %s",
+            (f"the sync cache at {Path(place).as_posix()} was written by a "
+             "newer Worsaga",), None,
+        )
+
+        mcp_server._NoLocalPathInStoreLogs().filter(record)
+
+        said = record.getMessage()
+        assert said.startswith("Nothing was written to the local sync cache: ")
+        assert "cache.db" not in said
+        assert "'worsaga sync'" in said
+
+    def test_what_the_sync_lock_logs_names_no_place(
+        self, tmp_path, monkeypatch, caplog,
+    ):
+        """A lock that cannot be made: a sync somebody asks for runs on
+        without it, and says where it could not be made - in a terminal."""
+        from worsaga import synclock
+
+        def _refused(path, **kwargs):
+            raise PermissionError(13, "Permission denied", str(path))
+
+        monkeypatch.setattr(synclock, "open_new_private_file", _refused)
+        lock = synclock.SyncLock("https://moodle.test.invalid", tmp_path / "cache.db")
+
+        answer, logged = self._logged_in_a_session(monkeypatch, caplog, lock.acquire)
+
+        assert answer is True
+        assert any(line.startswith("could not create the sync lock at") for line in logged), logged
+        assert any("Permission denied" in line for line in logged), logged
+        assert _names_no_local_path(logged, tmp_path)
+
     @pytest.mark.parametrize("kind", ["damaged", "directory"])
     def test_a_sync_or_build_that_cannot_open_its_store_does_not_say_where(
         self, kind, tmp_path, monkeypatch,

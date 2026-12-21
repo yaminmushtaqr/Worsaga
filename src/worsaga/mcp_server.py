@@ -121,6 +121,7 @@ from __future__ import annotations
 
 import functools
 import json
+import logging
 import math
 import os
 import re
@@ -220,6 +221,7 @@ from worsaga.autosync import autosync_platform
 from worsaga.autosync import autosync_status as _autosync_status
 from worsaga.notices import announce_third_party_collection
 from worsaga.principal import PrincipalMismatchError, known_principal
+from worsaga.purge import SAME_FILE_CONSEQUENCE
 from worsaga.redact import (
     RedactingStream,
     cut_to_leave,
@@ -1134,25 +1136,158 @@ _NAMES_A_LOCAL_FILE = (
 _SAYS_IT_IN_FULL = {"cache": "worsaga sync", "index": "worsaga index"}
 
 
+#: What a sync or index result says in place of the sentence for two of
+#: Worsaga's locations made into one file (see :func:`_with_no_local_path`).
+_SHARES_A_FILE = (
+    "{part}: two of Worsaga's locations are set to one file on this "
+    "computer, so writing or removing either would reach the other, and "
+    "neither was touched. Running '{command}' in a terminal names them, and "
+    "'worsaga config' shows where Worsaga keeps its files."
+)
+
+
 def _with_no_local_path(text: str, store: str) -> str:
     """Return *text* with every location named, or fixed words if one is left.
 
     The locations this module knows are named (see
-    :func:`_without_config_locations`). One it does not know - a store
-    that shares the feedback key's file, where the key says which store
-    and where it is - is not cut out, which would depend on how it is
-    spelt, but the whole sentence is replaced. What it was about is kept
-    when it says so before its first colon and that names no place.
+    :func:`_without_config_locations`). One it does not know is not cut
+    out, which would depend on how it is spelt, but the whole sentence is
+    replaced. So is the sentence for two locations made into one file -
+    a store that shares the feedback key's file - whatever it quotes:
+    the file as an override spelt it, ``/index.db`` or a folder with a
+    space in its name, which no pattern for a path can be sure to see.
+    What it was about is kept when it says so before its first colon and
+    that could name no place.
     """
     named = _without_config_locations(text)
-    if not _LOCAL_PATH.search(named):
+    if SAME_FILE_CONSEQUENCE in named:
+        template = _SHARES_A_FILE
+    elif _still_names_a_place(named):
+        template = _NAMES_A_LOCAL_FILE
+    else:
         return named
     part, colon, _ = named.partition(": ")
-    if not colon or _LOCAL_PATH.search(part):
+    if not colon or _may_name_a_place(part) or SAME_FILE_CONSEQUENCE in part:
         part = "part of this run"
-    return _NAMES_A_LOCAL_FILE.format(
+    return template.format(
         part=part, command=_SAYS_IT_IN_FULL.get(store, "worsaga sync"),
     )
+
+
+#: The modules whose log lines say where a sync or an index build keeps
+#: its store and its lock, by the store each is about.
+_STORE_LOGGERS = {
+    "worsaga.sync": "cache",
+    "worsaga.synclock": "cache",
+    "worsaga.textindex": "index",
+}
+
+#: What such a line says, on the server, in place of a value naming a place.
+_NOT_SAID_IN_THE_LOG = (
+    "(not said here, as it names a place on this computer: '{command}' in "
+    "a terminal says it)"
+)
+
+
+def _still_names_a_place(named: str) -> bool:
+    """Whether *named*, every location this module can name named, names one.
+
+    A path the pattern sees, or a store's file or folder however an
+    override spelt it.
+    """
+    return bool(_LOCAL_PATH.search(named)) or any(
+        spelling in named for spelling in _store_spellings()
+    )
+
+
+def _store_spellings() -> list[str]:
+    """Each spelling of the stores' files, and their folders, a message can carry.
+
+    As ``str`` writes it, with the backslashes an operating-system
+    error's ``repr`` doubles, and with forward slashes; demo mode's
+    files beside the real ones.
+    """
+    spellings: list[str] = []
+    for where in (
+        default_cache_path, demo_cache_path, default_index_path, demo_index_path,
+    ):
+        try:
+            path = Path(where())
+        except (OSError, ValueError, TypeError):
+            continue
+        for place in (path, path.parent):
+            for spelling in (
+                str(place), str(place).replace("\\", "\\\\"), place.as_posix(),
+            ):
+                if len(spelling) > 3:
+                    spellings.append(spelling)
+    return spellings
+
+
+def _logged_value(value: Any, store: str) -> Any:
+    """Return one value a store module's log line was given, fit for a host.
+
+    A path is not said. Nor is text that still names a place once every
+    location this module can name is named (:func:`_still_names_a_place`),
+    or the sentence for two locations made into one file. Anything else
+    is kept as it was given.
+    """
+    hidden = _NOT_SAID_IN_THE_LOG.format(command=_SAYS_IT_IN_FULL[store])
+    if isinstance(value, os.PathLike):
+        return hidden
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    text = str(value)
+    named = _without_config_locations(text)
+    if SAME_FILE_CONSEQUENCE in named or _still_names_a_place(named):
+        return hidden
+    return value if named == text else named
+
+
+class _NoLocalPathInStoreLogs(logging.Filter):
+    """Keep this machine's paths out of what a sync or an index build logs.
+
+    A host keeps the server's log as it keeps the results, and a result
+    names no place (:func:`_for_a_host`) where the lines logged on the way
+    to it did: the store's own sentence, a lock's file. Each value a line
+    is given is looked at on its own (:func:`_logged_value`), since the
+    line's own words name no place and are kept. A line given none - one
+    already put together, to strike a secret out of it - is answered as
+    a result's warning is (:func:`_with_no_local_path`).
+
+    On the server, for as long as it serves (:func:`main`). The command
+    line logs all of it, for the person who can open the file.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        store = _STORE_LOGGERS.get(record.name)
+        if store is None:
+            return True
+        args = record.args
+        if isinstance(args, tuple) and args:
+            record.args = tuple(_logged_value(value, store) for value in args)
+        elif isinstance(args, dict) and args:
+            record.args = {
+                key: _logged_value(value, store) for key, value in args.items()
+            }
+        else:
+            record.msg = _with_no_local_path(str(record.msg), store)
+            record.args = None
+        return True
+
+
+def _keep_places_out_of_store_logs() -> Callable[[], None]:
+    """Filter the store modules' log lines until the returned call."""
+    log_filter = _NoLocalPathInStoreLogs()
+    loggers = [logging.getLogger(name) for name in _STORE_LOGGERS]
+    for each in loggers:
+        each.addFilter(log_filter)
+
+    def remove() -> None:
+        for each in loggers:
+            each.removeFilter(log_filter)
+
+    return remove
 
 
 def _for_a_host(result: Any, store: str, client: Any, *, path_key: str) -> Any:
@@ -3580,6 +3715,9 @@ def main() -> None:
     # Logging is filtered before the credential store is read, so a
     # backend that logs while it is asked cannot print what it returns.
     log_redaction = install_log_redaction()
+    # And what a sync or an index build logs names no place on this
+    # machine, as what the tools return does not.
+    unfilter_store_logs = _keep_places_out_of_store_logs()
     original_stderr = sys.stderr
     wrapper = None
     held_before, _client = _client, None
@@ -3625,7 +3763,10 @@ def main() -> None:
                 _client = held_before
             finally:
                 try:
-                    log_redaction.remove()
+                    try:
+                        unfilter_store_logs()
+                    finally:
+                        log_redaction.remove()
                 finally:
                     secrets.release()
     if ending is not None:

@@ -2691,6 +2691,36 @@ class TestWhatASyncSaysAboutTheFeedbackKey:
         assert "coursework" not in said
         assert command in said
 
+    @pytest.mark.parametrize("store, command", [
+        ("cache", "'worsaga sync'"), ("index", "'worsaga index'"),
+    ])
+    def test_two_locations_in_one_file_are_answered_alike_however_spelt(
+        self, store, command,
+    ):
+        """The sentence for two locations made into one file quotes one of
+        them as the override spelt it. A path at the top of a drive, or
+        under a folder with a space in its name, is no path to a pattern,
+        so the sentence is answered in fixed words, whatever it quotes."""
+        from worsaga.purge import _collision_text
+
+        places = [
+            "/index.db", "/Shared Drive/search.db", "\\index.db",
+            r"D:\coursework\search.db", "search.db",
+        ]
+        answers = set()
+        for place in places:
+            warning = "grades: " + _collision_text(
+                ("feedback_key", "the feedback key file", place),
+                ("index", "the search index", place),
+            )
+            said = mcp_server._with_no_local_path(warning, store)
+            assert said.startswith("grades: ")
+            assert place not in said
+            assert "index.db" not in said and "search.db" not in said
+            assert command in said
+            answers.add(said)
+        assert len(answers) == 1
+
 
 class TestACourseArgumentAsAHostSendsIt:
     """Through a real client session, before and after the SDK reads it."""
