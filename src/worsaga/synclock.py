@@ -67,6 +67,7 @@ their own caches are independent by design.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import logging
@@ -428,11 +429,42 @@ class SyncLock:
         except OSError as exc:
             return self._unavailable(exc)
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle = os.fdopen(fd, "w", encoding="utf-8")
+        except OSError as exc:
+            # Not taken over by a file object, so still this one's to close.
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            return self._withdraw(exc)
+        try:
+            with handle:
                 handle.write(payload)
         except OSError as exc:
-            logger.debug("could not describe the sync lock holder: %s", exc)
+            return self._withdraw(exc)
         return "created"
+
+    def _withdraw(self, exc: OSError) -> str:
+        """Remove the lock file just created and not written; unavailable.
+
+        A record that names no owner and no token is not a lock this
+        process holds. :meth:`release` would not remove a file without its
+        token, nothing could tell that the owner had gone, and everything
+        that wanted the lock was turned away as busy until it aged out.
+        The file was created a moment ago by exclusive creation, so it is
+        this process's to remove; left in place, the same age rule clears
+        it in the end.
+        """
+        try:
+            self.path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as unlink_exc:
+            logger.warning(
+                "could not remove the unwritten sync lock at %s: %s. Syncs "
+                "of this site are skipped as busy until it is older than "
+                "%s seconds.",
+                self.path, unlink_exc, self.ttl_seconds,
+            )
+        return self._unavailable(exc)
 
     def _unavailable(self, exc: OSError) -> str:
         """Note why the lock file cannot be created; see :meth:`_settle`."""

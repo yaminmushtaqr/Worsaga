@@ -524,3 +524,56 @@ class TestDegradedFilesystem:
             assert taken is True
         lock.release()
         assert blocker.read_text(encoding="utf-8") == "in the way"
+
+
+class TestALockFileThatCouldNotBeWritten:
+    """Created, and then the record would not go in: a disk that filled up.
+
+    An empty lock file names no owner and carries no token. It was kept
+    as a lock this process held, :meth:`SyncLock.release` would not
+    remove a file without its token, and every later sync of the site was
+    skipped as busy until the file aged out.
+    """
+
+    @staticmethod
+    def _fail(monkeypatch, *, at):
+        real_fdopen = os.fdopen
+
+        def _fdopen(fd, *args, **kwargs):
+            if at == "open":
+                raise OSError(28, "No space left on device")
+            handle = real_fdopen(fd, *args, **kwargs)
+
+            def _write(text):
+                raise OSError(28, "No space left on device")
+
+            handle.write = _write
+            return handle
+
+        monkeypatch.setattr(synclock.os, "fdopen", _fdopen)
+
+    @pytest.mark.parametrize("at", ["open", "write"])
+    def test_it_is_removed_and_the_lock_is_unavailable(
+        self, cache, monkeypatch, at,
+    ):
+        with monkeypatch.context() as patcher:
+            self._fail(patcher, at=at)
+            lock = SyncLock(SITE, cache, required=True)
+            assert lock.acquire() is False
+        assert lock.skipped_reason == SKIPPED_UNAVAILABLE
+        assert "No space left on device" in lock.skip_message()
+        # Removed, which on Windows also needs the descriptor closed.
+        assert not lock.path.exists()
+        assert SyncLock(SITE, cache).acquire() is True
+
+    def test_a_sync_started_by_hand_runs_without_it(self, cache, monkeypatch):
+        with monkeypatch.context() as patcher:
+            self._fail(patcher, at="write")
+            lock = SyncLock(SITE, cache)
+            assert lock.acquire() is True
+            lock.release()
+        assert not lock.path.exists()
+        later = SyncLock(SITE, cache)
+        assert later.acquire() is True
+        assert later.skipped_reason is None
+        later.release()
