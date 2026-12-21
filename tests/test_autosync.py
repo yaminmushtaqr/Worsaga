@@ -1048,6 +1048,77 @@ class TestMacosSuccessIsWhatLaunchdLists:
         assert launchctl.loaded is True
         assert previous.read_bytes() == self.PREVIOUS
 
+    def test_a_new_agent_file_that_cannot_be_written_stops_nothing(
+        self, previous, monkeypatch,
+    ):
+        # A full disk or a read-only folder: the file is replaced in one
+        # step or not at all, so the thirty-minute agent and its file are
+        # untouched, and launchd has nothing to be asked.
+        launchctl = _QuietLaunchctl(loaded=True)
+
+        def _full(path, data):
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(autosync, "_replace_file", _full)
+        with patch.object(autosync, "_run", side_effect=launchctl):
+            result = install_autosync(60)
+        assert result["installed"] is False
+        assert "No space left on device" in result["error"]
+        assert launchctl.calls == []
+        assert launchctl.loaded is True
+        assert previous.read_bytes() == self.PREVIOUS
+        assert "scheduler was not changed" in result["error"]
+        assert "holds the new one" not in result["error"]
+
+    def test_a_folder_that_cannot_be_made_stops_nothing(
+        self, plist, monkeypatch,
+    ):
+        # A first install whose LaunchAgents folder cannot be made: a job
+        # some other install left under the label keeps running.
+        real_mkdir = type(plist).mkdir
+
+        def _mkdir(path, *args, **kwargs):
+            if path == plist.parent:
+                raise PermissionError(13, "Permission denied")
+            return real_mkdir(path, *args, **kwargs)
+
+        monkeypatch.setattr(type(plist), "mkdir", _mkdir)
+        launchctl = _QuietLaunchctl(loaded=True)
+        with patch.object(autosync, "_run", side_effect=launchctl):
+            result = install_autosync(30)
+        assert result["installed"] is False
+        assert "scheduler was not changed" in result["error"]
+        assert launchctl.calls == []
+        assert launchctl.loaded is True
+
+    @pytest.mark.parametrize("reload", ["refused", "accepted"])
+    def test_a_rollback_it_cannot_see_is_not_called_loaded(
+        self, previous, reload,
+    ):
+        # The sixty-minute agent is not taken. Undoing it, launchd's job
+        # listing cannot be read, so whether the thirty-minute agent is
+        # running again is not known, whatever its load said.
+        launchctl = _QuietLaunchctl(loaded=True, loads=[False, True])
+
+        def run(argv, **kwargs):
+            if launchctl.ran("load") and argv[1] == "list":
+                launchctl.calls.append(list(argv))
+                return _fail("Could not list services")
+            if launchctl.ran("load") and argv[1] == "load" and reload == "refused":
+                launchctl.calls.append(list(argv))
+                raise OSError(5, "Input/output error")
+            return launchctl(argv)
+
+        with patch.object(autosync, "_run", side_effect=run):
+            result = install_autosync(60)
+        assert result["installed"] is False
+        assert len(launchctl.ran("load")) == 2
+        assert previous.read_bytes() == self.PREVIOUS
+        assert "put back unchanged" in result["error"]
+        assert "loaded again" not in result["error"]
+        assert "could not be read" in result["error"]
+        assert "next login" in result["error"]
+
     def test_a_reinstall_that_times_out_puts_the_previous_agent_back(
         self, previous,
     ):

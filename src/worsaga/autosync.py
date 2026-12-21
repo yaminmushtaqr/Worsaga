@@ -691,11 +691,15 @@ def _restore_agent(
     except (OSError, subprocess.TimeoutExpired):
         pass
     if state == "unknown":
+        # Whatever the load said: the legacy load exits 0 when it fails,
+        # and without the listing before it, one after it could be naming
+        # a new job that would not unload.
         return (
-            f"{why}; the previous agent file was put back unchanged and "
-            "loaded again, but launchd's job listing could not be read "
-            f"({listing_error}), so which agent it is running cannot be "
-            "confirmed; the previous one runs from the next login"
+            f"{why}; the previous agent file was put back unchanged, but "
+            "whether launchd is running it, or anything, under "
+            f"{MACOS_LABEL} cannot be told, because its job listing could "
+            f"not be read ({listing_error}); the previous one runs from the "
+            "next login"
         )
     after, after_error, _ = _macos_state()
     if after == "installed":
@@ -1049,6 +1053,18 @@ def install_autosync(
             try:
                 plist_path.parent.mkdir(parents=True, exist_ok=True)
                 _replace_file(plist_path, plist.encode("utf-8"))
+            except OSError as exc:
+                # The file is replaced in one step or not at all, and
+                # launchd has not been asked anything yet: an agent loaded
+                # before runs on from its own file. Undoing a later
+                # failure unloads first, which here stopped a working
+                # scheduled sync over a write that never happened.
+                _mark_scheduler_failure(
+                    f"{str(exc) or type(exc).__name__}; the new agent file "
+                    "could not be written, so the scheduler was not changed"
+                )
+                return result
+            try:
                 # A stale agent with the same label must be unloaded first;
                 # failure here just means nothing was loaded.
                 unload = _run(["launchctl", "unload", str(plist_path)])
