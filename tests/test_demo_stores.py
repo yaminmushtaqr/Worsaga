@@ -311,6 +311,44 @@ class TestTheDemoFlagReachesNothingReal:
         assert statuses["config"] == statuses["downloads"] == "skipped"
 
 
+class TestTheMcpToolsAnswerACollisionInTheirOwnWords:
+    """A demo store that overrides made into a real one: refused, path-free."""
+
+    @pytest.mark.parametrize("tool, arguments, store", [
+        ("sync_now", {}, "cache"),
+        ("get_changes", {}, "cache"),
+        ("build_search_index", {"max_files": 1}, "index"),
+        ("search_text", {"query": "elasticity"}, "index"),
+    ])
+    def test_a_demo_store_that_is_also_a_real_one(
+        self, tool, arguments, store, tmp_path, monkeypatch,
+    ):
+        pytest.importorskip("mcp")
+        from unittest.mock import patch
+
+        from worsaga import mcp_server
+
+        # Demo's sibling of one store is the other, real, store.
+        if store == "cache":
+            monkeypatch.setenv("WORSAGA_CACHE_PATH", str(tmp_path / "c.db"))
+            monkeypatch.setenv("WORSAGA_INDEX_PATH", str(tmp_path / "c-demo.db"))
+        else:
+            monkeypatch.setenv("WORSAGA_INDEX_PATH", str(tmp_path / "s.db"))
+            monkeypatch.setenv("WORSAGA_CACHE_PATH", str(tmp_path / "s-demo.db"))
+        monkeypatch.setenv("WORSAGA_DEMO", "1")
+
+        with patch.object(
+            mcp_server, "_get_client", return_value=DemoMoodleClient(),
+        ):
+            answer = getattr(mcp_server, tool)(**arguments)
+
+        if isinstance(answer, list):
+            answer = answer[0]
+        assert answer == mcp_server._store_problem(store, "unopenable")
+        assert str(tmp_path) not in json.dumps(answer)
+        assert not list(tmp_path.glob("*.db"))
+
+
 class TestOneRuleForBothStores:
     def test_the_cache_and_the_index_derive_their_sibling_the_same_way(
         self, tmp_path,

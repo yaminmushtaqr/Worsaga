@@ -300,6 +300,16 @@ class StoreRefusedError(RuntimeError):
     """
 
 
+class StoreCollisionError(StoreRefusedError):
+    """Raised when demo mode's store is, by overrides, another location's file.
+
+    A refusal of its own kind, because it is about neither a newer
+    format nor a file that cannot be read: two locations are one file,
+    and the message says which, by path. A caller that must not pass a
+    path on answers it in its own words.
+    """
+
+
 class StoreUnreadableError(StoreRefusedError):
     """Raised when a store's version marker could not be read at all.
 
@@ -854,7 +864,7 @@ def demo_routed_path(
 
     A sibling that overrides have made into another of Worsaga's files —
     ``WORSAGA_INDEX_PATH`` naming what is also the cache's demo sibling,
-    say — is refused with :class:`StoreRefusedError` before anything
+    say — is refused with :class:`StoreCollisionError` before anything
     opens it: demo mode must never write fabricated rows into a real
     store, nor have a demo purge remove one.
     """
@@ -867,7 +877,7 @@ def demo_routed_path(
 
     refusal = demo_store_refusal(chosen)
     if refusal is not None:
-        raise StoreRefusedError(refusal)
+        raise StoreCollisionError(refusal)
     return chosen
 
 

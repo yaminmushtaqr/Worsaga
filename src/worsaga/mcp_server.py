@@ -137,6 +137,7 @@ from worsaga.assignments import get_assignment_status as _get_assignment_status
 from worsaga.assignments import get_assignments as _get_assignments
 from worsaga.cache import SCHEMA_VERSION as _CACHE_SCHEMA_VERSION
 from worsaga.cache import (
+    StoreCollisionError,
     StoreRefusedError,
     StoreUnreadableError,
     default_cache_path,
@@ -2372,7 +2373,9 @@ def sync_now(
         # refusal to send a request that would change something on
         # Moodle. Never reworded into a problem with a local file.
         raise
-    except StoreUnreadableError:
+    except (StoreUnreadableError, StoreCollisionError):
+        # A collision is two locations that overrides made into one file:
+        # not a newer format, and its own sentence names both by path.
         return _store_problem("cache", "unopenable")
     except StoreRefusedError:
         return _store_problem("cache", "newer")
@@ -2551,8 +2554,9 @@ def get_changes(
             # from what it holds.
             principal=known_principal(client),
         )
-    except (StoreUnreadableError, sqlite3.Error, OSError):
-        # The cache says so itself when it cannot read the file. For the
+    except (StoreUnreadableError, StoreCollisionError, sqlite3.Error, OSError):
+        # The cache says so itself when it cannot read the file, or when
+        # demo mode's file is, by overrides, another location's. For the
         # rest: nothing else happens in that call, no request and no
         # other file, so a database or filesystem error is the cache.
         return [_store_problem("cache", "unopenable")]
@@ -2678,10 +2682,11 @@ def build_search_index(
         return _store_problem("index", "other_account")
     except TextIndexError as exc:
         return _index_problem(client, exc)
-    except StoreUnreadableError:
+    except (StoreUnreadableError, StoreCollisionError):
         # The shared store layer's own exceptions, which the index wraps
         # in its own on the way out. One that arrives unwrapped is still
-        # the index failing, and its text names the file.
+        # the index failing, and its text names the file; a collision
+        # names two.
         return _store_problem("index", "unopenable")
     except StoreRefusedError:
         return _store_problem("index", "newer")
@@ -2789,10 +2794,11 @@ def search_text(
         return _store_problem("index", "other_account")
     except TextIndexError as exc:
         return _index_problem(client, exc)
-    except (sqlite3.Error, OSError):
+    except (StoreCollisionError, sqlite3.Error, OSError):
         # The course filter was resolved above; all that is left in this
         # call is opening the index and asking it, so a database or
-        # filesystem error here is the index itself.
+        # filesystem error here is the index itself, and so is demo
+        # mode's index being, by overrides, another location's file.
         return _store_problem("index", "unopenable")
 
 
