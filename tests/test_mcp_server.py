@@ -1245,21 +1245,40 @@ def _file_digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _one_separator(text):
+    """*text* with every run of path separators written as one ``/``."""
+    import re
+
+    return re.sub(r"[\\/]+", "/", text)
+
+
 def _names_no_local_path(value, *roots):
     """Whether nothing in *value* spells a path under any of *roots*.
 
-    Each root is tried as given and resolved, since the two differ where
-    the temporary directory sits behind a symbolic link.
+    Spelling is the whole difficulty. The same path is written with one
+    backslash by ``str``, with two by the ``repr`` an operating-system
+    error quotes its file name in, with four once that has been through
+    ``json.dumps``, and with forward slashes elsewhere. So separators are
+    compared as separators: every run of them, on both sides, counts as
+    one. Each root is tried as given and resolved, since the two differ
+    where the temporary directory sits behind a symbolic link.
     """
-    rendered = json.dumps(value, default=str)
-    spellings = set()
-    for root in roots:
-        for path in (root, root.resolve()):
-            spellings.add(str(path))
-            spellings.add(path.as_posix())
-            # The form a path takes once it has been through json.dumps.
-            spellings.add(json.dumps(str(path))[1:-1])
+    rendered = _one_separator(json.dumps(value, default=str))
+    spellings = {
+        _one_separator(str(path))
+        for root in roots for path in (root, root.resolve())
+    }
     return not any(spelling in rendered for spelling in spellings)
+
+
+def _denied(target, *args, **kwargs):
+    """Refuse *target* the way the operating system does.
+
+    A real ``PermissionError`` carrying the file name, so its text is the
+    system's own rendering: the name in quotes, by ``repr``, which on
+    Windows writes every backslash twice.
+    """
+    raise PermissionError(13, "Permission denied", str(target))
 
 
 #: The default tools that open a store, with the variable that places the
@@ -1269,6 +1288,42 @@ _STORE_TOOLS = [
     ("search_text", {"query": "elasticity"}, "WORSAGA_INDEX_PATH",
      "index_unavailable"),
 ]
+
+#: The two tools that write a store, the store each writes, and its code.
+_STORE_WRITERS = [
+    ("sync_now", {}, "cache", "cache_unavailable"),
+    ("build_search_index", {"max_files": 1}, "index", "index_unavailable"),
+]
+
+
+class TestThePathCheckItself:
+    """The assertion the tests below lean on has to see every spelling.
+
+    It once compared a handful of fixed spellings, and passed results
+    that carried the path in the one an operating-system error uses.
+    """
+
+    def test_it_sees_the_spelling_an_operating_system_error_uses(self, tmp_path):
+        path = tmp_path / "cache.db"
+        as_the_system_says_it = str(PermissionError(13, "Permission denied", str(path)))
+        assert repr(str(path)) in as_the_system_says_it
+
+        assert not _names_no_local_path(as_the_system_says_it, tmp_path)
+        assert not _names_no_local_path({"warnings": [as_the_system_says_it]}, path)
+
+    @pytest.mark.parametrize("spell", [
+        str,
+        lambda path: path.as_posix(),
+        lambda path: str(path).replace("\\", "\\\\"),
+        lambda path: json.dumps(json.dumps(str(path))),
+    ])
+    def test_it_sees_the_others(self, spell, tmp_path):
+        assert not _names_no_local_path([f"at {spell(tmp_path / 'x.db')}"], tmp_path)
+
+    def test_it_passes_what_names_no_place(self, tmp_path):
+        assert _names_no_local_path(
+            {"error": "Run 'worsaga config' to see where the file is."}, tmp_path,
+        )
 
 
 class TestUnreadableStores:
@@ -1355,9 +1410,6 @@ class TestUnreadableStores:
     ):
         path = tmp_path / "locked.db"
         monkeypatch.setenv(variable, str(path))
-
-        def _denied(target, **kwargs):
-            raise PermissionError(13, "Permission denied", str(target))
 
         # Both stores are opened through the one helper that makes the
         # file private first, and that is where a file this user may not
@@ -1493,6 +1545,7 @@ class TestUnreadableStores:
         refusal = " ".join(result["warnings"])
         assert "newer Worsaga" in refusal and "'worsaga config'" in refusal
         assert _names_no_local_path(result, path, tmp_path)
+        assert result["warnings"] == [mcp_server._store_message("cache", "newer")]
 
     def test_a_build_a_newer_index_refuses_does_not_say_where_the_index_is(
         self, tmp_path, monkeypatch,
@@ -1511,6 +1564,7 @@ class TestUnreadableStores:
         refusal = " ".join(result["warnings"])
         assert "newer Worsaga" in refusal and "'worsaga config'" in refusal
         assert _names_no_local_path(result, path, tmp_path)
+        assert result["warnings"] == [mcp_server._store_message("index", "newer")]
 
     @pytest.mark.parametrize("kind", ["damaged", "directory"])
     def test_a_sync_or_build_that_cannot_open_its_store_does_not_say_where(
@@ -1540,6 +1594,158 @@ class TestUnreadableStores:
             assert not {"cache_path", "index_path"} & set(result)
             assert "'worsaga config'" in " ".join(result["warnings"])
             assert _names_no_local_path(result, tmp_path)
+
+    def _write(self, name, arguments):
+        with patch.object(mcp_server, "_get_client", return_value=_demo()):
+            return getattr(mcp_server, name)(**arguments)
+
+    @pytest.mark.parametrize("name,arguments,store,code", _STORE_WRITERS)
+    def test_a_refusal_in_the_systems_words_is_replaced_and_not_trimmed(
+        self, name, arguments, store, code, tmp_path, monkeypatch,
+    ):
+        """The look at the store is refused by the operating system.
+
+        The store reports that with its path and then the system's own
+        sentence, which quotes the path again in another spelling. Taking
+        the first spelling out left the second in the result.
+        """
+        monkeypatch.setenv("WORSAGA_CACHE_PATH", str(tmp_path / "cache.db"))
+
+        with patch("worsaga.cache._open_read_only", _denied):
+            result = self._write(name, arguments)
+
+        assert result["outcome"] == "failed" and result["write_refused"] is True
+        assert not {"cache_path", "index_path"} & set(result)
+        assert _names_no_local_path(result, tmp_path)
+        assert result["warnings"] == [
+            mcp_server._store_message(store, "unopenable"),
+        ]
+
+    def _assert_refused_run(self, result, store, *roots):
+        """A run the store took nothing from, said in this server's words."""
+        assert result["outcome"] == "failed" and result["write_refused"] is True
+        assert not {"cache_path", "index_path"} & set(result)
+        assert result["warnings"] == [
+            mcp_server._store_message(store, "unopenable"),
+        ]
+        assert _names_no_local_path(result, *roots)
+
+    @pytest.mark.parametrize("name,arguments,store,code", _STORE_WRITERS)
+    def test_a_store_that_cannot_be_created_is_an_answer(
+        self, name, arguments, store, code, tmp_path, monkeypatch,
+    ):
+        """No store yet, and nowhere to put one: its folder is a file.
+
+        The look before the run sees that a path through a file can never
+        be created, so the run takes nothing - and says so without the
+        path the store's own sentence quotes.
+        """
+        from worsaga.cache import demo_cache_path
+        from worsaga.textindex import demo_index_path
+
+        in_the_way = tmp_path / "not-a-folder"
+        in_the_way.write_text("a file where the folder should be")
+        monkeypatch.setenv("WORSAGA_CACHE_PATH", str(in_the_way / "cache.db"))
+        monkeypatch.setenv("WORSAGA_INDEX_PATH", str(in_the_way / "search.db"))
+        assert not demo_index_path().exists()
+        assert not demo_cache_path().exists()
+
+        answer = self._write(name, arguments)
+
+        self._assert_refused_run(answer, store, in_the_way, tmp_path)
+        assert in_the_way.read_text() == "a file where the folder should be"
+
+    @pytest.mark.parametrize("name,arguments,store,code", _STORE_WRITERS)
+    def test_a_folder_this_user_may_not_write_to_is_an_answer(
+        self, name, arguments, store, code, tmp_path, monkeypatch,
+    ):
+        """No store yet, and creating one is refused.
+
+        The look finds nothing against a store that is not there, so the
+        failure comes from creating it, in the system's words with the
+        path in them. The sync reports a run the cache took nothing from;
+        the build, which raises it, an index that could not be opened or
+        created.
+        """
+        monkeypatch.setenv("WORSAGA_CACHE_PATH", str(tmp_path / "cache.db"))
+
+        with patch("worsaga.cache.ensure_private_file", _denied):
+            answer = self._write(name, arguments)
+
+        if name == "sync_now":
+            self._assert_refused_run(answer, store, tmp_path)
+        else:
+            self._assert_plain_refusal(
+                answer, tmp_path, code=code, says="could not be opened or created",
+            )
+
+    @pytest.mark.parametrize("name,arguments,store,code", _STORE_WRITERS)
+    def test_a_refused_write_to_moodle_is_never_reworded(
+        self, name, arguments, store, code,
+    ):
+        """It is a ``PermissionError`` by inheritance, and not about a file."""
+        from worsaga.client import MoodleWriteAttemptError
+
+        def _refuse(*args, **kwargs):
+            raise MoodleWriteAttemptError("mod_forum_add_discussion is not read-only")
+
+        seam = "_run_sync" if name == "sync_now" else "_build_text_index"
+        with patch.object(mcp_server, seam, _refuse):
+            with pytest.raises(MoodleWriteAttemptError):
+                self._write(name, arguments)
+
+    def test_a_locked_index_is_not_called_a_newer_one(self, tmp_path, monkeypatch):
+        """A search and the look at the marker fail alike on a held lock.
+
+        Asking only whether the index would refuse a write, and reading
+        any yes as "a newer Worsaga wrote this", told the user to upgrade
+        when the answer was to wait.
+        """
+        import sqlite3
+
+        from worsaga.textindex import TextIndexError
+
+        def _locked(*args, **kwargs):
+            raise TextIndexError("search failed: database is locked")
+
+        def _look(path):
+            raise sqlite3.OperationalError("database is locked")
+
+        with patch.object(mcp_server, "_search_text_index", _locked), \
+             patch("worsaga.cache._open_read_only", _look):
+            error = self._call("search_text", {"query": "elasticity"})
+
+        self._assert_plain_refusal(
+            error, tmp_path, code="index_unavailable", says="could not be opened",
+        )
+        assert "newer Worsaga" not in error["error"]
+
+    def test_an_index_that_changed_after_it_failed_still_names_no_file(
+        self, tmp_path, monkeypatch,
+    ):
+        """The failure was a newer index; by the look, the file is gone.
+
+        The look then has nothing against the index, and the failure's
+        own sentence - the only account left - quotes the path.
+        """
+        from worsaga.textindex import TextIndexError, demo_index_path
+
+        path = demo_index_path()
+        assert not path.exists()
+
+        def _newer_then_gone(*args, **kwargs):
+            raise TextIndexError(
+                f"the search index at {path} was written by a newer Worsaga "
+                "than this one and does not hold the tables this build reads."
+            )
+
+        with patch.object(mcp_server, "_search_text_index", _newer_then_gone), \
+             patch.object(mcp_server, "_get_client", return_value=_demo()):
+            error = mcp_server.search_text("elasticity")
+
+        self._assert_plain_refusal(
+            error, path, code="index_unavailable", says="could not be opened",
+        )
 
     def test_a_working_sync_and_search_do_not_say_where_the_stores_are(
         self, tmp_path,

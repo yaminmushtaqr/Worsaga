@@ -1452,6 +1452,55 @@ class TestForumPostsInNotifications:
         assert "Question 4" not in received and "A. Student" not in received
 
 
+class TestWhatAHostIsToldAboutAStoreAWriterCannotUse:
+    """``sync_now`` and ``build_search_index`` through a real client
+    session, on a store the operating system will not let them have."""
+
+    @pytest.mark.parametrize("name,arguments,code", [
+        ("sync_now", {}, "cache_unavailable"),
+        ("build_search_index", {"max_files": 1}, "index_unavailable"),
+    ])
+    def test_it_is_an_answer_and_names_no_file(
+        self, name, arguments, code, server_with, tmp_path, monkeypatch,
+    ):
+        from test_mcp_server import (
+            _denied, _names_no_local_path, call_through_a_client,
+        )
+        from worsaga.demo import DemoMoodleClient
+
+        server = server_with("sync,index")
+        monkeypatch.setenv("WORSAGA_CACHE_PATH", str(tmp_path / "cache.db"))
+
+        with patch.object(server, "_get_client", return_value=DemoMoodleClient()):
+            # Creating the store is refused: the build raises, and the
+            # sync reports a run the cache took nothing from.
+            with patch("worsaga.cache.ensure_private_file", _denied):
+                raised = call_through_a_client(server, name, arguments)
+            # Looking at it is refused: the run reports a refusal.
+            with patch("worsaga.cache._open_read_only", _denied):
+                refused = call_through_a_client(server, name, arguments)
+
+        assert raised.isError is False and refused.isError is False
+        error = raised.structuredContent
+        if name == "sync_now":
+            assert error["write_refused"] is True
+            assert error["warnings"] == [
+                server._store_message("cache", "unopenable"),
+            ]
+        else:
+            assert set(error) == {"error", "error_code"}
+            assert error["error_code"] == code
+            assert "could not be opened or created" in error["error"]
+        told = refused.structuredContent
+        assert told["outcome"] == "failed" and told["write_refused"] is True
+        assert len(told["warnings"]) == 1
+        for result in (raised, refused):
+            assert _names_no_local_path(
+                [result.structuredContent, [b.text for b in result.content]],
+                tmp_path,
+            )
+
+
 class TestACategoryNameIsNeverSentBack:
     """What was typed where a category belongs is answered, not repeated.
 
