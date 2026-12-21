@@ -1505,13 +1505,23 @@ def get_digest(since_days: int = 1) -> dict[str, Any]:
         # forum. The forum reads start on several threads at once; the
         # lock is held while the notice is shown, so none of them begins
         # before it has been.
+        #
+        # This runs as part of the read, and a notice that cannot be
+        # printed - the host has closed this server's error stream - is
+        # no reason to skip it: the notice tells the person, it does not
+        # ask them. Nor is it spent. It was not recorded either, so it is
+        # tried again before the next read, and owed to a later call.
         nonlocal announced
         with one_at_a_time:
-            if not announced:
-                announced = True
+            if announced:
+                return
+            try:
                 announce_third_party_collection(
                     client.base_url, is_demo=demo_mode_enabled(),
                 )
+            except (OSError, ValueError):
+                return
+            announced = True
 
     return _get_digest(
         client,

@@ -1,6 +1,8 @@
 """Tests for live digest aggregation."""
 
+import json
 import threading
+import urllib.parse
 from unittest.mock import patch
 
 import pytest
@@ -304,3 +306,74 @@ class TestWithheldSections:
         )
         assert digest["notifications"]
         assert "withheld" not in digest
+
+
+class _Reply:
+    """What the client's transport hands back: one JSON body."""
+
+    def __init__(self, body):
+        self._body = json.dumps(body).encode()
+        self.headers = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def read(self, size=None):
+        return self._body if size is None else self._body[:size]
+
+
+class TestTheUserIdComesBeforeTheNotice:
+    """Notifications and messages are asked for by user id, and a real
+    client looks that up from the site first, by a request of its own
+    that can fail. A caller told before that lookup was told of a read
+    that never started."""
+
+    def _digest(self, *, site_answers):
+        from worsaga.client import MoodleClient
+        from worsaga.config import MoodleConfig
+
+        asked, told = [], []
+
+        def _transport(request, timeout=30):
+            wsfunction = urllib.parse.parse_qs(request.data.decode())["wsfunction"][0]
+            asked.append(wsfunction)
+            if wsfunction == "core_webservice_get_site_info":
+                return _Reply(site_answers)
+            return _Reply({"notifications": [], "messages": []})
+
+        client = MoodleClient(config=MoodleConfig(
+            url="https://moodle.example.com", token="fake", userid=1,
+        ))
+        with patch("worsaga.client._open_url", side_effect=_transport):
+            digest = get_digest(
+                client, since_days=1, withheld={"updates": "not here"},
+                before_protected_read=lambda: told.append(list(asked)),
+            )
+        return digest, asked, told
+
+    def test_a_site_that_will_not_say_who_is_asking_reads_none_of_it(self):
+        digest, asked, told = self._digest(site_answers={
+            "exception": "moodle_exception", "errorcode": "unavailable",
+            "message": "The site is not answering for now",
+        })
+
+        assert told == []
+        assert "message_popup_get_popup_notifications" not in asked
+        assert "core_message_get_messages" not in asked
+        assert [
+            w.split(":")[0] for w in digest["warnings"]
+            if w.startswith(("notifications:", "messages:"))
+        ] == ["notifications", "messages"]
+
+    def test_once_it_has_said_the_caller_is_told_just_before_each_request(self):
+        _, asked, told = self._digest(site_answers={"userid": 1})
+
+        reads = [
+            asked.index("message_popup_get_popup_notifications"),
+            asked.index("core_message_get_messages"),
+        ]
+        assert [len(before) for before in told] == reads
+        assert all("core_webservice_get_site_info" in before for before in told)

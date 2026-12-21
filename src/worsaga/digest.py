@@ -106,9 +106,15 @@ def get_digest(
     nothing for a digest in which none did: a section that is withheld
     makes no request, and neither does the forum section when the course
     list or the forum list it starts from cannot be had or holds
-    nothing. It is called once per request, and for the forum section
-    from several threads at once, so a caller that means to act once
-    keeps its own count under a lock.
+    nothing, nor the notifications or the messages when the user id they
+    are asked for by cannot be had. It is called once per request, and
+    for the forum section from several threads at once, so a caller that
+    means to act once keeps its own count under a lock.
+
+    It is called as part of the read, so an exception it raises is that
+    read's failure: the forum reader skips that forum, and the other two
+    sections become a warning. A caller whose own step can fail for a
+    reason that is no reason to skip the read handles that itself.
 
     The enrolled-course list is fetched **once** for the whole digest and
     handed to the three sources that need it. Each of them used to list the
@@ -126,8 +132,15 @@ def get_digest(
     left_out: dict[str, str] = dict(not_read)
 
     def _reading_other_peoples_writing() -> None:
-        if before_protected_read is not None:
-            before_protected_read()
+        if before_protected_read is None:
+            return
+        # Notifications and messages are asked for by user id, and a
+        # real client looks that up from the site first, by a request of
+        # its own that can fail. Looked up here, so that the caller is
+        # told only once nothing stands between it and the read. A
+        # client with no such lookup has nothing to settle.
+        getattr(client, "userid", None)
+        before_protected_read()
 
     def _updates() -> list[dict[str, Any]]:
         # Not on the way in: the reader may still have the course list

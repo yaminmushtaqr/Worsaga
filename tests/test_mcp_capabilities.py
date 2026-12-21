@@ -1361,6 +1361,58 @@ class TestDigestFollowsTheProfile:
         assert self._reads(client) == (0, 0, 1)
         assert digest["messages"] and digest["updates"] == []
 
+    def test_a_notice_that_cannot_be_shown_costs_no_read(self, server_with):
+        """The host has closed this server's error stream, so the notice
+        cannot be printed. That is no failure of Moodle's: the forum read
+        it was shown ahead of went down with it, and the rest went ahead
+        with the notice counted as given, though it was never shown."""
+        server = server_with("all")
+        expected = _watched_demo()
+        as_usual, _ = self._digest(server, expected)
+
+        client = _watched_demo()
+        tried = []
+
+        def _closed_stream(*args, **kwargs):
+            tried.append(self._reads(client))
+            raise BrokenPipeError(32, "Broken pipe")
+
+        with patch.object(server, "_get_client", return_value=client), \
+                patch.object(
+                    server, "announce_third_party_collection", _closed_stream):
+            digest = server.get_digest(since_days=30)
+
+        assert self._reads(client) == self._reads(expected)
+        for section in ("updates", "notifications", "messages"):
+            assert digest[section] == as_usual[section], section
+        assert digest["warnings"] == []
+        # Not shown, so not spent: it is tried again before each read.
+        assert len(tried) == client.discussion_reads + 2
+
+    def test_a_notice_that_failed_is_shown_at_the_next_read_and_then_not_again(
+        self, server_with,
+    ):
+        server = server_with("digest,notifications,messages")
+        client = _watched_demo()
+        shown = []
+
+        def _fails_the_first_time(*args, **kwargs):
+            if not shown:
+                shown.append("failed")
+                raise ValueError("I/O operation on closed file.")
+            shown.append(self._reads(client))
+            return True
+
+        with patch.object(server, "_get_client", return_value=client), \
+                patch.object(
+                    server, "announce_third_party_collection",
+                    _fails_the_first_time):
+            digest = server.get_digest(since_days=30)
+
+        assert shown == ["failed", (0, 1, 0)]
+        assert digest["notifications"] and digest["messages"]
+        assert digest["warnings"] == []
+
     def test_a_host_given_digest_alone_receives_none_of_it(self, server_with):
         """The same thing, as a real client session is answered."""
         from test_mcp_server import call_through_a_client
