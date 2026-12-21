@@ -748,6 +748,65 @@ class TestTheKeyFileIsALocationLikeAnyOther:
         assert moved.read_bytes() == before
 
 
+class TestTheRunRemovesOnlyTheKeyThePreviewListed:
+    """``purge --config --yes`` carries out its listing, key entries included."""
+
+    def _config(self, entry, *, token=None):
+        content = {
+            "url": SITE, "userid": USERID, "token_store": "keyring",
+            "token_entry": {"service": entry[0], "username": entry[1]},
+        }
+        if token:
+            content["token"] = token
+        path = Path(config.DEFAULT_CONFIG_PATH)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(content))
+
+    def test_a_key_made_after_the_preview_is_left_and_named(
+        self, memory_store, monkeypatch, capsys,
+    ):
+        from worsaga import purge
+        from worsaga.cli import _print_purge
+
+        token_entry, key_entry = TestTheKeyInTheCredentialStore()._pointing(monkeypatch)
+        memory_store.entries[token_entry] = TestTheKeyInTheCredentialStore.TOKEN
+        preview = purge.preview_purge(["config"])
+        config.load_feedback_key()  # a sync, in between
+
+        result = purge.run_purge(preview)
+
+        target = next(t for t in result["targets"] if t["name"] == "config")
+        assert target["status"] == "refused"
+        assert "it would also remove the feedback key from" in target["error"]
+        assert token_entry in memory_store.entries
+        assert key_entry in memory_store.entries
+        _print_purge(result)
+        out = " ".join(capsys.readouterr().out.split())
+        assert "not attempted: the stored token in" in out
+        assert "removed the stored token" not in out
+
+    def test_another_accounts_key_is_not_taken_for_the_one_listed(
+        self, memory_store, monkeypatch,
+    ):
+        from worsaga import purge
+
+        monkeypatch.delenv("WORSAGA_TOKEN")
+        mine = credstore.entry_name(SITE, USERID)
+        theirs = credstore.entry_name(SITE, USERID + 1)
+        for entry, digit in ((mine, "a"), (theirs, "b")):
+            memory_store.entries[credstore.key_entry_name(*entry)] = digit * 64
+        self._config(mine, token="plain-token-in-the-file")
+        preview = purge.preview_purge(["config"])
+        self._config(theirs, token="plain-token-in-the-file")
+
+        result = purge.run_purge(preview)
+
+        target = next(t for t in result["targets"] if t["name"] == "config")
+        assert target["status"] == "refused"
+        assert credstore.key_entry_name(*theirs) in memory_store.entries
+        assert credstore.key_entry_name(*mine) in memory_store.entries
+
+
 class TestAKeyEntryALogoutCouldNotRemove:
     """Its entry is found from the config file's note, so the note stays."""
 

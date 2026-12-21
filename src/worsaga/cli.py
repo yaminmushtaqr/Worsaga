@@ -4152,19 +4152,27 @@ def _purge_action_line(
             )
         return f"deleted {action.get('files_deleted', 0)} file(s)"
     if "remove_token" in action:
-        if done:
+        if not done:
+            return (
+                f"would remove the stored token from {action['remove_token']} "
+                "(the site address stays)"
+            )
+        if result == "removed":
             return (
                 f"removed the stored token from {action['remove_token']} "
                 "(the site address was kept)"
             )
-        return (
-            f"would remove the stored token from {action['remove_token']} "
-            "(the site address stays)"
-        )
+        if result == "not attempted":
+            return f"not attempted: the stored token in {action['remove_token']}"
+        return f"not removed: the stored token in {action['remove_token']}{failed}"
     if "remove_key" in action:
-        if done:
+        if not done:
+            return f"would remove the feedback key from {action['remove_key']}"
+        if result == "removed":
             return f"removed the feedback key from {action['remove_key']}"
-        return f"would remove the feedback key from {action['remove_key']}"
+        if result == "not attempted":
+            return f"not attempted: the feedback key in {action['remove_key']}"
+        return f"not removed: the feedback key in {action['remove_key']}{failed}"
     if "remove_dir" in action:
         if not done:
             return (

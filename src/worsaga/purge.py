@@ -2645,12 +2645,33 @@ def _token_actions(decision: dict[str, Any]) -> list[dict[str, Any]]:
     return actions
 
 
+#: Every verb a token target's actions are made of, as :func:`_action_key`
+#: tells them apart.
+_TOKEN_VERBS = ("remove_token", "remove_key", "delete", "delete_tree", "remove_dir")
+
+
 def _action_key(action: dict[str, Any]) -> tuple[str, str]:
-    """What makes two actions the same one: the verb and what it acts on."""
-    for verb in ("remove_token", "delete", "delete_tree", "remove_dir"):
+    """What makes two actions the same one: the verb and what it acts on.
+
+    An action with no verb known here is never the same as another, so
+    one the preview did not list cannot be taken for one it did.
+    """
+    for verb in _TOKEN_VERBS:
         if verb in action:
             return verb, os.path.normcase(str(action[verb]))
-    return "", ""
+    return "unknown", repr(sorted(action.items()))
+
+
+def _action_text(action: dict[str, Any]) -> str:
+    """Name what one of a logout's actions removes, for a sentence."""
+    if "remove_key" in action:
+        return f"the feedback key from {action['remove_key']}"
+    if "remove_token" in action:
+        return f"the stored token from {action['remove_token']}"
+    for verb in _TOKEN_VERBS:
+        if verb in action:
+            return str(action[verb])
+    return action.get("what") or "something it did not list"
 
 
 def _config_target(
@@ -2900,7 +2921,8 @@ def preview_purge(
     from :func:`run_purge`, was) done. Each action is a dict with one
     verb key — ``delete`` (a file), ``delete_tree`` (a directory's
     contents), ``delete_rows`` (one account's rows in a store that keeps
-    others), ``vacuum``, ``remove_token``, ``remove_dir`` — and a
+    others), ``vacuum``, ``remove_token``, ``remove_key`` (the feedback
+    key's credential-store entry), ``remove_dir`` — and a
     ``target`` naming the entry of ``targets`` it belongs to. ``targets``
     carries the detail a person wants first: each location, its size,
     what it holds per account, what stays and which flag would remove
@@ -3420,7 +3442,7 @@ def _purge_token(
     ]
     if decision["refusal"] or unlisted:
         why = decision["refusal"] or (
-            f"it would also remove {unlisted[0].get('delete') or unlisted[0].get('remove_token')}"
+            f"it would also remove {_action_text(unlisted[0])}"
         )
         target.update(status="refused", error=(
             f"the stored token is not what the preview showed: "
