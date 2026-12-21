@@ -575,6 +575,27 @@ written to disk.
 If multiple materials match, you get a structured candidate list with indices
 to pick from (`--index 0`).
 
+Worsaga never opens, runs or previews what it saves. A downloads folder is
+still a place where files get opened sooner or later, so the MCP server will
+not save a file that acts when it is opened unless you allow it: a program
+or installer, a script the system runs when it is opened (batch files,
+PowerShell, Windows Script Host, Python, macOS `.command`), a shortcut or
+launcher, an Office file with macros (`.docm`, `.xlsm`, `.pptm`, ...) or a
+disk image (`.iso`, `.dmg`, ...). A file is judged by its name and by the
+type the site declares for it, and either is enough. `download_material`
+answers `error_code: "download_refused"` with the kind in `reason`, and
+`extract_material` refuses such a file the same way when it would otherwise
+read it. To allow them, set `WORSAGA_MCP_RISKY_DOWNLOADS=allow` in the
+server's `env`, next to `WORSAGA_MCP_CAPABILITIES`; no tool argument can.
+Archives, the older Office formats (`.doc`, `.xls`, `.ppt`), PDF, HTML and
+source code other than those scripts are not refused: opening one runs
+nothing by itself, or runs it in a viewer's own sandbox, and they are
+ordinary course material. The full list, and why each kind is or is not on
+it, is in `src/worsaga/downloadpolicy.py`.
+
+`worsaga download` is your own request, so it saves such a file as before and
+prints one line on stderr saying what kind of file it is (not under `-q`).
+
 ## Sync and change detection
 
 `worsaga sync` fetches metadata-only snapshots — upcoming deadlines, file

@@ -175,14 +175,21 @@ from worsaga.forums import get_forum_discussions as _get_forum_discussions
 from worsaga.forums import get_latest_updates as _get_latest_updates
 from worsaga.grades import get_grade_summary as _get_grade_summary
 from worsaga.grades import get_grades as _get_grades
-from worsaga.extraction import MAX_TEXT_PER_FILE
+from worsaga import downloadpolicy
+from worsaga.extraction import (
+    MAX_TEXT_PER_FILE,
+    SUPPORTED_EXTENSIONS,
+    routing_extension,
+)
 from worsaga.materials import (
     MaterialSelectionError,
+    _sanitize_filename,
     build_course_contents,
     candidate_summary,
     download_material as _download_material,
     extract_material_content as _extract_material_content,
     get_section_materials,
+    material_display_name,
     search_course_content as _search_content,
     sections_matching_week,
     select_material as _select_material,
@@ -384,6 +391,12 @@ ERROR_CODES = (
     # and retrying will meet the same redirect; the message names the
     # destination's origin only, never its path or its query.
     "redirect",
+    # download_material or extract_material was asked for a file that
+    # acts when it is opened (a program, a script, a shortcut, an Office
+    # file with macros, a disk image), and the person running this server
+    # has not allowed that. The result's ``reason`` names the kind. No
+    # tool argument changes it; see worsaga.downloadpolicy.
+    "download_refused",
 )
 
 # Deterministic upper bound on the serialized ``extract_material`` response.
@@ -1736,6 +1749,16 @@ def download_material(
     reason. These are real local paths, and they go wherever this result
     goes.
 
+    A file that acts when it is opened - a program or installer, a
+    script, a shortcut, an Office file with macros, a disk image, judged
+    by its name and by the type the site declares - is not saved:
+    ``{"error", "error_code": "download_refused", "reason"}``, where
+    ``reason`` is ``program``, ``script``, ``shortcut``, ``macro`` or
+    ``disk_image``. That is the default for a file an agent asks for, and
+    only the person running this server can change it, in the server's
+    environment; tell them rather than looking for another way to fetch
+    the file.
+
     Parameters
     ----------
     course_id : int | str
@@ -1776,6 +1799,9 @@ def download_material(
     chosen = _select_week_material(client, resolved, week, match, index)
     if "error" in chosen:
         return chosen
+    refused = _refused_file(chosen, action="saved")
+    if refused is not None:
+        return refused
 
     try:
         result = _download_material(client, chosen, output_dir=dest_dir)
@@ -1832,6 +1858,28 @@ def _select_week_material(
         }
 
 
+def _refused_file(material: dict[str, Any], *, action: str) -> dict[str, Any] | None:
+    """Return the download policy's refusal for *material*, or ``None``.
+
+    The file is judged by every name it goes by - as the site sent it, as
+    it is shown, and as it would be saved - and by the type the site
+    declares for it (:mod:`worsaga.downloadpolicy`). Reading it into
+    memory for extraction is refused the same way, but only when the
+    extractor would read it at all: one it cannot read is reported as
+    unsupported, as before.
+    """
+    shown = material_display_name(material)
+    if action == "read" and routing_extension(shown) not in SUPPORTED_EXTENSIONS:
+        return None
+    return downloadpolicy.refusal(
+        shown,
+        material.get("file_name") or material.get("module_name") or "",
+        _sanitize_filename(shown),
+        declared_type=material.get("mime_type", ""),
+        action=action,
+    )
+
+
 @tool(
     capability="materials",
     third_party=True,
@@ -1873,7 +1921,9 @@ def extract_material(
     candidate list so the caller can refine with *match* or *index*. An
     unknown course name returns ``{"error", "error_code":
     "course_not_found"}``; an ambiguous prefix returns ``{"error",
-    "error_code": "course_ambiguous", "candidates"}``.
+    "error_code": "course_ambiguous", "candidates"}``. A file the site
+    declares to be one that acts when opened is refused as
+    ``download_material()`` refuses it (``download_refused``).
 
     Parameters
     ----------
@@ -1904,6 +1954,9 @@ def extract_material(
     chosen = _select_week_material(client, resolved, week, match, index)
     if "error" in chosen:
         return chosen
+    refused = _refused_file(chosen, action="read")
+    if refused is not None:
+        return refused
 
     # The MCP response is bounded, so never extract more text than the
     # per-file cap regardless of the requested value; zero, a negative

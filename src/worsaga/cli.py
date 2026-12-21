@@ -90,6 +90,7 @@ from worsaga.grades import collect_grades as collect_grades_data
 from worsaga.grades import get_grade_summary as build_grade_summary
 from worsaga.client import DownloadError
 from worsaga.extraction import MAX_TEXT_PER_FILE
+from worsaga import downloadpolicy
 from worsaga.materials import (
     MaterialSelectionError,
     download_material,
@@ -2395,6 +2396,19 @@ def cmd_download(args: argparse.Namespace) -> None:
         else:
             print(f"Error ({exc.code}): {exc}", file=sys.stderr)
         sys.exit(1)
+
+    if not args.quiet:
+        # Saved anyway: here the request is the person's own. But a file
+        # picked by --index or --match is not always one they looked at
+        # closely, so say once if it is a kind that acts when opened.
+        caution = downloadpolicy.caution(
+            material_display_name(chosen),
+            chosen.get("file_name") or chosen.get("module_name") or "",
+            Path(result["local_path"]).name,
+            declared_type=chosen.get("mime_type", ""),
+        )
+        if caution:
+            print(caution, file=sys.stderr)
 
     if _emit_data(args, result):
         return
