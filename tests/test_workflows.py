@@ -31,6 +31,7 @@ to be written plainly, or bring its rule with it.
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import importlib.metadata
 import io
@@ -2233,29 +2234,95 @@ class TestDependabot:
         """mcp 2 is outside the range on purpose; only the lock is updated."""
         assert (("versioning-strategy",), "lockfile-only") in self._updates()["uv"]
 
-    @pytest.mark.parametrize("ecosystem", ["uv", "github-actions"])
-    def test_every_update_lands_in_a_group(self, ecosystem):
-        """Grouped, a week's updates are a few pull requests, not one each."""
-        entry = self._updates()[ecosystem]
-        groups = {path[1] for path, _ in entry if path[0] == "groups"}
-        covered = set()
-        for group in groups:
-            assert (("groups", group, "patterns"), "*") in entry
-            covered.update(
-                scalar
-                for path, scalar in entry
-                if path == ("groups", group, "update-types")
-            )
+    def test_every_package_in_the_lock_is_kept_current(self):
+        """Not only the ones pyproject.toml names.
 
-        assert len(groups) == 2
-        assert covered == {"major", "minor", "patch"}
-
-    @pytest.mark.parametrize("ecosystem", ["uv", "github-actions"])
-    def test_a_release_is_given_time_to_be_withdrawn(self, ecosystem):
-        (days,) = [
-            scalar
-            for path, scalar in self._updates()[ecosystem]
-            if path == ("cooldown", "default-days")
+        Left to its default, Dependabot proposes updates to direct
+        dependencies alone; uv is one of the ecosystems where it can be
+        asked for the rest.
+        """
+        allowed = [
+            (path, scalar) for path, scalar in self._updates()["uv"]
+            if path[:1] == ("allow",)
         ]
 
-        assert int(days) >= 3
+        assert allowed == [(("allow", "dependency-type"), "all")]
+
+    def _groups(self, ecosystem: str) -> dict[str, dict[str, list[str]]]:
+        """Each group of *ecosystem*, in the order written, with its rules."""
+        groups: dict[str, dict[str, list[str]]] = {}
+        for path, scalar in self._updates()[ecosystem]:
+            if path[:1] == ("groups",):
+                groups.setdefault(path[1], {}).setdefault(path[2], []).append(scalar)
+        return groups
+
+    @pytest.mark.parametrize(
+        ("ecosystem", "expected"),
+        [
+            pytest.param(
+                "uv",
+                {
+                    "ruff": {"patterns": ["ruff"]},
+                    "python": {
+                        "patterns": ["*"], "exclude-patterns": ["ruff"],
+                        "update-types": ["minor", "patch"],
+                    },
+                    "python-major": {
+                        "patterns": ["*"], "exclude-patterns": ["ruff"],
+                        "update-types": ["major"],
+                    },
+                },
+                id="uv",
+            ),
+            pytest.param(
+                "github-actions",
+                {
+                    "actions": {"patterns": ["*"], "update-types": ["minor", "patch"]},
+                    "actions-major": {"patterns": ["*"], "update-types": ["major"]},
+                },
+                id="github-actions",
+            ),
+        ],
+    )
+    def test_each_update_lands_in_the_one_group_meant_for_it(
+        self, ecosystem, expected,
+    ):
+        """Grouped, a week's updates are a few pull requests, not one each.
+
+        The groups are held exactly, and then asked where updates go. A
+        group without update-types takes every kind; a dependency matched
+        by two groups would be offered in both, or only in whichever
+        comes first, so no update may match two.
+        """
+        groups = self._groups(ecosystem)
+        assert groups == expected
+        assert list(groups) == list(expected)
+
+        def matches(group: dict[str, list[str]], name: str, kind: str) -> bool:
+            return (
+                any(fnmatch.fnmatchcase(name, p) for p in group["patterns"])
+                and not any(
+                    fnmatch.fnmatchcase(name, p)
+                    for p in group.get("exclude-patterns", [])
+                )
+                and kind in group.get("update-types", ["major", "minor", "patch"])
+            )
+
+        for name in ("ruff", "mcp", "pymupdf", "actions/checkout"):
+            for kind in ("major", "minor", "patch"):
+                landed = [group for group in groups if matches(groups[group], name, kind)]
+                assert len(landed) == 1, (name, kind, landed)
+                if ecosystem == "uv":
+                    routine = "python" if kind != "major" else "python-major"
+                    assert landed == ["ruff" if name == "ruff" else routine]
+
+    @pytest.mark.parametrize("ecosystem", ["uv", "github-actions"])
+    def test_a_release_is_given_a_week_to_be_withdrawn(self, ecosystem):
+        """Seven days for every kind of update, and nothing shorter."""
+        cooldown = [
+            (path, scalar)
+            for path, scalar in self._updates()[ecosystem]
+            if path[:1] == ("cooldown",)
+        ]
+
+        assert cooldown == [(("cooldown", "default-days"), "7")]

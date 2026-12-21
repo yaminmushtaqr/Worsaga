@@ -2,11 +2,21 @@
 # pinned: the Python versions in uv.lock, and the commits the workflows'
 # actions are pinned to.
 #
-# Weekly, and grouped. A project with one maintainer gets at most four of
-# these a week, and usually two: one for the routine updates of each kind,
-# which are tested together because they are installed together, and one
-# for major versions, which are the ones that break things and should not
-# be able to hide inside, or hold up, the routine ones.
+# Weekly, and grouped. The routine updates of each kind come together,
+# tested together because they are installed together, and major versions
+# come apart from them: those are the ones that break things, and should
+# not be able to hide inside, or hold up, the routine ones. For a project
+# with one maintainer that is usually two pull requests a week.
+#
+# Dependabot tells a routine update from a major one by the first three
+# numbers of the version, and two kinds of update fall outside that:
+#
+# - ruff changes what it reports in minor releases, by its own policy, and
+#   the lint job fails on what it reports. It has a group of its own, so
+#   that a new rule holds up nothing else.
+# - An update that changes only a fourth number (PyMuPDF numbers its
+#   releases that way) is neither routine nor major to Dependabot, so it
+#   lands in no group and comes as a pull request of its own.
 #
 # Nothing here merges anything. Each pull request runs CI like any other
 # and waits for a person.
@@ -24,23 +34,39 @@ updates:
   # supports, and they are changed by hand: a lock-only update never
   # proposes a version outside them, so mcp 2, which removed the module
   # the MCP server imports, is not offered while the range excludes it.
+  #
+  # Every package in the lock, not only the ones pyproject.toml names:
+  # left to its default, Dependabot proposes updates to direct
+  # dependencies alone, and a dependency of a dependency would stay at the
+  # version it was locked at until something else moved it.
   - package-ecosystem: uv
     directory: "/"
     schedule:
       interval: weekly
     versioning-strategy: lockfile-only
+    allow:
+      - dependency-type: all
     cooldown:
       default-days: 7
+    # A dependency goes to the first group it matches, and the two that
+    # match everything also leave ruff out by name.
     groups:
+      ruff:
+        patterns:
+          - ruff
       python:
         patterns:
           - "*"
+        exclude-patterns:
+          - ruff
         update-types:
           - minor
           - patch
       python-major:
         patterns:
           - "*"
+        exclude-patterns:
+          - ruff
         update-types:
           - major
 

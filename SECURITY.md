@@ -111,8 +111,9 @@ What stands between an upstream problem and a Worsaga release:
 - **A weekly vulnerability audit** of both sets of versions — the locked
   ones and the newest allowed ones — against the OSV database. It also
   runs on any change to the dependencies, and a finding fails it.
-- **Dependabot** proposes updates to the lock and to the pinned GitHub
-  Actions once a week. Nothing is merged automatically.
+- **Dependabot** proposes updates to every package in the lock, the
+  dependencies of dependencies included, and to the pinned GitHub Actions
+  once a week. Nothing is merged automatically.
 - **CodeQL** analyses the Python source and the workflow files.
 - **A secret scan** reads every commit that is pushed, to any branch or
   tag, and every commit a pull request proposes.
