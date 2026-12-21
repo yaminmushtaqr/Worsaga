@@ -893,14 +893,36 @@ class TestChangeReplayFollowsTheProfile:
             principal=demo.verified_userid,
         ) == []
 
-    def test_a_window_before_today_is_not_a_window_into_the_future(self, demo):
-        """A negative window reads as none, as it does on the command line."""
-        from worsaga.sync import get_recent_changes
+    def test_a_window_before_today_is_not_a_window_into_the_future(
+        self, demo, monkeypatch,
+    ):
+        """A negative window reads as none, as it does on the command line.
 
+        Only an event recorded at the moment of the read tells the two
+        apart: a window of none starts now and holds it, a window thirty
+        days into the future starts after it. Older events are outside
+        both, which is all the feed held before. The clock is fixed so
+        that "now" is the same moment for the event and the read.
+        """
+        from worsaga import sync
+        from worsaga.cache import CacheStore, cache_path_for
+        from worsaga.principal import scope_key
+
+        now = int(time.time())
+        monkeypatch.setattr(sync.time, "time", lambda: float(now))
         _seed_change_feed(demo, forum_events=0)
-        assert get_recent_changes(
-            demo.base_url, since_days=-30, principal=demo.verified_userid,
-        ) == []
+        scope = scope_key(demo.base_url, demo.verified_userid)
+        with CacheStore(cache_path_for(demo.base_url)) as store:
+            store.record_change(
+                scope, "grades", "grades:now",
+                {"kind": "grade_updated", "title": "Just now"}, now=now,
+            )
+
+        assert [
+            event["title"] for event in sync.get_recent_changes(
+                demo.base_url, since_days=-30, principal=demo.verified_userid,
+            )
+        ] == ["Just now"]
 
     def test_feedback_text_is_never_replayed(self, server_with, demo):
         """A grade event recorded with the words in it loses them on the way out."""
@@ -1853,17 +1875,23 @@ class TestInputCaps:
         from test_mcp_server import call_through_a_client
 
         server = server_with("materials")
+        reached = []
 
-        def _must_not_run(*args, **kwargs):
-            raise AssertionError("the tool body ran on an argument it was not typed for")
+        def _reached(*args, **kwargs):
+            # Recorded, not raised: a failure in the tool body comes back
+            # as the same kind of failed call as a refused argument, so
+            # only the record can tell them apart.
+            reached.append(args)
+            raise RuntimeError("the tool body ran")
 
-        with patch.object(server, "_get_client", _must_not_run):
+        with patch.object(server, "_get_client", _reached):
             result = call_through_a_client(
                 server, "extract_material",
                 {"course_id": 1, "week": "3", "max_chars": sent},
             )
         assert result.isError is True
         assert result.structuredContent is None
+        assert reached == []
 
     @pytest.mark.parametrize(
         "sent,expected",

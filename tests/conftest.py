@@ -81,6 +81,9 @@ def isolate_worsaga_environment(tmp_path, monkeypatch):
     monkeypatch.setenv("WORSAGA_DOWNLOADS_DIR", str(tmp_path / "downloads"))
     monkeypatch.delenv("WORSAGA_MIN_REQUEST_GAP_MS", raising=False)
     monkeypatch.delenv("WORSAGA_MAX_IN_FLIGHT", raising=False)
+    # The developer's own default sync selection: a test of the built-in
+    # default would otherwise check whatever their syncs collect.
+    monkeypatch.delenv("WORSAGA_SYNC_CATEGORIES", raising=False)
 
     # Coordinators live in a module-level registry, so without this a
     # cooldown or a spent retry budget from one test would be inherited by
