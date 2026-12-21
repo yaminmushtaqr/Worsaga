@@ -868,7 +868,8 @@ class TestInputCaps:
 
         seen = {}
 
-        def _capture(client, *, course_id=None, week=None, max_files=0):
+        def _capture(client, *, course_id=None, week=None, max_files=0,
+                     refusal=None):
             seen["max_files"] = max_files
             return {}
 
