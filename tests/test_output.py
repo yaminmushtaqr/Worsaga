@@ -207,3 +207,32 @@ class TestRuntimeStringsAreAscii:
         tree = ast.parse('"""Module prose \u2014 with a dash."""\nx = "plain"\n')
         values = [v for _lineno, v in _non_docstring_str_constants(tree)]
         assert values == ["plain"]
+
+
+class TestCellsAreOneLine:
+    def test_a_cut_cannot_leave_a_bare_carriage_return(self):
+        from worsaga.output import truncate_cell
+
+        cell = truncate_cell("a" * 11 + "\r\nabcdef", 15)
+        assert cell == "aaaaaaaaaaa ..."
+        assert "\r" not in cell and "\n" not in cell
+
+    def test_a_line_break_in_a_value_does_not_start_a_row(self):
+        from worsaga.output import format_table
+
+        table = format_table(
+            [{"name": "first\nsecond\rthird\x1b[2Jfourth"}], [("name", "Name", 40)],
+        )
+        assert table.split("\n")[2].rstrip() == "first second thirdfourth"
+        assert len(table.split("\n")) == 3
+
+    def test_a_cut_cannot_leave_half_a_flag(self):
+        from worsaga.output import truncate_cell
+
+        scotland = (
+            "\U0001F3F4\U000E0067\U000E0062\U000E0073\U000E0063\U000E0074\U000E007F"
+        )
+        for width in range(4, 16):
+            cell = truncate_cell(f"abc {scotland} and the rest of it", width)
+            rest = cell.replace(scotland, "")
+            assert not any(0xE0000 <= ord(ch) <= 0xE007F for ch in rest), width

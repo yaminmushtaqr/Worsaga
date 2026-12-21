@@ -20,6 +20,10 @@ import zipfile
 from pathlib import PurePosixPath
 from xml.etree import ElementTree as ET
 
+# Re-exported: this is where the helper lived first, and callers import it
+# from here.
+from worsaga.controls import cut_text, strip_control_sequences
+
 
 # ── Constants ────────────────────────────────────────────────────
 
@@ -288,106 +292,6 @@ def is_boilerplate(line: str, *, aggressive: bool = False) -> bool:
     return False
 
 
-# ── Control sequences ────────────────────────────────────────────
-#
-# Everything below reads text somebody else wrote: a course page, a file
-# name, a forum post, the inside of a PDF. That text is later printed to a
-# terminal, handed to an agent host, and written into Markdown files, and
-# none of those should have to trust it. A terminal in particular obeys
-# what it is sent: an escape sequence can recolour or clear the screen,
-# retitle the window, hide what came before it, or attach a link to text
-# that names a different destination.
-
-# One search decides whether a text needs any work at all. Almost none
-# does, and this helper runs over whole documents, so the common case is a
-# single scan that allocates nothing. Every character the two patterns
-# below act on is in this class (ESC is a C0 control, so every sequence is
-# found through its first character).
-_CONTROL_SUSPECT_RE = re.compile(
-    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u206f\ufeff"
-    r"\U000e0000-\U000e007f]|\r(?!\n)"
-)
-
-# What is removed outright. The alternatives are tried in this order at
-# each position, so a whole sequence goes before its introducer can be
-# taken for a stray control character.
-_CONTROL_REMOVE_RE = re.compile(
-    # A subdivision flag (England, Scotland, Wales) is a black flag
-    # followed by tag characters spelling a region code. It is the one
-    # well-formed use of tag characters, and the only thing here that is
-    # kept: the group is put back by the substitution.
-    r"(\U0001f3f4[\U000e0030-\U000e0039\U000e0061-\U000e007a]{3,7}\U000e007f)"
-    # String sequences - OSC (window title, hyperlink), DCS, SOS, PM, APC
-    # - with their payload, when a terminator (BEL or ST) closes them on
-    # the same line. An unterminated one loses only its introducer, below:
-    # a stray byte must not be able to swallow the rest of a document.
-    r"|(?:\x1b[\]PX^_]|[\x90\x98\x9d-\x9f])[^\x07\x1b\x9c\n\r]{0,2048}?"
-    r"(?:\x07|\x1b\\|\x9c)"
-    # CSI: parameter bytes, intermediate bytes, one final byte.
-    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
-    # Every other escape sequence: ESC, intermediates, a final byte. This
-    # is also the two-character spelling of a C1 control (ESC @ to ESC _).
-    r"|\x1b[ -/]*[0-~]"
-    # What is left one character at a time: C0 controls other than tab,
-    # newline and carriage return, DEL, C1 controls, the bidirectional
-    # embedding, override and isolate characters, the deprecated format
-    # characters next to them, the byte-order mark, and tag characters.
-    r"|[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f\u202a-\u202e\u2066-\u206f\ufeff"
-    r"\U000e0000-\U000e007f]"
-)
-
-# What becomes a newline instead: the controls and separators that mean
-# "next line" (vertical tab, form feed, the four information separators,
-# NEL, LINE SEPARATOR, PARAGRAPH SEPARATOR), so the words either side of
-# one do not run together - and a carriage return that is not half of a
-# CRLF, which on a terminal sends the cursor back to the start of the line
-# for the next text to overwrite what was just shown.
-_CONTROL_LINE_BREAK_RE = re.compile(
-    r"\r(?!\n)|[\x0b\x0c\x1c-\x1f\x85\u2028\u2029]"
-)
-
-
-def strip_control_sequences(text: str) -> str:
-    """Return *text* with nothing in it that a terminal would obey.
-
-    Removed: ANSI escape sequences (CSI, OSC and the other string
-    sequences with their payloads, and every remaining ``ESC`` form), the
-    C0 and C1 control characters - C1 both as single code points and as
-    ``ESC`` plus a letter - and DEL. Tab, newline and CRLF are left exactly
-    as they are; the other line-breaking controls, and a lone carriage
-    return, become a newline.
-
-    Also removed are the invisible characters that make text *display*
-    differently from how it is stored:
-
-    - the bidirectional embedding, override and isolate characters
-      (U+202A-U+202E, U+2066-U+2069). They are how ``exe.txt`` is made to
-      read as ``txt.exe`` and how a line is made to show one thing and
-      contain another. Ordinary right-to-left text does not need them: the
-      bidirectional algorithm orders Arabic and Hebrew on its own, and the
-      directional *marks* (U+200E, U+200F, U+061C), which can nudge a
-      neighbouring punctuation mark but cannot reorder a run, are kept.
-    - tag characters (U+E0000-U+E007F), which render as nothing and can
-      spell out text a person never sees but a language model reads -
-      except inside a well-formed subdivision flag, which is an emoji.
-    - the byte-order mark, which has no meaning inside a text.
-
-    The zero-width joiner and non-joiner are deliberately **kept**: emoji
-    sequences are built with the first, and Persian and several Indic
-    scripts are misspelt without them. So are the zero-width space, the
-    word joiner and the soft hyphen, which affect where a line may break
-    and nothing else, along with combining marks and variation selectors.
-
-    Text that needs no change is returned as the same object after one
-    scan, which is what makes this affordable over a whole document.
-    """
-    if _CONTROL_SUSPECT_RE.search(text) is None:
-        return text
-    return _CONTROL_LINE_BREAK_RE.sub(
-        "\n", _CONTROL_REMOVE_RE.sub(r"\1", text),
-    )
-
-
 def clean_text(
     text: str,
     *,
@@ -654,6 +558,23 @@ _EXTRACTORS: dict[str, callable] = {
 }
 
 
+def routing_extension(filename: str) -> str:
+    """Return the lower-case extension that decides how *filename* is read.
+
+    One rule for every entry point, taken from the name as it is shown
+    rather than as it was sent: a name dressed up with a control sequence
+    or a direction override (``notes.txt`` followed by a colour reset, or
+    an override in front of ``.txt``) is read as the file its visible name
+    says it is. The extension is whatever follows the last dot, so a name
+    that is nothing but an extension still has one.
+    """
+    name = PurePosixPath(strip_control_sequences(str(filename))).name
+    _stem, dot, extension = name.rpartition(".")
+    if not dot or not extension:
+        return ""
+    return "." + extension.lower()
+
+
 def extract_file_text(
     data: bytes,
     filename: str,
@@ -681,8 +602,7 @@ def extract_file_text(
 
     Returns empty string for unsupported formats or extraction failure.
     """
-    ext = PurePosixPath(filename).suffix.lower()
-    extractor = _EXTRACTORS.get(ext)
+    extractor = _EXTRACTORS.get(routing_extension(filename))
     if extractor is None:
         return ""
     text = extractor(data)
@@ -694,7 +614,7 @@ def extract_file_text(
     text = strip_control_sequences(text)
     if clean:
         text = clean_text(text, aggressive=aggressive)
-    return text[:max_chars] if max_chars else text
+    return cut_text(text, max_chars) if max_chars else text
 
 
 # ── Structured per-page extraction ───────────────────────────────
@@ -821,7 +741,7 @@ def extract_file_structured(
     """
     # The name is echoed back, and its extension is quoted in a warning.
     filename = strip_control_sequences(filename)
-    ext = PurePosixPath(filename).suffix.lower()
+    ext = routing_extension(filename)
     result: dict = {
         "filename": filename,
         "file_type": ext.lstrip(".") or "unknown",
@@ -886,7 +806,7 @@ def extract_file_structured(
                 truncated = True
                 break
             if len(text) > budget:
-                text = text[:budget]
+                text = cut_text(text, budget)
                 truncated = True
             budget -= len(text)
         result["pages"].append({

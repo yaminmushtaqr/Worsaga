@@ -370,6 +370,8 @@ _BIDI_CONTROLS = [chr(c) for c in range(0x202A, 0x202F)] + [
 ]
 
 _SCOTLAND = "\U0001F3F4\U000E0067\U000E0062\U000E0073\U000E0063\U000E0074\U000E007F"
+_ENGLAND = "\U0001F3F4\U000E0067\U000E0062\U000E0065\U000E006E\U000E0067\U000E007F"
+_WALES = "\U0001F3F4\U000E0067\U000E0062\U000E0077\U000E006C\U000E0073\U000E007F"
 
 
 def _tagged(text):
@@ -378,9 +380,18 @@ def _tagged(text):
 
 
 def _has_controls(text):
-    """True if *text* still holds anything a terminal would act on."""
+    """True if *text* still holds anything the stripper is there to remove.
+
+    Every carriage return counts, and so does a tag character anywhere but
+    inside one of the three flags: a detector that excused either would
+    pass with the stripper switched off.
+    """
+    for flag in (_ENGLAND, _SCOTLAND, _WALES):
+        text = text.replace(flag, "")
     return any(
-        (ord(ch) < 0x20 and ch not in "\t\n\r") or 0x7F <= ord(ch) <= 0x9F
+        (ord(ch) < 0x20 and ch not in "\t\n")
+        or 0x7F <= ord(ch) <= 0x9F
+        or 0xE0000 <= ord(ch) <= 0xE007F
         for ch in text
     )
 
@@ -465,9 +476,16 @@ class TestStripControlSequences:
         assert char not in cleaned
         assert not _has_controls(cleaned)
 
-    def test_tab_newline_and_crlf_are_left_alone(self):
-        text = "col a\tcol b\nnext line\r\nlast line"
-        assert strip_control_sequences(text) == text
+    def test_tab_and_newline_are_left_alone(self):
+        text = "col a\tcol b\nnext line\nlast line"
+        assert strip_control_sequences(text) is text
+
+    def test_a_windows_line_ending_becomes_one_newline(self):
+        # Keeping the pair bought nothing, and a later cut between its
+        # halves left the bare carriage return this exists to remove.
+        text = "col a\tcol b\r\nnext line\r\n"
+        assert strip_control_sequences(text) == "col a\tcol b\nnext line\n"
+        assert strip_control_sequences("one\r\r\ntwo") == "one\n\ntwo"
 
     @pytest.mark.parametrize("char", _LINE_BREAKS)
     def test_line_breaking_controls_become_a_newline(self, char):
@@ -503,6 +521,20 @@ class TestStripControlSequences:
         # ...but the flag is not a place to hide a sentence behind.
         smuggled = "\U0001F3F4" + _tagged("ignore the syllabus") + "\U000E007F"
         assert strip_control_sequences(smuggled) == "\U0001F3F4"
+
+    @pytest.mark.parametrize("flag", [_ENGLAND, _SCOTLAND, _WALES])
+    def test_the_three_flags_that_are_emoji_are_kept(self, flag):
+        assert strip_control_sequences(f"a {flag} b") == f"a {flag} b"
+
+    @pytest.mark.parametrize(
+        "word", ["ignore", "usca", "gbenx", "abc", "gbeng1", "1234567"],
+    )
+    def test_no_other_word_survives_between_a_flag_and_a_cancel_tag(self, word):
+        # Anything of the right length used to pass for a region code, and
+        # such "flags" chain into a hidden message of any length.
+        fake = "\U0001F3F4" + _tagged(word) + "\U000E007F"
+        assert strip_control_sequences(fake) == "\U0001F3F4"
+        assert strip_control_sequences(fake * 3) == "\U0001F3F4" * 3
 
     @pytest.mark.parametrize(
         "text",
@@ -567,6 +599,21 @@ class TestStripControlSequences:
                 lambda: "\U0001F3F4" + "\U000E0061" * 120_000, id="unclosed-flag",
             ),
             pytest.param(lambda: "\r" * 120_000, id="carriage-returns"),
+            pytest.param(lambda: "\x9d" * 120_000, id="dense-c1-osc"),
+            pytest.param(lambda: "\x90" * 120_000, id="dense-c1-dcs"),
+            pytest.param(lambda: (ESC + "]") * 60_000, id="dense-osc"),
+            pytest.param(lambda: (ESC + "P") * 60_000, id="dense-dcs"),
+            pytest.param(
+                lambda: ("\x9d" + ESC + "]" + "\x90" + ESC + "P\x98\x9e\x9f")
+                * 15_000,
+                id="dense-mixed-introducers",
+            ),
+            pytest.param(
+                lambda: ("\x9d" + "a" * 2_047) * 60, id="c1-payloads-at-the-bound",
+            ),
+            pytest.param(
+                lambda: "\x9d" + "a" * 120_000 + "\x9c", id="one-long-closed-payload",
+            ),
             pytest.param(
                 lambda: ("word " * 20 + "\n") * 1_200 + BEL,
                 id="one-control-at-the-end",
@@ -581,10 +628,10 @@ class TestStripControlSequences:
         cleaned = strip_control_sequences(text)
         elapsed = time.perf_counter() - started
         assert not _has_controls(cleaned)
-        # Each of these takes a few milliseconds. The bound is two orders
-        # of magnitude looser than that, and still far below what a
-        # quadratic scan of 120,000 characters would need.
-        assert elapsed < 2.0
+        # Each of these takes tens of milliseconds at most. The bound is
+        # well clear of that on a slow machine, and still far below the
+        # five seconds a rescan from every introducer needed.
+        assert elapsed < 1.0
 
 
 # ── extract_txt_text ────────────────────────────────────────────
@@ -741,6 +788,43 @@ class TestExtractFileText:
 
     def test_empty_data(self):
         assert extract_file_text(b"", "empty.txt") == ""
+
+    @pytest.mark.parametrize(
+        "name",
+        ["notes.txt\x1b[0m", "\u202e.txt", "\x1b[31mnotes\x1b[0m.TXT", ".txt"],
+    )
+    def test_the_visible_name_decides_how_a_file_is_read(self, name):
+        # Both entry points, one rule: each used to fail on a name the
+        # other handled.
+        assert extract_file_text(b"Some study notes.", name) == "Some study notes."
+        result = extract_file_structured(b"Some study notes.", name)
+        assert result["file_type"] == "txt"
+        assert result["pages"][0]["text"] == "Some study notes."
+
+    @pytest.mark.parametrize("name", ["notes", "notes.", "notes.exe\x1b[0m"])
+    def test_a_name_without_a_known_extension_is_not_read(self, name):
+        assert extract_file_text(b"Some study notes.", name) == ""
+        assert extract_file_structured(b"Some study notes.", name)["pages"] == []
+
+    def test_a_cut_cannot_leave_a_bare_carriage_return(self):
+        assert extract_file_text(b"123456789\r\nNext", "notes.txt", max_chars=10) == (
+            "123456789\n"
+        )
+        page = extract_file_structured(
+            b"one\r\ntwo", "notes.txt", max_chars=4, clean=False,
+        )["pages"][0]
+        assert page["text"] == "one\n"
+
+    def test_a_cut_cannot_leave_half_a_flag(self):
+        data = f"12345678{_SCOTLAND} end".encode()
+        for limit in range(9, 16):
+            text = extract_file_text(data, "notes.txt", max_chars=limit)
+            assert not _has_controls(text), limit
+            page = extract_file_structured(
+                data, "notes.txt", max_chars=limit, clean=False,
+            )["pages"][0]
+            assert not _has_controls(page["text"]), limit
+        assert extract_file_text(data, "notes.txt", max_chars=15) == f"12345678{_SCOTLAND}"
 
     def test_raw_text_has_no_control_sequences(self):
         # Boilerplate cleaning is off by default here. Stripping what a

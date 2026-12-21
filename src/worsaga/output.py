@@ -7,6 +7,8 @@ import json
 from collections.abc import Iterable, Sequence
 from typing import Any
 
+from worsaga.controls import cut_text, strip_control_sequences
+
 
 def wants_structured(args: Any) -> bool:
     """Return True when an argparse namespace requested JSON or YAML."""
@@ -55,13 +57,19 @@ def truncate_cell(value: Any, width: int) -> str:
     must stay cp1252-safe (the Unicode ellipsis would raise
     ``UnicodeEncodeError`` on legacy Windows consoles). Columns three
     characters or narrower have no room for the marker and are hard-cut.
+
+    The cell is one line of a table, so the value is stripped of control
+    sequences first and what line breaks it had become spaces: a name
+    holding a newline or a carriage return would otherwise start a row of
+    its own, or draw over the row it is in. The cut is made on the
+    stripped text and cannot end part-way through a sequence.
     """
-    text = str(value)
+    text = " ".join(strip_control_sequences(str(value)).split("\n"))
     if len(text) <= width:
         return text
     if width <= 3:
-        return text[:width]
-    return text[: width - 3] + "..."
+        return cut_text(text, width)
+    return cut_text(text, width - 3) + "..."
 
 
 def format_table(rows: Iterable[dict[str, Any]], columns: Sequence[tuple[str, str, int]]) -> str:
