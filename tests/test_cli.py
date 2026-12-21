@@ -346,30 +346,412 @@ class TestPolitenessPolicy:
         assert "minimum 15m" in out
 
 
+class _FakeDistribution:
+    """Just enough of an installed distribution's metadata to be asked."""
+
+    def __init__(self, site_packages, *, installer="pip\n", direct_url=None):
+        self._site_packages = Path(site_packages)
+        self._files = {"INSTALLER": installer, "direct_url.json": direct_url}
+
+    def read_text(self, name):
+        return self._files.get(name)
+
+    def locate_file(self, path):
+        return self._site_packages / path
+
+
+class _Environment:
+    """A made-up Python environment on disk with Worsaga installed in it."""
+
+    def __init__(self, root, *, name="env", venv=True, installer="pip\n",
+                 direct_url=None):
+        self.prefix = root / name
+        self.base_prefix = root / "python" if venv else self.prefix
+        self.site_packages = self.prefix / "lib" / "site-packages"
+        self.user_site = root / "home" / "site-packages"
+        self.package_dir = self.site_packages / "worsaga"
+        for directory in (self.base_prefix, self.package_dir, self.user_site):
+            directory.mkdir(parents=True, exist_ok=True)
+        self.distribution = _FakeDistribution(
+            self.site_packages, installer=installer, direct_url=direct_url,
+        )
+
+    def facts(self, **overrides):
+        facts = {
+            "package_dir": self.package_dir,
+            "prefix": self.prefix,
+            "base_prefix": self.base_prefix,
+            "user_site": self.user_site,
+            "distribution": self.distribution,
+            "externally_managed": False,
+        }
+        facts.update(overrides)
+        return facts
+
+
+_PYTHON = "/opt/python/bin/python3"
+_PIP = 'python -m pip install --upgrade "worsaga[mcp]"'
+_PIP_USER = 'python -m pip install --user --upgrade "worsaga[mcp]"'
+
+
 class TestUpdateCommand:
-    def test_update_human_output_uses_pypi(self, capsys):
+    """``worsaga update`` names the tool that installed this copy.
+
+    It used to print a pipx command to everybody. For somebody who used
+    pip that command fails, and its fallback half installs a second copy.
+    """
+
+    def _advice(self, facts):
+        from worsaga import cli
+
+        install = cli._detect_install(**facts)
+        return install, cli._upgrade_advice(install, python=_PYTHON)
+
+    def test_pipx(self, tmp_path):
+        env = _Environment(tmp_path)
+        (env.prefix / "pipx_metadata.json").write_text(
+            json.dumps({"main_package": {"package": "worsaga"}}),
+            encoding="utf-8",
+        )
+        install, advice = self._advice(env.facts())
+        assert install["method"] == "pipx"
+        assert advice["command"] == "pipx upgrade worsaga"
+        assert advice["installed"] == "Installed with pipx."
+
+    def test_pipx_injected_into_another_tools_environment(self, tmp_path):
+        # "pipx upgrade worsaga" fails here: pipx knows the environment by
+        # the name of the tool it was created for.
+        env = _Environment(tmp_path)
+        (env.prefix / "pipx_metadata.json").write_text(
+            json.dumps({"main_package": {"package": "llm-host"}}),
+            encoding="utf-8",
+        )
+        install, advice = self._advice(env.facts())
+        assert install["method"] == "pipx"
+        assert advice["command"] == "pipx upgrade --include-injected llm-host"
+
+    def test_pipx_with_an_unreadable_record_still_says_pipx(self, tmp_path):
+        env = _Environment(tmp_path)
+        (env.prefix / "pipx_metadata.json").write_text("not json", encoding="utf-8")
+        install, advice = self._advice(env.facts())
+        assert install["method"] == "pipx"
+        assert advice["command"] == "pipx upgrade worsaga"
+
+    def test_uv_tool(self, tmp_path):
+        # uv keeps each tool in a directory named after it, with a receipt.
+        env = _Environment(tmp_path, name="worsaga", installer="uv\n")
+        (env.prefix / "uv-receipt.toml").write_text("[tool]\n", encoding="utf-8")
+        install, advice = self._advice(env.facts())
+        assert install["method"] == "uv-tool"
+        assert advice["command"] == "uv tool upgrade worsaga"
+        assert advice["installed"] == "Installed with uv tool."
+
+    def test_uv_tool_installed_alongside_another_tool(self, tmp_path):
+        # "uv tool install --with worsaga llm-host": the tool to upgrade
+        # is the one the environment belongs to.
+        env = _Environment(tmp_path, name="llm-host", installer="uv\n")
+        (env.prefix / "uv-receipt.toml").write_text("[tool]\n", encoding="utf-8")
+        _install, advice = self._advice(env.facts())
+        assert advice["command"] == "uv tool upgrade llm-host"
+
+    def test_plain_virtual_environment(self, tmp_path):
+        env = _Environment(tmp_path)
+        install, advice = self._advice(env.facts())
+        assert install["method"] == "venv"
+        assert advice["command"] == _PIP
+        assert str(env.prefix) in advice["installed"]
+        # Which Python "python" has to be is said next to the command.
+        assert _PYTHON in advice["how"]
+
+    def test_virtual_environment_filled_by_uv(self, tmp_path):
+        # A uv environment has no pip in it, so "python -m pip" fails.
+        env = _Environment(tmp_path, installer="uv\n")
+        install, advice = self._advice(env.facts())
+        assert install["method"] == "venv"
+        assert advice["command"] == 'uv pip install --upgrade "worsaga[mcp]"'
+
+    def test_pip_user_install(self, tmp_path):
+        """The case this was reported from: ``pip install --user``."""
+        env = _Environment(tmp_path, venv=False)
+        package_dir = env.user_site / "worsaga"
+        package_dir.mkdir()
+        install, advice = self._advice(env.facts(
+            package_dir=package_dir,
+            distribution=_FakeDistribution(env.user_site),
+        ))
+        assert install["method"] == "user"
+        assert advice["command"] == _PIP_USER
+        assert advice["installed"] == "Installed with pip, in your user site-packages."
+        assert "pipx" not in advice["command"]
+        assert "pipx" not in advice["how"]
+        assert advice["notes"] == []
+
+    def test_system_site_packages(self, tmp_path):
+        env = _Environment(tmp_path, venv=False)
+        install, advice = self._advice(env.facts())
+        assert install["method"] == "system"
+        assert advice["command"] == _PIP
+        assert advice["notes"] == []
+
+    @pytest.mark.parametrize("venv", [False, True])
+    def test_a_python_the_operating_system_manages(self, tmp_path, venv):
+        # pip refuses to touch one of these, so say so before it does. A
+        # virtual environment built on top of one is not affected.
+        env = _Environment(tmp_path, venv=venv)
+        _install, advice = self._advice(env.facts(externally_managed=True))
+        assert advice["command"] == _PIP
+        if venv:
+            assert advice["notes"] == []
+        else:
+            assert len(advice["notes"]) == 1
+            assert "pip may refuse" in advice["notes"][0]
+
+    def test_another_installer_is_named_honestly(self, tmp_path):
+        env = _Environment(tmp_path, installer="Poetry 2.1\n")
+        _install, advice = self._advice(env.facts())
+        assert advice["installed"].startswith("Installed by poetry2.1, ")
+        assert "Upgrade it with poetry2.1." in advice["how"]
+        assert advice["command"] == _PIP
+
+    def test_editable_install(self, tmp_path):
+        env = _Environment(tmp_path, direct_url=json.dumps({
+            "url": "file:///work/worsaga", "dir_info": {"editable": True},
+        }))
+        checkout = tmp_path / "checkout" / "src" / "worsaga"
+        checkout.mkdir(parents=True)
+        # Even inside a pipx environment: what runs is the checkout.
+        (env.prefix / "pipx_metadata.json").write_text("{}", encoding="utf-8")
+        install, advice = self._advice(env.facts(package_dir=checkout))
+        assert install["method"] == "editable"
+        assert advice["command"] is None
+        assert str(checkout) in advice["installed"]
+        assert "git pull" in advice["how"]
+
+    def test_a_direct_url_that_is_not_editable_is_an_ordinary_install(
+        self, tmp_path,
+    ):
+        env = _Environment(tmp_path, direct_url=json.dumps({
+            "url": "file:///downloads/worsaga.whl", "archive_info": {},
+        }))
+        install, _advice = self._advice(env.facts())
+        assert install["method"] == "venv"
+
+    def test_running_from_a_checkout_beside_an_installed_copy(self, tmp_path):
+        # PYTHONPATH=src with an older copy installed somewhere else: the
+        # installed copy's installer says nothing about the one running.
+        env = _Environment(tmp_path)
+        checkout = tmp_path / "checkout" / "src" / "worsaga"
+        checkout.mkdir(parents=True)
+        install, advice = self._advice(env.facts(package_dir=checkout))
+        assert install["method"] == "source"
+        assert install["installer"] == ""
+        assert advice["command"] is None
+        assert advice["installed"].startswith("Not installed as a package")
+
+    def test_metadata_no_installer_wrote_is_a_source_tree(self, tmp_path):
+        # A build leaves an egg-info directory beside the package, and the
+        # interpreter finds it when the checkout is on the path. Every
+        # installer records itself; nothing recorded means nothing
+        # installed this, wherever it happens to sit.
+        env = _Environment(tmp_path, venv=False, installer=None)
+        install, advice = self._advice(env.facts())
+        assert install["method"] == "source"
+        assert advice["command"] is None
+
+    def test_no_installed_distribution_at_all(self, tmp_path):
+        env = _Environment(tmp_path)
+        install, advice = self._advice(env.facts(distribution=None))
+        assert install["method"] == "source"
+        assert advice["command"] is None
+
+    def test_when_it_cannot_tell_it_says_so_and_lists_the_candidates(
+        self, tmp_path,
+    ):
+        class _Broken(_FakeDistribution):
+            def locate_file(self, path):
+                raise RuntimeError("metadata is damaged")
+
+        env = _Environment(tmp_path)
+        install, advice = self._advice(
+            env.facts(distribution=_Broken(env.site_packages)),
+        )
+        assert install["method"] == "unknown"
+        assert advice["command"] is None
+        assert advice["installed"] == (
+            "Installed in a way this command could not determine."
+        )
+        assert advice["options"] == [
+            "pipx upgrade worsaga", "uv tool upgrade worsaga", _PIP,
+        ]
+
+    def test_an_installer_name_cannot_carry_anything_into_the_advice(
+        self, tmp_path,
+    ):
+        env = _Environment(tmp_path, installer="evil\x1b[31m; rm -rf ~ #\n")
+        install, advice = self._advice(env.facts())
+        assert install["installer"] == "evil31mrm-rf"
+        assert "\x1b" not in advice["installed"] + advice["how"]
+
+    def test_every_command_names_pypi_or_a_tool_and_nothing_else(
+        self, tmp_path,
+    ):
+        from worsaga import cli
+
+        commands = []
+        for method in ("pipx", "uv-tool", "venv", "user", "system",
+                       "editable", "source", "unknown"):
+            for installer in ("pip", "uv", "poetry"):
+                advice = cli._upgrade_advice(
+                    {"method": method, "installer": installer,
+                     "environment": "/env", "location": "/src", "tool": "",
+                     "externally_managed": "yes"},
+                    python=_PYTHON,
+                )
+                commands += [advice["command"], *advice["options"]]
+                commands += advice["notes"]
+        commands = [command for command in commands if command]
+        assert len(commands) > 20
+        for command in commands:
+            assert "://" not in command
+            assert "git+" not in command
+            assert "ssh" not in command
+            assert "worsaga" in command.lower() or "llm-host" in command
+
+    # -- through the command itself --------------------------------
+
+    def _run_as(self, monkeypatch, capsys, facts, argv):
+        """Run ``worsaga update`` as if installed the way *facts* says."""
+        import functools
+
+        from worsaga import cli
+
+        monkeypatch.setattr(
+            cli, "_detect_install",
+            functools.partial(cli._detect_install, **facts),
+        )
+        main(argv)
+        return capsys.readouterr().out
+
+    def test_update_for_a_pip_user_install_prints_no_pipx_command(
+        self, tmp_path, monkeypatch, capsys,
+    ):
         from worsaga import __version__
-        main(["update"])
-        out = capsys.readouterr().out
+
+        env = _Environment(tmp_path, venv=False)
+        package_dir = env.user_site / "worsaga"
+        package_dir.mkdir()
+        out = self._run_as(monkeypatch, capsys, env.facts(
+            package_dir=package_dir,
+            distribution=_FakeDistribution(env.user_site),
+        ), ["update"])
         assert f"Current version: {__version__}" in out
         assert "Release source: PyPI" in out
-        assert "pipx upgrade worsaga" in out
-        assert "ssh" not in out
-        assert "deploy" not in out.lower()
-        assert "private" not in out.lower()
+        assert "Installed with pip, in your user site-packages." in out
+        assert f"\n  {_PIP_USER}\n" in out
+        assert sys.executable in out
+        assert "pipx upgrade" not in out
+        assert "pipx install" not in out
+        assert "does not self-update" in out
 
-    def test_update_json_output(self, capsys):
+    def test_update_for_a_pipx_install_still_says_pipx(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        env = _Environment(tmp_path)
+        (env.prefix / "pipx_metadata.json").write_text("{}", encoding="utf-8")
+        out = self._run_as(monkeypatch, capsys, env.facts(), ["update"])
+        assert "Installed with pipx." in out
+        assert "\n  pipx upgrade worsaga\n" in out
+        assert "pip install" not in out
+
+    def test_update_json_output(self, tmp_path, monkeypatch, capsys):
         from worsaga import __version__
 
-        main(["--json", "update"])
-        out = json.loads(capsys.readouterr().out)
+        env = _Environment(tmp_path)
+        out = json.loads(self._run_as(
+            monkeypatch, capsys, env.facts(), ["--json", "update"],
+        ))
         assert out["current_version"] == __version__
         assert out["latest_version"] is None
         assert out["update_available"] is None
         assert out["source"] == "pypi"
         assert out["install_spec"] == "worsaga[mcp]"
-        assert out["upgrade_command"].startswith("pipx upgrade worsaga")
-        assert "ssh" not in out["upgrade_command"]
+        assert out["install_method"] == "venv"
+        assert out["installer"] == "pip"
+        assert out["environment"] == str(env.prefix)
+        assert out["python"] == sys.executable
+        assert out["upgrade_command"] == _PIP
+        assert out["upgrade_options"] == []
+        assert out["upgrade_advice"].startswith("Installed with pip, in the ")
+
+    def test_update_json_when_there_is_no_single_command(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        env = _Environment(tmp_path)
+        out = json.loads(self._run_as(
+            monkeypatch, capsys, env.facts(distribution=None),
+            ["--json", "update"],
+        ))
+        assert out["install_method"] == "source"
+        assert out["upgrade_command"] is None
+
+    def test_update_in_this_environment_describes_itself(self, capsys):
+        """Whatever this test run is, the real detection copes with it."""
+        from worsaga import cli
+
+        main(["--json", "update"])
+        out = json.loads(capsys.readouterr().out)
+        assert out["install_method"] in {
+            "pipx", "uv-tool", "venv", "user", "system", "editable", "source",
+        }
+        main(["update"])
+        text = capsys.readouterr().out
+        if out["upgrade_command"]:
+            assert f"\n  {out['upgrade_command']}\n" in text
+        expected = cli._upgrade_advice(
+            cli._detect_install(), python=sys.executable,
+        )
+        assert expected["installed"] in text
+
+    def test_update_never_starts_another_program(self, monkeypatch, capsys):
+        # It is a guide. Whatever it works out, it works out by reading.
+        def refuse(*args, **kwargs):
+            raise AssertionError("worsaga update tried to run a program")
+
+        for name in ("run", "Popen", "call", "check_call", "check_output"):
+            monkeypatch.setattr(subprocess, name, refuse)
+        for name in ("system", "popen", "startfile", "execv", "spawnv"):
+            if hasattr(os, name):
+                monkeypatch.setattr(os, name, refuse)
+        main(["update"])
+        main(["--json", "update"])
+        assert "Current version" in capsys.readouterr().out
+
+    def test_detection_imports_nothing_outside_the_standard_library(
+        self, monkeypatch,
+    ):
+        import builtins
+
+        from worsaga import cli
+
+        asked_for = set()
+        real_import = builtins.__import__
+
+        def recording_import(name, globals=None, locals=None, fromlist=(),
+                             level=0):
+            # What Worsaga's own code asks for, not what the standard
+            # library goes on to import for itself.
+            importer = (globals or {}).get("__name__", "")
+            if level == 0 and importer.startswith("worsaga"):
+                asked_for.add(name.partition(".")[0])
+            return real_import(name, globals, locals, fromlist, level)
+
+        monkeypatch.setattr(builtins, "__import__", recording_import)
+        cli._detect_install()
+        monkeypatch.undo()
+        assert asked_for, "the detection imported nothing at all?"
+        assert asked_for <= set(sys.stdlib_module_names), (
+            asked_for - set(sys.stdlib_module_names)
+        )
 
 
 class TestResolveCourseId:

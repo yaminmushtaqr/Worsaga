@@ -1048,9 +1048,288 @@ def _invocation_hint() -> str:
     return "worsaga"
 
 
-def _upgrade_command(os_name: str | None = None) -> str:
-    """Return the public PyPI upgrade command."""
-    return f'pipx upgrade worsaga || pipx install --force "{PUBLIC_INSTALL_SPEC}"'
+def _same_place(left: Path, right: Path) -> bool:
+    """Return True when two paths name the same place, however spelt."""
+    try:
+        return os.path.normcase(str(left.resolve())) == os.path.normcase(
+            str(right.resolve())
+        )
+    except OSError:
+        return False
+
+
+def _is_inside(path: Path, parent: Path) -> bool:
+    """Return True when *path* is *parent* or somewhere beneath it."""
+    try:
+        inner = os.path.normcase(str(path.resolve()))
+        outer = os.path.normcase(str(parent.resolve())).rstrip("\\/")
+    except OSError:
+        return False
+    return inner == outer or inner.startswith(outer + os.sep)
+
+
+def _metadata_text(distribution: object, name: str) -> str:
+    """Return one metadata file of *distribution*, or an empty string."""
+    try:
+        return distribution.read_text(name) or ""  # type: ignore[attr-defined]
+    except Exception:
+        return ""
+
+
+_UNSET: object = object()
+
+
+def _detect_install(
+    *,
+    package_dir: Path | str | None = None,
+    prefix: Path | str | None = None,
+    base_prefix: Path | str | None = None,
+    user_site: Path | str | None = None,
+    distribution: object = _UNSET,
+    externally_managed: bool | None = None,
+) -> dict[str, str]:
+    """Work out how the running copy of Worsaga was installed.
+
+    ``worsaga update`` can only give advice that works if it knows which
+    tool put this copy here: ``pipx upgrade`` fails for somebody who used
+    pip, and a pip command run for somebody who used pipx installs a
+    second copy beside the one they keep running.
+
+    Nothing is executed and no installer is consulted. Each answer is read
+    off the running interpreter or a file an installer leaves behind, and
+    only the standard library is imported to do it, so this works in the
+    barest environment the package can be installed into.
+
+    The result's ``method`` is the first of these that applies:
+
+    - ``editable``: the installed metadata records a development install
+      (``direct_url.json``, PEP 610). The command runs a checkout directly.
+    - ``source``: the code that is running is not the installed
+      distribution's - a checkout on ``PYTHONPATH``, no distribution at
+      all, or metadata with no ``INSTALLER`` record, which is what a build
+      leaves beside a source tree and no installer ever writes. There is
+      no package here to upgrade.
+    - ``pipx``: pipx writes ``pipx_metadata.json`` into the root of every
+      environment it manages.
+    - ``uv-tool``: ``uv tool install`` writes ``uv-receipt.toml`` there.
+    - ``venv``: any other virtual environment (``sys.prefix`` differs from
+      ``sys.base_prefix``).
+    - ``user``: the package sits under the per-user site-packages
+      directory, which is where ``pip install --user`` puts it.
+    - ``system``: what is left - the interpreter's own site-packages.
+    - ``unknown``: something above could not be read. Guessing here would
+      print a command that is confidently wrong, so the caller is told.
+
+    ``installer`` is what the metadata's ``INSTALLER`` file names (``pip``,
+    ``uv``, ...), ``environment`` is the interpreter's prefix, ``location``
+    is the directory the running package was loaded from, and ``tool`` is
+    the name pipx or uv knows the environment by.
+
+    The arguments exist so a test can describe an environment; called with
+    none, this describes the one it is running in.
+    """
+    try:
+        import importlib.metadata
+        import site
+        import sysconfig
+
+        location = Path(package_dir or Path(__file__).resolve().parent)
+        environment = Path(sys.prefix if prefix is None else prefix)
+        base = Path(
+            getattr(sys, "base_prefix", sys.prefix)
+            if base_prefix is None else base_prefix
+        )
+        if distribution is _UNSET:
+            try:
+                distribution = importlib.metadata.distribution("worsaga")
+            except importlib.metadata.PackageNotFoundError:
+                distribution = None
+        if user_site is None:
+            try:
+                user_site = site.getusersitepackages()
+            except Exception:
+                user_site = None
+        if externally_managed is None:
+            stdlib = sysconfig.get_path("stdlib")
+            externally_managed = bool(
+                stdlib and Path(stdlib, "EXTERNALLY-MANAGED").is_file()
+            )
+
+        details = {
+            "method": "source",
+            "installer": "",
+            "environment": str(environment),
+            "location": str(location),
+            "tool": "",
+            "externally_managed": "yes" if externally_managed else "",
+        }
+        if distribution is None:
+            return details
+
+        installer = _metadata_text(distribution, "INSTALLER").strip().lower()
+        # Shown to the user, and written by whatever tool installed the
+        # package: keep only what a tool's name is made of.
+        details["installer"] = re.sub(r"[^a-z0-9._-]", "", installer)[:32]
+
+        editable = False
+        direct_url = _metadata_text(distribution, "direct_url.json")
+        if direct_url:
+            try:
+                recorded = json.loads(direct_url)
+                editable = recorded.get("dir_info", {}).get("editable") is True
+            except (ValueError, AttributeError):
+                editable = False
+        if editable:
+            details["method"] = "editable"
+            return details
+
+        installed_at = Path(distribution.locate_file("worsaga"))  # type: ignore[attr-defined]
+        if not _same_place(installed_at, location):
+            # An installed copy exists, but it is not the one running, so
+            # what installed it says nothing about this one.
+            details["installer"] = ""
+            return details
+        if not details["installer"]:
+            return details
+
+        if (environment / "pipx_metadata.json").is_file():
+            details["method"] = "pipx"
+            details["tool"] = "worsaga"
+            try:
+                recorded = json.loads(
+                    (environment / "pipx_metadata.json").read_text(
+                        encoding="utf-8"
+                    )
+                )
+                main_package = recorded.get("main_package", {}).get("package")
+            except (OSError, ValueError, AttributeError):
+                main_package = None
+            if isinstance(main_package, str) and re.fullmatch(
+                r"[A-Za-z0-9._-]{1,64}", main_package
+            ):
+                details["tool"] = main_package
+        elif (environment / "uv-receipt.toml").is_file():
+            details["method"] = "uv-tool"
+            name = environment.name
+            details["tool"] = (
+                name if re.fullmatch(r"[A-Za-z0-9._-]{1,64}", name) else "worsaga"
+            )
+        elif not _same_place(environment, base):
+            details["method"] = "venv"
+        elif user_site and _is_inside(location, Path(user_site)):
+            details["method"] = "user"
+        else:
+            details["method"] = "system"
+        return details
+    except Exception:
+        # Advice is all this is for. An environment odd enough to break
+        # the detection gets the honest answer, not a traceback.
+        return {
+            "method": "unknown", "installer": "", "environment": "",
+            "location": "", "tool": "", "externally_managed": "",
+        }
+
+
+def _upgrade_advice(install: dict[str, str], *, python: str) -> dict:
+    """Return the upgrade advice that fits how Worsaga was installed.
+
+    *install* is :func:`_detect_install`'s answer and *python* the running
+    interpreter. The result has ``installed`` (a sentence saying how this
+    copy got here), ``how`` (what to do), ``command`` (the one command to
+    run, or ``None`` where no single command is right), ``options`` (the
+    candidates, when the method is unknown) and ``notes``.
+
+    A pip command is written with a bare ``python`` and the interpreter is
+    named beside it, not spliced into it. A path with a space in it needs
+    quoting, and no one way of quoting a program path works in cmd,
+    PowerShell and a POSIX shell alike; a command that fails to parse is
+    worse advice than one that says which Python it means.
+    """
+    spec = PUBLIC_INSTALL_SPEC
+    method = install.get("method", "unknown")
+    installer = install.get("installer") or "pip"
+    environment = install.get("environment", "")
+    tool = install.get("tool") or "worsaga"
+    pip_upgrade = f'python -m pip install --upgrade "{spec}"'
+    advice: dict = {"installed": "", "how": "", "command": None,
+                    "options": [], "notes": []}
+
+    if method == "pipx":
+        if tool == "worsaga":
+            advice["installed"] = "Installed with pipx."
+            advice["command"] = "pipx upgrade worsaga"
+        else:
+            advice["installed"] = (
+                f"Installed with pipx, injected into its '{tool}' environment."
+            )
+            advice["command"] = f"pipx upgrade --include-injected {tool}"
+        advice["how"] = "To upgrade, run:"
+    elif method == "uv-tool":
+        advice["installed"] = "Installed with uv tool."
+        advice["how"] = "To upgrade, run:"
+        advice["command"] = f"uv tool upgrade {tool}"
+    elif method in ("venv", "user", "system"):
+        if method == "venv":
+            where = f"in the virtual environment at {environment}"
+            whose = "that environment's Python"
+        elif method == "user":
+            where = "in your user site-packages"
+            whose = "the same Python"
+            pip_upgrade = f'python -m pip install --user --upgrade "{spec}"'
+        else:
+            where = f"into the Python at {environment}"
+            whose = "that Python"
+        if installer == "uv" and method == "venv":
+            advice["installed"] = f"Installed with uv, {where}."
+            advice["how"] = "To upgrade, run this with that environment active:"
+            advice["command"] = f'uv pip install --upgrade "{spec}"'
+        elif installer == "pip":
+            advice["installed"] = f"Installed with pip, {where}."
+            advice["how"] = f"To upgrade, run this with {whose} ({python}):"
+            advice["command"] = pip_upgrade
+        else:
+            advice["installed"] = f"Installed by {installer}, {where}."
+            advice["how"] = (
+                f"Upgrade it with {installer}. The pip equivalent, run with "
+                f"{whose} ({python}), is:"
+            )
+            advice["command"] = pip_upgrade
+        if install.get("externally_managed") and method != "venv":
+            advice["notes"].append(
+                "This Python is marked as managed by the operating system, "
+                "so pip may refuse to change it. If it does, install "
+                f'Worsaga with pipx instead: pipx install "{spec}"'
+            )
+    elif method == "editable":
+        advice["installed"] = (
+            "Installed as a development (editable) install, running from "
+            f"{install.get('location', '')}."
+        )
+        advice["how"] = (
+            "To upgrade, update that checkout (for a git clone: git pull). "
+            "The command runs the code there directly, so nothing needs "
+            "reinstalling unless its dependencies changed."
+        )
+    elif method == "source":
+        advice["installed"] = (
+            "Not installed as a package: this copy is running from "
+            f"{install.get('location', '')}."
+        )
+        advice["how"] = (
+            "To upgrade, update those files the way you got them (for a "
+            "git clone: git pull)."
+        )
+    else:
+        advice["installed"] = (
+            "Installed in a way this command could not determine."
+        )
+        advice["how"] = "Upgrade it with whichever tool you installed it with:"
+        advice["options"] = [
+            "pipx upgrade worsaga",
+            "uv tool upgrade worsaga",
+            pip_upgrade,
+        ]
+    return advice
 
 
 def _display_timestamp(value) -> str:
@@ -2643,7 +2922,8 @@ def cmd_update(args: argparse.Namespace) -> None:
     from worsaga import __version__
 
     current_version = __version__
-    upgrade_command = _upgrade_command()
+    install = _detect_install()
+    advice = _upgrade_advice(install, python=sys.executable)
 
     if _emit_data(args, {
             "current_version": current_version,
@@ -2651,14 +2931,27 @@ def cmd_update(args: argparse.Namespace) -> None:
             "update_available": None,
             "source": "pypi",
             "install_spec": PUBLIC_INSTALL_SPEC,
-            "upgrade_command": upgrade_command,
+            "install_method": install["method"],
+            "installer": install["installer"],
+            "environment": install["environment"],
+            "python": sys.executable,
+            "upgrade_command": advice["command"],
+            "upgrade_options": advice["options"],
+            "upgrade_advice": " ".join(
+                [advice["installed"], advice["how"], *advice["notes"]]
+            ),
         }):
         return
 
     print(f"Current version: {current_version}")
     print("Release source: PyPI")
-    print("\nTo upgrade or reinstall, run:")
-    print(f"  {upgrade_command}")
+    print(advice["installed"])
+    print(f"\n{advice['how']}")
+    for command in [advice["command"], *advice["options"]]:
+        if command:
+            print(f"  {command}")
+    for note in advice["notes"]:
+        print(f"\n{note}")
     print("\nThis command is a guide only. worsaga does not self-update in place.")
 
 
