@@ -742,6 +742,21 @@ class TestExtractFileText:
     def test_empty_data(self):
         assert extract_file_text(b"", "empty.txt") == ""
 
+    def test_raw_text_has_no_control_sequences(self):
+        # Boilerplate cleaning is off by default here. Stripping what a
+        # terminal obeys is not part of it and cannot be switched off.
+        data = (
+            b"\x1b]0;owned\x07Plain first line.\n"
+            b"A \x1b[31mred\x1b[0m word and a bell\x07.\n"
+            b"This line is shown first.\rThis one would overwrite it."
+        )
+        result = extract_file_text(data, "notes.txt")
+        assert result == (
+            "Plain first line.\nA red word and a bell.\n"
+            "This line is shown first.\nThis one would overwrite it."
+        )
+        assert extract_file_text(data, "notes.txt", clean=True) == result
+
 
 # ── extract_file_structured ─────────────────────────────────────
 
@@ -779,6 +794,63 @@ class TestExtractFileStructured:
         result = extract_file_structured(b"data", "image.png")
         assert result["pages"] == []
         assert any("Unsupported" in w for w in result["warnings"])
+
+    @pytest.mark.parametrize("clean", [False, True])
+    def test_no_page_carries_a_control_sequence(self, clean):
+        # A slide's XML cannot hold ESC, but it can hold the C1 spelling
+        # of the same introducer, a bidi override, and a line separator.
+        data = _make_pptx([
+            ["Elasticity of demand", "A \x9b31mred\x9b0m word in a sentence."],
+            ["Shown first\u2028then this", "notes-\u202efdp.exe is attached."],
+        ])
+        result = extract_file_structured(data, "deck.pptx", clean=clean)
+        first, second = result["pages"]
+        assert first["text"] == (
+            "Elasticity of demand\nA red word in a sentence."
+        )
+        assert second["text"] == (
+            "Shown first\nthen this\nnotes-fdp.exe is attached."
+        )
+        for page in result["pages"]:
+            assert not _has_controls(page["text"])
+            assert not _has_controls(page["markdown"])
+            assert "\u202e" not in page["markdown"]
+
+    def test_raw_txt_page_has_no_control_sequences(self):
+        data = b"\x1b[2JCleared \x1b]8;;https://attacker.invalid\x07link\x1b]8;;\x07 text."
+        result = extract_file_structured(data, "notes.txt", clean=False)
+        assert result["pages"][0]["text"] == "Cleared link text."
+        assert result["pages"][0]["markdown"] == "Cleared link text."
+
+    def test_a_header_repeated_in_different_colours_is_still_a_header(self):
+        # The counts that find a per-slide header are taken across the
+        # whole deck, before any page is cleaned, so they have to be taken
+        # over the text as it will be shown.
+        data = _make_pptx([
+            ["\x9b31mLecture 3: Markets\x9b0m", "Supply creates its own demand."],
+            ["\x9b32mLecture 3: Markets\x9b0m", "Equilibrium is where they meet."],
+            ["\x9b33mLecture 3: Markets\x9b0m", "Price signals coordinate activity."],
+        ])
+        result = extract_file_structured(data, "deck.pptx", clean=True)
+        texts = [page["text"] for page in result["pages"]]
+        assert texts == [
+            "Supply creates its own demand.",
+            "Equilibrium is where they meet.",
+            "Price signals coordinate activity.",
+        ]
+
+    def test_the_file_name_is_echoed_without_control_sequences(self):
+        result = extract_file_structured(
+            b"Some study notes here.", "\x1b[31mnotes\x1b[0m-\u202etxt.txt",
+        )
+        assert result["filename"] == "notes-txt.txt"
+        assert result["file_type"] == "txt"
+        assert len(result["pages"]) == 1
+
+    def test_an_unsupported_type_warning_quotes_no_control_sequence(self):
+        result = extract_file_structured(b"data", "image.png\x1b[2J\x07")
+        assert result["filename"] == "image.png"
+        assert result["warnings"] == ["Unsupported file type: .png."]
 
     def test_empty_data_gives_no_pages(self):
         result = extract_file_structured(b"", "empty.txt")

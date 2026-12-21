@@ -688,6 +688,10 @@ def extract_file_text(
     text = extractor(data)
     if not text:
         return ""
+    # Not part of boilerplate cleaning, which a caller may switch off:
+    # "give me the raw text" asks for the document's words, not for its
+    # author's instructions to the reader's terminal.
+    text = strip_control_sequences(text)
     if clean:
         text = clean_text(text, aggressive=aggressive)
     return text[:max_chars] if max_chars else text
@@ -815,6 +819,8 @@ def extract_file_structured(
     Unsupported formats and extraction failures are reported through
     the top-level ``warnings`` list, never as exceptions.
     """
+    # The name is echoed back, and its extension is quoted in a warning.
+    filename = strip_control_sequences(filename)
     ext = PurePosixPath(filename).suffix.lower()
     result: dict = {
         "filename": filename,
@@ -847,6 +853,13 @@ def extract_file_structured(
         )
         doc_warnings = []
     result["warnings"].extend(doc_warnings)
+
+    # Before anything else reads the text, and whether or not boilerplate
+    # cleaning was asked for: the raw view of a document is still printed
+    # to a terminal. Doing it here also means the header counts below are
+    # taken over what the reader will see.
+    for raw in raw_pages:
+        raw["text"] = strip_control_sequences(raw["text"])
 
     # Repeated headers/footers recur across pages, so frequency counting
     # must span the whole document — per-page counts would never reach
