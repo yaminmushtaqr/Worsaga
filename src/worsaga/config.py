@@ -299,16 +299,22 @@ class MoodleConfig:
         )
 
     def __post_init__(self):
+        # Arm the output-boundary redactor from the one place every token
+        # arrives, whatever its source (argument, environment, or file).
+        # Doing it here rather than at each boundary means a token can
+        # never be in use without also being redactable.
+        #
+        # First, ahead of the URL check: a URL that fails validation is
+        # quoted back in the error, and the mistake that puts a token
+        # there — pasted into the wrong prompt, or written into the URL as
+        # user-info — is exactly the one that error then reports. The
+        # token has to be redactable before anything can raise.
+        remember_secret(self.token)
         if self.url:
             # Frozen dataclass: normalise in place so every consumer keyed
             # on this string (cache rows, sync history, the download-origin
             # check) sees one canonical spelling of the site.
             object.__setattr__(self, "url", canonical_moodle_url(self.url))
-        # Arm the output-boundary redactor from the one place every token
-        # arrives, whatever its source (argument, environment, or file).
-        # Doing it here rather than at each boundary means a token can
-        # never be in use without also being redactable.
-        remember_secret(self.token)
 
     @classmethod
     def load(
@@ -394,6 +400,9 @@ class MoodleConfig:
         POSIX modes do not apply and the file inherits the profile
         directory's ACLs.
         """
+        # Registered before the URL is judged, for the reason
+        # ``__post_init__`` gives: the refusal quotes the URL it was given.
+        remember_secret(token)
         canonical_url = canonical_moodle_url(url)
         dest = path or DEFAULT_CONFIG_PATH
         payload = {"url": canonical_url, "token": token, "userid": userid}

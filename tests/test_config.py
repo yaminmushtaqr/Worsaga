@@ -318,6 +318,99 @@ class TestTokenRedaction:
         assert self._config().token == self.TOKEN
 
 
+class TestTheTokenIsRedactableBeforeTheUrlIsJudged:
+    """A URL that fails validation is quoted back in the error.
+
+    And the mistake that puts a token *in* the URL — pasted into the wrong
+    prompt, or written as user-info because that is how other tools take
+    a credential — is exactly the mistake that error reports. The config
+    used to validate the URL first and register the token second, so the
+    one message guaranteed to contain the token was built before anything
+    knew to redact it.
+    """
+
+    #: Token-shaped, and assembled from pieces: the release audit fails on
+    #: a literal run of thirty-two hex characters in a tracked file.
+    TOKEN = "c0ffee" + "0123456789" * 2 + "abcdef"
+
+    REFUSED = [
+        "https://reader:{token}@moodle.example.edu",
+        "https://{token}@moodle.example.edu",
+        "http://moodle.example.edu/{token}",
+        "ftp://{token}.example.edu",
+        "https://moodle.example.edu:{token}",
+        "https://moodle.example.edu/#{token}",
+        "https://moodle.example.edu/?key={token}",
+    ]
+
+    @pytest.mark.parametrize("shape", REFUSED)
+    def test_a_refused_url_holding_the_token_cannot_print_it(self, shape):
+        from worsaga import redact
+
+        redact.forget_secrets()
+        with pytest.raises(ValueError) as exc_info:
+            MoodleConfig(url=shape.format(token=self.TOKEN), token=self.TOKEN)
+        # The premise: the refusal really does quote what it was given.
+        assert self.TOKEN in str(exc_info.value)
+        assert self.TOKEN in redact.known_secrets()
+        assert self.TOKEN not in redact.redact_text(str(exc_info.value))
+
+    @pytest.mark.parametrize("shape", REFUSED)
+    def test_writing_a_config_registers_the_token_first_too(
+        self, tmp_path, shape,
+    ):
+        from worsaga import redact
+
+        redact.forget_secrets()
+        dest = tmp_path / "config.json"
+        with pytest.raises(ValueError):
+            MoodleConfig.write_config(
+                url=shape.format(token=self.TOKEN), token=self.TOKEN, path=dest,
+            )
+        assert self.TOKEN in redact.known_secrets()
+        assert not dest.exists()
+
+    def test_a_credentials_file_with_the_token_in_its_url_is_not_echoed(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        """End to end, from the one source nothing arms the redactor for.
+
+        A token on the command line or in ``WORSAGA_TOKEN`` is registered
+        before the command runs. One read from the credentials file is
+        registered only when the config is built — which is the step that
+        fails here.
+        """
+        from worsaga import redact
+        from worsaga.cli import main
+
+        creds = tmp_path / "creds.json"
+        creds.write_text(json.dumps({
+            "url": f"https://reader:{self.TOKEN}@moodle.example.edu",
+            "token": self.TOKEN,
+        }))
+        monkeypatch.delenv("WORSAGA_URL", raising=False)
+        monkeypatch.delenv("WORSAGA_TOKEN", raising=False)
+        monkeypatch.setenv("WORSAGA_CREDS_PATH", str(creds))
+        redact.forget_secrets()
+
+        with pytest.raises(SystemExit) as exc_info:
+            main(["courses"])
+        assert exc_info.value.code != 0
+        captured = capsys.readouterr()
+        assert self.TOKEN not in captured.out
+        assert self.TOKEN not in captured.err
+        # The refusal itself still arrives, with the value struck out.
+        assert "must not carry a user name or password" in captured.err
+        assert redact.REDACTED in captured.err
+
+    def test_an_accepted_url_is_still_canonicalised(self):
+        """Guards the guard: the swap changed the order, not the outcome."""
+        config = MoodleConfig(
+            url="HTTPS://Moodle.Example.EDU:443/moodle/", token=self.TOKEN,
+        )
+        assert config.url == "https://moodle.example.edu/moodle"
+
+
 class TestPlatformDirsIntegration:
     """Phase 5: platformdirs-based config path resolution."""
 
