@@ -741,6 +741,99 @@ class TestADownloadThatWorkedDoesNotRepeatTheNameEither:
         assert result["file_name"] == listed
 
 
+class TestTheLinePrintedBeforeTheFetch:
+    """``download`` and ``extract`` say what they are fetching, first.
+
+    That line is written before the code that scrubs the name for the
+    saved file and the result has run, and it quoted the name as the
+    server sent it.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _configured(self):
+        MoodleConfig(url="https://moodle.example.com", token=NAME_TOKEN)
+
+    @staticmethod
+    def _client(module_name: str, file_name: str = ""):
+        client = MagicMock()
+        client.base_url = "https://moodle.example.com"
+        client.get_courses.return_value = [
+            {"id": 42, "shortname": "ECON101", "fullname": "Economics 100"}
+        ]
+        client.get_course_contents.return_value = [{
+            "id": 1, "name": "Week 1", "section": 1,
+            "modules": [{
+                "id": 13, "name": module_name, "modname": "resource",
+                "contents": [{
+                    **_make_file("x.txt", mimetype="text/plain"),
+                    "filename": file_name,
+                }],
+            }],
+        }]
+        client.download_file.return_value = b"plain text"
+        return client
+
+    @staticmethod
+    def _argv(command: str, tmp_path, *flags: str) -> list[str]:
+        argv = [*flags, command, "42", "--week", "1"]
+        return argv + (["--output", str(tmp_path)] if command == "download" else [])
+
+    @pytest.mark.parametrize("flags", [(), ("--json",)], ids=["text", "json"])
+    @pytest.mark.parametrize("command,line,field", [
+        ("download", "Downloading download.txt...", "file_name"),
+        ("extract", "Extracting material.txt...", "filename"),
+    ])
+    @pytest.mark.parametrize("depth", [1, 2, 4])
+    def test_a_token_hidden_in_a_module_name_is_not_quoted(
+        self, tmp_path, capsys, command, line, field, depth, flags,
+    ):
+        """The line names the file as the result will, and no other way."""
+        from worsaga.cli import main
+
+        client = self._client(f"notes-{_escaped(NAME_TOKEN, depth)}.txt")
+        with patch("worsaga.cli._client", return_value=client):
+            main(self._argv(command, tmp_path, *flags))
+        captured = capsys.readouterr()
+        assert line in captured.err
+        assert not _gives_up(captured.err, NAME_TOKEN), captured.err
+        assert not _gives_up(captured.err.replace("_", "%"), NAME_TOKEN)
+        if flags:
+            assert line.split()[1][:-3] == json.loads(captured.out)[field]
+
+    @pytest.mark.parametrize("command,line", [
+        ("download", "Downloading download.txt..."),
+        ("extract", "Extracting download.txt..."),
+    ])
+    def test_a_token_hidden_in_a_file_name_is_not_quoted(
+        self, tmp_path, capsys, command, line,
+    ):
+        from worsaga.cli import main
+
+        client = self._client("Slides", f"{_escaped(NAME_TOKEN, 2)}.txt")
+        with patch("worsaga.cli._client", return_value=client):
+            main(self._argv(command, tmp_path))
+        captured = capsys.readouterr()
+        assert line in captured.err
+        assert not _gives_up(captured.out + captured.err, NAME_TOKEN)
+
+    @pytest.mark.parametrize("module_name,file_name,shown", [
+        ("Slides", "week1_slides.txt", "week1_slides.txt"),
+        ("Week 1 notes", "", "Week 1 notes"),
+        ("Slides", "100%25 done.txt", "100%25 done.txt"),
+    ])
+    def test_an_ordinary_name_is_announced_as_it_always_was(
+        self, tmp_path, capsys, module_name, file_name, shown,
+    ):
+        """Guards the guard."""
+        from worsaga.cli import main
+
+        with patch(
+            "worsaga.cli._client", return_value=self._client(module_name, file_name),
+        ):
+            main(self._argv("download", tmp_path))
+        assert f"Downloading {shown}..." in capsys.readouterr().err
+
+
 class TestWhatAProgressLineMayCallAMaterial:
     """The name printed before a download starts is read like any other."""
 

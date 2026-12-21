@@ -88,6 +88,7 @@ from worsaga.materials import (
     extract_material_content,
     extract_materials,
     get_section_materials,
+    material_display_name,
     match_section,
     search_course_content,
     sections_matching_week,
@@ -1965,7 +1966,7 @@ def cmd_download(args: argparse.Namespace) -> None:
 
     if not args.quiet:
         print(
-            f"Downloading {chosen.get('file_name') or chosen.get('module_name')}...",
+            f"Downloading {material_display_name(chosen)}...",
             file=sys.stderr,
         )
 
@@ -1997,7 +1998,7 @@ def cmd_extract(args: argparse.Namespace) -> None:
 
     if not args.quiet:
         print(
-            f"Extracting {chosen.get('file_name') or chosen.get('module_name')}...",
+            f"Extracting {material_display_name(chosen, fallback='material')}...",
             file=sys.stderr,
         )
 
@@ -3201,7 +3202,11 @@ def _remember_argv_tokens(argv: list[str] | None) -> None:
       is always an error, and the value is precisely what argparse echoes
       back. Over-registering here can only make this process redact more
       of its own output. A *NAME* that merely abbreviates a token option
-      (:func:`_abbreviates_a_token_flag`) counts as containing it.
+      (:func:`_abbreviates_a_token_flag`) counts as containing it, and so
+      does no name at all: ``--=VALUE`` is the shortest prefix there is,
+      argparse reports it as ambiguous between every long option, and
+      the report quotes the value. Only with a value attached, though. A
+      bare ``--`` is how a command line says its options have ended.
     - ``--NAME VALUE`` registers the next item for a flag whose name
       *ends* in "token", which is the shape of a flag that takes one —
       and, for any other token-named flag, only when the next item is
@@ -3242,7 +3247,9 @@ def _remember_argv_tokens(argv: list[str] | None) -> None:
             continue
         name, separator, value = item.partition("=")
         token_named = (
-            "token" in name.lower() or _abbreviates_a_token_flag(name)
+            "token" in name.lower()
+            or _abbreviates_a_token_flag(name)
+            or (bool(separator) and name == "--")
         )
         if separator:
             if token_named:

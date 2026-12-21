@@ -507,6 +507,24 @@ class TestTheTokenIsRedactableBeforeTheUrlIsJudged:
         self._assert_silent_about_the_token(exc_info.value)
         assert "WORSAGA_USERID must be a whole number" in str(exc_info.value)
         assert value not in str(exc_info.value)
+        # The token was read before the user id was found wanting, and it
+        # is what the caller's own output boundary has to know about. A
+        # message that happens not to quote it proves nothing of that.
+        assert self.TOKEN in redact.known_secrets()
+
+    def test_a_refused_url_too_long_to_read_is_not_said_to_hold_a_credential(
+        self,
+    ):
+        """What stands in for it has to be true of a URL that is only long."""
+        from worsaga.config import canonical_moodle_url
+        from worsaga.redact import MAX_SERVER_TEXT_CHARS
+
+        long_one = "ftp://moodle.example.edu/" + "n" * MAX_SERVER_TEXT_CHARS
+        with pytest.raises(ValueError) as exc_info:
+            canonical_moodle_url(long_one)
+        message = str(exc_info.value)
+        assert "not shown: too long to check, or" in message
+        assert "n" * 64 not in message
 
     def test_a_usable_user_id_is_still_read_from_either_place(
         self, tmp_path, monkeypatch,

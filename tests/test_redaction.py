@@ -1744,13 +1744,25 @@ def test_a_text_carrying_exit_leaves_nothing_chained_either(monkeypatch):
 #: Every way to cut ``--token`` and ``--token-stdin`` short, and the same
 #: in capitals — which argparse does not accept, and so quotes.
 _SHORTENED_TOKEN_FLAGS = sorted(
-    {flag[:cut] for flag in ("--token", "--token-stdin")
-     for cut in range(3, len(flag))}
-    | {flag[:cut].upper() for flag in ("--token", "--token-stdin")
-       for cut in range(3, len(flag))}
+    (
+        {flag[:cut] for flag in ("--token", "--token-stdin")
+         for cut in range(3, len(flag))}
+        | {flag[:cut].upper() for flag in ("--token", "--token-stdin")
+           for cut in range(3, len(flag))}
+    )
     # The one spelling that is simply right, and would run the command.
+    # Taken from the whole set: ``--token-stdin`` cut short is ``--token``
+    # too, and without the brackets only the capitals lost it.
     - {"--token"}
 )
+
+
+def test_the_sweep_holds_no_spelling_that_is_simply_right():
+    assert "--token" not in _SHORTENED_TOKEN_FLAGS
+    assert "--token-stdin" not in _SHORTENED_TOKEN_FLAGS
+    assert {"--t", "--tok", "--toke", "--token-s", "--TOKEN"} <= set(
+        _SHORTENED_TOKEN_FLAGS
+    )
 
 
 @pytest.mark.parametrize("flag", _SHORTENED_TOKEN_FLAGS)
@@ -1765,18 +1777,57 @@ def test_a_token_after_a_shortened_flag_is_not_echoed(
     """
     from worsaga import cli
 
+    # Every one of these is a command line argparse turns away. None may
+    # get as far as running the command, which a correct spelling would.
+    ran = []
+    monkeypatch.setattr(cli, "cmd_sync", ran.append)
     redact.forget_secrets()
     monkeypatch.delenv("WORSAGA_TOKEN", raising=False)
     for argv in ([f"{flag}={SENTINEL}", "sync"], [flag, HEX_SENTINEL, "sync"]):
-        try:
+        with pytest.raises(SystemExit) as excinfo:
             cli.main(["--demo", *argv])
-        except SystemExit:
-            pass
+        assert excinfo.value.code == 2 and not ran, argv
         captured = capsys.readouterr()
         for secret in (SENTINEL, HEX_SENTINEL):
             assert secret not in captured.out, (argv, captured.out)
             assert secret not in captured.err, (argv, captured.err)
         redact.forget_secrets()
+
+
+@pytest.mark.parametrize("value", [SENTINEL, HEX_SENTINEL])
+def test_a_token_attached_to_no_name_at_all_is_not_echoed(
+    capsys, monkeypatch, value,
+):
+    """``--=VALUE`` is the shortest prefix argparse will try to resolve.
+
+    It matches every long option, so it is reported as ambiguous, and the
+    report quotes the argument. A name of two dashes was too short for
+    the scan to count as an abbreviation of anything.
+    """
+    from worsaga import cli
+
+    ran = []
+    monkeypatch.setattr(cli, "cmd_courses", ran.append)
+    redact.forget_secrets()
+    monkeypatch.delenv("WORSAGA_TOKEN", raising=False)
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--demo", f"--={value}", "courses"])
+    assert excinfo.value.code == 2 and not ran
+    captured = capsys.readouterr()
+    assert "ambiguous option" in captured.err                # the premise
+    assert value not in captured.out and value not in captured.err
+
+
+def test_two_dashes_alone_still_end_the_options():
+    """Guards the guard: a bare ``--`` names nothing and registers nothing."""
+    from worsaga import cli
+
+    redact.forget_secrets()
+    cli._remember_argv_tokens(["--demo", "--", HEX_SENTINEL, "courses"])
+    cli._remember_argv_tokens(["--", "courses"])
+    assert known_secrets() == ()
+    args = cli._build_parser().parse_args(["--demo", "--", "courses"])
+    assert args.command == "courses" and args.demo
 
 
 def test_every_token_option_begins_the_way_the_scan_expects():

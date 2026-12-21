@@ -195,8 +195,12 @@ def _is_loopback_host(host: str) -> bool:
         return False
 
 
-#: Stands in for a rejected URL that cannot be quoted back at all.
-_URL_NOT_SHOWN = "<not shown: it holds an encoded credential>"
+#: Stands in for a rejected URL that cannot be quoted back at all: one
+#: that hides a credential behind percent-escapes, or one too long to
+#: have been read for one. Worded to be true of both.
+_URL_NOT_SHOWN = (
+    "<not shown: too long to check, or it holds an encoded credential>"
+)
 
 
 def _quotable(url: str, *, secrets: tuple[str, ...] | None = None) -> str:
