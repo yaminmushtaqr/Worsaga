@@ -103,7 +103,9 @@ from worsaga.materials import (
     extract_materials,
     get_section_materials,
     listed_file_urls,
+    listed_link,
     listed_raw_contents,
+    listed_raw_courses,
     material_display_name,
     match_section,
     search_course_content,
@@ -1929,7 +1931,11 @@ def _normalize_courses(courses: list[dict]) -> list[dict]:
 
 
 def _normalize_contents(sections: list[dict]) -> list[dict]:
-    """Return a stable, minimal representation of course sections."""
+    """Return a stable, minimal representation of course sections.
+
+    A module's link is listed by the rule every listing of the course
+    uses (:func:`worsaga.materials.listed_link`), as the raw contents are.
+    """
     result = []
     for s in sections:
         modules = []
@@ -1938,7 +1944,7 @@ def _normalize_contents(sections: list[dict]) -> list[dict]:
                 "id": m.get("id"),
                 "name": m.get("name", ""),
                 "type": m.get("modname", ""),
-                "url": m.get("url", ""),
+                "url": listed_link(m.get("url", "")),
             })
         result.append({
             "section": s.get("section"),
@@ -1954,7 +1960,10 @@ def _normalize_contents(sections: list[dict]) -> list[dict]:
 def cmd_courses(args: argparse.Namespace) -> None:
     client = _client(args)
     courses = client.get_courses()
-    payload = courses if getattr(args, "raw", False) else _normalize_courses(courses)
+    payload = (
+        listed_raw_courses(courses) if getattr(args, "raw", False)
+        else _normalize_courses(courses)
+    )
     if _emit_data(args, payload):
         return
     if not courses:

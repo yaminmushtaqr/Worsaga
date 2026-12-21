@@ -1094,6 +1094,77 @@ class TestEveryOtherListingOfTheFile:
         assert listed[-3:] == odd
         assert listed[-4]["modules"][0]["contents"][0]["filename"] == "download.txt"
 
+    @pytest.mark.parametrize("structured", ["--json", "--yaml"])
+    def test_the_contents_hold_no_module_link_hiding_the_credential(
+        self, capsys, monkeypatch, structured,
+    ):
+        from worsaga import cli
+
+        if structured == "--yaml":
+            yaml = pytest.importorskip("yaml")
+        monkeypatch.setattr(cli, "DemoMoodleClient", _HiddenLinkDemoClient)
+        captured = self._run(capsys, structured, "contents", "ECON101")
+        assert not _gives_up(captured.out + captured.err, KEY_SECRET)
+        shown = (
+            json.loads(captured.out) if structured == "--json"
+            else yaml.safe_load(captured.out)
+        )
+        assert shown[-1]["modules"][0]["url"] == ""
+        # Every other module's link is listed exactly as it was sent.
+        sent = _HiddenLinkDemoClient().get_course_contents(101)
+        assert [
+            [module["url"] for module in section["modules"]] for section in shown[:-1]
+        ] == [
+            [module.get("url", "") for module in section["modules"]]
+            for section in sent[:-1]
+        ]
+
+    def test_the_raw_courses_hold_neither_an_image_name_nor_its_links(
+        self, capsys, monkeypatch,
+    ):
+        from worsaga import cli
+
+        monkeypatch.setattr(cli, "DemoMoodleClient", _HiddenLinkDemoClient)
+        captured = self._run(capsys, "--json", "courses", "--raw")
+        assert not _gives_up(captured.out + captured.err, KEY_SECRET)
+        shown = json.loads(captured.out)
+        (image,) = shown[0]["overviewfiles"]
+        assert image["filename"] == "download.txt"
+        assert (image["fileurl"], shown[0]["courseimage"]) == ("", "")
+        # Everything else is the reply exactly as Moodle sent it.
+        sent = _HiddenLinkDemoClient().get_courses()
+        assert shown[1:] == sent[1:]
+        assert {**shown[0], "overviewfiles": [], "courseimage": ""} == {
+            **sent[0], "overviewfiles": [], "courseimage": "",
+        }
+        assert {**image, "filename": "", "fileurl": ""} == {
+            **sent[0]["overviewfiles"][0], "filename": "", "fileurl": "",
+        }
+
+
+class _HiddenLinkDemoClient(_HiddenNameDemoClient):
+    """The same site, where the hidden name is in the links Moodle builds.
+
+    The module's own link is the file's, as a URL resource's can be, and
+    the first course's image is that file, listed by name and by link
+    both, as a mobile-service Moodle lists a course image.
+    """
+
+    def get_course_contents(self, course_id):
+        sections = super().get_course_contents(course_id)
+        if int(course_id) == 101:
+            sections[-1]["modules"][0]["url"] = self.ADDRESS
+        return sections
+
+    def get_courses(self):
+        courses = super().get_courses()
+        courses[0]["overviewfiles"] = [{
+            "filename": self.NAME, "filepath": "/", "filesize": len(self.BODY),
+            "fileurl": self.ADDRESS, "mimetype": "image/png", "timemodified": 1000,
+        }]
+        courses[0]["courseimage"] = self.ADDRESS
+        return courses
+
 
 # ── get_section_materials ────────────────────────────────────────
 

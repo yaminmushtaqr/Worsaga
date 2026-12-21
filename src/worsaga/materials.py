@@ -993,6 +993,33 @@ def listed_raw_contents(sections: list) -> list:
     return listed
 
 
+#: The links a raw course listing carries: the course image, and the file
+#: entries it is listed by.
+_RAW_COURSE_FIELDS = {"courseimage": listed_link}
+
+
+def listed_raw_courses(courses: list) -> list:
+    """Return Moodle's enrolled-course list as a raw listing may show it.
+
+    :func:`listed_raw_contents` for the course list: the reply as Moodle
+    sent it, with the course image's link and the names and links of its
+    ``overviewfiles`` passed through the same rule. A mobile-service
+    Moodle builds those links with the token in them. Copied, never
+    changed in place, and anything not shaped like a course or a file
+    entry is passed on as it is.
+    """
+    listed = []
+    for course in courses:
+        course = _with_listed_fields(course, _RAW_COURSE_FIELDS)
+        files = course.get("overviewfiles") if isinstance(course, dict) else None
+        if isinstance(files, list):
+            course["overviewfiles"] = [
+                _with_listed_fields(entry, _RAW_FILE_FIELDS) for entry in files
+            ]
+        listed.append(course)
+    return listed
+
+
 def candidate_summary(material: dict, index: int) -> dict:
     """Return a token-free summary of a material for candidate lists.
 
