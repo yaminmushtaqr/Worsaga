@@ -651,6 +651,50 @@ class TestIndexEnrolment:
         assert len(everything["hits"]) == 2
         assert everything["hits_hidden"] == 0
 
+    def test_a_code_is_one_course_when_its_namesake_is_hidden(self, index_path):
+        """A code left behind by a course left is not a second course.
+
+        Inside the window the course left keeps its text, hidden, and a
+        course taken since under the same code was refused as ambiguous
+        when searched by that code, though only one of them is shown.
+        """
+        from worsaga.courses import CourseAmbiguousError
+
+        client = _Client()
+        self._indexed(client, index_path)
+        client.leave(202)
+        build_text_index(client, index_path=index_path, now=T0 + DAY)
+        client.rejoin(203, "BB202")
+        client.files[203] = {"bb-new.txt": b"Beta now covers gradient clipping."}
+        build_text_index(client, index_path=index_path, now=T0 + 2 * DAY)
+
+        found = search_text_index(
+            SITE, "gradient", index_path=index_path, course_shortname="BB202",
+        )
+        assert [hit["course_id"] for hit in found["hits"]] == [203]
+        # The page left out from the course no longer taken is still said.
+        assert found["hits_hidden"] == 1
+        assert [c["course_id"] for c in found["unenrolled_courses"]] == [202]
+        # Shown together, the two are two courses under one code again.
+        with pytest.raises(CourseAmbiguousError, match="id 202.*id 203"):
+            search_text_index(
+                SITE, "gradient", index_path=index_path,
+                course_shortname="BB202", include_unenrolled=True,
+            )
+
+    def test_a_code_only_hidden_courses_carry_finds_their_pages_hidden(
+        self, index_path,
+    ):
+        client = _Client()
+        self._indexed(client, index_path)
+        client.leave(202)
+        build_text_index(client, index_path=index_path, now=T0 + DAY)
+        found = search_text_index(
+            SITE, "gradient", index_path=index_path, course_shortname="BB202",
+        )
+        assert found["hits"] == []
+        assert found["hits_hidden"] == 1
+
     def test_a_sync_deletes_the_text_after_the_window(
         self, cache_path, index_path,
     ):

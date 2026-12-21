@@ -2478,13 +2478,24 @@ def search_text_index(
     with TextIndexStore(index_path) as store:
         scope = store.read_scope(site, principal)
         store.check_principal(scope, principal)
+        marks = store.unenrolled_courses(scope)
+        hidden = () if include_unenrolled else tuple(sorted(marks))
+        #: Whether the code was read as one course's id, below.
+        code_named_one = False
         if course_shortname and course_id is None:
             # A code is matched as listed, so two courses whose codes
             # differ only in spacing share one. Searched as a code, both
             # courses' pages came back as one course's; a code is now a
             # course id first, and a numeric id is asked for when it is
             # several. A code no indexed course carries still finds none.
-            listed = store.courses_listed_as(scope, course_shortname)
+            # Only courses this search would show are counted: a course
+            # left keeps its code while its text waits out the window,
+            # and a course taken since under that code is the one meant.
+            listed = [
+                course
+                for course in store.courses_listed_as(scope, course_shortname)
+                if course["id"] not in hidden
+            ]
             if len(listed) > 1:
                 shown = shown_course_code(course_shortname)
                 named = ", ".join(
@@ -2499,6 +2510,7 @@ def search_text_index(
                 )
             if listed:
                 course_id = listed[0]["id"]
+                code_named_one = True
         if scope is None and len(store.scopes_for(site)) > 1:
             logger.warning(
                 "The search index at %s holds documents for more than one "
@@ -2511,8 +2523,6 @@ def search_text_index(
                 "sync earlier in the same session verifies the account.",
                 store.path, site,
             )
-        marks = store.unenrolled_courses(scope)
-        hidden = () if include_unenrolled else tuple(sorted(marks))
         hits = store.search(
             scope, query,
             course_id=course_id,
@@ -2520,9 +2530,12 @@ def search_text_index(
             limit=limit,
             exclude_course_ids=hidden,
         )
+        # Counted by the code when the code chose the course: the course
+        # left under the same code is left out, and that is to be said.
         hits_hidden = store.count_matches(
             scope, query, hidden,
-            course_id=course_id, course_shortname=course_shortname,
+            course_id=None if code_named_one else course_id,
+            course_shortname=course_shortname,
         )
         stats = store.stats(scope)
         resolved_path = str(store.path)
