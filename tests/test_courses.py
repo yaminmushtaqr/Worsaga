@@ -51,6 +51,47 @@ def test_numeric_id_checked_against_prefetched_courses_without_fetch():
     client.get_courses.assert_not_called()
 
 
+@pytest.mark.parametrize("blank", ["", "   ", "\t", " \n ", "\x1b[0m "])
+def test_a_blank_course_names_no_course(blank):
+    # Compared as it was, what is left of it - the empty string - is the
+    # start of every code: it picked whichever course has a stem of two
+    # characters or fewer.
+    client = _client([
+        {"id": 10, "shortname": "ECON101"},
+        {"id": 77, "shortname": "AA-101"},
+    ])
+    with pytest.raises(CourseResolutionError, match="blank"):
+        resolve_course_id(client, blank)
+    client.get_courses.assert_not_called()
+
+
+def test_the_command_refuses_a_blank_course_without_a_request(capsys):
+    from unittest.mock import patch
+
+    from worsaga import cli
+    from worsaga.demo import DemoMoodleClient
+
+    asked = []
+
+    class _WithAShortStem(DemoMoodleClient):
+        def get_courses(self):
+            asked.append(True)
+            return [
+                *super().get_courses(),
+                {"id": 777, "shortname": "AA-101", "fullname": "Short stem"},
+            ]
+
+    status = 0
+    with patch.object(cli, "_client", lambda args: _WithAShortStem()):
+        try:
+            cli.main(["grades", "   "])
+        except SystemExit as exc:
+            status = exc.code
+    assert status not in (0, None)
+    assert "blank" in capsys.readouterr().err
+    assert asked == []
+
+
 def test_exact_shortcode_is_case_insensitive():
     client = _client([{"id": 10, "shortname": "ECON101", "fullname": "Economics"}])
     assert resolve_course_id(client, "econ101") == 10

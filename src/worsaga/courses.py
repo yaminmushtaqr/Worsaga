@@ -151,13 +151,25 @@ def resolve_course_id(
     else:
         return _require_enrolled(client, numeric, courses)
 
-    if courses is None:
-        courses = client.get_courses()
     # Read the way a listing shows a code, so a code copied off the screen
     # or out of an earlier result - with its spacing, or as it was sent -
     # is the same code here.
     shown_query = shown_course_code(text)
     needle = shown_query.lower()
+    if not needle:
+        # Nothing but spaces and characters a listing strips. Compared as
+        # it is, the empty string is the start of every code, and it was
+        # taken as the prefix of any course whose stem is two characters
+        # or fewer: a slip picked that course. Refused before the course
+        # list is fetched, as the MCP tools refuse it.
+        raise CourseResolutionError(
+            "the course given is blank: it holds nothing but spaces or "
+            "characters that do not show, so it names no course. Give a "
+            "numeric course id or a short code ('worsaga courses' lists "
+            "both)."
+        )
+    if courses is None:
+        courses = client.get_courses()
 
     # 1. Exact short-code match (case-insensitive) always wins - unless
     # more than one course is shown under that code, which only happens
