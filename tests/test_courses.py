@@ -279,3 +279,39 @@ def test_every_listing_shows_the_code_the_resolver_matches(capsys):
             assert resolve_course_id(None, code, courses=raw) == course_id
     for code in expected.values():
         assert f"  {code} " in table
+
+
+def test_an_ambiguous_codes_candidates_are_listed_as_the_listings_list_them(
+    capsys,
+):
+    import json
+    from unittest.mock import patch
+
+    from worsaga import cli, mcp_server
+    from worsaga.demo import DemoMoodleClient
+
+    class TwoSpellings(DemoMoodleClient):
+        # Both are listed as "AB 123", one spelt with a line break.
+        def get_courses(self):
+            courses = super().get_courses()
+            courses[0].update(shortname="AB\r123", fullname="Intro\x1b[2J one")
+            courses[1].update(shortname="AB 123", fullname="Intro\u202e two")
+            return courses
+
+    with patch.object(cli, "DemoMoodleClient", TwoSpellings):
+        cli.main(["--demo", "--json", "courses"])
+        listed = json.loads(capsys.readouterr().out)
+        with pytest.raises(SystemExit):
+            cli.main(["--demo", "--json", "contents", "AB 123"])
+        from_the_cli = json.loads(capsys.readouterr().out)
+    with patch.object(mcp_server, "_get_client", return_value=TwoSpellings()):
+        records = mcp_server.list_courses()
+        from_the_server = mcp_server.get_course_contents(course_id="AB 123")
+    for answer, listing in ((from_the_cli, listed), (from_the_server, records)):
+        assert answer["error_code"] == "course_ambiguous"
+        expected = [
+            {key: course[key] for key in ("id", "shortname", "fullname")}
+            for course in listing if course["shortname"] == "AB 123"
+        ]
+        assert len(expected) == 2
+        assert answer["candidates"] == expected

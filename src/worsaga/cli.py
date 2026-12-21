@@ -65,7 +65,7 @@ from worsaga.courses import (
     resolve_course_id as _resolve_course_id,
     shown_course_code,
 )
-from worsaga.models import as_int
+from worsaga.models import as_int, plain_text
 from worsaga import credstore, secureio
 from worsaga.config import (
     DEFAULT_CONFIG_PATH,
@@ -5471,14 +5471,16 @@ def _main(argv: list[str] | None = None) -> None:
     try:
         dispatch[args.command](args)
     except CourseAmbiguousError as e:
+        # Spelt as the course listing spells them, so a code taken from
+        # here names the course it did there.
         _fail_course_error(args, {
             "error": str(e),
             "error_code": "course_ambiguous",
             "candidates": [
                 {
                     "id": as_int(c.get("id"), 0),
-                    "shortname": str(c.get("shortname") or ""),
-                    "fullname": str(c.get("fullname") or ""),
+                    "shortname": shown_course_code(c.get("shortname")),
+                    "fullname": plain_text(c.get("fullname")),
                 }
                 for c in e.candidates
             ],

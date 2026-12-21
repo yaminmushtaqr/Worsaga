@@ -168,6 +168,7 @@ from worsaga.courses import (
     CourseAmbiguousError,
     CourseResolutionError,
     resolve_course_id,
+    shown_course_code,
 )
 from worsaga.deadlines import get_upcoming_deadlines
 from worsaga.demo import DemoMoodleClient, demo_mode_enabled
@@ -202,7 +203,7 @@ from worsaga.materials import (
     select_material as _select_material,
     strip_file_urls,
 )
-from worsaga.models import as_int, course_record
+from worsaga.models import as_int, course_record, plain_text
 from worsaga.sections import (
     WeekNotFoundError,
     section_names,
@@ -1031,7 +1032,9 @@ def _course_ambiguous(exc: CourseAmbiguousError) -> dict[str, Any]:
 
     Mirrors ``download_material``'s candidate precedent: the ``candidates``
     list lets the agent pick the intended course by ``id`` or exact
-    ``shortname`` without a separate ``list_courses`` round-trip.
+    ``shortname`` without a separate ``list_courses`` round-trip. Each is
+    spelt as :func:`list_courses` spells it (:func:`course_record`), so a
+    code taken from here names the course it does there.
     """
     return {
         "error": str(exc),
@@ -1039,8 +1042,8 @@ def _course_ambiguous(exc: CourseAmbiguousError) -> dict[str, Any]:
         "candidates": [
             {
                 "id": as_int(course.get("id"), 0),
-                "shortname": str(course.get("shortname") or ""),
-                "fullname": str(course.get("fullname") or ""),
+                "shortname": shown_course_code(course.get("shortname")),
+                "fullname": plain_text(course.get("fullname")),
             }
             for course in exc.candidates
         ],
@@ -2027,8 +2030,12 @@ class _PolicedFetches:
 
     def download_file(self, fileurl: Any, *args: Any, **kwargs: Any) -> Any:
         for name, declared in self._files.get(str(fileurl or "").strip(), ()):
+            # The refusal names the file by the first name it is given,
+            # so the one it is listed by: a name that hides a credential
+            # cannot be quoted, and the message quoting it would be
+            # withheld whole, the reason with it.
             refused = downloadpolicy.refusal(
-                name, listed_file_name(name),
+                listed_file_name(name), name,
                 declared_type=declared, action="read",
             )
             if refused is not None:

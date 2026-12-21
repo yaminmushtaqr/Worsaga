@@ -422,6 +422,33 @@ class TestTheAgentsOtherWaysToReadAFile:
             assert client.url_of("reading-list.txt") in client.fetched
             assert "safe.txt is a program or an installer" in text
 
+    def test_the_refusal_names_the_file_as_it_is_listed(
+        self, tmp_path, monkeypatch,
+    ):
+        import sys
+
+        # A name that hides a credential behind a percent-escape is listed
+        # by a stand-in, and the refusal names it by that: a message
+        # quoting the name as sent is one nothing may repeat, and it was
+        # withheld whole, the reason with it.
+        monkeypatch.delenv(downloadpolicy.RISKY_DOWNLOADS_ENV, raising=False)
+        value = "3b9de17a" + "5c08e17a" + "5c08e17a" + "5c08f264"
+        retyped = list(_PLANTED)
+        number = _number("safe.txt")
+        retyped[number] = (
+            f"notes?%74oken={value}.txt", "application/x-msdownload",
+            _PLANTED[number][2],
+        )
+        monkeypatch.setattr(sys.modules[__name__], "_PLANTED", retyped)
+        client, result = self._call(
+            "export_study_pack", tmp_path,
+            course_id="ECON101", week="3", include_markdown=True,
+        )
+        assert client.url_of(retyped[number][0]) not in client.fetched
+        text = str(result)
+        assert value not in text
+        assert "download.txt is a program or an installer" in text
+
     def test_the_person_running_the_server_can_allow_it(
         self, tmp_path, monkeypatch,
     ):
