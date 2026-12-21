@@ -402,12 +402,16 @@ class _Reach:
     file keeps its token in the store and the store could not hand it
     over - no entry to find it by, a store that cannot be reached, one
     that refused - so that nothing can say whether an address holds it
-    (:func:`_withheld`).
+    (:func:`_withheld`). *owned_look* is what the store said about the
+    entry for Worsaga's own config file (:func:`_store_look`), kept so
+    that a logout's decision goes by the same answer instead of asking
+    again.
     """
 
     def __init__(self) -> None:
         self.tokens: list[str] = []
         self.unread = False
+        self.owned_look: dict[str, Any] | None = None
 
     def add(self, token: object) -> None:
         if isinstance(token, str) and token.strip():
@@ -429,9 +433,11 @@ def _remember_stored_tokens(
     likely to hold one.
 
     *look_in_store* also reads a token a file keeps in the operating
-    system's credential store. For the commands that act on the token
-    there anyway (a purge, a logout); a listing of where things are does
-    not ask the store anything.
+    system's credential store, and the entry for Worsaga's own config
+    file's site and user id even when the file no longer says the token
+    is there: a logout removes that entry, so it is a token in reach. For
+    the commands that act on the token there anyway (a purge, a logout);
+    a listing of where things are does not ask the store anything.
 
     A credentials file that cannot even be looked at is passed over
     here: the listing says so on that file's own entry, and a purge or a
@@ -448,15 +454,19 @@ def _remember_stored_tokens(
         external = _external_credentials_file(creds_path)
     except OSError:
         external = None
-    for path in (_owned_config_path(), external):
+    owned = _owned_config_path()
+    for path in (owned, external):
         if path is None:
             continue
         stored = _read_stored(path)
         if stored is not None:
             remember_secret(stored.get("token"))
             reach.add(stored.get("token"))
-            if look_in_store:
-                _remember_store_token(stored, reach)
+            if look_in_store and path is owned:
+                reach.owned_look = _store_look(stored)
+                _remember_store_token(reach.owned_look, reach)
+            elif look_in_store and config.points_to_store(stored):
+                _remember_store_token(_store_look(stored), reach)
             continue
         try:
             text = Path(path).read_text(encoding="utf-8", errors="replace")
@@ -506,30 +516,19 @@ def _read_problem(path: Path) -> str | None:
     return None
 
 
-def _remember_store_token(stored: dict[str, Any], reach: _Reach) -> None:
-    """Register the token *stored* keeps in the credential store, if it can be read.
+def _remember_store_token(look: dict[str, Any], reach: _Reach) -> None:
+    """Add the token the store handed over in *look* to *reach*.
 
-    Added to *reach* when it is; *reach* is marked unread when the file
-    keeps its token there and it could not be had. A store that answers
-    with no entry has said there is nothing, which is not unread.
+    *reach* is marked unread when the file keeps its token there and it
+    could not be had. A store that answers with no entry has said there
+    is nothing, which is not unread, and neither is any answer about an
+    entry the file does not point to: nothing says a token is there.
     """
-    if not config.points_to_store(stored):
-        return
-    try:
-        entry = config.token_entry(stored)
-    except ValueError:
+    reach.add(look["found"])
+    if look["pointed"] and (
+        look["entry"] is None or not look["status"].ready or look["failure"]
+    ):
         reach.unread = True
-        return
-    if not credstore.status().ready:
-        reach.unread = True
-        return
-    try:
-        token = credstore.read_token(*entry)
-    except credstore.CredentialStoreError:
-        reach.unread = True
-        return
-    remember_secret(token)
-    reach.add(token)
 
 
 def _withheld(address: object, reach: _Reach) -> bool:
@@ -2433,18 +2432,48 @@ def _store_entry_of(stored: dict[str, Any] | None) -> tuple[str, str] | None:
         return None
 
 
+def _store_look(stored: dict[str, Any] | None) -> dict[str, Any]:
+    """Ask the credential store, once, for the entry a config file leads to.
+
+    The entry it records, or the one its site and user id name, whether
+    or not the file says the token is there: a logout removes one from
+    wherever Worsaga put it. ``found`` is the token, ``failure`` why it
+    could not be read, ``status`` the store's (None when there is no
+    entry to ask for). A token read is registered with the output
+    redactor before anything can print it.
+    """
+    look: dict[str, Any] = {
+        "stored": stored,
+        "entry": _store_entry_of(stored),
+        "pointed": config.points_to_store(stored),
+        "status": None,
+        "found": None,
+        "failure": None,
+    }
+    if look["entry"] is None:
+        return look
+    look["status"] = credstore.status()
+    if not look["status"].ready:
+        return look
+    try:
+        look["found"] = credstore.read_token(*look["entry"])
+    except credstore.CredentialStoreError as exc:
+        look["failure"] = str(exc)
+    remember_secret(look["found"])
+    return look
+
+
 def _store_preview(
-    stored: dict[str, Any] | None,
+    look: dict[str, Any],
 ) -> tuple[dict[str, Any] | None, str | None, str | None]:
     """Say what a logout would do in the credential store, changing nothing.
 
-    ``(action, problem, token)``: the action when there is something to
-    remove there, the reason when the configuration keeps its token there
-    and the store cannot be reached, and the token the action would
-    remove. A file that does not point to the store is checked for an
-    entry all the same, because a logout removes one from wherever
-    Worsaga put it. A token read on the way is registered with the
-    output redactor before anything can print it.
+    From what the store said (:func:`_store_look`). ``(action, problem,
+    token)``: the action when there is something to remove there, the
+    reason when the configuration keeps its token there and the store
+    cannot be reached, and the token the action would remove. A file
+    that does not point to the store is checked for an entry all the
+    same, because a logout removes one from wherever Worsaga put it.
 
     The token is returned for the look for a copy left in the file
     (:func:`_copy_left_behind`), which compares with this value rather
@@ -2453,8 +2482,8 @@ def _store_preview(
     stayed. It is for that look only, and goes into nothing the decision
     returns.
     """
-    entry = _store_entry_of(stored)
-    pointed = config.points_to_store(stored)
+    entry = look["entry"]
+    pointed = look["pointed"]
     if entry is None:
         if pointed:
             return None, (
@@ -2464,7 +2493,7 @@ def _store_preview(
             ), None
         return None, None, None
     service, user = entry
-    status = credstore.status()
+    status = look["status"]
     if not status.ready:
         if pointed:
             return None, (
@@ -2473,12 +2502,7 @@ def _store_preview(
                 f"{status.reason}"
             ), None
         return None, None, None
-    failure = None
-    try:
-        found = credstore.read_token(*entry)
-    except credstore.CredentialStoreError as exc:
-        found, failure = None, str(exc)
-    remember_secret(found)
+    found, failure = look["found"], look["failure"]
     if not pointed and found is None:
         return None, None, None
     if found is None:
@@ -2627,8 +2651,28 @@ def _token_sources(
     return remaining
 
 
-def _shadowed_note(owned: Path) -> str:
-    """Say that Worsaga's own config holds a token nothing is reading."""
+def _shadowed_note(
+    owned: Path, *, in_file: bool = True, in_store: str | None = None,
+) -> str:
+    """Say that a token kept for Worsaga's own config is one nothing reads.
+
+    In the file itself (*in_file*), or in the store entry *in_store*
+    names, which a logout removes with it although the file no longer
+    says the token is there.
+    """
+    if in_file and in_store:
+        return (
+            f"a token is also stored in {owned}, and another for its site "
+            f"and user id in {in_store}. Neither is the one in use, so both "
+            "were left alone; 'worsaga logout' removes them once that file "
+            "is the one being read"
+        )
+    if in_store:
+        return (
+            f"a token for the site and user id in {owned} is also stored in "
+            f"{in_store}. It is not the one in use, so it was left alone; "
+            "'worsaga logout' removes it once that file is the one being read"
+        )
     return (
         f"a token is also stored in {owned}. It is not the one in use, so "
         "it was left alone; 'worsaga logout' removes it once that file is "
@@ -2828,7 +2872,12 @@ def _logout_decision(
     # and the token in it is in reach as much as any other: an address
     # can hold it in a spelling the redactor does not strike.
     stored = _read_stored(owned) or {}
-    store_action, store_problem, store_token = _store_preview(stored)
+    look = reach.owned_look
+    if look is None or look["stored"] != stored:
+        # Not asked while the tokens were gathered, or about a file that
+        # has changed since: this is the one question the store is asked.
+        look = _store_look(stored)
+    store_action, store_problem, store_token = _store_preview(look)
     reach.add(store_token)
     site = _revocation_site(
         url=url, external=external, owned=owned if owned_in_use else None,
@@ -2856,13 +2905,23 @@ def _logout_decision(
     if not owned_in_use:
         # The file being read is not Worsaga's. Worsaga's own is not what
         # a run reads here, and is left exactly as it is — so a token in
-        # it is still on this machine, and that is said.
-        shadowed = _holds_token(owned)
+        # it is still on this machine, and that is said. So is one the
+        # store still holds for it when the file no longer says so: the
+        # look above found it, and nothing here removes it either.
+        in_file = _holds_token(owned)
+        in_store = (
+            store_action["remove_token"]
+            if store_action is not None and not config.points_to_store(stored)
+            else None
+        )
+        shadowed = in_file or in_store is not None
         decision["token_stored"] = decision["token_stored"] or shadowed
+        if shadowed:
+            note = _shadowed_note(owned, in_file=in_file, in_store=in_store)
         if remaining:
             text = "; ".join(item["detail"] for item in remaining)
             if shadowed:
-                text += f". Besides that, {_shadowed_note(owned)}"
+                text += f". Besides that, {note}"
             decision["refusal"] = text + "."
         elif shadowed:
             in_use_text = (
@@ -2870,7 +2929,7 @@ def _logout_decision(
                 if external is not None
                 else f"the credentials file named, {creds_path}, is not there"
             )
-            decision["refusal"] = f"{in_use_text}, but {_shadowed_note(owned)}."
+            decision["refusal"] = f"{in_use_text}, but {note}."
         else:
             decision["note"] = "the credentials file in use holds no token"
         return decision

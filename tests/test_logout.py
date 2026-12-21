@@ -845,7 +845,9 @@ class TestWhatTheChecksFindIsNotPrinted:
         [
             ["purge", "--config"], ["--json", "purge", "--config"],
             ["--json", "purge", "--config", "--yes"], ["logout"],
-            ["--json", "logout"],
+            ["--json", "logout"], ["--json", "purge", "--index"],
+            ["purge", "--cache"], ["--json", "purge", "--state", "--yes"],
+            ["--json", "purge"],
         ],
     )
     def test_a_token_only_the_logouts_own_look_finds_is_withheld_too(
@@ -855,7 +857,8 @@ class TestWhatTheChecksFindIsNotPrinted:
         token is in the store, but an entry for them is still there. The
         logout's own look in the store finds it; the address given beside
         it, with one letter escaped, is checked against it before it is
-        shown, whether the logout goes ahead or is refused."""
+        shown, whether the logout goes ahead or is refused, and whatever
+        the purge removes: the address is repeated either way."""
         content = {"url": SITE, "userid": 42}
         given = []
         if extra == "elsewhere":
@@ -873,6 +876,65 @@ class TestWhatTheChecksFindIsNotPrinted:
         _, out, err = _run(["--url", address, *given, *argv], capsys)
 
         assert self.TOKEN not in _as_read(out + err)
+
+    @pytest.mark.parametrize("pointed", [False, True], ids=["unpointed", "pointed"])
+    @pytest.mark.parametrize("argv, decisions", [
+        (["--json", "purge", "--config"], 1), (["--json", "purge"], 1),
+        (["--json", "purge", "--index"], 1), (["--json", "logout"], 1),
+        (["--json", "purge", "--config", "--yes"], 2),
+    ])
+    def test_the_entry_is_asked_for_once_per_decision(
+        self, memory_store, monkeypatch, capsys, argv, decisions, pointed,
+    ):
+        """The look that screens addresses is the one the logout goes by.
+
+        A run decides again what it removes, and asks again for that. The
+        removal's own reads, before and after it, are the removal's.
+        """
+        content = {"url": SITE, "userid": 42}
+        if pointed:
+            content["token_store"] = "keyring"
+        self._owned(monkeypatch, content)
+        entry = credstore.entry_name(SITE, 42)
+        memory_store.entries[entry] = self.TOKEN
+
+        _run(argv, capsys)
+
+        calls = memory_store.calls
+        removal = None
+        if ("delete", *entry) in calls:
+            # The removal looks just before it removes, and after.
+            removal = calls.index(("delete", *entry)) - 1
+            assert calls[removal] == ("get", *entry)
+        asked = [call for call in calls[:removal] if call == ("get", *entry)]
+        assert len(asked) == decisions
+
+    def test_an_entry_left_for_a_file_not_in_use_is_not_a_logout(
+        self, memory_store, monkeypatch, capsys, tmp_path,
+    ):
+        """Another credentials file is in use and holds no token, and
+        Worsaga's own no longer says its token is in the store, where an
+        entry for its site and user id still is. Nothing here removes it,
+        so the logout says where it is and does not say it logged out."""
+        self._owned(monkeypatch, {"url": SITE, "userid": 42})
+        entry = credstore.entry_name(SITE, 42)
+        memory_store.entries[entry] = self.TOKEN
+        other = tmp_path / "other.json"
+        other.write_text(json.dumps({"url": SITE, "userid": 42}))
+
+        code, out, err = _run(
+            ["--creds-path", str(other), "--json", "logout"], capsys,
+        )
+
+        assert code == 1
+        result = json.loads(out)
+        assert result["logged_out"] is False
+        assert result["refused"] is True
+        assert result["token_stored"] is True
+        assert f"'{entry[0]}' for '{entry[1]}'" in result["error"]
+        assert "It is not the one in use, so it was left alone" in result["error"]
+        assert memory_store.entries == {entry: self.TOKEN}
+        assert self.TOKEN not in out + err
 
     @pytest.mark.parametrize(
         "argv",
