@@ -1803,13 +1803,13 @@ class TestIndexNamespaceMigration:
             assert store.known_scopes() == set()
 
     def test_the_index_migration_is_idempotent(self, tmp_path, monkeypatch):
-        """Asserted on the migration, not on the file's bytes.
+        """Asserted on the migration itself, by counting its runs.
 
-        Opening a ``TextIndexStore`` at all rewrites the file — the FTS5
-        ``secure-delete`` option is re-applied on every open, by design and
-        since before this change — so bytes cannot distinguish "migrated
-        again" from "opened again". What must not happen twice is the
-        migration, and that is what this watches.
+        The file's bytes would say the same thing now that opening a
+        current index writes nothing, and are pinned where that is the
+        point (``tests/test_textindex.py``). Here the claim is narrower
+        and about cause: the pass ran once, and a second open did not
+        run it again and find nothing to do.
         """
         from worsaga.textindex import TextIndexStore as _Store
 

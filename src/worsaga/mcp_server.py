@@ -2226,15 +2226,20 @@ def build_search_index(
     A failed build also carries ``failure_reason``: ``write_refused``
     (the local index was written by a newer Worsaga, or could not be
     read, and takes nothing from this build; ``write_refused`` is
-    ``true`` and no request was made), ``unverified_account`` (no Moodle
-    account could be verified), or ``fetch_failed`` (the course list, or
-    every course's contents, could not be fetched). A ``fetch_failed``
-    result adds ``failure_class`` - ``auth``, ``network``,
-    ``rate_limited``, ``service_disabled`` or ``other`` - which says
-    whether retrying later can help. Files that fail individually,
-    including one whose text could not be extracted at all, are counted
-    in ``files_failed``, keep whatever the index already held for them,
-    and do not change the outcome.
+    ``true``, and normally no request was made, because the index is
+    looked at first), ``unverified_account`` (no Moodle account could be
+    verified), or ``fetch_failed`` (the course list, or every course's
+    contents, could not be fetched - the same outcome whether or not a
+    course was named). A ``fetch_failed`` result adds ``failure_class``
+    - ``auth``, ``network``, ``rate_limited``, ``service_disabled`` or
+    ``other`` - which says whether retrying later can help. Files that
+    fail individually, including one whose text could not be extracted
+    at all, are counted in ``files_failed``, keep whatever the index
+    already held for them, and do not change the outcome: a build in
+    which every file failed is still ``"success"``, so read
+    ``files_failed``. A file whose text could not be extracted is not
+    downloaded again until the file or Worsaga changes; it stays in
+    ``files_failed``, with a warning that says it has not changed.
 
     Parameters
     ----------

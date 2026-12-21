@@ -1525,8 +1525,11 @@ def build_text_index(
     - ``failed`` — nothing could be indexed at all, with a
       ``failure_reason``: ``write_refused`` (the index was written by a
       newer Worsaga, or could not be read; ``write_refused`` is also
-      ``True``, and no request was made), ``unverified_account`` (no
-      Moodle account was verified, so there is nobody to file documents
+      ``True``. The index is looked at before the first request, so one
+      refused there cost none; one that only refused when it was opened,
+      after that look, had its course list fetched first),
+      ``unverified_account`` (no Moodle account was verified, so there
+      is nobody to file documents
       under), or ``fetch_failed`` (the course list could not be fetched,
       or every course's contents could not be). A ``fetch_failed``
       result also carries ``failure_class``, the coarse reason
