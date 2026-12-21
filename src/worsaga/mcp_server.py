@@ -2531,7 +2531,9 @@ def sync_now(
     (``auth``, ``network``, ``rate_limited``, ``service_disabled``,
     ``other``). ``selected_categories`` says what this run collected;
     a category with ``"selected": false`` in ``categories`` was not
-    collected and did not fail — its cached rows are untouched. A change
+    collected and did not fail — its cached rows are not compared or
+    rewritten, though retention still applies to the whole account at
+    the end of a sync that synced something. A change
     whose text the site sent in a form that cannot be encoded as UTF-8
     is left out of ``changes``, and a warning counts it.
 
