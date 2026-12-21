@@ -589,17 +589,22 @@ class SyncLock:
             return {}
         except OSError:
             return {"unreadable": True, "stranger": True, "mtime": self._mtime()}
+        if len(data) > _RECORD_MAX_BYTES:
+            # Asked before whether it is blank: only the first bytes were
+            # read, and a file bigger than any record holds more than a
+            # stopped writer could have left, whatever those bytes are.
+            return {
+                "unreadable": True, "stranger": True, "whole": True,
+                "mtime": self._mtime(),
+            }
         if not data.strip(b" \t\r\n\0"):
             return {"unreadable": True, "mtime": self._mtime()}
-        if len(data) > _RECORD_MAX_BYTES:
-            record: object = None
-        else:
-            try:
-                record = json.loads(data.decode("utf-8"))
-            except ValueError:
-                return {
-                    "unreadable": True, "stranger": True, "mtime": self._mtime(),
-                }
+        try:
+            record = json.loads(data.decode("utf-8"))
+        except ValueError:
+            return {
+                "unreadable": True, "stranger": True, "mtime": self._mtime(),
+            }
         if isinstance(record, dict) and _is_record(record):
             return record
         return {

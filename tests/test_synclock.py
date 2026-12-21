@@ -244,9 +244,13 @@ class TestAFileThatIsNotALock:
                     "note": "mine"}),
         json.dumps({"pid": "1", "started_at": 1, "site": SITE, "token": "x"}),
         "x" * 10_000,
+        " " * 4097 + "years of notes",
+        "\0" * 5000 + "years of notes",
+        " " * 4097,
     ], ids=[
         "credentials", "empty-object", "not-json", "list", "extra-key",
-        "pid-as-text", "large",
+        "pid-as-text", "large", "large-after-blank-start",
+        "large-after-nul-start", "larger-than-any-record-and-blank",
     ])
     def test_it_is_never_removed_however_old(self, cache, text):
         path = _plant_other(cache, text, age_seconds=LOCK_TTL_SECONDS + 60)
