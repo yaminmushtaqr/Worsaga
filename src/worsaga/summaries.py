@@ -27,8 +27,8 @@ from worsaga.client import DownloadError
 from worsaga.extraction import (
     clean_text,
     extract_file_text,
-    strip_control_sequences,
 )
+from worsaga.models import plain_text
 from worsaga.sections import (
     WeekNotFoundError,
     find_best_section,
@@ -280,7 +280,7 @@ def build_weekly_summary(
         raise WeekNotFoundError(
             week,
             available_sections=[
-                strip_control_sequences(name)
+                plain_text(name)
                 for name in section_names(sections)
             ],
             course_label=course_id,
@@ -296,14 +296,14 @@ def build_weekly_summary(
                 continue
             # A file name is printed as progress and quoted in warnings;
             # it is somebody else's text like the file's contents are.
-            shown = strip_control_sequences(str(finfo["filename"]))
+            shown = plain_text(str(finfo["filename"]))
             if on_extract is not None:
                 on_extract(shown)
             try:
                 data = client.download_file(url)
             except DownloadError as exc:
                 warnings.append(
-                    strip_control_sequences(f"Skipped {shown}: {exc}")
+                    plain_text(f"Skipped {shown}: {exc}")
                 )
                 continue
             if data:
@@ -312,7 +312,7 @@ def build_weekly_summary(
                     file_texts.append((finfo["filename"], text))
 
     result = build_summary(file_texts, section_type=section_type)
-    result["section_name"] = strip_control_sequences(str(section_name or ""))
+    result["section_name"] = plain_text(str(section_name or ""))
     result["week"] = week
     result["course_id"] = course_id
     result["warnings"] = warnings

@@ -1461,3 +1461,24 @@ class TestFormatBullets:
 
     def test_empty_list(self):
         assert format_bullets([]) == ""
+
+
+def test_a_name_keeps_no_credential_that_stripping_would_have_hidden():
+    # An escape sequence takes the characters after ESC with it, here the
+    # "&t" that made the parameter recognisable to the redactor that runs
+    # on the way out. Redacting only after stripping came too late.
+    from unittest.mock import MagicMock
+
+    from worsaga.redact import redact_payload
+
+    name = "Week 1 ?id=7\x1b&token=VISIBLE1234"
+    client = MagicMock()
+    client.get_course_contents.return_value = [
+        {"id": 1, "section": 1, "name": name, "modules": []},
+    ]
+    result = build_weekly_summary(client, 1, 1)
+    assert "VISIBLE1234" not in redact_payload(result)["section_name"]
+    with pytest.raises(WeekNotFoundError) as exc_info:
+        build_weekly_summary(client, 1, 9)
+    listed = redact_payload(exc_info.value.available_sections)
+    assert listed and all("VISIBLE1234" not in entry for entry in listed)
