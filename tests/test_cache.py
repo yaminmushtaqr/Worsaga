@@ -1480,8 +1480,9 @@ class TestRowKeysAreSanitized:
             store.upsert_item(self.SCOPE, "files", key, "fp", {}, now=100)
             (stored,) = store.get_items(self.SCOPE, "files")
         assert b"SESSIONSECRET" not in path.read_bytes()
+        assert stored.startswith("201:12:")
         assert stored.endswith(
-            f"~201:12::/mod/url/view.php?id=12&sesskey={REDACTED}"
+            f"~:/mod/url/view.php?id=12&sesskey={REDACTED}"
         )
 
     def test_the_same_item_keeps_one_row_across_writes(self, tmp_path):
@@ -1594,6 +1595,191 @@ def _escaped_deep(passes):
     return "%" + "25" * (passes - 1) + "41"
 
 
+#: Keys of every kind the cleaning treats differently: ones it leaves
+#: alone, ones it tags, ones it withholds, ones that start with ids of
+#: their own, and ones whose leading digits are not ids at all.
+_KEYS_OF_EVERY_KIND = [
+    "", "~", ":", "notes.pdf", "100%25.pdf:/", "week 1/notes.pdf",
+    "10:notes.pdf:/", "201:10:notes.pdf:/|/pluginfile.php/10/a.pdf",
+    "token=", "lexer_token=int.pdf", "10:lexer_token=int.pdf:/week1/",
+    "201:10:a.pdf:/|/x?wstoken%3Dabc%26next=1",
+    "12::/mod/url/view.php?id=12&sesskey=SESSIONSECRET",
+    f"{CREDENTIAL}.txt:/files/{CREDENTIAL}.txt",
+    f"7:{CREDENTIAL}.txt",
+    _percent_encoded(CREDENTIAL) + ".pdf:/",
+    "10:" + _percent_encoded(CREDENTIAL, 3) + ".pdf:/sub/",
+    _escaped_deep(12) + ".pdf",
+    "odd\ud800name.pdf", "5:odd\ud800name.pdf",
+    "a" * 32 + "_token=x.pdf:/0",
+    "10:" + "ab12" * 8 + "_sesskey=abc123.pdf:/|x",
+    "a" * 32 + "_" + "b" * 32 + "_token=x.pdf",
+    # Digits that are not an id: too long, or not followed by a colon.
+    "12345678" * 4 + ":notes.pdf",
+    "9" * 21 + ":token=a.pdf",
+    "2024 notes.pdf", "007", "3:",
+    # A key that is already the result of cleaning one.
+    "0a1b2c3d4e5f6071~" + REDACTED, "10:0a1b2c3d4e5f6071~token=" + REDACTED,
+]
+
+#: Zero, small ids, the largest 64-bit id, and the longest run of digits
+#: that is still an id.
+_IDS_TO_PUT_IN_FRONT = [0, 7, 101, 2**63 - 1, int("9" * 20)]
+
+
+class TestIdsInFrontOfAKeyStayOutsideTheTag:
+    """A key is built in stages, and has to be one key at every stage.
+
+    A file's own key is built where the file is discovered; the stores
+    put a course id in front of it. With the tag a digest of the whole
+    key, cleaning before the id went on and cleaning after gave two
+    different tags for one item, and the store took them for two.
+    """
+
+    @pytest.mark.parametrize("n", _IDS_TO_PUT_IN_FRONT)
+    @pytest.mark.parametrize("key", _KEYS_OF_EVERY_KIND, ids=ascii)
+    def test_an_id_goes_in_front_the_same_before_cleaning_or_after(
+        self, key, n,
+    ):
+        from worsaga.cache import sanitize_key
+
+        remember_secret(CREDENTIAL)
+        assert sanitize_key(f"{n}:{key}") == f"{n}:" + sanitize_key(key)
+        # And so a key cleaned where it was built, then given its id and
+        # cleaned again where it is stored, is the key cleaned once.
+        assert sanitize_key(f"{n}:" + sanitize_key(key)) == sanitize_key(
+            f"{n}:{key}",
+        )
+
+    @pytest.mark.parametrize("key", _KEYS_OF_EVERY_KIND, ids=ascii)
+    def test_cleaning_twice_changes_nothing_more(self, key):
+        from worsaga.cache import sanitize_key
+
+        remember_secret(CREDENTIAL)
+        for built in (key, f"7:{key}", f"201:10:{key}"):
+            once = sanitize_key(built)
+            assert sanitize_key(once) == once
+            assert CREDENTIAL not in once
+
+    def test_a_key_cleaned_before_its_id_went_on_is_the_same_row(
+        self, tmp_path,
+    ):
+        """What the property is for: the store sees one item, not two."""
+        from worsaga.cache import sanitize_key
+
+        scope = scope_key("https://moodle.example.com", 41)
+        built = "10:lexer_token=int.pdf:/week1/"
+        early = f"201:{sanitize_key(built)}"
+        late = f"201:{built}"
+        assert early != late
+        with CacheStore(tmp_path / "cache.db") as store:
+            store.upsert_item(scope, "files", early, "one", {}, now=1)
+            store.upsert_item(scope, "files", late, "two", {}, now=2)
+            items = store.get_items(scope, "files")
+            assert store.scrub_keys(scope) == 0
+        assert list(items) == [sanitize_key(late)]
+        assert items[sanitize_key(late)]["fingerprint"] == "two"
+
+    def test_two_ids_in_front_are_one_id_twice(self):
+        from worsaga.cache import sanitize_key
+
+        key = "lexer_token=int.pdf:/week1/"
+        inner = sanitize_key(f"10:{key}")
+        assert inner == "10:" + sanitize_key(key)
+        assert sanitize_key(f"201:10:{key}") == "201:" + inner
+
+    def test_the_same_file_under_two_courses_is_still_two_keys(self):
+        """The tag is of what follows the ids; the ids are still the key."""
+        from worsaga.cache import sanitize_key
+
+        first = sanitize_key("201:10:lexer_token=int.pdf")
+        second = sanitize_key("202:10:lexer_token=int.pdf")
+        assert first != second
+        assert first[len("201:"):] == second[len("202:"):]
+
+    def test_a_run_of_thirty_two_digits_is_never_an_id(self):
+        """All digits is a valid token shape, and too long for an id."""
+        from worsaga.cache import _KEY_TAG_SEPARATOR, sanitize_key
+
+        run = "12345678" * 4
+        alone = sanitize_key(f"{run}:notes.pdf")
+        assert run not in alone
+        tag, _, shown = alone.partition(_KEY_TAG_SEPARATOR)
+        assert len(tag) == 16 and shown == f"{REDACTED}:notes.pdf"
+
+        behind = sanitize_key(f"7:{run}:notes.pdf")
+        assert run not in behind
+        assert behind == "7:" + alone
+
+    @pytest.mark.parametrize("digits, is_an_id", [(20, True), (21, False)])
+    def test_an_id_is_at_most_twenty_digits(self, digits, is_an_id):
+        from worsaga.cache import sanitize_key
+
+        key = "9" * digits + ":lexer_token=int.pdf"
+        cleaned = sanitize_key(key)
+        assert cleaned.startswith("9" * digits + ":") is is_an_id
+        assert cleaned.endswith(f"lexer_token={REDACTED}")
+
+    def test_an_id_that_is_a_registered_secret_is_not_set_aside(self):
+        from worsaga.cache import sanitize_key
+
+        secret = "4455667788"
+        assert remember_secret(secret)
+        cleaned = sanitize_key(f"{secret}:10:notes.pdf")
+        assert secret not in cleaned
+        assert sanitize_key(cleaned) == cleaned
+        # An id in front of it that is nobody's secret still stands.
+        behind = sanitize_key(f"7:{secret}:notes.pdf")
+        assert secret not in behind
+        assert behind == "7:" + sanitize_key(f"{secret}:notes.pdf")
+
+    @pytest.mark.parametrize("key", [
+        "201:10:hunter2x.pdf",
+        "201:10:%68unter2x.pdf",
+        "201:10:hunter2x_token=abc.pdf",
+        "201:10:%68unter2x_token=abc.pdf",
+    ], ids=[
+        "as written", "partly escaped", "beside a parameter",
+        "partly escaped beside a parameter",
+    ])
+    def test_a_secret_that_runs_across_the_join_is_not_left_in_two_halves(
+        self, key,
+    ):
+        """Half in the ids and half behind the tag is still all of it."""
+        from urllib.parse import unquote
+
+        from worsaga.cache import sanitize_key
+
+        assert remember_secret("10:hunter2x")
+        cleaned = sanitize_key(key)
+        assert "hunter2x" not in unquote(cleaned)
+        # The id the secret did not reach is still set aside.
+        assert cleaned.startswith("201:")
+        assert not cleaned.startswith("201:10:")
+        assert sanitize_key(cleaned) == cleaned
+
+    def test_ids_are_given_up_if_the_whole_would_still_change(
+        self, monkeypatch,
+    ):
+        """What comes back is read once more as a whole, not trusted.
+
+        The next call will read it that way, so a result that reading
+        would change is not a result. The rules here are stood in for by
+        one that objects to a key starting with a particular id and to
+        nothing else, which no part of the key shows on its own.
+        """
+        from worsaga import cache as cache_module
+        from worsaga.cache import _KEY_TAG_SEPARATOR, sanitize_key
+
+        monkeypatch.setattr(
+            cache_module, "_key_text",
+            lambda text: "!" + text if text.startswith("201:") else text,
+        )
+        cleaned = sanitize_key("201:10:notes.pdf")
+        tag, _, shown = cleaned.partition(_KEY_TAG_SEPARATOR)
+        assert len(tag) == 16 and shown == "!201:10:notes.pdf"
+        assert sanitize_key("202:10:notes.pdf") == "202:10:notes.pdf"
+
+
 class TestAKeyThatChangedKeepsItsIdentity:
     """Redacted words are many-to-one; a key has to tell two rows apart.
 
@@ -1640,15 +1826,19 @@ class TestAKeyThatChangedKeepsItsIdentity:
         literal = "201:10:odd\\ud800name.pdf:/"
         assert sanitize_key(literal) == literal
         assert sanitize_key(actual) != literal
-        assert sanitize_key(actual).endswith("~" + literal)
+        assert sanitize_key(actual).startswith("201:10:")
+        assert sanitize_key(actual).endswith("~odd\\ud800name.pdf:/")
 
-    def test_the_tag_is_a_digest_of_the_key_as_built(self):
+    def test_the_tag_is_a_digest_of_what_follows_the_ids(self):
         """Pinned: a different tag tomorrow re-reports every such row."""
         from worsaga.cache import sanitize_key
 
         key = self.FOLDER_FILES[0]
-        tag = hashlib.sha256(key.encode()).hexdigest()[:16]
-        assert sanitize_key(key) == f"{tag}~201:10:lexer_token={REDACTED}"
+        assert key.startswith("201:10:lexer_token=")
+        tag = hashlib.sha256(
+            key[len("201:10:"):].encode(),
+        ).hexdigest()[:16]
+        assert sanitize_key(key) == f"201:10:{tag}~lexer_token={REDACTED}"
 
     @pytest.mark.parametrize("key", [
         FOLDER_FILES[0],
@@ -1705,7 +1895,10 @@ class TestAKeyThatChangedKeepsItsIdentity:
         assert "keepsake" not in cleaned
         assert "a" * 32 not in cleaned
         # Settled, not given up on: what was never secret is still there.
-        assert cleaned.split(_KEY_TAG_SEPARATOR, 1)[1].startswith("201:10:")
+        shown = cleaned.split(_KEY_TAG_SEPARATOR, 1)[1]
+        assert cleaned.startswith("201:10:")
+        assert shown.startswith(REDACTED) and shown.endswith(f"={REDACTED}")
+        assert name.lstrip("_") in shown
 
     def test_a_result_cleaning_would_change_again_is_withheld(
         self, monkeypatch,
@@ -1724,7 +1917,10 @@ class TestAKeyThatChangedKeepsItsIdentity:
             cache_module, "_key_text", lambda text: text.replace("x", "yx", 1),
         )
         unsettled = sanitize_key("201:10:x.pdf")
-        tag, _, shown = unsettled.partition(_KEY_TAG_SEPARATOR)
+        assert unsettled.startswith("201:10:")
+        tag, _, shown = unsettled[len("201:10:"):].partition(
+            _KEY_TAG_SEPARATOR,
+        )
         assert len(tag) == 16 and shown == REDACTED
         monkeypatch.undo()
         assert sanitize_key(unsettled) == unsettled
@@ -1771,7 +1967,8 @@ class TestAKeyThatChangedKeepsItsIdentity:
         old_key = f"1:7:{CREDENTIAL}.txt:/files/{CREDENTIAL}.txt"
         clean = sanitize_key(old_key)
         assert CREDENTIAL not in clean
-        assert clean.endswith(f"~1:7:{REDACTED}.txt:/files/{REDACTED}.txt")
+        assert clean.startswith("1:7:")
+        assert clean.endswith(f"~{REDACTED}.txt:/files/{REDACTED}.txt")
 
         path = tmp_path / "cache.db"
         with CacheStore(path) as store:
@@ -1816,7 +2013,8 @@ class TestAKeyThatChangedKeepsItsIdentity:
         remember_secret(CREDENTIAL)
         key = f"201:10:{_percent_encoded(CREDENTIAL, depth)}.pdf:/sub/"
         clean = sanitize_key(key)
-        tag, _, shown = clean.partition("~")
+        assert clean.startswith("201:10:")
+        tag, _, shown = clean[len("201:10:"):].partition("~")
         assert shown == REDACTED
         assert len(tag) == 16
         reading = clean

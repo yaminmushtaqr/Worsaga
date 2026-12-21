@@ -898,6 +898,14 @@ _KEY_TAG_SEPARATOR = "~"
 #: removes at least one thing, so real text settles in two or three.
 _KEY_CLEAN_PASSES = 8
 
+#: The numeric ids a key starts with: a course id, a module id, each
+#: followed by a colon. They are what the stores put in front of a key
+#: that was built somewhere else, so they are kept out of the tag
+#: (:func:`sanitize_key`). Twenty digits is every 64-bit id and well
+#: short of the thirty-two that make a run token-shaped, which is the
+#: point of the bound: a run that long is never an id here.
+_ID_PREFIX_RE = re.compile(r"(?:\d{1,20}:)+")
+
 
 def storable_text(text: str) -> str:
     """Return *text* in a form SQLite will bind and a terminal will print.
@@ -983,7 +991,8 @@ def sanitize_key(key: Any) -> str:
     ``token=b.pdf`` read the same once the values are gone — and a key
     is what tells two rows apart, so the redacted words alone made
     different files one row. The result is therefore a short digest of
-    the key as it was built, then the words that are safe to keep
+    the key as it was built — of what follows its leading ids; see
+    below — then the words that are safe to keep
     (:func:`_key_text`): the digest carries the identity, the words are
     for whoever is reading a change feed. A digest of text holding a
     token confirms nothing about the token to anyone who does not
@@ -1005,16 +1014,71 @@ def sanitize_key(key: Any) -> str:
     is built and again where it is stored — so it is checked rather than
     assumed: a result the mapping would change again is replaced by the
     tag and the placeholder, which it never does.
+
+    **Leading numeric ids stay in front, outside the tag.** A key is
+    built in stages: a file's own key where it is discovered, and a
+    course id put in front of that where it is stored. With the digest
+    taken over the whole key, a key cleaned before the id went on and
+    the same key cleaned afterwards carried different tags, and the
+    store could not tell they were one item. So the ids a key starts
+    with (:data:`_ID_PREFIX_RE`) are set aside, the cleaning and the tag
+    apply to what follows them, and the result is the ids, the tag of
+    the remainder, and its safe words::
+
+        sanitize_key(f"{n}:{key}") == f"{n}:" + sanitize_key(key)
+
+    for any id ``n``, whatever *key* is — including one that begins with
+    ids of its own, and one that needed a tag.
+
+    An id is only set aside while nothing reaches into it
+    (:func:`_ids_stand_apart`). A registered secret that is all digits,
+    or one that runs across the join between the ids and what follows,
+    would otherwise be left standing in front of the tag, so the last id
+    is given up to the remainder and the key is cleaned again, down to
+    no ids at all. A run of thirty-two digits is token-shaped and never
+    an id in the first place.
     """
     raw = str(key)
+    lead = _ID_PREFIX_RE.match(raw)
+    ids = lead.group() if lead else ""
+    while ids:
+        rest = raw[len(ids):]
+        if _ids_stand_apart(ids, rest):
+            cleaned = ids + _cleaned_remainder(rest)
+            # Read once more as a whole, which is what the next call
+            # will do with it.
+            if _key_text(cleaned) == cleaned:
+                return cleaned
+        # Drop the last id: ``"101:5:"`` becomes ``"101:"``, then ``""``.
+        kept, colon, _ = ids[:-1].rpartition(":")
+        ids = kept + colon
+    return _cleaned_remainder(raw)
+
+
+def _ids_stand_apart(ids: str, rest: str) -> bool:
+    """Whether nothing redaction would replace reaches into *ids*.
+
+    Asked of the key as built, with the ids and what follows them still
+    joined, and of each percent-decoded reading of it: once the
+    remainder has been cleaned and tagged on its own, a secret that ran
+    across the join would have its two halves either side of the tag,
+    both still there to read. A replacement that touched the ids leaves
+    something other than the ids at the front.
+    """
+    readings, _ = decoded_readings(storable_text(ids + rest))
+    return all(redact_text(reading).startswith(ids) for reading in readings)
+
+
+def _cleaned_remainder(rest: str) -> str:
+    """Return what follows a key's ids: itself, or its tag and safe words."""
     # Escaped before anything is looked for, so that what is looked at is
     # what will be stored.
-    text = _key_text(storable_text(raw))
-    if text == raw:
-        return raw
-    tagged = f"{_key_tag(raw)}{_KEY_TAG_SEPARATOR}{text}"
+    text = _key_text(storable_text(rest))
+    if text == rest:
+        return rest
+    tagged = f"{_key_tag(rest)}{_KEY_TAG_SEPARATOR}{text}"
     if _key_text(tagged) != tagged:
-        return f"{_key_tag(raw)}{_KEY_TAG_SEPARATOR}{REDACTED}"
+        return f"{_key_tag(rest)}{_KEY_TAG_SEPARATOR}{REDACTED}"
     return tagged
 
 
