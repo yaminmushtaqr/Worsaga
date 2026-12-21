@@ -851,6 +851,42 @@ def test_a_tools_error_message_is_cleaned_like_its_result():
         mcp_server.ALL_TOOLS.remove("boundary_probe")
 
 
+#: Tool names no tool has, which a call quotes back before any tool runs:
+#: one with only something to strip, one with a credential as well.
+_UNKNOWN_TOOLS = [f"no_such_tool{PLANT}", f"no_such_tool?token=x{PLANT}"]
+
+
+@pytest.mark.parametrize("name", _UNKNOWN_TOOLS, ids=["controls", "and a token"])
+def test_a_failure_before_any_tool_runs_is_cleaned_like_its_result(name):
+    import asyncio
+
+    with pytest.raises(Exception) as exc_info:
+        asyncio.run(mcp_server.mcp.call_tool(name, {}))
+    message = str(exc_info.value)
+    assert "no_such_tool" in message
+    assert _obeyed(message) == [], message
+    assert "token=x" not in message
+
+
+@pytest.mark.parametrize("name", _UNKNOWN_TOOLS, ids=["controls", "and a token"])
+def test_a_host_is_answered_the_same_way(name):
+    import anyio
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    async def _call():
+        async with create_connected_server_and_client_session(
+            mcp_server.mcp._mcp_server,
+        ) as session:
+            return await session.call_tool(name, {})
+
+    result = anyio.run(_call)
+    assert result.isError
+    text = " ".join(getattr(part, "text", "") for part in result.content)
+    assert "no_such_tool" in text
+    assert _obeyed(text) == [], text
+    assert "token=x" not in text
+
+
 # ── A cut never shows part of a secret ───────────────────────────
 
 #: Shaped like a Moodle token: 32 lower-case hex characters. Assembled

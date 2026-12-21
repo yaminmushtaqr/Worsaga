@@ -215,10 +215,10 @@ from worsaga.principal import PrincipalMismatchError, known_principal
 from worsaga.redact import (
     RedactingStream,
     cut_to_leave,
+    fit_to_leave,
     install_log_redaction,
     own_secrets,
     redact_payload,
-    redact_text,
     remember_secret,
 )
 from worsaga.studypack import build_study_pack as _build_study_pack
@@ -259,8 +259,11 @@ class RedactingFastMCP(FastMCP):
     the single method every tool call goes through closes that path, and
     every other pre- and post-body failure with it.
 
-    Only a message that actually changed under redaction is replaced, so
-    ordinary failures keep their exact wording. The replacement is a
+    The message is made fit to leave as every other one is
+    (:func:`worsaga.redact.fit_to_leave`): it can quote the caller's
+    text, an unknown tool's name for one, control sequences and all.
+    Only a message that actually changed is replaced, so ordinary
+    failures keep their exact wording. The replacement is a
     :class:`ToolError` because that is what this boundary already raises
     and what FastMCP turns into an ``isError`` response.
     """
@@ -270,7 +273,7 @@ class RedactingFastMCP(FastMCP):
             return await super().call_tool(name, arguments)
         except Exception as exc:
             message = str(exc)
-            cleaned = redact_text(message)
+            cleaned = fit_to_leave(message)
             if cleaned == message:
                 raise
             raise ToolError(cleaned) from None
