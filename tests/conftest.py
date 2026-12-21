@@ -416,6 +416,14 @@ def _isolated(tmp_path, pinned):
     pinned.setattr(
         autosync_module, "_linux_unit_dir", lambda: tmp_path / "systemd-user",
     )
+    # The record of an installed scheduled sync lives in the platform data
+    # directory, which no environment variable moves. Unpatched, a test
+    # that reads the status would read the developer's real record, and
+    # one that installs through the faked scheduler would write it.
+    pinned.setattr(
+        autosync_module, "autosync_record_path",
+        lambda: tmp_path / "autosync-data" / "autosync.json",
+    )
 
     # Coordinators live in a module-level registry, so without this a
     # cooldown or a spent retry budget from one test would be inherited by
