@@ -754,6 +754,111 @@ class TestASecretIsRedactedBeforeItIsCut:
         assert _longest_piece(json.dumps(result, default=str)) < 6
 
 
+# ── Log records, through handlers bound before the boundary was ──
+
+
+class _FailingAssignmentsClient(DemoMoodleClient):
+    """The demo site, with an assignment fetch that fails in its own words."""
+
+    def get_assignments_by_courses(self, course_ids):
+        raise RuntimeError(f"server{ESC}[2J\u202eDetail token=abc")
+
+
+@pytest.fixture
+def _root_handler():
+    """Attach a handler to the root logger and take it off again."""
+    import logging
+
+    attached = []
+
+    def attach(handler):
+        logging.getLogger().addHandler(handler)
+        attached.append(handler)
+        return handler
+
+    yield attach
+    for handler in attached:
+        logging.getLogger().removeHandler(handler)
+
+
+class TestLogRecords:
+    def test_a_handler_holding_the_original_stderr_gets_nothing_obeyed(
+        self, _root_handler, capsys,
+    ):
+        import logging
+
+        sink = io.StringIO()
+        # Bound before main() wraps the streams, so the wrapper never sees
+        # what it writes: only the filter on the record stands between.
+        _root_handler(logging.StreamHandler(sink))
+        with patch.object(cli, "DemoMoodleClient", _FailingAssignmentsClient):
+            main(["--demo", "deadlines", "--days", "60"])
+        capsys.readouterr()
+        logged = sink.getvalue()
+        assert "assignment fetch failed" in logged
+        assert "serverDetail" in logged
+        assert "abc" not in logged
+        assert _obeyed(logged) == [], logged
+
+    def test_a_rich_handler_bound_before_the_server_gets_nothing_obeyed(
+        self, _root_handler,
+    ):
+        import logging
+
+        from rich.console import Console
+        from rich.logging import RichHandler
+
+        from worsaga.redact import install_log_redaction, remove_log_redaction
+
+        sink = io.StringIO()
+        # Configured the way FastMCP configures its own, rich tracebacks
+        # included: those are drawn from the exception itself.
+        _root_handler(RichHandler(
+            console=Console(file=sink, width=400, force_terminal=False),
+            show_time=False, show_path=False, rich_tracebacks=True,
+        ))
+        install_log_redaction()
+        try:
+            with patch.object(
+                mcp_server, "_get_client", return_value=_FailingAssignmentsClient(),
+            ):
+                mcp_server.get_deadlines(lookahead_days=60)
+            try:
+                raise RuntimeError(f"raised{ESC}]0;owned{BEL}Detail token=abc")
+            except RuntimeError:
+                logging.getLogger("worsaga.probe").warning("failed", exc_info=True)
+        finally:
+            remove_log_redaction()
+        logged = sink.getvalue()
+        assert "serverDetail" in logged
+        assert "raisedDetail" in logged
+        assert "abc" not in logged
+        assert _obeyed(logged) == [], logged
+
+    def test_a_traceback_and_stack_are_cleaned_as_well(self):
+        import logging
+
+        from worsaga.redact import RedactingLogFilter
+
+        try:
+            raise RuntimeError(f"failed{ESC}]0;owned{BEL} token=abc")
+        except RuntimeError:
+            record = logging.LogRecord(
+                "worsaga", logging.WARNING, __file__, 1,
+                "fetch failed: %s", (f"x{ESC}[2Jy",), exc_info=True,
+            )
+            import sys
+
+            record.exc_info = sys.exc_info()
+        record.stack_info = f"Stack (most recent call last):\n  a{ESC}[31mb"
+        assert RedactingLogFilter().filter(record)
+        formatted = logging.Formatter().format(record)
+        assert "fetch failed: xy" in formatted
+        assert "failed token=***" in formatted
+        assert "ab" in formatted
+        assert _obeyed(formatted) == [], formatted
+
+
 class EscapedSecretDemoClient(DemoMoodleClient):
     """The demo site with a file whose text puts an escape before the token.
 

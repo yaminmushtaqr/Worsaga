@@ -1054,6 +1054,17 @@ class RedactingLogFilter(logging.Filter):
     Attached to a *handler* rather than a logger, so it applies to
     everything that handler emits, including records that propagated up
     from a child logger.
+
+    A record is made fit to leave (:func:`fit_to_leave`) rather than only
+    redacted, for the same reason the handlers are filtered at all: the
+    message quotes what a server said, and a handler holding the original
+    stream writes control sequences and direction overrides from it to the
+    terminal as they came. The message as interpolated, the formatted
+    traceback and the stack are each cleaned. The exception itself is then
+    taken off the record, because a handler that draws its traceback from
+    the exception object - FastMCP's own does - would otherwise print it
+    from there, past everything done here; the handler prints the cleaned
+    traceback text instead.
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
@@ -1061,7 +1072,7 @@ class RedactingLogFilter(logging.Filter):
             message = record.getMessage()
         except Exception:  # pragma: no cover - a broken record formats later
             return True
-        cleaned = redact_text(message)
+        cleaned = fit_to_leave(message)
         if cleaned != message:
             record.msg = cleaned
             # The message is already interpolated; leaving the arguments
@@ -1072,9 +1083,10 @@ class RedactingLogFilter(logging.Filter):
                 traceback.format_exception(*record.exc_info)
             )
         if record.exc_text:
-            record.exc_text = redact_text(record.exc_text)
+            record.exc_text = fit_to_leave(record.exc_text)
+            record.exc_info = None
         if getattr(record, "stack_info", None):
-            record.stack_info = redact_text(record.stack_info)
+            record.stack_info = fit_to_leave(record.stack_info)
         return True
 
 
