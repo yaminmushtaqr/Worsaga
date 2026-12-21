@@ -74,6 +74,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import functools
 import os
 import re
 import sqlite3
@@ -1374,10 +1375,12 @@ _STORES: dict[str, dict[str, Any]] = {
         "unit": "rows",
         "path": cache_store.default_cache_path,
         "demo_path": cache_store.demo_cache_path,
+        "variable": "WORSAGA_CACHE_PATH",
         "counts": cache_store.stored_row_counts,
         "refusal": cache_store.write_refusal,
         "open": cache_store.CacheStore.open_for_removal,
         "tables": cache_store.STORE_TABLES,
+        "schema": (cache_store._SCHEMA,),
         "version": cache_store.SCHEMA_VERSION,
         "locks": True,
     },
@@ -1386,14 +1389,128 @@ _STORES: dict[str, dict[str, Any]] = {
         "unit": "documents",
         "path": textindex.default_index_path,
         "demo_path": textindex.demo_index_path,
+        "variable": "WORSAGA_INDEX_PATH",
         "counts": textindex.stored_row_counts,
         "refusal": textindex.write_refusal,
         "open": textindex.TextIndexStore.open_for_removal,
         "tables": textindex.STORE_TABLES,
+        "schema": (textindex._SCHEMA, textindex._FTS_SCHEMA),
         "version": textindex.SCHEMA_VERSION,
         "locks": False,
     },
 }
+
+
+@functools.lru_cache(maxsize=None)
+def _own_columns(kind: str) -> dict[str, frozenset[str] | None]:
+    """Each table a store of *kind* is made of, and the columns it has.
+
+    Taken from the schema this build creates, built in a database of its
+    own in memory, so it cannot drift from what a store holds. No
+    release has added a column to any of these tables or taken one
+    away, so a table of the same name with other columns was made by
+    something else. The tables SQLite keeps behind the full-text table
+    are its own business and are known by name alone (``None``); one
+    this SQLite cannot build has no columns that are Worsaga's.
+    """
+    spec = _STORES[kind]
+    built: dict[str, frozenset[str]] = {}
+    conn = sqlite3.connect(":memory:")
+    try:
+        for script in spec["schema"]:
+            try:
+                conn.executescript(script)
+            except sqlite3.Error:
+                continue
+        for (name,) in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        ).fetchall():
+            built[name] = frozenset(
+                row[0] for row in conn.execute(
+                    "SELECT name FROM pragma_table_info(?)", (name,),
+                )
+            )
+    finally:
+        conn.close()
+    shadows = {name for name in spec["tables"] if name.startswith("pages_")}
+    return {
+        name: None if name in shadows else built.get(name, frozenset())
+        for name in spec["tables"]
+    }
+
+
+def _store_shape(path: Path) -> dict[str, Any] | None:
+    """Say what the SQLite file at *path* is made of, read-only.
+
+    ``{"objects": {name: (type, columns)}, "version": ...}``: every table,
+    view and trigger its schema holds, SQLite's own bookkeeping left out,
+    each table with its column names, and the version its ``meta`` table
+    records. ``None`` when there is no file; ``StoreUnreadableError``
+    when there is one and this could not be read from it.
+    """
+    try:
+        conn = cache_store._open_read_only(path)
+        if conn is None:
+            return None
+        try:
+            objects: dict[str, tuple[str, frozenset[str]]] = {}
+            for kind, name in conn.execute(
+                "SELECT type, name FROM sqlite_master"
+                " WHERE type IN ('table', 'view', 'trigger')"
+                " AND name NOT LIKE 'sqlite!_%' ESCAPE '!'"
+            ).fetchall():
+                columns: frozenset[str] = frozenset()
+                if kind == "table":
+                    columns = frozenset(
+                        str(row[0]) for row in conn.execute(
+                            "SELECT name FROM pragma_table_info(?)", (name,),
+                        )
+                    )
+                objects[str(name)] = (str(kind), columns)
+            version = cache_store._stored_version(conn, "schema_version")
+        finally:
+            conn.close()
+    except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+        reason = str(exc) or type(exc).__name__
+        raise cache_store.StoreUnreadableError(
+            f"the store at {path} could not be read: {reason}",
+            reason=reason,
+            needs_writable_open=cache_store._needs_writable_open(exc),
+            damaged=cache_store._is_damage(exc),
+        ) from exc
+    return {"objects": objects, "version": version}
+
+
+def _not_its_own(kind: str, objects: dict[str, tuple[str, frozenset[str]]]) -> str | None:
+    """Say what in a database Worsaga did not make, or None if nothing.
+
+    Every object has to be one of the tables a store of *kind* is made
+    of, column for column. A table that only shares a name with one —
+    ``documents`` in somebody's notes — is not Worsaga's, and neither is
+    a view or a trigger, which Worsaga never creates.
+    """
+    own = _own_columns(kind)
+    strangers = [
+        name for name, (otype, _) in objects.items()
+        if otype != "table" or name not in own
+    ]
+    misshapen = [
+        name for name, (otype, columns) in objects.items()
+        if otype == "table" and name in own
+        and own[name] is not None and columns != own[name]
+    ]
+    parts = []
+    if strangers:
+        shown = ", ".join(strangers[:5]) + (", ..." if len(strangers) > 5 else "")
+        parts.append(f"it holds tables Worsaga never creates ({shown})")
+    if misshapen:
+        shown = ", ".join(misshapen[:5]) + (", ..." if len(misshapen) > 5 else "")
+        one = len(misshapen) == 1
+        parts.append(
+            f"its {shown} {'table is' if one else 'tables are'} not shaped "
+            f"like Worsaga's: {'it has' if one else 'they have'} other columns"
+        )
+    return "; ".join(parts) or None
 
 
 def _survey(path: Path, kind: str) -> dict[str, Any]:
@@ -1406,9 +1523,14 @@ def _survey(path: Path, kind: str) -> dict[str, Any]:
     - ``newer`` / ``unreadable`` — Worsaga's, or damaged past telling,
       and either way whose rows it holds cannot be counted;
     - ``foreign`` — not a Worsaga store at all: a link, a directory, a
-      file that is not SQLite, or a database with tables Worsaga does
-      not create;
+      file that is not SQLite, or a database holding anything Worsaga
+      does not create;
     - ``unreachable`` / ``busy`` — it could not be looked at.
+
+    What a database holds is judged before what its version marker
+    says: a marker is one row anybody's table of that name can hold,
+    and a file is taken for a store this build cannot read only on the
+    evidence of tables that are Worsaga's own, column for column.
     """
     spec = _STORES[kind]
     info = _lstat(path)
@@ -1436,28 +1558,43 @@ def _survey(path: Path, kind: str) -> dict[str, Any]:
                       "of Worsaga's stores",
         }
     try:
-        schema = cache_store.store_schema(path)
-        if schema is None:
+        shape = _store_shape(path)
+        if shape is None:
             return {"state": "unreachable", "reason": "it is no longer there"}
-        foreign = [name for name in schema["objects"] if name not in spec["tables"]]
-        version = schema["version"]
-        if version is not None and version > spec["version"]:
+        objects = shape["objects"]
+        version = shape["version"]
+        newer = version is not None and version > spec["version"]
+        strange = _not_its_own(kind, objects)
+        if strange is not None:
+            return {
+                "state": "foreign",
+                "reason": strange + (
+                    ", so it is not known to be one of Worsaga's stores, "
+                    "whatever its version marker says. If a newer Worsaga "
+                    "did write it, that version can purge it"
+                    if newer else ", so it is not one of Worsaga's stores"
+                ),
+            }
+        if not objects:
+            return {"state": "empty"}
+        if set(objects) == {"meta"}:
+            # A table of settings, which anybody's database may have, and
+            # none of the tables Worsaga keeps its data in: nothing shows
+            # the file is a store, whatever the settings say.
+            return {
+                "state": "foreign",
+                "reason": "it holds none of the tables Worsaga keeps its "
+                          "data in, only a table of settings, so it is not "
+                          "known to be one of Worsaga's stores",
+            }
+        if newer:
             return {
                 "state": "newer",
                 "reason": spec["refusal"](path) or (
                     f"{path} was written by a newer Worsaga than this one"
                 ),
             }
-        if foreign:
-            shown = ", ".join(foreign[:5]) + (", ..." if len(foreign) > 5 else "")
-            return {
-                "state": "foreign",
-                "reason": f"it holds tables Worsaga never creates ({shown}), "
-                          "so it is not one of Worsaga's stores",
-            }
-        if "meta" not in schema["objects"]:
-            if not schema["objects"]:
-                return {"state": "empty"}
+        if "meta" not in objects:
             return {
                 "state": "unreadable",
                 "reason": "it has Worsaga's tables but no record of which "

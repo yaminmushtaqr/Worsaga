@@ -1813,6 +1813,92 @@ class TestAFileThatIsNotAWorsagaStore:
         assert code == 0
         assert not default_index_path().exists()
 
+    @pytest.mark.parametrize("extra", [
+        [], ["--all-accounts"], ["--all-accounts", "--quarantined"],
+    ])
+    def test_a_table_that_only_shares_a_name_is_not_worsagas(
+        self, extra, capsys,
+    ):
+        """Somebody's notes, with an override pointing the index at them."""
+        conn = sqlite3.connect(default_index_path())
+        try:
+            conn.execute("CREATE TABLE documents (title TEXT, body TEXT)")
+            conn.execute(
+                "INSERT INTO documents VALUES ('thesis', 'chapter three')",
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        before = default_index_path().read_bytes()
+
+        code, out, _ = _run(["purge", "--index", *extra, "--yes"], capsys)
+
+        assert code == 1
+        assert default_index_path().read_bytes() == before
+        assert "not shaped like Worsaga's" in " ".join(out.split())
+
+    def test_a_version_marker_does_not_make_other_tables_worsagas(
+        self, capsys,
+    ):
+        conn = sqlite3.connect(default_cache_path())
+        try:
+            conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            conn.execute("INSERT INTO meta VALUES ('schema_version', '99')")
+            conn.commit()
+        finally:
+            conn.close()
+        self._photos(default_cache_path())
+        before = default_cache_path().read_bytes()
+
+        code, out, _ = _run(
+            ["purge", "--cache", "--all-accounts", "--quarantined", "--yes"],
+            capsys,
+        )
+
+        assert code == 1
+        assert default_cache_path().read_bytes() == before
+        assert "tables Worsaga never creates (photos)" in " ".join(out.split())
+
+    def test_a_version_marker_alone_is_not_a_store(self, capsys):
+        """No table Worsaga keeps anything in, whatever the marker says."""
+        conn = sqlite3.connect(default_cache_path())
+        try:
+            conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            conn.execute("INSERT INTO meta VALUES ('schema_version', '99')")
+            conn.commit()
+        finally:
+            conn.close()
+        before = default_cache_path().read_bytes()
+
+        code, _, _ = _run(
+            ["purge", "--cache", "--all-accounts", "--quarantined", "--yes"],
+            capsys,
+        )
+
+        assert code == 1
+        assert default_cache_path().read_bytes() == before
+
+    def test_worsagas_own_tables_without_their_marker_are_a_damaged_store(
+        self, capsys,
+    ):
+        """The tables are Worsaga's, column for column: --all-accounts may go."""
+        _fill_index(SITE, MINE, 1)
+        conn = sqlite3.connect(default_index_path(), isolation_level=None)
+        try:
+            conn.execute("DROP TABLE meta")
+        finally:
+            conn.close()
+
+        refused, _, _ = _run(["purge", "--index", "--yes"], capsys)
+        code, out, _ = _run(
+            ["purge", "--index", "--all-accounts", "--yes"], capsys,
+        )
+
+        assert refused == 1
+        assert code == 0
+        assert not default_index_path().exists()
+        assert "whose data it holds could not be determined" in " ".join(out.split())
+
 
 # ── The rows the preview counted, and no others ───────────────────
 
