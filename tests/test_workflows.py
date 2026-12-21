@@ -2,11 +2,14 @@
 
 GitHub checks a workflow file before it starts any job, and one of the
 things it checks is where each ``${{ }}`` context is read. ``runner`` is the
-trap: it describes the machine a job landed on, so it exists inside a step
-and nowhere above one. A job-level ``env`` that reads ``runner.temp`` looks
-entirely reasonable and makes the whole file invalid -- no job runs, and
-for the publishing workflow that means no release can be made at all. The
-only way to find out used to be to push a tag and watch nothing happen.
+trap: it describes the machine a job landed on, so it is not there until a
+job has one. A step may read it, and so may the few job-level keys that are
+worked out once the job is running -- its outputs, its environment's url,
+the env of its container and services -- but a job-level ``env`` may not.
+One that reads ``runner.temp`` looks entirely reasonable and makes the
+whole file invalid: no job runs, and for the publishing workflow that means
+no release can be made at all. The only way to find out used to be to push
+a tag and watch nothing happen.
 
 So the placement rules are checked here, from GitHub's own table of which
 contexts each workflow key may read:
@@ -15,9 +18,15 @@ https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#cont
 
 The project does not depend on a YAML parser and this does not add one.
 The workflows are plain block-style YAML, and what is needed from them is
-only which key each piece of text sits under, which indentation gives. A
-key this file has no rule for is reported rather than waved through, so a
-workflow that grows a new construct has to bring its rule with it.
+only which key each piece of text sits under, which indentation gives.
+
+That is a narrow reading of YAML, and the check is only worth having if it
+knows where the reading stops. So whatever it cannot follow is reported
+rather than passed over: a key it has no rule for, an anchor or alias, a
+flow collection that could be hiding a key or an expression, a quoted
+scalar whose text is not what the file shows, an expression that does not
+close where it can be seen to. A workflow that grows such a construct has
+to be written plainly, or bring its rule with it.
 """
 
 from __future__ import annotations
@@ -53,6 +62,10 @@ _WORKFLOW_KEYS = {
 # Which contexts a key below jobs.<job_id> may read. The longest entry
 # that prefixes a key's path decides, and "*" stands for one level of
 # user-chosen name.
+#
+# The keys of a step are listed one by one, and that is the point of the
+# list: the table gives no contexts to a step's uses, id or shell, so an
+# expression under one of those has no rule and is reported.
 _JOB_KEYS = {
     ("concurrency",): _JOB,
     ("container",): _JOB,
@@ -71,8 +84,14 @@ _JOB_KEYS = {
     ("services",): _JOB,
     ("services", "*", "credentials"): _JOB | {"env", "secrets"},
     ("services", "*", "env"): _JOB | {"job", "runner", "env", "secrets"},
-    ("steps",): _STEP,
+    ("steps", "continue-on-error"): _STEP,
+    ("steps", "env"): _STEP,
     ("steps", "if"): _STEP - {"secrets"},
+    ("steps", "name"): _STEP,
+    ("steps", "run"): _STEP,
+    ("steps", "timeout-minutes"): _STEP,
+    ("steps", "with"): _STEP,
+    ("steps", "working-directory"): _STEP,
     ("strategy",): _SHARED | {"needs"},
     ("timeout-minutes",): _JOB,
     ("with",): _JOB,
@@ -87,7 +106,6 @@ _LITERALS = frozenset({"true", "false", "null", "nan", "infinity"})
 
 _KEY = re.compile(r"""(?P<key>[A-Za-z0-9_.-]+|"[^"]*"|'[^']*'):(?=\s|$)""")
 _BLOCK = re.compile(r"[|>][0-9+-]*\s*(#.*)?$")
-_EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
 _STRING = re.compile(r"'(?:[^']|'')*'")
 _NAME = re.compile(r"(?<![\w.-])([A-Za-z_][\w-]*)(\s*\()?")
 
@@ -106,12 +124,63 @@ def _without_comment(value: str) -> str:
     return value
 
 
-def _scalars(text: str):
-    """Yield ``(path, line, text)`` for each scalar in a workflow file.
+def _left_open(value: str) -> int:
+    """How many flow collections *value* opens and does not close."""
+    depth, quote = 0, ""
+    for char in value:
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "\"'":
+            quote = char
+        elif char in "[{":
+            depth += 1
+        elif char in "]}":
+            depth -= 1
+    return depth
 
-    *path* is the keys the scalar sits under, outermost first. A block
-    scalar is yielded whole, comments and all, because GitHub evaluates an
-    expression wherever it appears in a script -- a shell comment included.
+
+def _as_written(value: str) -> tuple[str, str]:
+    """Return a one-line scalar as GitHub reads it, or why that is not known.
+
+    The second item is empty when the first can be trusted. Otherwise it
+    names a construct whose meaning is somewhere this reader does not
+    look: an alias stands for text written elsewhere, a flow mapping has
+    keys of its own, and an escape in a double-quoted scalar can spell an
+    expression that is nowhere to be seen in the file.
+    """
+    if value.startswith(("&", "*", "!", "<<:")):
+        return value, "an anchor, an alias or a tag"
+    if value.startswith(("[", "{")):
+        if "{" in value or _left_open(value):
+            return value, (
+                "a flow collection that holds a mapping or an expression, "
+                "or runs past its line"
+            )
+        return value, ""
+    if value.startswith("'"):
+        body = value[1:-1]
+        if len(value) < 2 or not value.endswith("'") or "'" in body.replace("''", ""):
+            return value, "a quoted scalar that does not close on its line"
+        return body.replace("''", "'"), ""
+    if value.startswith('"'):
+        body = value[1:-1]
+        if len(value) < 2 or not value.endswith('"') or '"' in body:
+            return value, "a quoted scalar that does not close on its line"
+        if "\\" in body:
+            return value, "a double-quoted scalar with an escape in it"
+        return body, ""
+    return value, ""
+
+
+def _scalars(text: str):
+    """Yield ``(path, line, text, unread)`` for each scalar in a workflow file.
+
+    *path* is the keys the scalar sits under, outermost first, and *unread*
+    is empty unless the scalar is one this cannot follow (see
+    ``_as_written``). A block scalar is yielded whole, comments and all,
+    because GitHub evaluates an expression wherever it appears in a script
+    -- a shell comment included.
     """
     stack: list[tuple[int, str]] = []
     block: tuple[int, tuple[str, ...], int, list[str]] | None = None
@@ -122,7 +191,7 @@ def _scalars(text: str):
             if not stripped or indent > block[0]:
                 block[3].append(stripped)
                 continue
-            yield block[1], block[2], "\n".join(block[3])
+            yield block[1], block[2], "\n".join(block[3]), ""
             block = None
         if not stripped or stripped.startswith("#"):
             continue
@@ -138,7 +207,8 @@ def _scalars(text: str):
         if match is None:
             # A sequence item or the continuation of a plain scalar: it
             # belongs to the key it is indented under.
-            yield tuple(key for _, key in stack), number, _without_comment(stripped)
+            path = tuple(key for _, key in stack)
+            yield (path, number, *_as_written(_without_comment(stripped)))
             continue
         stack.append((indent, match.group("key").strip("\"'")))
         path = tuple(key for _, key in stack)
@@ -146,9 +216,9 @@ def _scalars(text: str):
         if _BLOCK.match(value):
             block = (indent, path, number, [])
         elif value:
-            yield path, number, _without_comment(value)
+            yield (path, number, *_as_written(_without_comment(value)))
     if block is not None:
-        yield block[1], block[2], "\n".join(block[3])
+        yield block[1], block[2], "\n".join(block[3]), ""
 
 
 def _rule(path: tuple[str, ...]) -> tuple[frozenset[str] | None, str]:
@@ -169,23 +239,59 @@ def _rule(path: tuple[str, ...]) -> tuple[frozenset[str] | None, str]:
     return table[best], shown + ".".join(best)
 
 
-def _expressions(path: tuple[str, ...], text: str) -> list[str]:
-    """Return the expressions in one scalar.
+def _is_condition(path: tuple[str, ...]) -> bool:
+    """Is *path* the ``if`` of a job or of a step?
 
-    An ``if`` is an expression whether or not it is wrapped in ``${{ }}``,
-    which is how the workflows here write theirs.
+    Those two are expressions whether or not they are wrapped in ``${{ }}``.
+    Any other key that happens to be called ``if`` -- an input to an action,
+    say -- is ordinary text.
     """
-    found = [match.group(1) for match in _EXPRESSION.finditer(text)]
-    if path[-1:] == ("if",) and not found:
-        found.append(text)
-    return found
+    return path[:1] == ("jobs",) and path[2:] in (("if",), ("steps", "if"))
+
+
+def _expressions(path: tuple[str, ...], text: str) -> tuple[list[str], str]:
+    """Return the expressions in one scalar, and why they cannot be read.
+
+    An expression ends at the first ``}}`` that is not inside one of its
+    own string literals, which is not always the first one on the page.
+    """
+    found = []
+    start = text.find("${{")
+    while start != -1:
+        index, quoted = start + 3, False
+        while index < len(text):
+            if text[index] == "'":
+                quoted = not quoted
+            elif not quoted and text.startswith("}}", index):
+                break
+            index += 1
+        else:
+            return found, "an expression that does not close within its scalar"
+        found.append(text[start + 3:index])
+        start = text.find("${{", index + 2)
+    if _is_condition(path):
+        if not found:
+            return [text], ""
+        if len(found) > 1 or text.strip() != "${{" + found[0] + "}}":
+            return found, "an if that is only partly inside ${{ }}"
+    return found, ""
 
 
 def lint(text: str) -> list[str]:
-    """Return one line per expression that reads what its key cannot."""
+    """Return one line per expression that reads what its key cannot.
+
+    And one per piece of the file that could not be read well enough to
+    say.
+    """
     problems = []
-    for path, number, scalar in _scalars(text):
-        for expression in _expressions(path, scalar):
+    for path, number, scalar, unread in _scalars(text):
+        if unread:
+            problems.append(f"line {number}: {unread}, which this check cannot read")
+            continue
+        expressions, unread = _expressions(path, scalar)
+        if unread:
+            problems.append(f"line {number}: {unread}, which this check cannot read")
+        for expression in expressions:
             allowed, shown = _rule(path)
             if allowed is None:
                 problems.append(
@@ -202,7 +308,7 @@ def lint(text: str) -> list[str]:
                             f"line {number}: {name}() is not a function "
                             "GitHub provides"
                         )
-                    elif name in _STATUS_FUNCTIONS and path[-1:] != ("if",):
+                    elif name in _STATUS_FUNCTIONS and not _is_condition(path):
                         problems.append(
                             f"line {number}: {name}() is only available in "
                             f"an if, not under {shown}"
@@ -258,8 +364,8 @@ class TestTheShippedWorkflows:
         seen = [
             (path, expression)
             for workflow in WORKFLOWS.glob("*.y*ml")
-            for path, _, scalar in _scalars(workflow.read_text(encoding="utf-8"))
-            for expression in _expressions(path, scalar)
+            for path, _, scalar, _ in _scalars(workflow.read_text(encoding="utf-8"))
+            for expression in _expressions(path, scalar)[0]
         ]
 
         assert any(path[2:3] == ("steps",) for path, _ in seen)
@@ -281,7 +387,7 @@ class TestThePublishingWorkflow:
         steps = {
             job: [
                 (path[3:], line, scalar)
-                for path, line, scalar in _scalars(text)
+                for path, line, scalar, _ in _scalars(text)
                 if path[:3] == ("jobs", job, "steps")
             ]
             for job in ("build", "publish")
@@ -419,6 +525,25 @@ class TestMisplacedContexts:
                 "'jobs.<job_id>.permissions.contents'",
                 id="a-key-with-no-rule",
             ),
+            # The table gives a step's uses no contexts at all.
+            pytest.param(
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - uses: example/action@${{ vars.REF }}\n",
+                "",
+                "no rule here for an expression under 'jobs.<job_id>.steps.uses'",
+                id="expression-in-a-step-uses",
+            ),
+            # The first "}}" on the line is inside a string; the context
+            # that matters comes after it.
+            pytest.param(
+                "    runs-on: ubuntu-latest\n"
+                "    env:\n"
+                "      DIGESTS: ${{ format('}}{0}', runner.temp) }}\n" + _STEPS,
+                "",
+                "the runner context is not available under jobs.<job_id>.env",
+                id="runner-after-a-closing-brace-in-a-string",
+            ),
         ],
     )
     def test_a_context_read_where_it_does_not_exist_is_reported(
@@ -450,8 +575,72 @@ class TestMisplacedContexts:
             "      - uses: example/action@v1 # runner, unrelated\n"
             "        with:\n"
             "          path: ${{ runner.temp }}/${{ env.NAME }}\n"
-            "          key: ${{ hashFiles('**/uv.lock') }}-${{ matrix['os'] }}\n",
+            "          key: ${{ hashFiles('**/uv.lock') }}-${{ matrix['os'] }}\n"
+            # An input that happens to be called "if" is text, not a
+            # condition, and a quoted scalar doubles its quotes.
+            "          if: runner is not a word that means anything here\n"
+            "          note: '${{ format(''{0}'', runner.os) }}'\n",
             "env:\n  NAME: digests.txt\n  OWNER: ${{ github.repository_owner }}\n",
         )
 
         assert lint(text) == []
+
+
+class TestWhatCannotBeRead:
+    """This reads a narrow kind of YAML, and has to know when it has left it.
+
+    Each of these is valid YAML that says something this reader would get
+    wrong, or not see at all. Every one of them used to pass.
+    """
+
+    @pytest.mark.parametrize(
+        ("body", "expected"),
+        [
+            # An alias stands for text written somewhere else.
+            pytest.param(
+                "    runs-on: ubuntu-latest\n    env: *shared\n" + _STEPS,
+                "an anchor, an alias or a tag",
+                id="alias",
+            ),
+            # A step written on one line has its keys inside the braces,
+            # and its if is a condition all the same.
+            pytest.param(
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - {if: \"secrets.TOKEN != ''\", run: echo hello}\n",
+                "a flow collection that holds a mapping or an expression",
+                id="step-as-a-flow-mapping",
+            ),
+            # YAML turns the escape into a dollar sign, and GitHub then
+            # sees an expression that is nowhere in the file.
+            pytest.param(
+                "    runs-on: ubuntu-latest\n"
+                "    env:\n"
+                '      SCRATCH: "\\x24{{ runner.temp }}"\n' + _STEPS,
+                "a double-quoted scalar with an escape in it",
+                id="escape-that-spells-an-expression",
+            ),
+            pytest.param(
+                "    runs-on: ubuntu-latest\n"
+                "    env:\n"
+                "      SCRATCH: ${{\n"
+                "        runner.temp }}\n" + _STEPS,
+                "an expression that does not close within its scalar",
+                id="expression-over-two-lines",
+            ),
+            # GitHub evaluates the whole of an if; only the part inside
+            # the braces was being looked at.
+            pytest.param(
+                "    if: ${{ github.ref_type == 'tag' }} && matrix.os == 'x'\n"
+                "    runs-on: ubuntu-latest\n" + _STEPS,
+                "an if that is only partly inside ${{ }}",
+                id="if-partly-wrapped",
+            ),
+        ],
+    )
+    def test_it_is_reported_and_not_passed_over(self, body, expected):
+        problems = lint(_workflow(body))
+
+        assert len(problems) == 1, problems
+        assert expected in problems[0]
+        assert problems[0].endswith("which this check cannot read")
