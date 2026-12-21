@@ -394,9 +394,11 @@ def redact_payload(
     ``redact_keys`` also rewrites mapping *keys*. It is off by default,
     because at the storage boundary a key that names a secret is *dropped*
     rather than rewritten (:func:`worsaga.cache.sanitize_payload`) and
-    rewriting one there would resurrect it. It is on at the MCP boundary,
-    where the payload can be assembled from server-supplied text and
-    ``{"<token>": "..."}`` would otherwise walk straight out. Two keys that
+    rewriting one there would resurrect it. It is on at the MCP boundary
+    and for the CLI's ``--json``/``--yaml`` output, where the payload can
+    be assembled from server-supplied text - a raw listing is Moodle's
+    reply as it came - and ``{"<token>": "..."}`` or a key carrying a
+    control sequence would otherwise walk straight out. Two keys that
     redact to the same string collapse, last one winning — a mapping keyed
     by a credential is already pathological, and losing one of its entries
     is the recoverable direction.

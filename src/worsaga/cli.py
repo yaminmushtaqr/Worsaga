@@ -1162,7 +1162,9 @@ def _emit_data(args: argparse.Namespace, payload) -> bool:
     The payload is made fit to leave as a structure, every string in it
     redacted and stripped of control sequences, before it is rendered:
     a string inside JSON reaches its reader with its escapes decoded,
-    which a stream matching raw characters never sees.
+    which a stream matching raw characters never sees. Keys too, as at
+    the MCP boundary: a raw listing is Moodle's reply as it came, and a
+    key in it is the site's text like any value.
 
     The rendered document is then printed as it is
     (:meth:`worsaga.redact.RedactingStream.structured_output`). The
@@ -1174,7 +1176,7 @@ def _emit_data(args: argparse.Namespace, payload) -> bool:
     if not wants_structured(args):
         return False
     rendered = render_structured(
-        redact_payload(payload),
+        redact_payload(payload, redact_keys=True),
         json_mode=getattr(args, "json", False),
         yaml_mode=getattr(args, "yaml", False),
     )

@@ -276,6 +276,30 @@ class TestStructuredDocuments:
             f"a?token={REDACTED}\nrest of the name",
         ]
 
+    @pytest.mark.parametrize(
+        "argv", [["courses", "--raw"], ["contents", "ECON101", "--raw"]],
+    )
+    def test_a_key_the_site_chose_is_cleaned_like_a_value(self, argv, capsys):
+        # A raw listing is Moodle's own reply, so its keys are the site's
+        # text as much as its values are.
+        key = f"week{ESC}[2J\u202e"
+
+        class KeyedClient(DemoMoodleClient):
+            def get_courses(self):
+                return [{**course, key: 1} for course in super().get_courses()]
+
+            def get_course_contents(self, course_id):
+                return [
+                    {**section, key: 1}
+                    for section in super().get_course_contents(course_id)
+                ]
+
+        with patch.object(cli, "DemoMoodleClient", KeyedClient):
+            main(["--demo", "--json", *argv])
+        listing = json.loads(capsys.readouterr().out)
+        assert "week" in listing[0]
+        assert _obeyed(listing) == [], listing[0]
+
     def test_yaml_from_a_command_parses_and_keeps_the_text_after_a_value(
         self, capsys,
     ):
