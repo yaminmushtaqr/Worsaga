@@ -1807,6 +1807,49 @@ class TestUnreadableStores:
             assert not {"cache_path", "index_path"} & set(result)
 
 
+class TestAReplayAHostCanReceive:
+    """What ``get_changes`` hands a real client is something it can send."""
+
+    def test_an_event_that_cannot_be_sent_does_not_cost_the_rest(
+        self, tmp_path, monkeypatch,
+    ):
+        """A file name a site sent with a lone surrogate in it.
+
+        A sync records it like any other, and the replay read it back as
+        an event, counted it, and put it in a result no UTF-8 encoder
+        would take: the host was answered with a failure in place of the
+        event behind it.
+        """
+        from worsaga.cache import CacheStore
+        from worsaga.principal import scope_key
+
+        client = _demo()
+        monkeypatch.setenv("WORSAGA_CACHE_PATH", str(tmp_path / "cache.db"))
+        path = cache_path_for(client.base_url)
+        scope = scope_key(client.base_url, client.verified_userid)
+        now = int(time.time())
+        with CacheStore(path) as store:
+            store.bind_principal(scope, client.verified_userid)
+            store.record_change(
+                scope, "files", "1:notes",
+                {"kind": "new_file", "title": "Week 2 notes"}, now=now - 60,
+            )
+            store.record_change(
+                scope, "files", "1:odd",
+                {"kind": "new_file", "title": "Week 3 \ud800 notes"}, now=now,
+            )
+            store.commit()
+
+        with patch.object(mcp_server, "_get_client", return_value=client):
+            result = call_through_a_client(
+                mcp_server, "get_changes", {"limit": 1},
+            )
+
+        assert result.isError is False
+        events = result.structuredContent["result"]
+        assert [event["title"] for event in events] == ["Week 2 notes"]
+
+
 class TestScheduledSyncStatusForAHost:
     """``get_autosync_status`` hands on a copy of what the command line
     prints, without the parts that are another account's or a path

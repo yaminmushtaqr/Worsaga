@@ -1128,6 +1128,33 @@ def _decoded(stored: Any) -> Any:
         return None
 
 
+def _replayable(detail: Any) -> dict[str, Any] | None:
+    """Return a stored change detail as an event, or None when it is not one.
+
+    The detail arrives as bytes and is decoded strictly here. Handed the
+    bytes, ``json.loads`` would decode them itself, and it lets through
+    the bytes that encode a lone surrogate.
+
+    A lone surrogate also arrives the ordinary way: ``json.dumps`` writes
+    one as an escape, so a title a site sent with one in it is stored as
+    ``\\ud800`` and reads back as the character. Nothing can encode that
+    as UTF-8, so a tool result holding it cannot be sent, and the replay
+    that had counted it towards its limit failed whole. An event that
+    will not encode is treated as one that will not decode.
+    """
+    try:
+        change = _decoded(detail.decode("utf-8"))
+    except (AttributeError, UnicodeDecodeError):
+        return None
+    if not isinstance(change, dict):
+        return None
+    try:
+        json.dumps(change, ensure_ascii=False).encode("utf-8")
+    except (UnicodeEncodeError, RecursionError):
+        return None
+    return change
+
+
 def _stored_coverage(stored: Any) -> list[Any] | None:
     """Return a category's stored coverage: a list of course ids, or None.
 
@@ -2762,8 +2789,9 @@ class CacheStore:
         nothing, and ``None`` (the default) withholds nothing. *category*
         narrows within it.
 
-        A stored detail that will not decode, or that decodes to something
-        other than an event, is left out: there is no event in it to
+        A stored detail that will not decode, that decodes to something
+        other than an event, or whose event will not encode as UTF-8 (see
+        :func:`_replayable`) is left out: there is no event in it to
         replay, and one such row must not take the whole history down
         with it. Nor does it count towards *limit*, which is a number of
         events and not of rows: the read goes on past it until that many
@@ -2805,7 +2833,7 @@ class CacheStore:
         cursor = self._conn.execute(query, params)
         try:
             for stored_category, stored_key, detail in cursor:
-                change = _decoded(detail)
+                change = _replayable(detail)
                 try:
                     row_category = stored_category.decode("utf-8")
                     item_key = stored_key.decode("utf-8")

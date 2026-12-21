@@ -577,6 +577,71 @@ class TestCacheStore:
             assert [c["item_key"] for c in page] == ["g:1", "d:1"]
             assert [c["category"] for c in page] == ["grades", "deadlines"]
 
+    #: A lone surrogate, as an ordinary write stores it (``json.dumps``
+    #: writes it as an escape, which reads back as the character) and as
+    #: UTF-8 bytes that encode one (which ``json.loads`` accepts in bytes).
+    LONE_SURROGATE_DETAILS = {
+        "written as an escape": "'{\"kind\": \"new_discussion\", \"title\": \"Q\\ud800\"}'",
+        "encoded in the bytes": (
+            "CAST(X'" + '{"kind": "new_discussion", "title": "Q'.encode().hex()
+            + "EDA080" + '"}'.encode().hex() + "' AS TEXT)"
+        ),
+    }
+
+    @pytest.mark.parametrize("stored", sorted(LONE_SURROGATE_DETAILS))
+    def test_an_event_that_holds_a_lone_surrogate_is_not_replayed(
+        self, stored, tmp_path,
+    ):
+        """It decodes, and then no UTF-8 encoder will take it, so the tool
+        result it went into could not be sent: having used up the limit,
+        it took the events behind it down with it."""
+        with self._store(tmp_path) as store:
+            self._feed_with_unreadable_rows_on_top(store)
+            store._conn.execute(
+                "INSERT INTO changes (site, category, item_key, kind, detail,"
+                " detected_at) VALUES ('site', 'forums', 'f:9',"
+                f" 'new_discussion', {self.LONE_SURROGATE_DETAILS[stored]}, 900)",
+            )
+            store.commit()
+
+            assert [
+                c["kind"] for c in store.get_changes("site", limit=1)
+            ] == ["grade_updated"]
+            page = store.get_changes("site", limit=50)
+            assert [c["item_key"] for c in page] == ["g:1", "d:1"]
+            json.dumps(page, ensure_ascii=False).encode("utf-8")
+
+    def test_a_lone_surrogate_recorded_by_a_sync_is_skipped_on_replay(
+        self, tmp_path,
+    ):
+        """The way one gets there: a title the site sent with one in it."""
+        with self._store(tmp_path) as store:
+            store.record_change(
+                "site", "deadlines", "d:1", {"kind": "new_deadline"}, now=100,
+            )
+            store.record_change(
+                "site", "forums", "f:1",
+                {"kind": "new_discussion", "title": "Question\ud800"}, now=200,
+            )
+            store.commit()
+
+            assert [
+                c["kind"] for c in store.get_changes("site", limit=1)
+            ] == ["new_deadline"]
+
+    def test_an_event_with_ordinary_text_beyond_ascii_is_replayed(self, tmp_path):
+        """Strict is not narrow: what UTF-8 encodes comes back as it went in."""
+        with self._store(tmp_path) as store:
+            store.record_change(
+                "site", "forums", "f:1",
+                {"kind": "new_discussion", "title": "Zo\u00eb \u2014 \U0001f600"},
+                now=200,
+            )
+            store.commit()
+
+            [event] = store.get_changes("site", limit=1)
+        assert event["title"] == "Zo\u00eb \u2014 \U0001f600"
+
     def test_embedded_token_value_never_reaches_disk(self, tmp_path):
         path = tmp_path / "cache.db"
         with CacheStore(path) as store:
