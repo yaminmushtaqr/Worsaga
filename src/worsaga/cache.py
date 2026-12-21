@@ -2158,9 +2158,13 @@ class CacheStore:
         A stored detail that will not decode, or that decodes to something
         other than an event, is left out: there is no event in it to
         replay, and one such row must not take the whole history down
-        with it. The key is passed through :func:`sanitize_key` on the
-        way out as well as on the way in, so a row written before keys
-        were scrubbed is not replayed with whatever its key held.
+        with it. Nor does it count towards *limit*, which is a number of
+        events and not of rows: the read goes on past it until that many
+        events are in hand or the rows run out, so the newest row being
+        unusable cannot turn "the latest event" into an empty answer.
+        The key is passed through :func:`sanitize_key` on the way out as
+        well as on the way in, so a row written before keys were scrubbed
+        is not replayed with whatever its key held.
         """
         query = "SELECT category, item_key, detail FROM changes WHERE site = ?"
         params: list[Any] = [scope]
@@ -2176,21 +2180,30 @@ class CacheStore:
                 return []
             query += f" AND category IN ({', '.join('?' for _ in permitted)})"
             params.extend(permitted)
-        query += " ORDER BY detected_at DESC, id DESC LIMIT ?"
-        params.append(max(1, int(limit)))
-        rows = self._conn.execute(query, params).fetchall()
-        results = []
-        for row_category, item_key, detail in rows:
-            change = _decoded(detail)
-            if not isinstance(change, dict):
-                logger.debug(
-                    "skipped a recorded %s change that is not an event",
-                    row_category,
-                )
-                continue
-            change["category"] = row_category
-            change["item_key"] = sanitize_key(item_key)
-            results.append(change)
+        # No LIMIT in the statement: how many rows it takes to find *limit*
+        # events is not known until they have been decoded. The rows are
+        # read newest first and the read stops at the last one needed.
+        query += " ORDER BY detected_at DESC, id DESC"
+        wanted = max(1, int(limit))
+        results: list[dict[str, Any]] = []
+        cursor = self._conn.execute(query, params)
+        try:
+            for row_category, item_key, detail in cursor:
+                change = _decoded(detail)
+                if not isinstance(change, dict):
+                    logger.debug(
+                        "skipped a recorded %s change that is not an event",
+                        row_category,
+                    )
+                    continue
+                change["category"] = row_category
+                change["item_key"] = sanitize_key(item_key)
+                results.append(change)
+                if len(results) >= wanted:
+                    break
+        finally:
+            # An unfinished SELECT keeps its read lock until it is reset.
+            cursor.close()
         return results
 
     # ── Sync runs ─────────────────────────────────────────────────

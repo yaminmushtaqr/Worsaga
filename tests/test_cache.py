@@ -474,6 +474,78 @@ class TestCacheStore:
                 )
             ] == ["grade_updated"]
 
+    def _feed_with_unreadable_rows_on_top(self, store):
+        """Two events, then three newer rows with no event in them."""
+        store.record_change(
+            "site", "deadlines", "d:1", {"kind": "new_deadline"}, now=100,
+        )
+        store.record_change(
+            "site", "grades", "g:1", {"kind": "grade_updated"}, now=101,
+        )
+        for when, detail in enumerate(
+            ["{not json", "[1, 2]", "null"], start=200,
+        ):
+            store._conn.execute(
+                "INSERT INTO changes (site, category, item_key, kind, detail,"
+                " detected_at) VALUES (?, ?, ?, ?, ?, ?)",
+                ("site", "grades", f"g:{when}", "grade_updated", detail, when),
+            )
+        store.commit()
+
+    def test_a_row_that_holds_no_event_does_not_count_towards_the_limit(
+        self, tmp_path,
+    ):
+        """The newest rows cannot be replayed; the events behind them can.
+
+        Taking the page first and dropping what will not decode answers a
+        request for the latest event with nothing, though two events are
+        recorded.
+        """
+        with self._store(tmp_path) as store:
+            self._feed_with_unreadable_rows_on_top(store)
+
+            assert [
+                c["kind"] for c in store.get_changes("site", limit=1)
+            ] == ["grade_updated"]
+            assert [
+                c["kind"] for c in store.get_changes("site", limit=2)
+            ] == ["grade_updated", "new_deadline"]
+            # Asking for more than there is ends when the rows do.
+            assert len(store.get_changes("site", limit=50)) == 2
+
+    def test_the_limit_still_holds_once_unreadable_rows_are_skipped(
+        self, tmp_path,
+    ):
+        with self._store(tmp_path) as store:
+            self._feed_with_unreadable_rows_on_top(store)
+            for when in range(300, 305):
+                store.record_change(
+                    "site", "files", f"f:{when}", {"kind": "new_file"}, now=when,
+                )
+            store.commit()
+
+            page = store.get_changes("site", limit=6)
+            assert [c["kind"] for c in page] == ["new_file"] * 5 + ["grade_updated"]
+
+    def test_skipping_unreadable_rows_keeps_the_category_filter(self, tmp_path):
+        """Reading on past a bad row must not read into another category."""
+        with self._store(tmp_path) as store:
+            self._feed_with_unreadable_rows_on_top(store)
+
+            assert [
+                c["kind"] for c in store.get_changes(
+                    "site", categories=("deadlines",), limit=1,
+                )
+            ] == ["new_deadline"]
+            assert store.get_changes(
+                "site", categories=("files",), limit=1,
+            ) == []
+            assert [
+                c["kind"] for c in store.get_changes(
+                    "site", category="grades", since_ts=50, limit=1,
+                )
+            ] == ["grade_updated"]
+
     def test_embedded_token_value_never_reaches_disk(self, tmp_path):
         path = tmp_path / "cache.db"
         with CacheStore(path) as store:
