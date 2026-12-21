@@ -847,6 +847,10 @@ class MoodleConfig:
                     creds = {}
 
                 store_unread = points_to_store(creds)
+                # Whether or not it is the token this run uses: one that
+                # WORSAGA_TOKEN shadows is no less a secret, and an
+                # address refused below may be where it was pasted.
+                remember_secret(creds.get("token"))
                 if need_file_url:
                     resolved_url = creds.get("url", "")
                 if need_file_token:
@@ -857,7 +861,6 @@ class MoodleConfig:
                         # and would still be sent: refused before any of
                         # it, whatever site it is paired with.
                         raise ValueError(_BAD_FILE_TOKEN)
-                    remember_secret(file_token)
                     if not need_file_url:
                         # Before the store is asked: a token that is not
                         # for this site is not even read.
@@ -1109,12 +1112,19 @@ def remove_stored_token(
 
 
 def read_config_quietly(path: str | Path | None = None) -> dict | None:
-    """Return a config file's contents, or None if it has none to give."""
+    """Return a config file's contents, or None if it has none to give.
+
+    A token the file holds is registered with the redactor, whatever the
+    caller wanted the file for.
+    """
     try:
         loaded = _load_config_file(Path(path or DEFAULT_CONFIG_PATH))
     except (OSError, ValueError):
         return None
-    return loaded if isinstance(loaded, dict) else None
+    if not isinstance(loaded, dict):
+        return None
+    remember_secret(loaded.get("token"))
+    return loaded
 
 
 class FeedbackKeyError(ValueError):
@@ -1764,7 +1774,9 @@ def describe_token(
     ``file_holds_token``, ``file_points_to_store``, ``credential_store``
     (the store's state, its entry for this configuration and, when
     looked at, whether it holds a token), ``copies`` (every place a
-    stored token is) and ``notes`` (what is worth doing about it).
+    stored token is) and ``notes`` (what is worth doing about it). An
+    entry the file names that a run would refuse to read (recorded for
+    another site or account) is among the copies, and never in use.
 
     A credentials file that cannot be looked at or opened leaves where
     the token is kept unknown, and that is the answer (``in_use``
@@ -1798,6 +1810,9 @@ def describe_token(
     )
 
     entry = None
+    # An entry the file names that a run would refuse to read: there, and
+    # said to be, but not the token in use.
+    refused = False
     if stored is not None and (points or (look and holds)):
         try:
             entry = (
@@ -1811,6 +1826,7 @@ def describe_token(
         except ValueError as exc:
             if points:
                 notes.append(str(exc))
+                refused = entry is not None
     in_store = None
     if entry is not None:
         service, user = entry
@@ -1840,6 +1856,12 @@ def describe_token(
         where = "taken from the WORSAGA_TOKEN environment variable"
     elif path is None:
         in_use, where = "none", "not configured: there is no config file"
+    elif refused:
+        in_use = "none"
+        where = (
+            f"refused: {label} names an entry in the operating system's "
+            "credential store that a run would not use"
+        )
     elif "credential_store" in copies:
         in_use = "credential_store"
         entry_text = store["entry"]

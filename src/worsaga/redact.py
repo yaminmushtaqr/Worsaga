@@ -409,6 +409,11 @@ class SecretOwner:
                     if secret not in _pinned:
                         _secrets.pop(secret, None)
             self._armed.clear()
+        # Only while this context names this owner: one released before an
+        # owner opened inside it must leave that one in charge here, or
+        # what is registered next would be credited to no owner at all.
+        if _current_owner.get() is not self:
+            return
         try:
             _current_owner.reset(self._token)
         except ValueError:

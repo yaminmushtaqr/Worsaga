@@ -139,6 +139,19 @@ class TestSecretOwners:
             assert TOKEN in known_secrets()
         assert known_secrets() == ()
 
+    def test_an_owner_released_before_the_one_inside_it_takes_nothing_from_it(self):
+        """Out of order: what is registered between the two is the inner one's."""
+        outer = own_secrets()
+        inner = own_secrets()
+        outer.release()
+        remember_secret(TOKEN)
+        assert TOKEN in known_secrets()
+        inner.release()
+        assert known_secrets() == ()
+        # Nothing is open any more, so what comes now is kept, as ever.
+        remember_secret(HOST_SECRET)
+        assert known_secrets() == (HOST_SECRET,)
+
     def test_a_secret_registered_outside_every_owner_is_kept(self):
         """Nothing can say when its user is done with it, so it stays."""
         remember_secret(HOST_SECRET)

@@ -4694,6 +4694,10 @@ def _save_setup(
 ) -> None:
     """Write the verified credentials where *storage* says, and report it."""
     previous = read_config_quietly()
+    # A file that is there and cannot be read names no entry that can be
+    # found and tidied. Setup goes on, since it is how such a file is
+    # mended, and says what it could not account for.
+    unreadable = previous is None and Path(DEFAULT_CONFIG_PATH).exists()
     failure = None
     store_notes: list[str] = []
     try:
@@ -4726,6 +4730,12 @@ def _save_setup(
         )
     except ValueError:
         notes = store_notes
+    if unreadable:
+        notes = [*notes, (
+            "The earlier config file could not be read, so any credential-"
+            "store entry it named was left where it was. If it named one you "
+            "no longer use, remove it with your system's credential manager."
+        )]
     entry = None
     if storage == "keyring":
         entry = credstore.entry_name(canonical_moodle_url(url), userid)

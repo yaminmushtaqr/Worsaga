@@ -48,6 +48,7 @@ to reach the real network. `urlopen` stays blocked anyway, because it is
 the name any *other* module (or a future one) would reach for.
 """
 
+import sys
 import types
 import urllib.request
 
@@ -201,6 +202,53 @@ def memory_vault():
 #: The real backend lookup, captured at import, before any fixture
 #: replaces it.
 REAL_FIND_BACKEND = credstore_module._find_backend
+
+#: Every credential store Worsaga asked anything, all run long, that no
+#: test put there. The canary at the end of the token-storage tests reads
+#: it, so a test that reached a real store fails there even if it passed.
+REAL_STORE_CALLS: list[str] = []
+
+
+def _a_test_double(backend: object) -> bool:
+    """Whether *backend* is a store the tests made, not one a machine has.
+
+    Any class the tests define, and the ``keyring`` package's own Windows
+    backend while a test has put an in-memory API where the Windows one
+    would be (:class:`MemoryWindowsVault`). Every other backend of the
+    package, its null one included, is a store the tests did not make.
+    """
+    kind = type(backend)
+    if not kind.__module__.startswith("keyring"):
+        return True
+    if kind.__module__ == "keyring.backends.Windows":
+        api = getattr(sys.modules[kind.__module__], "win32cred", None)
+        return api is not None and not isinstance(api, types.ModuleType)
+    return False
+
+
+@pytest.fixture(autouse=True, scope="session")
+def refuse_and_record_real_credential_stores():
+    """Refuse, and note, every store Worsaga asks that no test put there.
+
+    Every call Worsaga makes to a credential store goes through
+    ``credstore._ask``, so this sees all of them, whichever test made
+    them and whatever that test had patched. The isolation below is what
+    keeps the real store out of reach; this is how a gap in it would be
+    noticed, by the canary, rather than only by the store's owner.
+    """
+    asked = credstore_module._ask
+
+    def guarded(call, *args):
+        backend = getattr(call, "__self__", None)
+        if backend is not None and not _a_test_double(backend):
+            kind = type(backend)
+            REAL_STORE_CALLS.append(f"{kind.__module__}.{kind.__qualname__}")
+            raise AssertionError("a test reached a real credential store")
+        return asked(call, *args)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(credstore_module, "_ask", guarded)
+        yield
 
 
 class ReadOnlyStore:

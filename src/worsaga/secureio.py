@@ -662,10 +662,11 @@ def _remove_quietly(path: Path) -> None:
 def _tighten_existing(path: Path) -> None:
     """Give an existing file the private list, keeping what it had on failure.
 
-    Reported on stderr, never raised, unless the previous list could not
-    be put back after the private one shut this process out: a file left
-    that way is one the caller is about to fail to open, and an error
-    that says why is better than that failure.
+    Reported on stderr, never raised, unless the private list shut this
+    process out and the previous one could not be put back, or was put
+    back and still does not let it in: a file left that way is one the
+    caller is about to fail to open, and an error that says why is better
+    than that failure.
     """
     try:
         problem = _tighten_on_windows(path)
@@ -696,7 +697,20 @@ def _tighten_on_windows(path: Path) -> str | None:
             "Windows refused to change its permissions "
             f"({_win32().FormatError(error).strip()})"
         )
-    if _still_usable(path, directory=False):
+    try:
+        usable = _still_usable(path, directory=False)
+    except BaseException as exc:
+        # The new list is kept only once it is known to let this process
+        # in: whatever stopped the check, what was there goes back.
+        if _set_dacl(path, original, protect=_is_protected(original)) and (
+            isinstance(exc, Exception)
+        ):
+            raise SecureWriteError(
+                f"checking the private permissions given to '{path}' failed, "
+                "and its previous permissions could not be put back"
+            ) from exc
+        raise
+    if usable:
         return None
     # Something about this process (a restricted token, an app container)
     # needs an entry the list just removed: put back exactly what was
@@ -708,11 +722,15 @@ def _tighten_on_windows(path: Path) -> str | None:
             f"'{path}', and its previous permissions could not be put back "
             f"({_win32().FormatError(error).strip()})"
         )
-    if not _still_usable(path, directory=False):
-        return (
-            "the private permissions would have shut this process out of it; "
-            "its previous permissions were put back, and they do not let "
-            "this process open it either"
+    try:
+        restored = _still_usable(path, directory=False)
+    except Exception:  # noqa: BLE001 - a restore not shown to work is not one
+        restored = False
+    if not restored:
+        raise SecureWriteError(
+            f"the private permissions would have shut this process out of "
+            f"'{path}', and with its previous permissions put back it still "
+            "cannot be opened"
         )
     return (
         "the private permissions would have shut this process out of it, "

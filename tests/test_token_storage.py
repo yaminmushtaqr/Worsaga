@@ -1504,6 +1504,94 @@ class TestSetupKeepsWhatItWrote:
         assert "Removed an earlier token" not in out
 
 
+class TestWhatTheFileHeldIsAccountedFor:
+    def test_setup_over_a_file_it_cannot_read_says_what_it_left(
+        self, memory_store, site_answers, config_path, capsys,
+    ):
+        """Setup is how a broken config is mended, so it goes on, and says so.
+
+        The file could not be read, so the entry it named could not be
+        found and removed, and nothing said it was still there.
+        """
+        earlier = credstore.entry_name(OTHER_SITE, 7)
+        memory_store.entries[earlier] = FILE_TOKEN
+        config_path.write_text(json.dumps({
+            "url": OTHER_SITE, "userid": 7, "token_store": "keyring",
+            "token_entry": {"service": earlier[0], "username": earlier[1]},
+        })[:-1] + ",}")
+
+        code, out, err = _run(["setup", "--url", SITE, "--token", STORE_TOKEN], capsys)
+
+        assert code == 0, err
+        assert memory_store.entries[earlier] == FILE_TOKEN
+        assert memory_store.entries[(SERVICE, USER)] == STORE_TOKEN
+        said = " ".join(out.split())
+        assert "could not be read" in said
+        assert "left where it was" in said
+
+    def test_a_readable_earlier_file_needs_no_such_word(
+        self, memory_store, site_answers, config_path, capsys,
+    ):
+        """Guards the guard: a file setup could read is tidied as before."""
+        _run(["setup", "--url", SITE, "--token", FILE_TOKEN], capsys)
+
+        code, out, _ = _run(["setup", "--url", SITE, "--token", STORE_TOKEN], capsys)
+
+        assert code == 0
+        assert "could not be read" not in out
+
+    def test_a_file_token_not_in_use_is_still_registered(
+        self, monkeypatch, config_path, capsys,
+    ):
+        """Shadowed by the environment, and pasted where the site goes."""
+        monkeypatch.setenv("WORSAGA_TOKEN", "token-from-the-environment")
+        monkeypatch.delenv("WORSAGA_USERID")
+        _write(config_path, url=SITE, userid=42, token=FILE_TOKEN)
+
+        with pytest.raises(ValueError) as caught:
+            MoodleConfig.load(url=FILE_TOKEN)
+        code, out, err = _run(["--url", FILE_TOKEN, "courses"], capsys)
+
+        assert FILE_TOKEN not in str(caught.value)
+        assert code != 0
+        assert FILE_TOKEN not in out + err
+
+    @pytest.mark.parametrize("look", [False, True], ids=["config", "doctor"])
+    def test_an_entry_recorded_for_another_site_is_there_but_not_in_use(
+        self, memory_store, no_env_token, config_path, look,
+    ):
+        """What a run would refuse is not the token in use."""
+        _write(
+            config_path, url=OTHER_SITE, userid=42, token_store="keyring",
+            token_entry=ENTRY,
+        )
+        memory_store.entries[(SERVICE, USER)] = STORE_TOKEN
+        with pytest.raises(ValueError, match="not the one its token was stored for"):
+            MoodleConfig.load()
+
+        report = config.describe_token(look=look)
+
+        assert report["in_use"] == "none"
+        assert report["where"].startswith("refused")
+        assert report["copies"] == ["credential_store"]
+        assert report["credential_store"]["entry"] == ENTRY
+
+    def test_config_says_it_is_refused(
+        self, memory_store, no_env_token, config_path, capsys,
+    ):
+        _write(
+            config_path, url=OTHER_SITE, userid=42, token_store="keyring",
+            token_entry=ENTRY,
+        )
+        memory_store.entries[(SERVICE, USER)] = STORE_TOKEN
+
+        _, out, _ = _run(["config"], capsys)
+
+        token_line = next(line for line in out.splitlines() if line.startswith("Token:"))
+        assert token_line.startswith("Token: refused:")
+        assert STORE_TOKEN not in out
+
+
 @pytest.fixture
 def windows_vault(monkeypatch):
     """The package's own Windows backend, over an in-memory vault.
@@ -2058,9 +2146,25 @@ class TestDoctorOnAFailedConnection:
         assert "Token:" not in out
 
 
+def test_a_store_no_test_made_is_refused_and_recorded():
+    """Guards the guard below: the package's own null store is not ours."""
+    null = pytest.importorskip("keyring.backends.null")
+    from conftest import REAL_STORE_CALLS
+
+    before = len(REAL_STORE_CALLS)
+    with pytest.raises(AssertionError, match="real credential store"):
+        credstore._ask(null.Keyring().get_password, SERVICE, USER)
+    assert REAL_STORE_CALLS[before:] == ["keyring.backends.null.Keyring"]
+    del REAL_STORE_CALLS[before:]
+
+
 def test_no_test_here_touched_the_real_store():
-    """The guard itself: the seam is replaced for every test."""
+    """The guard itself: the seam is replaced for every test, and no test
+    run before this one asked a store the tests did not make."""
+    from conftest import REAL_STORE_CALLS
+
     with pytest.raises(credstore._Unavailable):
         credstore._find_backend()
     assert os.environ["PYTHON_KEYRING_BACKEND"] == "keyring.backends.null.Keyring"
     assert purge.credstore is credstore
+    assert REAL_STORE_CALLS == []

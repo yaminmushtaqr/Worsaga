@@ -781,6 +781,43 @@ class TestWindowsAccessLists:
         monkeypatch.undo()
         assert real(path, "D:", protect=False) == 0
 
+    def test_a_restore_that_still_shuts_this_process_out_is_an_error(
+        self, tmp_path, monkeypatch,
+    ):
+        """Put back and checked, and the check still fails: not a warning.
+
+        Returning normally hands the caller a file it has just been told
+        it cannot open.
+        """
+        path = tmp_path / "cache.db"
+        path.write_bytes(b"sqlite")
+        before = _entries(path)
+        monkeypatch.setattr(secureio, "_still_usable", lambda path, directory: False)
+
+        with pytest.raises(SecureWriteError, match="still"):
+            ensure_private_file(path)
+        assert _entries(path)[1] == before[1]
+
+    def test_a_check_that_fails_after_tightening_puts_the_list_back(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        """An exception between the change and its check is no reason to keep it."""
+        path = tmp_path / "cache.db"
+        path.write_bytes(b"sqlite")
+        sddl = f"D:(A;;FA;;;{_this_user()})(A;;FR;;;BU)"
+        assert secureio._set_dacl(path, sddl, protect=False) == 0
+        before = _entries(path)
+
+        def broken(path, directory):
+            raise OSError("the check itself failed")
+
+        monkeypatch.setattr(secureio, "_still_usable", broken)
+
+        ensure_private_file(path)
+
+        assert _entries(path)[1] == before[1]
+        assert "could not be used (OSError)" in capsys.readouterr().err
+
     def test_a_new_file_that_cannot_be_given_back_is_removed(
         self, tmp_path, monkeypatch,
     ):
