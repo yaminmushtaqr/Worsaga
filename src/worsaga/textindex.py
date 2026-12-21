@@ -1076,10 +1076,15 @@ class TextIndexStore:
     ) -> None:
         """Remember that this file's text could not be extracted.
 
-        Against the file's *fingerprint* and the running version, and
-        nothing else: no name, no text. The document the index already
-        holds for the file, if it holds one, is not touched — an older
-        copy that could be read is still the best there is.
+        Under the document's key, with the file's *fingerprint*, the
+        running version and the time, and none of its text. The key is
+        the one the document itself is filed under, cleaned like every
+        key (:func:`worsaga.cache.sanitize_key`) but still made of the
+        module id, the file's name and where it sits on Moodle: the
+        record says which file failed, not what was in it. The document
+        the index already holds for the file, if it holds one, is not
+        touched — an older copy that could be read is still the best
+        there is.
 
         Without the record a file that cannot be read was downloaded
         again by every build, for the same result, and with a small file

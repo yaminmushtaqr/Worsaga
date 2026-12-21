@@ -678,19 +678,22 @@ The scrub reaches every row it can read, and **deletes the ones it
 cannot**. A grade row whose stored JSON will not parse is removed rather
 than left in place: skipping it would leave its words in the file with the
 migration recorded as done, so nothing would ever come back for them.
-Nothing is lost that was usable: a read already skips over a row it cannot
-parse, so the row showed nothing and kept its words on disk all the same.
-It takes corruption or truncation from outside Worsaga to produce an
-unreadable row, because every row Worsaga writes is valid JSON.
+A read already skipped over such a row, so nothing it showed is lost, but
+its comparison is: the sync still compared the grade against the row's
+fingerprint, and with the row gone the next sync of that course reports
+the grade as updated once even though nothing changed. It takes
+corruption or truncation from outside Worsaga to produce an unreadable
+row, because every row Worsaga writes is valid JSON.
 
 One kind of row that *does* parse is deleted as well: a grade row or change
 event that carries feedback the scrub cannot take out and write back,
 which takes a row in a shape Worsaga never writes. There is no way to keep
-such a row without keeping the words, so it goes, and the next sync fetches
-the grade again if the course is still yours. Feedback that is merely
-unusual text — not valid Unicode, say — is scrubbed like any other and its
-row kept, and a row that parses and carries no feedback is never deleted,
-whatever shape it is in.
+such a row without keeping the words, so it goes: the next sync fetches a
+deleted grade again if the course is still yours, reporting it once as
+above, and a deleted change event is no longer replayed. Feedback that is
+merely unusual text — not valid Unicode, say — is scrubbed like any other
+and its row kept, and a row that parses and carries no feedback is never
+deleted, whatever shape it is in.
 
 A cache written by a *newer* Worsaga is left alone entirely — neither
 migration runs against a format this build cannot be sure it understands.
@@ -816,7 +819,8 @@ later with `worsaga changes`.
 
 `worsaga index` builds a local full-text index over your course materials:
 supported files (PDF, PPTX, DOCX, TXT) are fetched in memory, their text is
-extracted page by page, and only that text is stored — in a SQLite FTS5
+extracted page by page, and that text is stored, never the file itself,
+with each file's name and its place in the course — in a SQLite FTS5
 database in the platform-native user data directory (`WORSAGA_INDEX_PATH`
 overrides the location). Files unchanged since the last run are skipped, so
 re-running is cheap; a per-run file budget makes large sites indexable in
@@ -846,7 +850,12 @@ search. Whatever the index already held for such a file stays searchable.
 A file whose text could not be extracted is not downloaded again by every
 build: it is tried again when the file changes on Moodle or Worsaga is
 upgraded, and until then stays in `files_failed` with a warning that says
-it has not changed since.
+it has not changed since. What the index keeps to know that is a record of
+the failure: the file's key, which holds its name and where it sits on
+Moodle, a fingerprint of its listing, the Worsaga version and the time —
+none of its text. A download that failed, including one whose connection
+ended before the whole file arrived, leaves no such record and is tried
+again by the next build.
 
 `worsaga study-pack` exports a single Markdown document for a teaching week:
 deterministic study notes, a materials overview, and the full extracted
@@ -1104,7 +1113,7 @@ platform-native data directory and `CONFIG` for the config directory:
 | Token, with the `secure` extra | The operating system's credential store: service `worsaga:<site address>`, user `user id <n>` | The **web-service token** | Only when setup stored it there | `worsaga logout` (or `purge --config --yes`) |
 | Sync cache | `DATA/cache.db` (`WORSAGA_CACHE_PATH`) | Deadlines, file metadata, grades, forum discussion metadata, recorded change events | Forums excluded from unattended syncs; instructor feedback stored as presence + hash, never text, unless `--store-feedback` | `worsaga purge --cache --yes` |
 | Demo sync cache | `DATA/cache-demo.db` (always beside the sync cache) | Fabricated demo-mode rows only | Only after a `--demo` sync | `worsaga purge --cache --yes` |
-| Search index | `DATA/search.db` (`WORSAGA_INDEX_PATH`) | Extracted page text of your course materials (SQLite FTS5) | Built only when you run `worsaga index` | `worsaga purge --index --yes` |
+| Search index | `DATA/search.db` (`WORSAGA_INDEX_PATH`) | Extracted page text of your course materials (SQLite FTS5), each file's name and place in the course, and the name and place of each file whose text could not be extracted | Built only when you run `worsaga index` | `worsaga purge --index --yes` |
 | Demo search index | `DATA/search-demo.db` (always beside the search index) | Fabricated demo-mode documents only | Only after a `--demo` index | `worsaga purge --index --yes` |
 | Downloads | `DATA/downloads/` (`WORSAGA_DOWNLOADS_DIR`) | Course files you downloaded, and unfinished downloads (`*.part`) | Created on first download | `worsaga purge --downloads --yes` |
 | Study packs | `DATA/downloads/` unless `--output` says otherwise | A week's extracted material as Markdown | Written only when you ask for one | `worsaga purge --downloads --yes`; one written with `--output` is yours to delete |

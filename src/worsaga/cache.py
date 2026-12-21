@@ -146,9 +146,11 @@ FEEDBACK_RECLAIM_META_KEY = "grades_feedback_reclaimed"
 #: while still recording itself as finished. For a row belonging to a
 #: course the user has left, "the next sync overwrites it" is never true:
 #: nothing syncs it again, so its feedback stayed live forever. Revision 2
-#: deletes such a row instead. An unreadable row is inert — no query can
-#: return it, no diff can use it — so deleting it costs nothing the
-#: application had, and it is the only way to make the text actually go.
+#: deletes such a row instead. No query can show an unreadable row, but
+#: the sync still compares its fingerprint, so deleting it costs that
+#: grade its comparison: the next sync reports it again, unchanged (see
+#: :meth:`CacheStore._scrub_feedback_from_items`). It is the only way to
+#: make the text actually go.
 FEEDBACK_SCRUB_VERSION = 2
 
 #: Marker for the per-account keying migration, and its revision. Kept
@@ -1835,17 +1837,20 @@ class CacheStore:
         in Moodle.
 
         **A row that cannot be read or rewritten is deleted.** Revision 1
-        skipped it, on the reasoning that an unreadable row is already
-        inert and the next sync overwrites it. The first half is true; the
-        second is not, and it is not true precisely where it matters. A
-        grade row for a course the user has left is never fetched again,
-        so no later sync ever comes to overwrite it, and its bytes — an
-        instructor's words, in a payload that merely fails to *parse* —
-        sit in the file indefinitely. Deleting it takes nothing away from
-        the application: no query can return a row it cannot decode, and
-        no diff can compare one. A scrubbed payload that will not
-        re-encode is the same case for the same reason: the words are in
-        there and cannot be written back out without them.
+        skipped it, on the reasoning that the next sync overwrites it.
+        That is not true precisely where it matters. A grade row for a
+        course the user has left is never fetched again, so no later
+        sync ever comes to overwrite it, and its bytes — an instructor's
+        words, in a payload that merely fails to *parse* — sit in the
+        file indefinitely. Deleting it is not free: no query can show a
+        row it cannot decode, but :meth:`get_items` still lists its key
+        and fingerprint, and that is what the sync compares. With the row
+        gone, the next sync of a course the user still takes finds the
+        grade with nothing before it and reports it as updated although
+        nothing changed. One repeated report is the price of the words
+        actually going. A scrubbed payload that will not re-encode is
+        the same case for the same reason: the words are in there and
+        cannot be written back out without them.
 
         **A payload that decodes cleanly and carries no feedback is never
         deleted, whatever shape it is.** "Unreadable" has to mean
