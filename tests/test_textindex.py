@@ -1226,6 +1226,24 @@ class TestAFileThatFailedPageByPage:
         assert (result["files_indexed"], result["files_failed"]) == (2, 0)
         assert search_text_index(SITE, "opportunity", index_path=index_path)["hits"]
 
+    def test_and_the_slide_that_did_not_is_named_with_its_file(
+        self, index_path,
+    ):
+        # Indexed, as above, but not in silence: what the slide said about
+        # itself used to be dropped, and the build read as complete.
+        client = self._client(
+            "deck.pptx",
+            _pptx(_slide("Opportunity cost"), b"<broken", _slide("Sunk cost"),
+                  b"<also broken"),
+        )
+        result = build_text_index(client, index_path=index_path)
+        assert (result["files_indexed"], result["files_failed"]) == (2, 0)
+        (said,) = [w for w in result["warnings"] if "deck.pptx" in w]
+        assert said.startswith("T101: deck.pptx: ")
+        assert "2 of its 4 pages" in said
+        assert "pages 2, 4" in said
+        assert "Slide could not be parsed." in said
+
     @pytest.mark.parametrize("extracted, indexed", [
         # Every page raised on its own.
         ({"pages": [

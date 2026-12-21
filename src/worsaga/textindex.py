@@ -1857,6 +1857,34 @@ def _unreadable(result: dict[str, Any]) -> list[str]:
     return list(dict.fromkeys(reasons))
 
 
+def _unread_pages(result: dict[str, Any]) -> list[tuple[Any, list[str]]]:
+    """Return the pages of a readable file that could not be read, with why.
+
+    Failed in the sense :func:`_unreadable` uses for a page: no text, and
+    a reason of its own. The file is still indexed when another page was
+    read; these are what its index entry is without.
+    """
+    return [
+        (page.get("page", number), [str(reason) for reason in page["warnings"]])
+        for number, page in enumerate(result.get("pages") or [], 1)
+        if page.get("warnings") and not str(page.get("text", "")).strip()
+    ]
+
+
+def _unread_pages_said(unread: list[tuple[Any, list[str]]], total: int) -> str:
+    """Say which pages of an indexed file could not be read, and why."""
+    shown = ", ".join(str(number) for number, _ in unread[:10])
+    if len(unread) > 10:
+        shown += f" and {len(unread) - 10} more"
+    why = " ".join(dict.fromkeys(
+        reason for _, reasons in unread for reason in reasons
+    ))
+    return (
+        f"indexed without {len(unread)} of its {total} pages, which could "
+        f"not be read (page{'s' if len(unread) > 1 else ''} {shown}): {why}"
+    )
+
+
 def build_text_index(
     client: "MoodleClient",
     *,
@@ -2285,9 +2313,11 @@ def build_text_index(
                     for page in result.get("pages") or []
                 ]
                 reasons = _unreadable(result)
-                for warning in dict.fromkeys(
-                    [*(result.get("warnings") or []), *reasons]
-                ):
+                unread = [] if reasons else _unread_pages(result)
+                for warning in dict.fromkeys([
+                    *(result.get("warnings") or []), *reasons,
+                    *([_unread_pages_said(unread, len(pages))] if unread else []),
+                ]):
                     warnings.append(
                         f"{shortname or cid}: {shown_name}: {warning}"
                     )
