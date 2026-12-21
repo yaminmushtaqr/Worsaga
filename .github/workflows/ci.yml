@@ -185,9 +185,14 @@ jobs:
     # somebody installing Worsaga today gets, so that a release upstream
     # that breaks it is seen here first.
     #
-    # When this job is the only one failing, the change under test is not
-    # the cause: something upstream moved. It is not a check to require
-    # before merging.
+    # When this job is the only one failing, either something upstream
+    # moved, or the change under test works with the locked versions and
+    # not with the newest ones -- which are what a user installing Worsaga
+    # gets, so its failure is read before merging either way. It is not a
+    # check to require: it can turn red with nothing changed here. The
+    # publishing workflow tests on the lock as well, but its smoke test
+    # installs the wheel's mcp extra afresh, so the same break can stop a
+    # release.
     name: Latest dependency versions (not from uv.lock)
     runs-on: ubuntu-latest
     steps:

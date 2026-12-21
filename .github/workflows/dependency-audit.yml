@@ -26,8 +26,11 @@ name: Dependency audit
 #    exclude the release in pyproject.toml, then `uv lock`.
 # 3. If there is no fixed release yet and the advisory does not reach how
 #    Worsaga uses the package, add `--ignore-until-fixed ID` to the audit
-#    commands below, with a comment saying why. That exception ends by
-#    itself: once a fixed version exists the finding is reported again.
+#    commands below, with a comment saying why. uv stops honouring the
+#    exception once the advisory lists a fixed version that uv can read --
+#    not when the fix is released: an advisory whose record never gains
+#    one keeps the exception in force. So each exception is looked at
+#    again before every release, and taken out once a fix is in the lock.
 #
 # `uv audit` is still marked experimental by uv, which is why the uv
 # version is pinned here and the flags it is given are held by a test. It

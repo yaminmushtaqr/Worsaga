@@ -246,10 +246,14 @@ test and no workflow can check them:
   settings. `.github/dependabot.yml` only schedules the weekly version
   updates, and its one-week delay applies to those alone.
 - **Two jobs are not ones to require before merging.** "Latest dependency
-  versions (not from uv.lock)" fails when a release upstream breaks
-  something, whatever the pull request changed. "Dependency audit" runs
-  only when the dependencies change, and a required check that never
-  reports leaves a pull request waiting for ever.
+  versions (not from uv.lock)" can fail because a release upstream broke
+  something, whatever the pull request changed — but also because the
+  change itself works with the locked versions and not with the newest
+  ones, which are what somebody installing Worsaga gets. Read its failure
+  before merging, and before tagging: the publishing workflow tests on the
+  lock, but its smoke test installs the wheel's mcp extra afresh. "Dependency
+  audit" runs only when the dependencies change, and a required check that
+  never reports leaves a pull request waiting for ever.
 - **Scheduled runs stop after 60 days without activity** in a public
   repository: the weekly audit and code scan are then switched off until
   they are re-enabled from the Actions tab.
@@ -268,7 +272,11 @@ in `secret-scan.yml`.
 When the dependency audit fails, the workflow file lists the ways forward
 in order: take the fixed version into the lock, change the declared range,
 or — only where no fix exists yet — add an `--ignore-until-fixed` with the
-reason beside it, which stops applying by itself once a fix is released.
+reason beside it. uv stops honouring such an exception once the advisory
+lists a fixed version it can read, and not before: an advisory whose
+record never gains one keeps the exception in force however long ago the
+fix was released. So every exception is looked at again before each
+release, and taken out by hand once a fix is in the lock.
 
 ## Publish via trusted publishing
 
