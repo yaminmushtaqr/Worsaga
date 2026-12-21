@@ -23,6 +23,20 @@ from worsaga.cli import (
 from worsaga.concurrency import DEFAULT_MAX_WORKERS, MAX_ALLOWED_WORKERS
 from worsaga.watch import DEFAULT_WATCH_INTERVAL, MIN_WATCH_INTERVAL
 
+try:
+    import tomllib  # noqa: F401 - only whether it imports
+except ImportError:
+    _HAS_TOML_READER = False
+else:
+    _HAS_TOML_READER = True
+
+#: For tests whose uv receipt has to be read to mean anything. Python 3.10
+#: has no TOML reader in its standard library, and there the receipt is
+#: deliberately not read (see the test that says so for every Python).
+needs_toml_reader = pytest.mark.skipif(
+    not _HAS_TOML_READER, reason="this Python has no tomllib",
+)
+
 
 class TestParser:
     def test_courses_command(self):
@@ -563,6 +577,7 @@ class TestUpdateCommand:
         "]\n\n[tool.options]\n"
     )
 
+    @needs_toml_reader
     def test_uv_tool(self, tmp_path):
         # uv keeps each tool in a directory named after it, with a receipt.
         env = _Environment(tmp_path, name="worsaga", installer="uv\n")
@@ -572,6 +587,7 @@ class TestUpdateCommand:
         assert advice["command"] == "uv tool upgrade worsaga"
         assert advice["installed"] == "Installed with uv tool."
 
+    @needs_toml_reader
     def test_uv_tool_installed_alongside_another_tool(self, tmp_path):
         # `uv tool install llm-host --with worsaga`: the receipt names both,
         # and upgrading the tool upgrades what it was installed with.
@@ -580,6 +596,7 @@ class TestUpdateCommand:
         _install, advice = self._advice(env.facts())
         assert advice["command"] == "uv tool upgrade llm-host"
 
+    @needs_toml_reader
     def test_an_older_receipt_lists_its_requirements_as_text(self, tmp_path):
         env = _Environment(tmp_path, name="worsaga", installer="uv\n")
         env.uv_receipt(text='[tool]\nrequirements = ["worsaga[mcp]>=0.8"]\n')
@@ -587,6 +604,7 @@ class TestUpdateCommand:
         assert install["method"] == "uv-tool"
         assert advice["command"] == "uv tool upgrade worsaga"
 
+    @needs_toml_reader
     @pytest.mark.parametrize("name", ["llm-host", "worsaga"])
     def test_another_tools_uv_environment_does_not_prove_an_install(
         self, tmp_path, name,
