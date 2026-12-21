@@ -1886,6 +1886,55 @@ class TestTheSecretScan:
         assert f"\n+{added}\n" in patches
         assert len(scanned) == 4
 
+    @pytest.mark.parametrize(
+        ("rules", "path"),
+        [
+            pytest.param({".gitattributes": "notes.txt -diff\n"}, "notes.txt", id="no-diff"),
+            pytest.param(
+                {"docs/.gitattributes": "* binary\n"}, "docs/notes.txt",
+                id="binary-in-a-folder",
+            ),
+        ],
+    )
+    def test_the_change_cannot_mark_a_file_as_one_git_does_not_show(
+        self, bash, tmp_path, rules, path,
+    ):
+        """git prints no patch of a file its attributes call binary.
+
+        It takes those attributes from the .gitattributes files of the
+        checkout, which on a pull request are the pull request's. One that
+        marks a text file -diff or binary turns every patch of it into
+        "Binary files ... differ", for the step's count and the scanner
+        alike, and the two agree on reading nothing of it.
+        """
+        added = "a line in a file the change calls binary"
+        made = _Commits()
+        base = made.commit("main")
+        tip = made.commit("topic", parent=base, files={**rules, path: f"{added}\n"})
+        repo = tmp_path / "repo"
+        ids = made.write(repo)
+        env = {**os.environ, **_GIT}
+        subprocess.run(
+            ["git", "checkout", "--quiet", ids[tip]],
+            cwd=repo, check=True, capture_output=True, env=env,
+        )
+        # The rule is in force in this checkout.
+        marked = subprocess.run(
+            ["git", "check-attr", "diff", "--", path],
+            cwd=repo, check=True, capture_output=True, text=True, env=env,
+        )
+        assert marked.stdout.strip() == f"{path}: diff: unset"
+
+        scanned, _ = self._scanned(
+            bash, tmp_path, repo,
+            EVENT_NAME="pull_request", PR_BASE=ids[base], PR_HEAD=ids[tip],
+        )
+
+        patches = (tmp_path / "seen" / "patches").read_text()
+        assert f"\n+{added}\n" in patches
+        assert "Binary files" not in patches
+        assert scanned == {ids[tip]}
+
     def test_a_clone_cut_short_is_not_scanned(self, bash, tmp_path):
         """A shallow clone's history stops at the cut, and a range that
         reaches past it is quietly shorter than the one that was pushed."""
