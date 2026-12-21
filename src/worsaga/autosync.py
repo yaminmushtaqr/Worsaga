@@ -592,9 +592,10 @@ def render_command(argv: list[str]) -> str:
 #: 5.1 splits ``-a.b`` in two.
 _POWERSHELL_WORD = re.compile(r"[A-Za-z0-9_/=+-]+|[A-Za-z0-9_][A-Za-z0-9_./=+-]*")
 
-#: Every character PowerShell takes for a single quote. Inside a
-#: single-quoted string each is written twice.
-_POWERSHELL_QUOTES = "'\u2018\u2019\u201a\u201b"
+#: Every character PowerShell takes for a single quote: the ASCII one and
+#: four typographic ones. Inside a single-quoted string each is written
+#: twice. Named by code point, since none of them is text anybody reads.
+_POWERSHELL_QUOTES = frozenset(map(chr, (0x27, 0x2018, 0x2019, 0x201A, 0x201B)))
 
 
 def _powershell_literal(text: str) -> str:
