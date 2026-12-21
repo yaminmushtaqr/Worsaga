@@ -112,10 +112,18 @@ _FUNCTIONS = _STATUS_FUNCTIONS | {
 }
 _LITERALS = frozenset({"true", "false", "null", "nan", "infinity"})
 
-_KEY = re.compile(r"""(?P<key>[A-Za-z0-9_.-]+|"[^"]*"|'[^']*'):(?=\s|$)""")
+# YAML allows space between a key and its colon, so "if : x" is an if.
+_KEY = re.compile(r"""(?P<key>[A-Za-z0-9_.-]+|"[^"]*"|'[^']*')\s*:(?=\s|$)""")
+_MERGE = re.compile(r"<<\s*:")
 _BLOCK = re.compile(r"[|>][0-9+-]*\s*(#.*)?$")
 _STRING = re.compile(r"'(?:[^']|'')*'")
 _NAME = re.compile(r"(?<![\w.-])([A-Za-z_][\w-]*)(\s*\()?")
+
+_HOLDS_MORE = (
+    "a flow collection that holds a mapping or an expression, "
+    "or runs past its line"
+)
+_NOT_APART = "a flow sequence whose items cannot be told apart"
 
 
 def _without_comment(value: str) -> str:
@@ -148,6 +156,61 @@ def _left_open(value: str) -> int:
     return depth
 
 
+def _items(body: str) -> list[str] | None:
+    """Split the inside of a one-line flow sequence at its commas.
+
+    None if the brackets inside it do not pair up, which leaves no telling
+    where one item ends.
+    """
+    items, depth, quote, start = [], 0, "", 0
+    for index, char in enumerate(body):
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "\"'":
+            quote = char
+        elif char == "[":
+            depth += 1
+        elif char == "]":
+            depth -= 1
+            if depth < 0:
+                return None
+        elif char == "," and not depth:
+            items.append(body[start:index])
+            start = index + 1
+    items.append(body[start:])
+    return [item.strip() for item in items if item.strip()]
+
+
+def _flow_sequence(value: str) -> str:
+    """Return why a one-line flow sequence cannot be read, if it cannot.
+
+    What can be read is a list of words, each plain or quoted, and lists
+    of the same inside it: ``[main]``, ``["3.10", "3.12"]``. An item of
+    any other kind says something this reader would not see -- an alias
+    stands for text written elsewhere, an escape spells text that is not
+    on the page, and ``[if: x]`` is a step with a condition.
+    """
+    if "{" in value or _left_open(value):
+        return _HOLDS_MORE
+    items = _items(value[1:-1]) if value.endswith("]") else None
+    if items is None:
+        return _NOT_APART
+    for item in items:
+        unread = _as_written(item)[1]
+        if not unread and not item.startswith(("[", '"', "'")):
+            if ": " in item or item.endswith(":"):
+                unread = _HOLDS_MORE
+            elif '"' in item or "'" in item:
+                # A quote part of the way through a plain word is one of
+                # its letters, and the splitting above took it for the
+                # start of a quoted word.
+                unread = _NOT_APART
+        if unread:
+            return unread
+    return ""
+
+
 def _as_written(value: str) -> tuple[str, str]:
     """Return a one-line scalar as GitHub reads it, or why that is not known.
 
@@ -157,15 +220,12 @@ def _as_written(value: str) -> tuple[str, str]:
     keys of its own, and an escape in a double-quoted scalar can spell an
     expression that is nowhere to be seen in the file.
     """
-    if value.startswith(("&", "*", "!", "<<:")):
+    if value.startswith(("&", "*", "!")) or _MERGE.match(value):
         return value, "an anchor, an alias or a tag"
-    if value.startswith(("[", "{")):
-        if "{" in value or _left_open(value):
-            return value, (
-                "a flow collection that holds a mapping or an expression, "
-                "or runs past its line"
-            )
-        return value, ""
+    if value.startswith("["):
+        return value, _flow_sequence(value)
+    if value.startswith("{"):
+        return value, _HOLDS_MORE
     if value.startswith("'"):
         body = value[1:-1]
         if len(value) < 2 or not value.endswith("'") or "'" in body.replace("''", ""):
@@ -218,8 +278,12 @@ def _scalars(text: str):
             path = tuple(key for _, key in stack)
             yield (path, number, *_as_written(_without_comment(stripped)))
             continue
-        stack.append((indent, match.group("key").strip("\"'")))
+        key = match.group("key")
+        stack.append((indent, key.strip("\"'")))
         path = tuple(key for _, key in stack)
+        if key.startswith('"') and "\\" in key:
+            # "\x69f" is an if, and nothing below would know it.
+            yield path, number, key, "a double-quoted key with an escape in it"
         value = stripped[match.end():].strip()
         if _BLOCK.match(value):
             block = (indent, path, number, [])
@@ -481,6 +545,17 @@ class TestMisplacedContexts:
                 "jobs.<job_id>.steps.if",
                 id="secrets-in-a-step-if",
             ),
+            # A space before the colon, and it is an if all the same.
+            pytest.param(
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - if : secrets.TOKEN != ''\n"
+                "        run: echo hello\n",
+                "",
+                "the secrets context is not available under "
+                "jobs.<job_id>.steps.if",
+                id="secrets-in-a-step-if-spaced-from-its-colon",
+            ),
             pytest.param(
                 "    runs-on: ubuntu-latest\n"
                 "    steps:\n"
@@ -567,6 +642,13 @@ class TestMisplacedContexts:
         text = _workflow(
             "    if: github.ref_type == 'tag' && needs.build.result == 'success'\n"
             "    runs-on: ${{ matrix.os }}\n"
+            # Lists of words on one line, plain or quoted, are read as
+            # they stand, and so is a key set apart from its colon.
+            "    strategy:\n"
+            "      matrix:\n"
+            "        os: [ubuntu-latest, macos-latest]\n"
+            "        spec: [\"mcp==1.28.*\", 'mcp>=1.28,<2', [nested, \"3.10\"], ]\n"
+            "    timeout-minutes : 5\n"
             "    environment:\n"
             "      name: pypi\n"
             "      url: ${{ steps.publish.outputs.url }}\n"
@@ -610,6 +692,51 @@ class TestWhatCannotBeRead:
                 "an anchor, an alias or a tag",
                 id="alias",
             ),
+            # A merge is an alias with a key in front, and the key may
+            # stand apart from its colon.
+            pytest.param(
+                "    runs-on: ubuntu-latest\n"
+                "    env:\n"
+                "      << : *shared\n" + _STEPS,
+                "an anchor, an alias or a tag",
+                id="merge-spaced-from-its-colon",
+            ),
+            # A list on one line is read only if it is a list of words.
+            pytest.param(
+                "    runs-on: [self-hosted, *label]\n" + _STEPS,
+                "an anchor, an alias or a tag",
+                id="alias-in-a-flow-sequence",
+            ),
+            pytest.param(
+                "    runs-on: [&label linux, x64]\n" + _STEPS,
+                "an anchor, an alias or a tag",
+                id="anchor-in-a-flow-sequence",
+            ),
+            pytest.param(
+                "    runs-on: [[!!str linux], x64]\n" + _STEPS,
+                "an anchor, an alias or a tag",
+                id="tag-in-a-nested-flow-sequence",
+            ),
+            pytest.param(
+                '    runs-on: [self-hosted, "\\x24\\x7b\\x7b env.OS }}"]\n' + _STEPS,
+                "a double-quoted scalar with an escape in it",
+                id="escape-in-a-flow-sequence",
+            ),
+            # Two steps, each a mapping of one key, and the first has an
+            # if.
+            pytest.param(
+                "    runs-on: ubuntu-latest\n"
+                "    steps: [if: secrets.TOKEN != '', run: echo hello]\n",
+                "a flow collection that holds a mapping or an expression",
+                id="steps-as-a-flow-sequence-of-pairs",
+            ),
+            # Each apostrophe is a letter of its word. Taken for a pair of
+            # quotes, they would hide the commas and the alias between.
+            pytest.param(
+                "    runs-on: [don't, *label, won't]\n" + _STEPS,
+                "a flow sequence whose items cannot be told apart",
+                id="quote-inside-a-plain-item",
+            ),
             # A step written on one line has its keys inside the braces,
             # and its if is a condition all the same.
             pytest.param(
@@ -627,6 +754,15 @@ class TestWhatCannotBeRead:
                 '      SCRATCH: "\\x24{{ runner.temp }}"\n' + _STEPS,
                 "a double-quoted scalar with an escape in it",
                 id="escape-that-spells-an-expression",
+            ),
+            # And the same trick spells a key: this one is an if.
+            pytest.param(
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - \"\\x69f\": secrets.TOKEN != ''\n"
+                "        run: echo hello\n",
+                "a double-quoted key with an escape in it",
+                id="escape-that-spells-a-key",
             ),
             pytest.param(
                 "    runs-on: ubuntu-latest\n"
