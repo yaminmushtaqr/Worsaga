@@ -1847,11 +1847,15 @@ def _update_index_enrolment(
         default_index_path,
     )
 
-    resolved = _resolved_index_path(
-        index_path, demo=bool(getattr(client, "is_demo", False)),
-    )
-    path = Path(resolved) if resolved else default_index_path()
     try:
+        # Where the index is can fail to be worked out too (demo's file
+        # being, by overrides, another location's), and that is no more
+        # a reason to fail a run whose cache has committed than an index
+        # that will not open.
+        resolved = _resolved_index_path(
+            index_path, demo=bool(getattr(client, "is_demo", False)),
+        )
+        path = Path(resolved) if resolved else default_index_path()
         if not path.is_file():
             return
         with TextIndexStore(path) as store:

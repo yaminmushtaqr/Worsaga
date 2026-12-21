@@ -2014,6 +2014,38 @@ class TestLocationsThatCollide:
         assert (tmp_path / "c-demo.db").read_bytes() == before
         assert "demo mode will not use" in err
 
+    def test_a_demo_sync_whose_index_is_another_store_still_finishes(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        """Demo's cache is a file of its own and the sync commits to it;
+        demo's index is, by overrides, the real cache. The index step
+        says so rather than failing a run that has already committed."""
+        monkeypatch.setenv("WORSAGA_CACHE_PATH", str(tmp_path / "s-demo.db"))
+        monkeypatch.setenv("WORSAGA_INDEX_PATH", str(tmp_path / "s.db"))
+
+        code, out, _ = _run(["--json", "--demo", "sync"], capsys)
+
+        assert code == 0
+        result = json.loads(out)
+        assert result["outcome"] == "success"
+        assert any("search index" in warning for warning in result["warnings"])
+        assert (tmp_path / "s-demo-demo.db").is_file()
+        assert not (tmp_path / "s-demo.db").exists()
+
+    def test_a_demo_sync_whose_index_has_no_place_still_finishes(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        """An index override naming a drive root has no name to put
+        demo's file beside."""
+        monkeypatch.setenv("WORSAGA_INDEX_PATH", tmp_path.anchor)
+
+        code, out, _ = _run(["--json", "--demo", "sync"], capsys)
+
+        assert code == 0
+        result = json.loads(out)
+        assert result["outcome"] == "success"
+        assert any("search index" in warning for warning in result["warnings"])
+
 
 # ── A file that is not one of Worsaga's stores ────────────────────
 
