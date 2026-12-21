@@ -203,6 +203,24 @@ def entry_name(site: str, userid: int) -> tuple[str, str]:
     return f"{SERVICE_PREFIX}{digest}", f"user id {int(userid or 0)}"
 
 
+def key_entry_name(service: str, username: str) -> tuple[str, str]:
+    """Return the entry the feedback key is kept under, beside a token's.
+
+    The key that makes the cache's feedback digests unverifiable
+    (:func:`worsaga.config.load_feedback_key`) is kept wherever the
+    token is, and in the store that is an entry of its own: the same
+    shape as the token's, so everything that guards a name Worsaga
+    writes guards this one too, and named *after* the token's entry, so
+    it is found from exactly what the config file records. Nothing needs
+    recording twice, and a hand edit of the site or user id in the file
+    loses the key no more than it loses the token.
+    """
+    digest = hashlib.sha256(
+        f"feedback key\n{service}".encode("utf-8"),
+    ).hexdigest()[:16]
+    return f"{SERVICE_PREFIX}{digest}", username
+
+
 def is_entry_name(service: object, username: object) -> bool:
     """Whether ``(service, username)`` is the shape of a name Worsaga writes."""
     return (
@@ -436,7 +454,9 @@ def _check_entry(service: str, username: str) -> None:
         )
 
 
-def _read(backend: Any, service: str, username: str) -> str | None:
+def _read(
+    backend: Any, service: str, username: str, *, what: str = "token",
+) -> str | None:
     """Read one entry; register what it holds; restate a failure blind."""
     failure = None
     value = None
@@ -448,7 +468,7 @@ def _read(backend: Any, service: str, username: str) -> str | None:
         raise CredentialStoreError(
             f"{_backend_name(_writer(backend))} could not read the entry "
             f"({failure}; what it said is not repeated, since it could "
-            "include the token)"
+            f"include the {what})"
         )
     if value is None:
         return None
@@ -461,13 +481,17 @@ def _read(backend: Any, service: str, username: str) -> str | None:
     return value
 
 
-def read_token(service: str, username: str) -> str | None:
+def read_token(
+    service: str, username: str, *, what: str = "token",
+) -> str | None:
     """Return the token kept under this entry, or None if there is none.
 
     The value is registered with the redactor before it is returned.
+    *what* names the secret in a message, for an entry that holds
+    something other than the token (the feedback key).
     """
     _check_entry(service, username)
-    return _read(_require_backend(), service, username)
+    return _read(_require_backend(), service, username, what=what)
 
 
 def _displaced(backend: Any, service: str, username: str) -> tuple[Any, str] | None:
@@ -561,20 +585,24 @@ def _put_back(
     )
 
 
-def save_token(service: str, username: str, token: str) -> SavedToken:
+def save_token(
+    service: str, username: str, token: str, *, what: str = "token",
+) -> SavedToken:
     """Store *token* under this entry, and check that it reads back.
 
     Raises :class:`CredentialStoreError` unless the entry afterwards holds
     exactly *token*: an entry that cannot be read back is no place to
     keep the only copy of anything. What the entry held before is read
     first, and is what it holds again after any failure — never simply
-    deleted. Returns a :class:`SavedToken` for :func:`undo_save`.
+    deleted. Returns a :class:`SavedToken` for :func:`undo_save`. *what*
+    names the secret in a message, as for :func:`read_token`.
     """
     remember_secret(token)
     _check_entry(service, username)
     backend = _require_backend()
     name = _backend_name(_writer(backend))
-    previous = _read(backend, service, username)
+    label = what
+    previous = _read(backend, service, username, what=label)
     if previous == token:
         return SavedToken(service, username, name, previous, changed=False)
     failure = None
@@ -585,15 +613,15 @@ def save_token(service: str, username: str, token: str) -> SavedToken:
     readback = None
     if failure is None:
         try:
-            readback = _read(backend, service, username)
+            readback = _read(backend, service, username, what=label)
         except CredentialStoreError as exc:
             failure = str(exc)
     if failure is None and readback == token:
         notes = _drop_displaced(backend, service, username, previous)
         return SavedToken(service, username, name, previous, notes=notes)
     what = (
-        f"could not store the token in {name}: {failure}" if failure
-        else f"{name} did not give back the token it was given, so it was "
+        f"could not store the {label} in {name}: {failure}" if failure
+        else f"{name} did not give back the {label} it was given, so it was "
              "not kept there"
     )
     problem = _put_back(backend, service, username, previous, written=token)
@@ -626,17 +654,20 @@ def undo_save(saved: SavedToken, token: str) -> None:
         raise CredentialStoreError(f"the store was not returned to how it was, {problem}")
 
 
-def delete_token(service: str, username: str) -> bool:
+def delete_token(
+    service: str, username: str, *, what: str = "token",
+) -> bool:
     """Remove the token kept under this entry. True if one was there.
 
     Looked up first, because backends disagree about what deleting a
     missing entry means, and checked afterwards, because a token reported
-    removed must be gone.
+    removed must be gone. *what* names the secret in a message, as for
+    :func:`read_token`.
     """
     _check_entry(service, username)
     backend = _require_backend()
     name = _backend_name(_writer(backend))
-    if _read(backend, service, username) is None:
+    if _read(backend, service, username, what=what) is None:
         return False
     failure = None
     try:
@@ -645,11 +676,11 @@ def delete_token(service: str, username: str) -> bool:
         failure = _describe(exc)
     if failure is not None:
         raise CredentialStoreError(
-            f"could not remove the token from {name}: {failure}"
+            f"could not remove the {what} from {name}: {failure}"
         )
-    if _read(backend, service, username) is not None:
+    if _read(backend, service, username, what=what) is not None:
         raise CredentialStoreError(
-            f"the token is still in {name} after it was removed"
+            f"the {what} is still in {name} after it was removed"
         )
     return True
 
@@ -669,6 +700,7 @@ __all__ = [
     "delete_token",
     "entry_name",
     "is_entry_name",
+    "key_entry_name",
     "read_token",
     "same_entry",
     "save_token",

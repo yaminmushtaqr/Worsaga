@@ -18,6 +18,8 @@ import pytest
 
 from worsaga import notices
 from worsaga.cache import CacheStore
+from worsaga.config import load_feedback_key
+from worsaga.grademeta import GRADE_FINGERPRINT_VERSION, fingerprint_version
 from worsaga.principal import scope_key
 from worsaga.sync import (
     SYNC_CATEGORIES,
@@ -41,6 +43,9 @@ USERID = 7
 #: test reading the store directly names that account's scope. A bare
 #: SITE is the quarantined legacy key and matches nothing.
 SCOPE = scope_key(SITE, USERID)
+
+#: How a grade fingerprint of the current shape starts.
+CURRENT = f"v{GRADE_FINGERPRINT_VERSION}:"
 
 
 class _FakeClient:
@@ -310,7 +315,7 @@ class TestFeedbackMinimisation:
             assert "feedback" not in row["payload"]
             assert row["payload"]["feedback_present"] is True
             assert row["payload"]["feedback_hash"] == feedback_hash(
-                "See me about question 3, please."
+                "See me about question 3, please.", load_feedback_key(),
             )
 
     def test_the_text_never_appears_anywhere_in_the_cache_file(self, cache_path):
@@ -444,7 +449,7 @@ class TestFingerprintMigration:
         self._write_legacy_rows(cache_path, client)
         _sync(client, cache_path, categories="grades")
         for row in _cached_grades(cache_path).values():
-            assert row["fingerprint"].startswith("v2:")
+            assert row["fingerprint"].startswith(CURRENT)
 
     def test_untouched_categories_keep_their_bare_fingerprints(self, cache_path):
         """Only grades changed shape; the others must not be re-tagged."""
@@ -500,8 +505,9 @@ class TestFingerprintMigration:
 
     @pytest.mark.parametrize(
         "stored",
-        ["", "v3:deadbeef", "not-a-digest", "abc123", "V2:" + "0" * 64,
-         "v2:", "v2:deadbeef", "v2:" + "A" * 64, "v3:" + "a" * 64],
+        ["", f"v{GRADE_FINGERPRINT_VERSION + 1}:deadbeef", "not-a-digest",
+         "abc123", "V2:" + "0" * 64, CURRENT, CURRENT + "deadbeef",
+         CURRENT + "A" * 64, f"v{GRADE_FINGERPRINT_VERSION + 1}:" + "a" * 64],
         ids=["empty", "newer-version", "corrupt", "truncated", "wrong-case",
              "tagged-empty", "tagged-truncated", "tagged-uppercase",
              "tagged-newer"],
@@ -539,20 +545,28 @@ class TestFingerprintMigration:
         from worsaga.sync import _CATEGORIES
 
         spec = _CATEGORIES["grades"]
-        assert spec.fingerprint_state("v2:" + "a" * 64) == "current"
-        assert spec.fingerprint_state("v2:") == "unknown"
-        assert spec.fingerprint_state("v2:deadbeef") == "unknown"
-        assert spec.fingerprint_state("v2:" + "A" * 64) == "unknown"
-        assert spec.fingerprint_state("v2:" + "a" * 65) == "unknown"
-        assert spec.fingerprint_state("v3:" + "a" * 64) == "unknown"
+        newer = f"v{GRADE_FINGERPRINT_VERSION + 1}:"
+        assert spec.fingerprint_state(CURRENT + "a" * 64) == "current"
+        assert spec.fingerprint_state(CURRENT) == "unknown"
+        assert spec.fingerprint_state(CURRENT + "deadbeef") == "unknown"
+        assert spec.fingerprint_state(CURRENT + "A" * 64) == "unknown"
+        assert spec.fingerprint_state(CURRENT + "a" * 65) == "unknown"
+        assert spec.fingerprint_state(newer + "a" * 64) == "unknown"
         assert spec.fingerprint_state("a" * 64) == "legacy"
 
-    def test_a_bare_digest_is_the_only_legacy_shape(self):
-        """The classifier, directly: exactly 64 lower-case hex characters."""
+    def test_an_older_shape_is_legacy_only_when_whole(self):
+        """The classifier, directly: a bare digest, or an older tag on one.
+
+        A ``v2:`` row is one whose plain digest the cache could not key
+        when it was opened; it is judged like any older row, never
+        compared as if it were current and never guessed at when broken.
+        """
         from worsaga.sync import _CATEGORIES
 
         spec = _CATEGORIES["grades"]
-        assert spec.fingerprint_state("v2:" + "a" * 64) == "current"
+        assert spec.fingerprint_state(CURRENT + "a" * 64) == "current"
+        assert spec.fingerprint_state("v2:" + "a" * 64) == "legacy"
+        assert spec.fingerprint_state("v2:" + "a" * 63) == "unknown"
         assert spec.fingerprint_state("a" * 64) == "legacy"
         assert spec.fingerprint_state("a" * 63) == "unknown"
         assert spec.fingerprint_state("a" * 65) == "unknown"
@@ -588,6 +602,15 @@ class TestStoredFeedbackScrub:
     #: Marks residue an older Worsaga's deletes left in the file's free
     #: pages, which only the rebuild removes.
     SPILLED = "Left in the free pages until the rebuild runs."
+
+    @pytest.fixture(autouse=True)
+    def _a_feedback_key_exists(self):
+        """As it does once any sync has run: only a sync makes one.
+
+        An open is a read and never makes a key, so without one the
+        digests the scrub writes would wait, unkeyed, for the next sync.
+        """
+        load_feedback_key()
 
     def _write_old_shape(
         self, cache_path, client, *, extra_rows=(), stored_feedback=None,
@@ -736,9 +759,9 @@ class TestStoredFeedbackScrub:
             assert "feedback" not in row["payload"]
             assert row["payload"]["feedback_present"] is True
             assert row["payload"]["feedback_hash"] == feedback_hash(
-                self.OLD_TEXT
+                self.OLD_TEXT, load_feedback_key(),
             )
-            assert row["fingerprint"].startswith("v2:")
+            assert row["fingerprint"].startswith(CURRENT)
 
     def test_the_text_is_gone_from_the_change_history(self, cache_path):
         self._write_old_shape(cache_path, _FakeClient(feedback=self.OLD_TEXT))
@@ -751,7 +774,7 @@ class TestStoredFeedbackScrub:
         assert self.EVENT_AFTER not in rendered
         assert events[0]["after"]["feedback_present"] is True
         assert events[0]["after"]["feedback_hash"] == feedback_hash(
-            self.EVENT_AFTER
+            self.EVENT_AFTER, load_feedback_key(),
         )
         assert "feedback" not in events[0]["before"]
 
@@ -931,7 +954,7 @@ class TestStoredFeedbackScrub:
         )
         # Everything around it was scrubbed in place, as before.
         assert self.OLD_TEXT not in rows["101:9"][1]
-        assert rows["101:9"][0].startswith("v2:")
+        assert rows["101:9"][0].startswith(CURRENT)
         # And the row that could not be scrubbed is gone, words with it.
         assert "101:broken" not in rows
         assert self.OLD_TEXT.encode() not in cache_path.read_bytes()
@@ -1414,7 +1437,7 @@ class TestStoredFeedbackScrub:
 
         with CacheStore(cache_path) as cache:
             rows = cache.get_items(SCOPE, "grades")
-        assert rows["101:9"]["fingerprint"].startswith("v2:")
+        assert rows["101:9"]["fingerprint"].startswith(CURRENT)
 
         client.feedback = "Rewritten after moderation."
         result = _sync(client, cache_path, categories="grades")
@@ -1429,8 +1452,10 @@ class TestStoredFeedbackScrub:
         agree. Hashing those words produces a value the next sync — which
         hashes what Moodle actually says — can never match, so
         re-fingerprinting would announce a feedback change nobody made.
-        Such a row keeps its legacy fingerprint and takes the sync's
-        adoption path instead.
+        Such a row keeps a legacy fingerprint and takes the sync's
+        adoption path instead: not the plain one it had, which is a
+        digest over the words, but that digest keyed, which keeps its
+        shape and confirms nothing.
         """
         client = _FakeClient(feedback="See https://x/f.php?token=abcdef123456")
         self._write_old_shape(
@@ -1446,8 +1471,8 @@ class TestStoredFeedbackScrub:
             rows = cache.get_items(SCOPE, "grades")
 
         assert "feedback" not in rows["101:9"]["payload"]
-        assert rows["101:9"]["fingerprint"] == before["101:9"]
-        assert not rows["101:9"]["fingerprint"].startswith("v2:")
+        assert fingerprint_version(rows["101:9"]["fingerprint"]) == 1
+        assert rows["101:9"]["fingerprint"] != before["101:9"]
 
     def test_a_sanitised_row_reports_no_change_on_the_next_sync(
         self, cache_path,
@@ -1469,7 +1494,7 @@ class TestStoredFeedbackScrub:
         self._write_old_shape(cache_path, _FakeClient(feedback=self.OLD_TEXT))
         with CacheStore(cache_path) as cache:
             rows = cache.get_items(SCOPE, "grades")
-        assert rows["101:9"]["fingerprint"].startswith("v2:")
+        assert rows["101:9"]["fingerprint"].startswith(CURRENT)
 
     def test_other_categories_are_never_touched(self, cache_path):
         """Only grades changed shape, and only grades hold feedback."""

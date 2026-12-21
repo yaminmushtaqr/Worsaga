@@ -79,6 +79,7 @@ class TestIsolationSurvivesATestsOwnUndo:
             "package's copy": getattr(
                 worsaga, "DEFAULT_CONFIG_PATH", config_module.DEFAULT_CONFIG_PATH,
             ),
+            "feedback key": config_module.feedback_key_path(),
         }.items():
             assert path.is_relative_to(tmp_path), (name, path)
         for variable in ("WORSAGA_CACHE_PATH", "WORSAGA_INDEX_PATH",

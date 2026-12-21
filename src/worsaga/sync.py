@@ -67,12 +67,13 @@ disagree about them:
   unattended default; a foreground ``worsaga sync`` still collects all
   four. Either way ``--categories`` (``WORSAGA_SYNC_CATEGORIES``) decides.
 - **Instructor feedback text is never persisted** unless it is explicitly
-  asked for. The cache keeps ``feedback_present`` and a truncated
+  asked for. The cache keeps ``feedback_present`` and a truncated, keyed
   ``feedback_hash`` so a feedback-only change is still detected, and the
   full text stays where it was always fine: the live ``worsaga grades``
   view, which fetches and prints it without storing anything. Text an
   earlier version already wrote is removed when the cache is opened —
-  see :meth:`worsaga.cache.CacheStore._scrub_stored_feedback`.
+  see :meth:`worsaga.cache.CacheStore._scrub_stored_feedback` — and so
+  is the plain digest it was once replaced by (:mod:`worsaga.grademeta`).
 
 Retention
 ---------
@@ -108,7 +109,6 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 import sqlite3
 import time
 from pathlib import Path
@@ -125,6 +125,7 @@ from worsaga.cache import (
     demo_cache_path,
     demo_routed_path,
     forgotten_digest,
+    is_demo_site,
     sanitize_key,
     sanitize_payload,
     storable_text,
@@ -132,15 +133,18 @@ from worsaga.cache import (
 )
 from worsaga.client import MoodleClient, MoodleWriteAttemptError
 from worsaga.concurrency import ProgressCallback, run_parallel
+from worsaga.config import FeedbackKeyError, load_feedback_key
 from worsaga.deadlines import get_upcoming_deadlines
 from worsaga.forums import normalize_forum_discussions, normalize_forums
 from worsaga.grademeta import (
+    DEMO_FEEDBACK_KEY,
     FEEDBACK_HASH_CHARS,
     GRADE_FINGERPRINT_FIELDS,
     GRADE_FINGERPRINT_VERSION,
     feedback_fields,
     feedback_hash,
     fingerprint_digest,
+    fingerprint_version,
     tag_fingerprint,
 )
 from worsaga.grades import collect_grades
@@ -345,26 +349,83 @@ def resolve_store_feedback(store_feedback: bool | None = None) -> bool:
     return _env_flag(STORE_FEEDBACK_ENV)
 
 
-#: A fingerprint written before the shape was versioned: a bare SHA-256
-#: hex digest and nothing else. Matched exactly, so a truncated, empty, or
-#: differently-tagged value is classified as unknown rather than guessed
-#: at. It is also what has to follow a ``v<n>:`` tag before the tagged
-#: form counts as the current shape.
-_BARE_DIGEST_RE = re.compile(r"[0-9a-f]{64}")
+def _feedback_key(client: MoodleClient) -> bytes:
+    """Return the key this client's grades are digested with.
+
+    Demo mode's own fixed key for the demo site: its grades are
+    fabricated, and a demo run must never read or make the real key.
+    Chosen by the site the rows are filed under, which is the rule the
+    cache applies when it keys rows stored before there was a key
+    (:meth:`worsaga.cache.CacheStore._key_stored_digests`): the two must
+    pick the same key for the same rows, or every grade with feedback
+    would look changed.
+    """
+    if is_demo_site(client.base_url):
+        return DEMO_FEEDBACK_KEY
+    return load_feedback_key()
+
+
+def _collect_keyed_grades(
+    client: MoodleClient,
+    *,
+    courses: list[dict[str, Any]],
+    on_progress: ProgressCallback | None,
+) -> dict[str, Any]:
+    """Collect every gradebook, each item's feedback with its keyed digest.
+
+    ``feedback_present`` and ``feedback_hash`` are worked out here, where
+    the run still has its client and so knows which key is the right one,
+    and the text is dropped later by :func:`_prepare_grade` unless the
+    run was asked to keep it. A sync is the one thing that makes the key
+    (:func:`worsaga.config.load_feedback_key`); a key needed for some
+    item's feedback that cannot be had raises
+    :class:`worsaga.config.FeedbackKeyError`, which the caller reports as
+    a failed grades fetch: a warning that says why, the cached grades
+    left exactly as they were, and the next run trying again — never a
+    key made up for one run, whose digests the next run would see as a
+    gradebook of changed feedback.
+    """
+    result = collect_grades(client, courses=courses, on_progress=on_progress)
+    key: bytes | None = None
+    for grade in result.get("grades") or []:
+        if not str(grade.get("feedback") or ""):
+            grade.update(feedback_present=False, feedback_hash="")
+            continue
+        if key is None:
+            key = _feedback_key(client)
+        grade.update(feedback_fields(grade, key))
+    if key is None:
+        # Nothing to digest this run, but the cache this run is about to
+        # open may hold digests an earlier version made without a key,
+        # and only a writer may make one for it to key them with. Not
+        # having one is no reason to fail grades that need none.
+        try:
+            _feedback_key(client)
+        except FeedbackKeyError:
+            pass
+    return result
 
 
 def _prepare_grade(
     payload: dict[str, Any], *, store_feedback: bool,
 ) -> dict[str, Any]:
-    """Return a grade payload with feedback reduced to presence and a hash.
+    """Return a grade payload as it is stored: text gone unless asked for.
 
-    The two derived fields are added in *both* modes so the fingerprint
-    means the same thing whichever way a run was invoked: turning the
-    opt-in on or off changes what is stored, never whether every grade
-    suddenly looks changed.
+    ``feedback_present`` and the keyed ``feedback_hash`` were added when
+    the grade was collected (:func:`_collect_keyed_grades`), in *both*
+    modes, so the fingerprint means the same thing whichever way a run
+    was invoked: turning the opt-in on or off changes what is stored,
+    never whether every grade suddenly looks changed. Text that arrives
+    without its digest is refused rather than digested here, where there
+    is no key, or stored without one.
     """
     prepared = dict(payload)
-    prepared.update(feedback_fields(payload))
+    if "feedback_hash" not in prepared:
+        if str(prepared.get("feedback") or ""):
+            raise ValueError(
+                "grade feedback reached the cache without its keyed digest"
+            )
+        prepared.update(feedback_present=False, feedback_hash="")
     if not store_feedback:
         prepared.pop("feedback", None)
     return prepared
@@ -450,24 +511,27 @@ class _Category:
         about at all: it is adopted silently, because guessing would mean
         either a change storm or a fabricated diff.
 
-        Both recognised shapes are matched in full. A ``v2:`` prefix on
-        its own used to be enough to call a value current, so a truncated
-        or corrupt row (``v2:``, ``v2:deadbeef``) was compared against a
-        real digest, never matched it, and produced a change event for a
-        grade nobody had touched — the exact fabricated diff the paragraph
+        Legacy covers every *older* tagged shape too, not only the bare
+        one: a grade row still tagged ``v2:`` is one whose digest the
+        cache could not yet key when it was opened (see
+        :func:`worsaga.grademeta.rekey_grade_row`), and it is judged on
+        the fields whose meaning did not move like any other older row.
+
+        Every recognised shape is matched in full. A ``v2:`` prefix on its
+        own used to be enough to call a value current, so a truncated or
+        corrupt row (``v2:``, ``v2:deadbeef``) was compared against a real
+        digest, never matched it, and produced a change event for a grade
+        nobody had touched — the exact fabricated diff the paragraph
         above says is not allowed.
         """
-        text = str(value or "")
-        prefix = f"v{self.fingerprint_version}:"
-        if text.startswith(prefix) and _BARE_DIGEST_RE.fullmatch(
-            text[len(prefix):]
-        ):
+        version = fingerprint_version(value)
+        if version == self.fingerprint_version:
             return "current"
         if self.fingerprint_version <= 1:
             # This category has never changed shape, so anything stored is
             # by definition the current shape.
             return "current"
-        if _BARE_DIGEST_RE.fullmatch(text):
+        if version is not None and version < self.fingerprint_version:
             return "legacy"
         return "unknown"
 
@@ -520,17 +584,18 @@ _CATEGORIES = {
         "grades",
         # ``feedback_hash`` stands in for the instructor's words: a
         # feedback-only edit still changes the fingerprint, but neither the
-        # items table nor a change event ever holds the text. Bumping the
-        # version is what stops the field swap from reporting every grade
-        # in an existing cache as updated exactly once. Both come from
-        # worsaga.grademeta, which the cache migration reads as well.
+        # items table nor a change event ever holds the text, and the
+        # digest is keyed so it confirms no guess at it either. Bumping the
+        # version is what stops each shape change from reporting every
+        # grade in an existing cache as updated exactly once. Both come
+        # from worsaga.grademeta, which the cache migrations read as well.
         fingerprint_fields=GRADE_FINGERPRINT_FIELDS,
         fingerprint_version=GRADE_FINGERPRINT_VERSION,
-        # The fields whose meaning is identical either side of the shape
+        # The fields whose meaning is identical either side of a shape
         # change, so a migrating row can still be judged. Deliberately
-        # excludes anything feedback-derived: the old row has the text and
-        # the new one has a hash, which are not comparable and would make
-        # every migration look like a change.
+        # excludes anything feedback-derived: an old row has the text, or
+        # a digest under no key or another one, which are not comparable
+        # and would make every migration look like a change.
         migration_fields=(
             "grade_display", "percentage", "status", "graded", "graded_at",
         ),
@@ -909,7 +974,7 @@ def _collect_snapshots(
 
     grades_result = _safe_fetch(
         "grades", warnings,
-        lambda: collect_grades(
+        lambda: _collect_keyed_grades(
             client, courses=courses, on_progress=_phase("grades"),
         ),
         failures,

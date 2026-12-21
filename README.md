@@ -656,8 +656,16 @@ stopped rather than re-reporting everything.
 
 Instructor feedback is the other piece of somebody else's writing a sync
 would otherwise keep. The cache stores whether feedback exists
-(`feedback_present`) and a truncated hash of it (`feedback_hash`) — enough
-that editing feedback still shows up as a grade change — but not the words.
+(`feedback_present`) and a short keyed digest of it (`feedback_hash`) —
+enough that editing feedback still shows up as a grade change — but not the
+words. The digest is made with a random key kept with your configuration,
+never in the cache: in `feedback.key` beside `config.json`, or in the
+credential store beside the token when the token is kept there. So someone
+who can read the cache cannot check a guess at what an instructor wrote, or
+see which grades share a comment. Losing the key (a deleted file, another
+machine) costs one round of "updated" reports for the grades that have
+feedback, on the next sync, and nothing else; demo mode uses a fixed key of
+its own and never touches yours.
 `worsaga grades` is unaffected: it reads the gradebook live, so nothing is
 withheld from you. The table marks which items have feedback;
 `worsaga grades --json` carries the full text of each one.
@@ -673,7 +681,9 @@ rebuilds the database file so the words are not left behind in freed pages.
 Those rows are re-fingerprinted to the new shape at the same time, so the
 first sync afterwards is an ordinary comparison: nothing is reported for a
 gradebook that did not change, and an edit made across the upgrade is
-reported once.
+reported once. The unkeyed digests a version before the key stored are
+keyed the same way, in place, the first time the cache is opened — rows for
+courses you have left and the recorded change history included.
 There is one exception from the version that began removing terminal
 control sequences and invisible direction-override characters from Moodle's
 text, and reading HTML entities and tags in the right order. A change is
@@ -1192,7 +1202,8 @@ platform-native data directory and `CONFIG` for the config directory:
 |---|---|---|---|---|
 | Credentials | `CONFIG/config.json` | Moodle URL, user id, and the **web-service token** unless it is in the credential store | JSON, owner-only (`0600`; on Windows its own access list); the token in plain text when the `secure` extra is not installed | `worsaga logout` removes the token and keeps the URL; also reset the token in Moodle |
 | Token, with the `secure` extra | The operating system's credential store: service `worsaga:` plus sixteen hex characters from the site address, user `user id <n>` (`worsaga config` prints both) | The **web-service token** | Only when setup stored it there | `worsaga logout` (or `purge --config --yes`) |
-| Sync cache | `DATA/cache.db` (`WORSAGA_CACHE_PATH`) | Deadlines, file metadata, grades, forum discussion metadata, recorded change events, the courses you are no longer enrolled in, and a short digest of each item retention removed in the last window | Forums excluded from unattended syncs; instructor feedback stored as presence + hash, never text, unless `--store-feedback`; pruned after each sync (see [How long it is kept](#how-long-it-is-kept)) | `worsaga purge --cache --yes` |
+| Feedback key | `CONFIG/feedback.key`, or the credential store beside the token when the token is kept there (`worsaga config` says which) | The random key the sync cache's feedback digests are made with; never the digests | Owner-only, like `config.json`; made by the first sync that collects grades, and by nothing that only reads | `worsaga logout` (or `purge --config --yes`); `--all` leaves it, as it leaves the configuration |
+| Sync cache | `DATA/cache.db` (`WORSAGA_CACHE_PATH`) | Deadlines, file metadata, grades, forum discussion metadata, recorded change events, the courses you are no longer enrolled in, and a short digest of each item retention removed in the last window | Forums excluded from unattended syncs; instructor feedback stored as presence + a digest keyed with the feedback key, never text, unless `--store-feedback`; pruned after each sync (see [How long it is kept](#how-long-it-is-kept)) | `worsaga purge --cache --yes` |
 | Demo sync cache | `DATA/cache-demo.db` (always beside the sync cache) | Fabricated demo-mode rows only | Created, empty, by the first demo-mode command that reads the cache (a `--demo changes`, say), and filled by a `--demo` sync | `worsaga purge --cache --yes` |
 | Search index | `DATA/search.db` (`WORSAGA_INDEX_PATH`) | Extracted page text of your course materials (SQLite FTS5), each file's name and place in the course, the name and place of each file whose text could not be extracted, and the courses you are no longer enrolled in | Built only when you run `worsaga index`; a course you left is deleted from it after the disappeared-item window | `worsaga purge --index --yes` |
 | Demo search index | `DATA/search-demo.db` (always beside the search index) | Fabricated demo-mode documents only | Created, empty, by the first demo-mode search, and filled by a `--demo` index | `worsaga purge --index --yes` |
@@ -1284,7 +1295,10 @@ What that does and does not do:
 - **The token is separate.** `--all` leaves `config.json` alone. `worsaga
   logout` (or `purge --config --yes`) removes the token from wherever
   Worsaga keeps it — the credential store entry setup wrote, the config
-  file, or both — says which, and keeps the site address. An entry for
+  file, or both — says which, and keeps the site address. The feedback key
+  goes with it, so a cache you keep afterwards confirms nothing about the
+  feedback it once saw; set up again and keep that cache, and its graded
+  items with feedback are reported as updated once. An entry for
   another site or account is left alone. If the config file says the
   token is in the credential store and the store cannot be reached, or
   has no such entry, logout says so and exits 1, and the file keeps saying
@@ -1318,9 +1332,9 @@ What that does and does not do:
   directory or list the state records, even to say it is leaving them.
 
 After `worsaga purge --all --yes`, `worsaga logout` and `worsaga auto-sync
-remove`, what is left is `config.json` without a token, any `--output`
-directories you chose, and — only if a store held them — another account's
-rows or quarantined rows, which the purge names and which
+remove`, what is left is `config.json` without a token or a feedback key,
+any `--output` directories you chose, and — only if a store held them —
+another account's rows or quarantined rows, which the purge names and which
 `--all-accounts` or `--quarantined` removes.
 
 **Check for relocations before you assume you are done.** `worsaga purge`

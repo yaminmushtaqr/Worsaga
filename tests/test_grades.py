@@ -277,35 +277,54 @@ def test_grade_summary_counts_statuses_and_totals():
 class TestFeedbackHashIsTotal:
     """The stored stand-in for feedback text must exist for every string."""
 
-    def test_ordinary_text_hashes_exactly_as_it_always_did(self):
-        """Pinned: a different value here re-reports every graded item."""
+    def test_ordinary_text_digests_exactly_as_it_always_did(self):
+        """Pinned: the keying of an existing cache starts from this value.
+
+        A different plain digest here would make every row the cache
+        keys in place disagree with what the next sync computes, and
+        re-report every graded item with feedback.
+        """
         import hashlib
+        import hmac
 
-        from worsaga.grademeta import FEEDBACK_HASH_CHARS, feedback_hash
+        from worsaga.grademeta import (
+            FEEDBACK_HASH_CHARS,
+            feedback_digest,
+            feedback_hash,
+        )
 
+        key = bytes(range(32))
         for text in ("Good work.", "Tr\u00e8s bien \u2014 \u4f18\u79c0", "\U0001f44d"):
-            assert feedback_hash(text) == hashlib.sha256(
+            plain = hashlib.sha256(
                 text.encode("utf-8"),
             ).hexdigest()[:FEEDBACK_HASH_CHARS]
-        assert feedback_hash("") == ""
-        assert feedback_hash(None) == ""
+            assert feedback_digest(text) == plain
+            assert feedback_hash(text, key) == hmac.new(
+                key, plain.encode("ascii"), hashlib.sha256,
+            ).hexdigest()[:FEEDBACK_HASH_CHARS]
+        for empty in ("", None):
+            assert feedback_digest(empty) == ""
+            assert feedback_hash(empty, key) == ""
 
     def test_a_string_strict_utf8_cannot_encode_still_hashes(self):
         """JSON decodes an escaped lone surrogate into exactly such a string."""
         import json
 
-        from worsaga.grademeta import feedback_hash, scrub_feedback
+        from worsaga.grademeta import feedback_digest, feedback_hash, scrub_feedback
 
+        key = b"k" * 32
         lone = json.loads('"half a pair \\ud83d"')
         with pytest.raises(UnicodeEncodeError):
             lone.encode("utf-8")
 
-        digest = feedback_hash(lone)
+        digest = feedback_digest(lone)
         assert len(digest) == 16 and int(digest, 16) >= 0
+        keyed = feedback_hash(lone, key)
+        assert len(keyed) == 16 and keyed != digest
         # Stable, and still a function of the text.
-        assert feedback_hash(lone) == digest
-        assert feedback_hash(lone + "!") != digest
-        assert feedback_hash(json.loads('"half a pair \\ud83e"')) != digest
+        assert feedback_hash(lone, key) == keyed
+        assert feedback_hash(lone + "!", key) != keyed
+        assert feedback_hash(json.loads('"half a pair \\ud83e"'), key) != keyed
 
         scrubbed = scrub_feedback({"item_id": 1, "feedback": lone})
         assert scrubbed == {

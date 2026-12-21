@@ -21,6 +21,12 @@ A stored token, from either place, is only ever used for the site it was
 stored for: a site address given on the command line or in
 ``WORSAGA_URL`` that names another site is refused rather than sent it.
 
+The key the sync cache's feedback digests are made with
+(:func:`load_feedback_key`) is kept with the configuration and never in
+the cache: in the credential store, beside the token, when Worsaga's own
+config file keeps the token there, and otherwise in ``feedback.key``
+beside that file.
+
 No secrets are hardcoded.
 """
 
@@ -38,6 +44,7 @@ from urllib.parse import urlsplit, urlunsplit
 import platformdirs
 
 from worsaga import credstore
+from worsaga.grademeta import new_feedback_key, parse_feedback_key
 from worsaga.redact import (
     MIN_SECRET_LENGTH,
     decoded_readings,
@@ -69,6 +76,14 @@ TOKEN_ENTRY_FIELD = "token_entry"
 
 #: What ``write_config`` and ``worsaga setup --save-to`` accept.
 TOKEN_STORAGE_CHOICES = ("file", KEYRING)
+
+#: The file the feedback key is kept in when the token is not in the
+#: credential store: beside Worsaga's own config file.
+FEEDBACK_KEY_FILE = "feedback.key"
+
+#: How the feedback key is named in a message about the store entry
+#: holding it.
+FEEDBACK_KEY_WHAT = "feedback key"
 
 
 #: ``(variable, value)`` pairs whose refusal has already been reported.
@@ -885,6 +900,210 @@ def read_config_quietly(path: str | Path | None = None) -> dict | None:
     return loaded if isinstance(loaded, dict) else None
 
 
+class FeedbackKeyError(ValueError):
+    """The key the cache's feedback digests are made with could not be had.
+
+    A :class:`ValueError` like every other configuration problem, so the
+    sync reports it as a warning for the grades it could not compare
+    rather than as a crash. The message never carries the key.
+    """
+
+
+def _key_config_path() -> Path:
+    """Worsaga's own config file, which decides where the feedback key is.
+
+    The one place the key's home is worked out from, read from the module
+    at call time, so that wherever the config file is redirected (the
+    test suite puts it in each test's own directory) the key goes too.
+    """
+    return Path(DEFAULT_CONFIG_PATH)
+
+
+def feedback_key_path() -> Path:
+    """The file the feedback key is kept in when it is not in the store.
+
+    Beside Worsaga's own config file. ``WORSAGA_CREDS_PATH`` does not move
+    it: that variable makes Worsaga *read* another credentials file, and
+    the key is not a credential of any one of them but of this
+    installation.
+    """
+    return _key_config_path().with_name(FEEDBACK_KEY_FILE)
+
+
+def feedback_key_entry(stored: dict | None) -> tuple[str, str] | None:
+    """The credential-store entry the feedback key is in, or None for the file.
+
+    *stored* is Worsaga's own config file. The key goes where that file
+    keeps the token: when the token is in the store, the key is too, in
+    the entry named after the token's (:func:`worsaga.credstore.
+    key_entry_name`), so a disk that holds no token holds no key either.
+    A file that names no entry it could be found by keeps the key in the
+    file instead, as it keeps its token nowhere a run could find.
+    """
+    if not points_to_store(stored):
+        return None
+    try:
+        return credstore.key_entry_name(*token_entry(stored))
+    except ValueError:
+        return None
+
+
+def describe_feedback_key() -> dict:
+    """Say where the feedback key is kept, reading no secret and no store.
+
+    ``kept_in`` is ``credential_store`` or ``file``; ``path`` is the key
+    file (where the key is, or where a key moved into the store was), and
+    ``entry`` the store entry when that is where it is.
+    """
+    entry = feedback_key_entry(read_config_quietly(_key_config_path()))
+    return {
+        "kept_in": "file" if entry is None else "credential_store",
+        "path": str(feedback_key_path()),
+        "entry": (
+            None if entry is None
+            else {"service": entry[0], "username": entry[1]}
+        ),
+    }
+
+
+def _read_key_file(path: Path) -> str | None:
+    """Return the key file's text, None when there is none; registered first."""
+    failure = None
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        failure = getattr(exc, "strerror", None) or type(exc).__name__
+    if failure is not None:
+        raise FeedbackKeyError(
+            f"the feedback key in {path} could not be read ({failure})"
+        )
+    remember_secret(text.strip())
+    return text
+
+
+def _file_feedback_key(path: Path, *, create: bool) -> bytes | None:
+    """Return the key kept in *path*, making one there if it holds none.
+
+    Without *create*, None instead of making one.
+    """
+    text = _read_key_file(path)
+    key = parse_feedback_key(text)
+    if key is not None or not create:
+        return key
+    # Missing or damaged. A damaged key is as good as a lost one, and is
+    # replaced the same way: at the cost of one round of reports.
+    fresh = new_feedback_key()
+    remember_secret(fresh)
+    failure = None
+    try:
+        write_private_file(path, fresh + "\n")
+    except OSError as exc:
+        failure = getattr(exc, "strerror", None) or str(exc)
+    if failure is not None:
+        raise FeedbackKeyError(
+            f"a feedback key could not be written to {path} ({failure})"
+        )
+    # Read back rather than trusted: two processes making a key at once
+    # both end up using whichever of them landed.
+    key = parse_feedback_key(_read_key_file(path))
+    if key is None:
+        raise FeedbackKeyError(
+            f"the feedback key written to {path} did not read back"
+        )
+    return key
+
+
+def _store_feedback_key(
+    entry: tuple[str, str], path: Path, *, create: bool,
+) -> bytes | None:
+    """Return the key kept in the store entry, putting one there if needed.
+
+    A key still in the file — kept there before the token moved into the
+    store — moves with it rather than being replaced, so moving the token
+    costs no round of reports; the file copy is removed once the store
+    holds it, and on every later look while it lingers. Without *create*
+    nothing is written, moved or removed: the store's key, else the
+    file's, else None.
+    """
+    service, user = entry
+    failure = None
+    held = None
+    try:
+        held = credstore.read_token(service, user, what=FEEDBACK_KEY_WHAT)
+    except credstore.CredentialStoreError as exc:
+        failure = str(exc)
+    if failure is not None:
+        raise FeedbackKeyError(
+            "the feedback key could not be read from the operating "
+            f"system's credential store: {failure}"
+        )
+    key = parse_feedback_key(held)
+    if not create:
+        return key if key is not None else parse_feedback_key(_read_key_file(path))
+    if key is None:
+        text = _read_key_file(path)
+        moving = text.strip() if parse_feedback_key(text) is not None else None
+        value = moving or new_feedback_key()
+        remember_secret(value)
+        try:
+            credstore.save_token(service, user, value, what=FEEDBACK_KEY_WHAT)
+        except credstore.CredentialStoreError as exc:
+            failure = str(exc)
+        if failure is not None:
+            raise FeedbackKeyError(
+                "the feedback key could not be kept in the operating "
+                f"system's credential store: {failure}"
+            )
+        key = parse_feedback_key(value)
+    try:
+        path.unlink()
+    except OSError:
+        # Absent, which is the ordinary case, or not removable now: the
+        # store's copy is the one used either way, and this is tried
+        # again on the next look.
+        pass
+    return key
+
+
+def load_feedback_key(*, create: bool = True) -> bytes | None:
+    """Return this installation's feedback key, making it the first time.
+
+    The key turns the digest of each grade's feedback text stored in the
+    sync cache into an HMAC (:mod:`worsaga.grademeta`), so that someone
+    who can read the cache cannot confirm a guess at what an instructor
+    wrote. It is kept with the configuration, never in the cache
+    (:func:`feedback_key_entry`), and registered with the output
+    redactor whenever it is read or made.
+
+    Only a writer makes one. A sync passes *create* (the default), and
+    is the one thing that may put a key in the configuration directory
+    or the credential store; anything that only opens the cache passes
+    ``create=False`` and gets None when there is no key yet, with
+    nothing written, moved or removed.
+
+    One key per installation, not per account. Several accounts' rows can
+    share one cache, and each account's commands run as the same user
+    who can read every one of those rows, and the key, directly: a key
+    per account would separate nothing that reader cannot already reach.
+
+    Losing it (the file deleted, the store entry gone, another machine)
+    costs one round of "updated" reports for the grades that have
+    feedback, the first sync after a new key is made, and nothing else.
+    Raises :class:`FeedbackKeyError` when the key can be neither read
+    nor made — a credential store that cannot be reached, a key file
+    that cannot be read or written — so a sync can say so rather than
+    make a key it would have to discard.
+    """
+    stored = read_config_quietly(_key_config_path())
+    entry = feedback_key_entry(stored)
+    path = feedback_key_path()
+    if entry is None:
+        return _file_feedback_key(path, create=create)
+    return _store_feedback_key(entry, path, create=create)
+
+
 def _store_failure(status: credstore.StoreStatus) -> str:
     """Say why the store cannot be used, and for a missing one, the cure."""
     if status.state == credstore.NOT_INSTALLED:
@@ -1074,6 +1293,19 @@ def tidy_store_entries(
         return notes
     for entry in candidates:
         service, user = entry
+        # The feedback key kept beside it is named after it, so once the
+        # token's entry is gone nothing would find the key again. A new
+        # one is made the next time one is needed, at the cost of one
+        # round of reports for the grades that have feedback.
+        key_service, key_user = credstore.key_entry_name(*entry)
+        try:
+            credstore.delete_token(key_service, key_user, what=FEEDBACK_KEY_WHAT)
+        except credstore.CredentialStoreError as exc:
+            notes.append(
+                f"An earlier feedback key is still in {status.backend} as "
+                f"'{key_service}' for '{key_user}' and could not be removed "
+                f"({exc}). Remove it with your system's credential manager."
+            )
         try:
             removed = credstore.delete_token(*entry)
         except credstore.CredentialStoreError as exc:

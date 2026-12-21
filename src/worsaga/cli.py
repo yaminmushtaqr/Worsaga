@@ -4013,6 +4013,10 @@ def _purge_action_line(
             f"would remove the stored token from {action['remove_token']} "
             "(the site address stays)"
         )
+    if "remove_key" in action:
+        if done:
+            return f"removed the feedback key from {action['remove_key']}"
+        return f"would remove the feedback key from {action['remove_key']}"
     if "remove_dir" in action:
         if not done:
             return (
@@ -4279,6 +4283,17 @@ def _print_logout(result: dict) -> None:
         print(
             f"Removed {len(result['leftovers_removed'])} unfinished write(s) "
             "of the config file, which may have held the token."
+        )
+    for place in result.get("feedback_key_removed") or []:
+        where = (
+            f"{place['backend']} (the operating system's credential store)"
+            if place["place"] == "credential_store" else place["path"]
+        )
+        print(
+            f"Removed the key the sync cache's feedback digests are made "
+            f"with from {where}. The next sync makes a new one, and reports "
+            "the graded items with feedback in a cache kept until then as "
+            "updated once."
         )
     if result.get("error"):
         print(

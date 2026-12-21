@@ -29,8 +29,10 @@ cache), the downloads directory, and the small records in the state
 directory. Never a directory chosen with ``--output``, never the working
 directory or anything holding it, never the scheduler registration
 (``worsaga auto-sync remove`` owns that, and a purge only says when one
-is installed), and never the credentials unless ``--config`` asks for
-exactly that: a cleanup sweep must not log anybody out. A file that is
+is installed), and never the credentials — nor the key the cache's
+feedback digests are made with, which is kept with them — unless
+``--config`` asks for exactly that: a cleanup sweep must not log anybody
+out. A file that is
 not a Worsaga store — not SQLite at all, or a database holding tables
 Worsaga never creates — is not removed whatever is asked, and neither is
 anything two locations both claim.
@@ -541,6 +543,7 @@ def _inventory(
     """
     entries: list[tuple[str, str, Path]] = [
         ("config", "Worsaga's config file", _owned_config_path()),
+        ("feedback_key", "the feedback key", config.feedback_key_path()),
     ]
     external = _external_credentials_file(creds_path)
     if external is not None:
@@ -835,6 +838,39 @@ def storage_locations(
             "makes Worsaga read another file instead, which it never writes"
             + _store_note(owned)
         ),
+    )
+    key_place = config.describe_feedback_key()
+    key_what = "the key the sync cache's feedback digests are made with"
+
+    def _key_files(path: Path) -> list[dict[str, Any]]:
+        files = [_file_entry(path, key_what)]
+        files.extend(
+            _file_entry(leftover, "unfinished write of the feedback key")
+            for leftover in _temp_leftovers(path)
+        )
+        return files
+
+    key_note = (
+        "beside the config file, never in the cache; made by the first "
+        "sync that collects grades, and never printed"
+    )
+    if key_place["entry"] is not None:
+        key_note = (
+            "kept in the operating system's credential store beside the "
+            f"token, as '{key_place['entry']['service']}' for "
+            f"'{key_place['entry']['username']}', not in this file; a file "
+            "here was left from before the token moved there, and goes on "
+            "the next sync"
+        )
+    _add(
+        "feedback_key", "Feedback key", config.feedback_key_path, env=None,
+        holds=(
+            f"{key_what}, so that reading the cache confirms no guess at "
+            "an instructor's words"
+        ),
+        remove_with="worsaga logout",
+        files_of=_key_files,
+        note=key_note,
     )
     external = _external_credentials_file(creds_path)
     if external is not None:
@@ -1865,6 +1901,61 @@ def _store_preview(
     }, None
 
 
+def _feedback_key_actions(stored: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Say what a logout would remove of the feedback key, changing nothing.
+
+    The key the sync cache's feedback digests are made with is kept with
+    the configuration (:func:`worsaga.config.load_feedback_key`), so it
+    goes with the stored token: the key file and any unfinished write of
+    it, and the credential-store entry beside the token's when the
+    config keeps the token there. With the key gone, the digests left in
+    a cache that is kept confirm nothing to anyone; the cost is one round
+    of "updated" reports for grades with feedback if this machine is set
+    up again and keeps that cache. Read here, so it is registered with
+    the output redactor before anything can print it.
+    """
+    actions: list[dict[str, Any]] = []
+    path = config.feedback_key_path()
+    try:
+        for candidate in (path, *_temp_leftovers(path)):
+            size = _size(candidate)
+            if size is not None:
+                actions.append({
+                    "delete": str(candidate),
+                    "what": (
+                        "the key the sync cache's feedback digests are made with"
+                        if candidate == path else
+                        "unfinished write of the feedback key"
+                    ),
+                    "bytes": size,
+                })
+    except OSError:
+        pass
+    entry = config.feedback_key_entry(stored)
+    if entry is None:
+        return actions
+    status = credstore.status()
+    if not status.ready:
+        return actions
+    try:
+        found = credstore.read_token(*entry, what=config.FEEDBACK_KEY_WHAT)
+    except credstore.CredentialStoreError:
+        found = None
+    remember_secret(found)
+    if found is not None:
+        actions.append({
+            "remove_key": f"{_store_label(status.backend)} as '{entry[0]}' for '{entry[1]}'",
+            "what": (
+                "the key the sync cache's feedback digests are made with, "
+                "kept beside the token"
+            ),
+            "service": entry[0],
+            "username": entry[1],
+            "backend": status.backend,
+        })
+    return actions
+
+
 def _token_sources(
     creds_path: str | Path | None = None,
 ) -> list[dict[str, Any]]:
@@ -1988,6 +2079,7 @@ def _logout_decision(
         "remove_token": False,
         "store_action": None,
         "leftovers": [],
+        "key_actions": [],
         "refusal": None,
         "note": None,
         "token_stored": bool(remaining),
@@ -2069,6 +2161,7 @@ def _logout_decision(
         return decision
     if decision["leftovers"]:
         decision["token_stored"] = True
+    decision["key_actions"] = _feedback_key_actions(stored)
     if store_problem:
         # Said the way a token the environment supplies is said: in use,
         # and beyond what this run can remove.
@@ -2076,7 +2169,9 @@ def _logout_decision(
             "source": "credential_store", "detail": store_problem,
         }]
         decision["remaining"] = remaining
-    if remaining and not (holds or decision["leftovers"] or store_action):
+    if remaining and not (
+        holds or decision["leftovers"] or store_action or decision["key_actions"]
+    ):
         decision["refusal"] = "; ".join(item["detail"] for item in remaining) + "."
     return decision
 
@@ -2115,6 +2210,11 @@ def _config_target(creds_path: str | Path | None = None) -> dict[str, Any]:
         {"delete": path, "what": "unfinished write of the config file",
          "bytes": _size_or_zero(Path(path))}
         for path in decision["leftovers"]
+    )
+    target["actions"].extend(
+        {key: value for key, value in action.items()
+         if key not in ("service", "username", "backend")}
+        for action in decision["key_actions"]
     )
     if not target["actions"]:
         if decision["note"]:
@@ -2745,6 +2845,21 @@ def _purge_token(
          "what": "unfinished write of the config file"}
         for path in result["leftovers_removed"]
     )
+    for place in result.get("feedback_key_removed") or []:
+        if place["place"] == "credential_store":
+            done.append({
+                "remove_key": (
+                    f"{_store_label(place['backend'])} as "
+                    f"'{place['service']}' for '{place['username']}'"
+                ),
+                "result": "removed",
+                "what": "the key the sync cache's feedback digests are made with",
+            })
+        else:
+            done.append({
+                "delete": place["path"], "result": "deleted",
+                "what": "the key the sync cache's feedback digests are made with",
+            })
     target["actions"] = done
     target["logout"] = result
     if result.get("refused"):
@@ -3107,6 +3222,32 @@ def _is_lock_error(exc: BaseException) -> bool:
 # ── Logout ────────────────────────────────────────────────────────
 
 
+def _remove_feedback_key(
+    action: dict[str, Any], removed: list[dict[str, Any]],
+) -> str | None:
+    """Carry out one of :func:`_feedback_key_actions`; None, or why it failed."""
+    if "delete" in action:
+        why = _remove_file(Path(action["delete"]))
+        if why is not None:
+            return f"{action['delete']} ({action['what']}) could not be deleted: {why}"
+        removed.append({"place": "file", "path": action["delete"]})
+        return None
+    service, user = action["service"], action["username"]
+    try:
+        gone = credstore.delete_token(service, user, what=config.FEEDBACK_KEY_WHAT)
+    except credstore.CredentialStoreError as exc:
+        return (
+            f"the feedback key could not be removed from "
+            f"{_store_label(action['backend'])} as '{service}' for '{user}': {exc}"
+        )
+    if gone:
+        removed.append({
+            "place": "credential_store", "backend": action["backend"],
+            "service": service, "username": user,
+        })
+    return None
+
+
 def token_page_url(site: str) -> str:
     """Return the address of *site*'s "Security keys" page, or ``""``.
 
@@ -3135,7 +3276,10 @@ def logout(
     config file itself (see :func:`worsaga.config.remove_stored_token`);
     the site address stays. ``removed_from`` lists each place a token
     went from. Any unfinished write of the config file a crash left
-    behind goes too, since it may hold the token. A token the config file
+    behind goes too, since it may hold the token, and so does the key the
+    sync cache's feedback digests are made with, which is kept with the
+    configuration (``feedback_key_removed``; see
+    :func:`_feedback_key_actions` for why). A token the config file
     says is in the store, when the store cannot be reached, is reported
     as not removed, and the file keeps saying where it is. A config file
     that is a link, or that does not parse, is refused rather than
@@ -3176,6 +3320,7 @@ def logout(
         "remaining": [],
         "removed_from": [],
         "leftovers_removed": [],
+        "feedback_key_removed": [],
         "demo_mode": bool(demo),
     }
     if demo:
@@ -3203,6 +3348,13 @@ def logout(
 
     failures: list[str] = []
     removed_from: list[dict[str, Any]] = result["removed_from"]
+    # The feedback key before the token: its store entry is found from
+    # the note in the config file that the token's removal drops, and a
+    # key nothing can find is a secret left behind.
+    for action in decision["key_actions"]:
+        failure = _remove_feedback_key(action, result["feedback_key_removed"])
+        if failure is not None:
+            failures.append(failure)
     # The credential store first, and the note in the file that points
     # there only once the store no longer holds the token: a note dropped
     # ahead of a failed removal would leave a token nothing can find. A

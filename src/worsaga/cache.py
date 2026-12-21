@@ -38,6 +38,12 @@ had yet, **in this order, and the order is load-bearing**:
 2. :meth:`CacheStore._namespace_legacy_rows` moves rows keyed by site
    alone into the scope of the account the store records as their owner,
    and quarantines the rest.
+3. :meth:`CacheStore._key_stored_digests` keys the feedback digests an
+   earlier Worsaga stored plain — in grade rows, in their fingerprints,
+   and in recorded change events — with the key kept with the
+   configuration (:func:`worsaga.config.load_feedback_key`), so that the
+   cache no longer confirms a guess at an instructor's words. After the
+   scrub, which may have just written such digests.
 
 The scrub runs first so that it still sees every row where it was
 written, under the key it was written with. Reversing the two would
@@ -90,11 +96,16 @@ from typing import Any, Callable
 
 import platformdirs
 
-from worsaga.config import _absolute_override
+from worsaga.config import _absolute_override, load_feedback_key
 from worsaga.grademeta import (
-    grade_fingerprint,
+    DEMO_FEEDBACK_KEY,
+    GRADE_FINGERPRINT_VERSION,
+    fingerprint_version,
     legacy_grade_fingerprint,
+    rekey_change_detail,
+    rekey_grade_row,
     scrub_feedback,
+    unkeyed_grade_fingerprint,
 )
 from worsaga.principal import (
     bind_principal as _bind_principal,
@@ -158,6 +169,14 @@ FEEDBACK_SCRUB_VERSION = 2
 #: questions and a store can legitimately have had one and not the other.
 SCOPE_MIGRATION_META_KEY = "store_scope_namespaced"
 SCOPE_MIGRATION_VERSION = 1
+
+#: Marker for the pass that keys the feedback digests stored before
+#: there was a key (:meth:`CacheStore._key_stored_digests`), and its
+#: revision. Written in the same transaction as the rows it covers, so it
+#: never claims a pass that did not land; a value above this one is a
+#: newer Worsaga's, whose work is left alone.
+FEEDBACK_KEYED_META_KEY = "grades_feedback_keyed"
+FEEDBACK_KEYED_VERSION = 1
 
 #: Tables whose ``site`` column holds a scope key, in the order the
 #: migration and the purge walk them.
@@ -861,6 +880,14 @@ def is_demo_site(site: str) -> bool:
     from worsaga.demo import DEMO_BASE_URL
 
     return canonical_origin(site) == canonical_origin(DEMO_BASE_URL)
+
+
+def _is_demo_scope(key: str) -> bool:
+    """Whether rows stored under *key* (a scope or a bare site) are demo rows."""
+    try:
+        return is_demo_site(scope_origin(key))
+    except ValueError:
+        return False
 
 
 def cache_path_for(
@@ -1785,6 +1812,10 @@ class CacheStore:
             # running it first, and only moving rows it has finished with,
             # is what keeps that true.
             self._namespace_legacy_rows()
+            # After the scrub, which writes plain digests in place of the
+            # text it removes; independent of the keying of rows by
+            # account, which moves rows without reading what is in them.
+            self._key_stored_digests()
         else:
             logger.debug(
                 "deferred the keying migration for %s until the stored-"
@@ -2217,7 +2248,12 @@ class CacheStore:
             text = self._encode_row(scrubbed)
             if text is None:
                 return None
-            return text, grade_fingerprint(scrubbed) if faithful else fingerprint
+            # The shape that goes with the plain digest the scrub writes,
+            # which the keying pass right after it turns into the current
+            # one (:meth:`_key_stored_digests`).
+            return text, (
+                unkeyed_grade_fingerprint(scrubbed) if faithful else fingerprint
+            )
         except (TypeError, ValueError, RecursionError) as exc:
             logger.debug(
                 "deleting a grade row that could not be scrubbed: %s", exc,
@@ -2297,6 +2333,164 @@ class CacheStore:
             )
             rewritten += 1
         return rewritten, deleted
+
+    def _key_stored_digests(self) -> None:
+        """Key the feedback digests an earlier Worsaga stored plain, once.
+
+        Until the digest was keyed, ``feedback_hash`` was a plain SHA-256
+        of the instructor's words, and so was every grade fingerprint
+        computed over it: anyone able to read this file could confirm a
+        guessed comment, and see which grades share one. Those values sit
+        in three places, and all three are converted here, in one
+        transaction with the marker that records it:
+
+        - grade rows, whose digest is keyed in place, and whose
+          fingerprint becomes the current shape when it can be proved to
+          have been computed from that very payload — which is what lets
+          the next sync compare exactly, so an untouched grade reports
+          nothing and a feedback-only edit made across the upgrade is
+          reported once (see :func:`worsaga.grademeta.rekey_grade_row`);
+        - every older fingerprint that is a digest over the grade, which
+          becomes its own HMAC and keeps its older shape;
+        - recorded change events, whose before/after digests are keyed
+          with the same key, so each still shows whether the feedback
+          changed.
+
+        A row no sync will ever fetch again (a course the user has left)
+        is converted with everything else, which is why this runs here
+        and not as the next sync meets each row.
+
+        Rows filed under the demo site are keyed with demo mode's own
+        public key, so a demo store never reaches for the real one; every
+        other row with this installation's key — which is only ever
+        *read* here, never made. Opening a cache is something every read
+        does (``changes``, a search, the MCP server), and none of them may
+        write into the configuration directory or the credential store;
+        the key is made by a sync, which opens the cache after it has made
+        one. The keys are had before the write lock is taken. With no key
+        yet, or one that cannot be had — a credential store that cannot be
+        reached — the whole pass is deferred to a later open, logged at
+        debug level: the store stays usable, the digests stay as they were
+        and confirm nothing new, and a sync in the meantime treats an
+        unkeyed row as an older shape, judged on the fields that did not
+        change meaning. Nothing here may stop a cache from opening.
+        """
+        try:
+            done = self._meta_version(FEEDBACK_KEYED_META_KEY)
+            if done is not None and done >= FEEDBACK_KEYED_VERSION:
+                return
+            pending = self._unkeyed_digests()
+        except Exception as exc:
+            logger.debug("deferred keying the stored feedback digests: %s", exc)
+            return
+        keys: dict[bool, bytes] = {}
+
+        def key_for(site: str) -> bytes:
+            demo = _is_demo_scope(site)
+            if demo not in keys:
+                key = DEMO_FEEDBACK_KEY if demo else load_feedback_key(create=False)
+                if key is None:
+                    raise LookupError("no feedback key has been made yet")
+                keys[demo] = key
+            return keys[demo]
+
+        rows = events = 0
+        try:
+            for _, _, site, _, _ in pending:
+                key_for(site)
+            self._conn.execute("BEGIN IMMEDIATE")
+            done = self._meta_version(FEEDBACK_KEYED_META_KEY)
+            if done is not None and done >= FEEDBACK_KEYED_VERSION:
+                self._conn.execute("COMMIT")
+                return
+            # Looked at again under the lock: another process may have
+            # written rows since, and what is converted is what is there.
+            for kind, ident, site, fingerprint, value in self._unkeyed_digests():
+                key = key_for(site)
+                if kind == "change":
+                    text = self._encode_row(rekey_change_detail(value, key))
+                    if text is None:
+                        continue
+                    self._conn.execute(
+                        "UPDATE changes SET detail = ? WHERE id = ?",
+                        (text, ident),
+                    )
+                    events += 1
+                    continue
+                rekeyed = rekey_grade_row(fingerprint, value, key)
+                if rekeyed is None:
+                    continue
+                text = self._encode_row(rekeyed[0])
+                if text is None:
+                    continue
+                self._conn.execute(
+                    "UPDATE items SET payload = ?, fingerprint = ?"
+                    " WHERE site = ? AND category = 'grades' AND item_key = ?",
+                    (text, rekeyed[1], site, ident),
+                )
+                rows += 1
+            self._set_meta(FEEDBACK_KEYED_META_KEY, FEEDBACK_KEYED_VERSION)
+            self._conn.execute("COMMIT")
+        except Exception as exc:
+            # Broad for the reason the scrub gives: nothing a pathological
+            # row raises, and no credential store that will not answer,
+            # may abort the constructor with a transaction still open.
+            logger.debug("deferred keying the stored feedback digests: %s", exc)
+            self._rollback_quietly()
+            return
+        if rows or events:
+            logger.debug(
+                "keyed the stored feedback digests of %d grade rows and %d "
+                "change events in %s", rows, events, self.path,
+            )
+
+    def _unkeyed_digests(self) -> list[tuple[str, Any, str, Any, Any]]:
+        """Return what :meth:`_key_stored_digests` has to convert.
+
+        ``(kind, id, site, fingerprint, value)``: ``item`` rows by item
+        key, with their decoded payload, and ``change`` events by row id,
+        with their decoded detail. A grade row whose fingerprint is the
+        current shape is keyed already, and one tagged with a later
+        version is a newer Worsaga's; a value that will not decode is
+        left alone, as there is nothing in it this pass can read. Read as
+        bytes, for the reason :meth:`_decode_row` gives: one column that
+        is not valid text must cost that row, not the pass.
+        """
+        codec = self._stored_text_codec()
+
+        def decoded(stored: Any) -> Any:
+            try:
+                return _decoded(bytes(stored).decode(codec))
+            except (TypeError, ValueError):
+                return None
+
+        found: list[tuple[str, Any, str, Any, Any]] = []
+        for site, item_key, fingerprint, stored in self._conn.execute(
+            "SELECT site, item_key, fingerprint, CAST(payload AS BLOB)"
+            " FROM items WHERE category = 'grades'"
+        ).fetchall():
+            payload = decoded(stored)
+            if not isinstance(payload, dict):
+                continue
+            version = fingerprint_version(fingerprint)
+            if version is not None and version >= GRADE_FINGERPRINT_VERSION:
+                continue
+            if version is None and not payload.get("feedback_hash"):
+                continue
+            found.append(("item", item_key, site, fingerprint, payload))
+        for row_id, site, stored in self._conn.execute(
+            "SELECT id, site, CAST(detail AS BLOB) FROM changes"
+            " WHERE category = 'grades' OR kind = 'grade_updated'"
+        ).fetchall():
+            detail = decoded(stored)
+            if not isinstance(detail, dict):
+                continue
+            if any(
+                isinstance(view, dict) and view.get("feedback_hash")
+                for view in (detail.get("before"), detail.get("after"))
+            ):
+                found.append(("change", row_id, site, None, detail))
+        return found
 
     def _namespace_legacy_rows(self) -> None:
         """Move site-keyed rows into their account's scope, once.

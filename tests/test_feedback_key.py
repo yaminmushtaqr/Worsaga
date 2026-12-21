@@ -1,0 +1,655 @@
+"""The cache's feedback digests are keyed, and the key is kept apart from it.
+
+Worsaga stores a short digest of each grade's feedback text so that a
+feedback-only edit is still a detected change. A plain digest lets anyone
+who can read the cache confirm a guess at the words and see which grades
+share one, so the digest is an HMAC under a key kept with the
+configuration, never in the cache. These tests cover where the key lives,
+what a cache written before the key existed turns into, what losing the
+key costs, what demo mode uses, and how the key is listed and removed.
+
+``conftest.py`` points the config file into ``tmp_path`` and blocks the
+operating system's credential store; the store tests here use the
+suite's in-memory stand-in only.
+"""
+
+import json
+import sqlite3
+import time
+from pathlib import Path
+
+import pytest
+
+from worsaga import autosync, config, credstore
+from worsaga.cache import FEEDBACK_KEYED_META_KEY, CacheStore
+from worsaga.cli import main
+from worsaga.demo import DEMO_BASE_URL, DEMO_USERID, DemoMoodleClient
+from worsaga.grademeta import (
+    DEMO_FEEDBACK_KEY,
+    GRADE_FINGERPRINT_VERSION,
+    feedback_digest,
+    feedback_hash,
+    fingerprint_version,
+    scrub_feedback,
+    unkeyed_grade_fingerprint,
+)
+from worsaga.grades import normalize_grade_items
+from worsaga.principal import scope_key
+from worsaga.redact import redact_text
+from worsaga.sync import run_sync
+
+SITE = "https://moodle.example.edu"
+USERID = 7
+SCOPE = scope_key(SITE, USERID)
+NOW = int(time.time())
+CURRENT = f"v{GRADE_FINGERPRINT_VERSION}:"
+
+FIRST = "Good structure, tighten the conclusion."
+SECOND = "See me about question 3."
+
+
+class _Gradebook:
+    """One course, three grade items: two with feedback, one without."""
+
+    base_url = SITE
+    is_demo = False
+
+    def __init__(self):
+        self.items = {9: ("70.00", FIRST), 10: ("55.00", ""), 11: ("81.00", SECOND)}
+
+    def get_courses(self):
+        return [{"id": 101, "shortname": "ECON101", "fullname": "Economics"}]
+
+    def enrolled_course_ids(self):
+        return frozenset({101})
+
+    @property
+    def verified_userid(self):
+        return USERID
+
+    def get_user_grade_items(self, course_id):
+        return {"usergrades": [{"gradeitems": [
+            {"id": item_id, "itemname": f"Problem Set {item_id}",
+             "gradeformatted": grade, "percentageformatted": f"{grade} %",
+             "grademin": 0, "grademax": 100, "feedback": text}
+            for item_id, (grade, text) in self.items.items()
+        ]}]}
+
+
+@pytest.fixture
+def cache_path(tmp_path):
+    return tmp_path / "cache.db"
+
+
+@pytest.fixture(autouse=True)
+def no_real_scheduler(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        autosync, "autosync_record_path", lambda: tmp_path / "autosync.json",
+    )
+    monkeypatch.setattr(autosync, "autosync_status", lambda: {"state": "absent"})
+
+
+def _sync(client, cache_path):
+    return run_sync(client, cache_path=cache_path, categories="grades")
+
+
+def _rows(cache_path):
+    with CacheStore(cache_path) as cache:
+        return cache.get_items(SCOPE, "grades")
+
+
+def _raw(cache_path, query, *args):
+    conn = sqlite3.connect(cache_path)
+    try:
+        return conn.execute(query, args).fetchall()
+    finally:
+        conn.close()
+
+
+def _updated_items(result):
+    return sorted(
+        change["item_key"] for change in result["changes"]
+        if change["kind"] == "grade_updated"
+    )
+
+
+def _previous_release_cache(cache_path, client, *, stale_item=False):
+    """Seed a cache exactly as the release before the key left one.
+
+    That release prepared each grade by replacing its feedback with
+    ``feedback_present`` and the plain digest (what :func:`scrub_feedback`
+    still does), fingerprinted it with the same fields under a ``v2:``
+    tag, recorded change events carrying the same plain digests, and had
+    no keying pass, so its caches carry no keying marker. *stale_item*
+    adds a row for an item Moodle no longer returns (a course the user
+    has left), which no later sync will ever fetch again.
+    """
+    records = normalize_grade_items(
+        client.get_user_grade_items(101), course_id=101, course_shortname="ECON101",
+    )
+    if stale_item:
+        records.append({
+            **records[0], "course_id": 202, "item_id": 5,
+            "item_name": "Left course essay", "feedback": "An old comment.",
+        })
+    with CacheStore(cache_path) as cache:
+        cache.bind_principal(SCOPE, USERID)
+        for record in records:
+            prepared = scrub_feedback(record)
+            cache.upsert_item(
+                SCOPE, "grades", f"{record['course_id']}:{record['item_id']}",
+                unkeyed_grade_fingerprint(prepared), prepared, now=NOW - 7200,
+            )
+        cache.set_category_state(SCOPE, "grades", now=NOW - 7200, coverage=[101])
+        view = {"grade_display": "62.00", "percentage": "62.00 %",
+                "status": "graded", "feedback_present": True}
+        cache.record_change(SCOPE, "grades", "101:9", {
+            "kind": "grade_updated", "title": "Problem Set 9",
+            "course_id": 101, "course_shortname": "ECON101",
+            "before": {**view, "feedback_hash": feedback_digest("Provisional.")},
+            "after": {**view, "grade_display": "70.00",
+                      "feedback_hash": feedback_digest(FIRST)},
+            "detected_at": NOW - 7200,
+        }, now=NOW - 7200)
+        cache.commit()
+    _raw_delete_marker(cache_path)
+
+
+def _raw_delete_marker(cache_path):
+    """Take the keying marker out, as a cache from before it never had one."""
+    conn = sqlite3.connect(cache_path, isolation_level=None)
+    try:
+        conn.execute("DELETE FROM meta WHERE key = ?", (FEEDBACK_KEYED_META_KEY,))
+    finally:
+        conn.close()
+
+
+def _plain_digests(cache_path):
+    """Every plain feedback digest still anywhere in the cache file's rows."""
+    texts = (FIRST, SECOND, "Provisional.", "An old comment.")
+    plain = {feedback_digest(text) for text in texts}
+    dump = json.dumps(
+        _raw(cache_path, "SELECT fingerprint, payload FROM items")
+        + _raw(cache_path, "SELECT detail, '' FROM changes")
+    )
+    return sorted(digest for digest in plain if digest in dump)
+
+
+# ── The digest itself ──────────────────────────────────────────────
+
+
+class TestTheStoredDigestNeedsTheKey:
+    def test_a_guess_cannot_be_confirmed_without_the_key(self):
+        one, two = b"1" * 32, b"2" * 32
+        assert feedback_hash(FIRST, one) != feedback_digest(FIRST)
+        assert feedback_hash(FIRST, one) != feedback_hash(FIRST, two)
+        # Still a function of the words, which is what change detection needs.
+        assert feedback_hash(FIRST, one) == feedback_hash(FIRST, one)
+        assert feedback_hash(FIRST, one) != feedback_hash(SECOND, one)
+
+    def test_a_sync_stores_the_keyed_digest_and_no_plain_one(self, cache_path):
+        _sync(_Gradebook(), cache_path)
+
+        key = config.load_feedback_key()
+        rows = _rows(cache_path)
+        assert rows["101:9"]["payload"]["feedback_hash"] == feedback_hash(FIRST, key)
+        assert rows["101:10"]["payload"]["feedback_hash"] == ""
+        assert all(row["fingerprint"].startswith(CURRENT) for row in rows.values())
+        assert _plain_digests(cache_path) == []
+
+
+# ── Where the key lives ───────────────────────────────────────────
+
+
+class TestTheKeyStaysInsideTheTest:
+    """The suite's own guarantee: no test can make a key in the real place."""
+
+    def test_even_after_a_test_undoes_its_patches(self, tmp_path, monkeypatch):
+        import platformdirs
+
+        real_dir = Path(platformdirs.user_config_dir("worsaga"))
+        monkeypatch.undo()  # what several tests do part-way through
+
+        path = config.feedback_key_path()
+        assert path.is_relative_to(tmp_path), path
+        assert not path.is_relative_to(real_dir), path
+
+        written = []
+        real_write = config.write_private_file
+
+        def _checked(dest, *args, **kwargs):
+            # Refused before anything is written, should the pin ever slip.
+            assert Path(dest).is_relative_to(tmp_path), dest
+            written.append(Path(dest))
+            return real_write(dest, *args, **kwargs)
+
+        with pytest.MonkeyPatch.context() as guard:
+            guard.setattr(config, "write_private_file", _checked)
+            config.load_feedback_key()
+
+        assert written == [path]
+
+
+class TestTheKeyFile:
+    def test_made_once_beside_the_config_file_and_never_in_the_cache(
+        self, cache_path,
+    ):
+        _sync(_Gradebook(), cache_path)
+        path = config.feedback_key_path()
+        text = path.read_text().strip()
+
+        assert path.parent == Path(config.DEFAULT_CONFIG_PATH).parent
+        assert len(text) == 64 and int(text, 16) >= 0
+        assert config.load_feedback_key() == bytes.fromhex(text)
+        assert text.encode() not in cache_path.read_bytes()
+
+    def test_it_is_registered_for_redaction_when_read(self):
+        value = "5e" * 32
+        path = config.feedback_key_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(value + "\n")
+        assert value in redact_text(f"the key is {value} here")
+
+        assert config.load_feedback_key() == bytes.fromhex(value)
+
+        assert value not in redact_text(f"the key is {value} here")
+
+    def test_a_damaged_key_is_replaced(self):
+        path = config.feedback_key_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("not a key\n")
+
+        key = config.load_feedback_key()
+
+        assert len(key) == 32
+        assert path.read_text().strip() == key.hex()
+
+    def test_a_key_that_cannot_be_read_is_said_not_replaced(self):
+        path = config.feedback_key_path()
+        path.mkdir(parents=True)  # a directory where the file should be
+
+        with pytest.raises(config.FeedbackKeyError):
+            config.load_feedback_key()
+        assert path.is_dir()
+
+
+class TestTheKeyInTheCredentialStore:
+    TOKEN = "0123456789abcdef" * 2
+
+    def _pointing(self, monkeypatch):
+        monkeypatch.delenv("WORSAGA_TOKEN")
+        path = Path(config.DEFAULT_CONFIG_PATH)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(
+            {"url": SITE, "userid": USERID, "token_store": "keyring"},
+        ))
+        token_entry = credstore.entry_name(SITE, USERID)
+        return token_entry, credstore.key_entry_name(*token_entry)
+
+    def test_it_is_kept_beside_the_token_and_not_on_disk(
+        self, memory_store, monkeypatch,
+    ):
+        token_entry, key_entry = self._pointing(monkeypatch)
+        memory_store.entries[token_entry] = self.TOKEN
+
+        key = config.load_feedback_key()
+
+        assert credstore.is_entry_name(*key_entry)
+        assert key_entry != token_entry
+        assert memory_store.entries[key_entry] == key.hex()
+        assert not config.feedback_key_path().exists()
+        assert config.load_feedback_key() == key
+
+    def test_a_key_kept_in_the_file_moves_with_the_token(
+        self, memory_store, monkeypatch,
+    ):
+        old = config.load_feedback_key()  # the file, before the move
+        assert config.feedback_key_path().exists()
+        token_entry, key_entry = self._pointing(monkeypatch)
+        memory_store.entries[token_entry] = self.TOKEN
+
+        assert config.load_feedback_key() == old
+        assert memory_store.entries[key_entry] == old.hex()
+        assert not config.feedback_key_path().exists()
+
+    def test_a_store_that_cannot_be_reached_is_said(
+        self, unusable_store, monkeypatch,
+    ):
+        self._pointing(monkeypatch)
+
+        with pytest.raises(config.FeedbackKeyError, match="credential store"):
+            config.load_feedback_key()
+        assert not config.feedback_key_path().exists()
+
+
+# ── A cache written before there was a key ────────────────────────
+
+
+class TestACacheFromBeforeTheKey:
+    def test_unchanged_grades_report_nothing(self, cache_path):
+        client = _Gradebook()
+        _previous_release_cache(cache_path, client)
+
+        result = _sync(client, cache_path)
+
+        assert result["outcome"] == "success"
+        assert result["changes"] == []
+        assert result["categories"]["grades"]["updated"] == 0
+
+    def test_a_feedback_edit_made_across_the_upgrade_reports_that_grade_only(
+        self, cache_path,
+    ):
+        client = _Gradebook()
+        _previous_release_cache(cache_path, client)
+        client.items[11] = ("81.00", "Rewritten after moderation.")
+
+        result = _sync(client, cache_path)
+
+        assert _updated_items(result) == ["101:11"]
+        assert "Rewritten" not in json.dumps(result["changes"])
+
+    def test_every_plain_digest_is_keyed_on_open(self, cache_path):
+        """Rows no sync will fetch again and the change history included."""
+        _previous_release_cache(cache_path, _Gradebook(), stale_item=True)
+        assert _plain_digests(cache_path)
+        config.load_feedback_key()  # made by a sync, the one writer of it
+
+        with CacheStore(cache_path) as cache:
+            rows = cache.get_items(SCOPE, "grades")
+            events = cache.get_changes(SCOPE, since_ts=0)
+
+        key = config.load_feedback_key()
+        assert _plain_digests(cache_path) == []
+        assert rows["202:5"]["payload"]["feedback_hash"] == feedback_hash(
+            "An old comment.", key,
+        )
+        assert all(row["fingerprint"].startswith(CURRENT) for row in rows.values())
+        assert events[0]["before"]["feedback_hash"] == feedback_hash("Provisional.", key)
+        assert events[0]["after"]["feedback_hash"] == feedback_hash(FIRST, key)
+
+    def test_a_read_makes_no_key_and_the_first_sync_keys_everything(
+        self, cache_path, capsys,
+    ):
+        """Only a writer makes the key; a read leaves the digests for it."""
+        _previous_release_cache(cache_path, _Gradebook(), stale_item=True)
+
+        with CacheStore(cache_path) as cache:
+            cache.get_changes(SCOPE, since_ts=0)
+        for argv in (["config"], ["--json", "config"]):
+            _run(argv, capsys)
+
+        assert not config.feedback_key_path().exists()
+        assert _plain_digests(cache_path)
+
+        _sync(_Gradebook(), cache_path)
+
+        assert config.feedback_key_path().exists()
+        assert _plain_digests(cache_path) == []
+
+    def test_a_sync_with_no_feedback_still_makes_the_key_for_older_digests(
+        self, cache_path,
+    ):
+        client = _Gradebook()
+        _previous_release_cache(cache_path, client, stale_item=True)
+        client.items = {10: ("55.00", "")}
+
+        _sync(client, cache_path)
+
+        assert _plain_digests(cache_path) == []
+
+    def test_the_pass_runs_once(self, cache_path):
+        """A second pass would key the change history's digests again."""
+        query = (
+            "SELECT item_key, fingerprint, payload FROM items"
+            " UNION ALL SELECT item_key, kind, detail FROM changes"
+        )
+        _previous_release_cache(cache_path, _Gradebook())
+        config.load_feedback_key()
+        with CacheStore(cache_path):
+            pass
+        first = _raw(cache_path, query)
+
+        with CacheStore(cache_path):
+            pass
+
+        assert _raw(cache_path, query) == first
+
+    def test_a_key_that_cannot_be_had_defers_the_pass_and_opens_anyway(
+        self, cache_path, monkeypatch,
+    ):
+        from worsaga import cache as cache_module
+
+        _previous_release_cache(cache_path, _Gradebook())
+        before = _raw(cache_path, "SELECT fingerprint, payload FROM items")
+
+        def _locked(**_):
+            raise config.FeedbackKeyError("the store is locked")
+
+        monkeypatch.setattr(cache_module, "load_feedback_key", _locked)
+        with CacheStore(cache_path) as cache:
+            assert cache.get_items(SCOPE, "grades")
+
+        assert _raw(cache_path, "SELECT fingerprint, payload FROM items") == before
+        assert _raw(
+            cache_path, "SELECT value FROM meta WHERE key = ?", FEEDBACK_KEYED_META_KEY,
+        ) == []
+
+
+# ── Losing the key ────────────────────────────────────────────────
+
+
+class TestLosingTheKey:
+    def test_costs_one_round_of_reports_for_grades_with_feedback(
+        self, cache_path,
+    ):
+        client = _Gradebook()
+        _sync(client, cache_path)
+        config.feedback_key_path().unlink()
+
+        lost = _sync(client, cache_path)
+        after = _sync(client, cache_path)
+
+        assert lost["outcome"] == "success"
+        assert _updated_items(lost) == ["101:11", "101:9"]
+        assert after["changes"] == []
+
+    def test_a_key_that_cannot_be_had_skips_the_grades_and_says_why(
+        self, cache_path, unusable_store, monkeypatch,
+    ):
+        client = _Gradebook()
+        _sync(client, cache_path)
+        before = _rows(cache_path)
+        TestTheKeyInTheCredentialStore()._pointing(monkeypatch)
+
+        result = run_sync(client, cache_path=cache_path, categories="grades")
+
+        assert result["categories"]["grades"]["synced"] is False
+        assert result["changes"] == []
+        assert any("feedback key" in warning for warning in result["warnings"])
+        assert _rows(cache_path) == before
+
+
+# ── Demo mode ─────────────────────────────────────────────────────
+
+
+class TestDemoMode:
+    def test_uses_its_own_key_and_never_reaches_for_the_real_one(
+        self, cache_path, monkeypatch,
+    ):
+        from worsaga import cache as cache_module
+        from worsaga import sync as sync_module
+
+        def _never(**_):
+            raise AssertionError("demo mode reached for the real feedback key")
+
+        monkeypatch.setattr(sync_module, "load_feedback_key", _never)
+        monkeypatch.setattr(cache_module, "load_feedback_key", _never)
+
+        first = run_sync(DemoMoodleClient(), cache_path=cache_path)
+        second = run_sync(DemoMoodleClient(), cache_path=cache_path)
+
+        assert first["outcome"] == second["outcome"] == "success"
+        assert second["changes"] == []
+        assert not config.feedback_key_path().exists()
+        with CacheStore(cache_path) as cache:
+            rows = cache.get_items(scope_key(DEMO_BASE_URL, DEMO_USERID), "grades")
+        with_feedback = [r for r in rows.values() if r["payload"]["feedback_present"]]
+        assert with_feedback
+        demo_texts = [
+            item.get("feedback") or ""
+            for course in DemoMoodleClient().get_courses()
+            for usergrade in DemoMoodleClient().get_user_grade_items(
+                course["id"],
+            ).get("usergrades", [])
+            for item in usergrade.get("gradeitems", [])
+        ]
+        expected = {feedback_hash(text, DEMO_FEEDBACK_KEY) for text in demo_texts}
+        for row in with_feedback:
+            assert row["fingerprint"].startswith(CURRENT)
+            assert row["payload"]["feedback_hash"] in expected
+
+    def test_demo_rows_from_before_the_key_are_keyed_with_the_demo_key(
+        self, cache_path, monkeypatch,
+    ):
+        from worsaga import cache as cache_module
+
+        def _never(**_):
+            raise AssertionError("demo rows reached for the real feedback key")
+
+        monkeypatch.setattr(cache_module, "load_feedback_key", _never)
+        demo_scope = scope_key(DEMO_BASE_URL, DEMO_USERID)
+        prepared = scrub_feedback({"item_id": 1, "grade_display": "70.00",
+                                   "feedback": FIRST})
+        with CacheStore(cache_path) as cache:
+            cache.bind_principal(demo_scope, DEMO_USERID)
+            cache.upsert_item(
+                demo_scope, "grades", "1:1",
+                unkeyed_grade_fingerprint(prepared), prepared, now=NOW,
+            )
+            cache.commit()
+        _raw_delete_marker(cache_path)
+
+        with CacheStore(cache_path) as cache:
+            row = cache.get_items(demo_scope, "grades")["1:1"]
+
+        assert row["payload"]["feedback_hash"] == feedback_hash(FIRST, DEMO_FEEDBACK_KEY)
+        assert row["fingerprint"].startswith(CURRENT)
+        assert not config.feedback_key_path().exists()
+
+
+# ── Listed, and removed with the configuration ────────────────────
+
+
+def _run(argv, capsys):
+    code = 0
+    try:
+        main(argv)
+    except SystemExit as exc:
+        code = exc.code or 0
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+class TestListedAndRemoved:
+    def test_config_and_doctor_say_where_it_is_and_never_what(self, capsys):
+        value = config.load_feedback_key().hex()
+
+        shown = []
+        for argv in (["--json", "config"], ["config"], ["--demo", "doctor"]):
+            _, out, err = _run(argv, capsys)
+            shown.append(out + err)
+
+        entry = next(
+            item for item in json.loads(shown[0])["locations"]
+            if item["name"] == "feedback_key"
+        )
+        assert entry["path"] == str(config.feedback_key_path())
+        assert entry["exists"] is True
+        assert entry["remove_with"] == "worsaga logout"
+        assert "Feedback key:" in shown[1] and "Feedback key:" in shown[2]
+        assert all(value not in text for text in shown)
+
+    def test_the_listing_names_the_store_entry_when_it_is_kept_there(
+        self, memory_store, monkeypatch, capsys,
+    ):
+        _, key_entry = TestTheKeyInTheCredentialStore()._pointing(monkeypatch)
+
+        _, out, _ = _run(["config"], capsys)
+
+        assert f"'{key_entry[0]}' for '{key_entry[1]}'" in " ".join(out.split())
+        # A listing never asks the store anything: it may be locked, or prompt.
+        assert memory_store.calls == []
+
+    @pytest.mark.parametrize("argv", [["logout"], ["purge", "--config", "--yes"]])
+    def test_logout_removes_the_key_file_with_the_token(
+        self, argv, monkeypatch, capsys,
+    ):
+        monkeypatch.delenv("WORSAGA_TOKEN")
+        path = Path(config.DEFAULT_CONFIG_PATH)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"url": SITE, "token": "t" * 32, "userid": USERID}))
+        value = config.load_feedback_key().hex()
+
+        code, out, err = _run(argv, capsys)
+
+        assert code == 0
+        assert not config.feedback_key_path().exists()
+        assert "feedback" in out
+        assert value not in out + err
+
+    @pytest.mark.parametrize("argv", [["logout"], ["purge", "--config", "--yes"]])
+    def test_logout_removes_the_key_from_the_store_beside_the_token(
+        self, argv, memory_store, monkeypatch, capsys,
+    ):
+        token_entry, key_entry = TestTheKeyInTheCredentialStore()._pointing(monkeypatch)
+        memory_store.entries[token_entry] = TestTheKeyInTheCredentialStore.TOKEN
+        value = config.load_feedback_key().hex()
+        assert key_entry in memory_store.entries
+
+        code, out, err = _run(argv, capsys)
+
+        assert code == 0
+        assert memory_store.entries == {}
+        assert value not in out + err
+
+    def test_purge_all_leaves_the_key_alone(self, cache_path, monkeypatch, capsys):
+        """--all never touches the configuration, and the key is kept with it."""
+        monkeypatch.setenv("WORSAGA_CACHE_PATH", str(cache_path))
+        _sync(_Gradebook(), cache_path)
+        value = config.feedback_key_path().read_text()
+
+        code, _, _ = _run(["purge", "--all", "--all-accounts", "--yes"], capsys)
+
+        assert code == 0
+        assert not cache_path.exists()
+        assert config.feedback_key_path().read_text() == value
+
+    def test_setup_for_another_account_takes_the_old_key_entry_with_its_token(
+        self, memory_store, monkeypatch,
+    ):
+        token_entry, key_entry = TestTheKeyInTheCredentialStore()._pointing(monkeypatch)
+        memory_store.entries[token_entry] = TestTheKeyInTheCredentialStore.TOKEN
+        config.load_feedback_key()
+        previous = json.loads(Path(config.DEFAULT_CONFIG_PATH).read_text())
+
+        config.tidy_store_entries(
+            previous, url="https://other.test.invalid", userid=8,
+            token_storage="keyring",
+        )
+
+        assert token_entry not in memory_store.entries
+        assert key_entry not in memory_store.entries
+
+
+def test_a_bare_fingerprint_the_pass_keys_stays_an_older_shape():
+    """An older fingerprint is itself a digest over the grade; it is keyed too."""
+    from worsaga.grademeta import rekey_grade_row
+
+    payload = {"grade_display": "70.00", "feedback_hash": feedback_digest(FIRST)}
+    bare = "a" * 64
+
+    rekeyed, fingerprint = rekey_grade_row(bare, payload, b"k" * 32)
+
+    assert fingerprint_version(fingerprint) == 1
+    assert fingerprint != bare
+    assert rekeyed["feedback_hash"] == feedback_hash(FIRST, b"k" * 32)

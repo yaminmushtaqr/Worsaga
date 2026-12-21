@@ -12,7 +12,8 @@ So every test gets, automatically:
 
 - a fake site, token, and user id in the environment;
 - `config`'s platform paths (and every module that imported
-  `DEFAULT_CONFIG_PATH` by value) redirected into ``tmp_path``;
+  `DEFAULT_CONFIG_PATH` by value) redirected into ``tmp_path``, and with
+  them the cache's feedback key, which is kept beside the config file;
 - cache, index, and operational-state paths redirected into ``tmp_path``;
 - a `urlopen` *and* a client wire seam that raise instead of reaching the
   network;

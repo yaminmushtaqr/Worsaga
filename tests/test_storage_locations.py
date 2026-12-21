@@ -21,8 +21,8 @@ from worsaga.textindex import default_index_path
 SITE = "https://moodle.test.invalid"
 
 EVERY_LOCATION = [
-    "config", "cache", "cache_demo", "index", "index_demo", "downloads",
-    "state", "autosync",
+    "config", "feedback_key", "cache", "cache_demo", "index", "index_demo",
+    "downloads", "state", "autosync",
 ]
 
 
@@ -99,6 +99,7 @@ class TestConfigListsEveryLocation:
 
         assert {name: entry["env"] for name, entry in found.items()} == {
             "config": "WORSAGA_CREDS_PATH",
+            "feedback_key": None,
             "cache": "WORSAGA_CACHE_PATH",
             "cache_demo": "WORSAGA_CACHE_PATH",
             "index": "WORSAGA_INDEX_PATH",

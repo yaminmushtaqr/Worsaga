@@ -41,7 +41,8 @@ left in a shell history, or read off a shared machine:
    profile, an MCP client's configuration, that file. The same goes for a
    configuration file that is a link or no longer parses: `logout` leaves
    it as it is rather than deleting it whole, and you edit or delete it
-   yourself. The cache, index and
+   yourself. `logout` also removes the key the cache's feedback digests are
+   made with (see below), which is kept with the token. The cache, index and
    downloads hold course data rather than the token; `worsaga purge` lists
    them and `worsaga purge --all --yes` deletes them. Every path is in
    [What Worsaga stores](README.md#what-worsaga-stores) in the README, and
@@ -122,6 +123,21 @@ worthless.
   It does not try to defeat somebody who already holds the token and splits
   it on purpose, around a control sequence in a course title, say: they
   have nothing left to take.
+- **What the cache keeps of instructor feedback.** Not the words, unless you
+  ask for them with `--store-feedback`: whether there is feedback, and a
+  sixteen-character digest of it, so that an edit still shows up as a
+  grade change. The digest is an HMAC under a random 256-bit key kept with
+  the configuration — `feedback.key` beside the config file, or the
+  credential store beside the token when the token is kept there — and
+  never in the cache, so reading the cache does not let anyone confirm a
+  guess at what an instructor wrote or see which grades share a comment.
+  The key is registered with the output redactor wherever it is read, and
+  `worsaga config` says where it is without printing it. Someone who can
+  read both the cache and the key file can still check a guess; on Windows
+  the config file and the cache share a folder, which is one reason to keep
+  the token, and with it the key, in the credential store. Digests an older
+  version stored without a key are keyed in place when the cache is first
+  opened.
 - Prefer the guided `worsaga setup` flow.
 - Do not paste `worsaga --json` output publicly if it includes course, grade,
   message, material, or internal Moodle information.
