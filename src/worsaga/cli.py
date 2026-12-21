@@ -25,7 +25,7 @@ Usage:
     worsaga watch                Foreground sync loop with notifications
     worsaga auto-sync <action>   Manage the scheduled background sync
     worsaga doctor               Check auth and connectivity
-    worsaga config [path]        Show active config file location
+    worsaga config [path]        Show where everything is stored
     worsaga purge                Show, and with --yes delete, local data
     worsaga logout               Remove the stored Moodle token
     worsaga setup                Guided first-time configuration
@@ -113,6 +113,7 @@ from worsaga.purge import (
     configured_account,
     preview_purge,
     run_purge,
+    storage_locations,
 )
 from worsaga.purge import logout as remove_stored_credentials
 from worsaga.redact import (
@@ -825,10 +826,24 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
 
-    sub.add_parser("doctor", parents=[_shared], help="Check auth and connectivity")
+    sub.add_parser(
+        "doctor", parents=[_shared],
+        help="Check auth and connectivity, and show where data is stored",
+    )
     sub.add_parser("update", parents=[_shared], help="Show how to upgrade safely")
 
-    cfg = sub.add_parser("config", parents=[_shared], help="Show configuration info")
+    cfg = sub.add_parser(
+        "config", parents=[_shared],
+        help="Show where the config file and every local store are",
+        description=(
+            "Print every location Worsaga writes to on this machine: the "
+            "config file, the sync cache, the search index, the downloads "
+            "directory, the state directory and what lives in it, and the "
+            "auto-sync record. Each is shown as it actually resolves here, "
+            "with whether it exists, its size, the environment variable "
+            "that overrides it, and the command that removes it."
+        ),
+    )
     cfg.add_argument(
         "action", nargs="?", default="path", choices=["path"],
         help="Config action (default: path)",
@@ -2933,7 +2948,65 @@ def _format_bytes(count: int) -> str:
     return f"{count} B"  # pragma: no cover - the loop always returns
 
 
+def _print_locations(locations: list[dict]) -> None:
+    """Print every place Worsaga stores something, one block per place.
+
+    Shared by ``config`` and ``doctor``. Each block says where the thing
+    is, whether it is there and how big, what moves it, and what removes
+    it; a location made of several files lists them.
+    """
+    print("Stored on this machine:")
+    for location in locations:
+        print(f"  {location['label']}: {location['path']}")
+        if not location["exists"]:
+            size = "not there yet"
+        elif location.get("measured") is False:
+            size = "not measured"
+        elif "file_count" in location:
+            size = (
+                f"{location['file_count']} file(s), "
+                f"{_format_bytes(location['size_bytes'])}"
+            )
+        else:
+            size = _format_bytes(location["size_bytes"])
+        override = (
+            f"override: {location['env']}" if location.get("env")
+            else "no override"
+        )
+        print(f"      {size}; {override}; removed by: {location['remove_with']}")
+        print(f"      holds: {location['holds']}")
+        if location.get("note"):
+            print(f"      note: {location['note']}")
+        files = location.get("files") or []
+        # A location that is one file has already said everything; one
+        # made of several names each, present or not.
+        if len(files) > 1 or location["name"] == "state":
+            for item in files:
+                state = (
+                    _format_bytes(item["size_bytes"]) if item["exists"]
+                    else "not there"
+                )
+                print(
+                    f"      - {Path(item['path']).name}: {state} "
+                    f"({item['what']})"
+                )
+
+
+#: What a failed check says instead of the whole list. The reason for the
+#: failure is the thing to read first, so the human output stays that
+#: short and says where the list is; ``--json`` carries it in full.
+_LOCATIONS_HINT = (
+    "\nRun 'worsaga config' to see which config file and stores are in use."
+)
+
+
 def cmd_doctor(args: argparse.Namespace) -> None:
+    # Where things are is part of every answer this command gives, the
+    # failures included: "which config file was that?" is the first
+    # question a failed check raises.
+    locations = storage_locations(
+        creds_path=getattr(args, "creds_path", None),
+    )
     if _demo_mode(args):
         info = DemoMoodleClient().site_info()
         if _emit_data(args, {
@@ -2942,11 +3015,14 @@ def cmd_doctor(args: argparse.Namespace) -> None:
                 "userid": info["userid"],
                 "username": info["username"],
                 "sitename": info["sitename"],
+                "locations": locations,
             }):
             return
         print("OK (demo mode - fake data, no network)")
         print(f"  User:   {info['username']} (id: {info['userid']})")
         print(f"  Site:   {info['sitename']}")
+        print()
+        _print_locations(locations)
         return
 
     # Resolve config — report missing credentials as a diagnostic, not a crash.
@@ -2959,18 +3035,24 @@ def cmd_doctor(args: argparse.Namespace) -> None:
         )
     except ValueError as e:
         if wants_structured(args):
-            _emit_data(args, {"ok": False, "error": str(e)})
+            _emit_data(
+                args, {"ok": False, "error": str(e), "locations": locations},
+            )
         else:
             print(f"FAIL: {e}")
+            print(_LOCATIONS_HINT)
         sys.exit(1)
 
     try:
         info = test_connection(cfg)
     except Exception as e:
         if wants_structured(args):
-            _emit_data(args, {"ok": False, "error": str(e)})
+            _emit_data(
+                args, {"ok": False, "error": str(e), "locations": locations},
+            )
         else:
             print(f"FAIL: {e}")
+            print(_LOCATIONS_HINT)
         sys.exit(1)
 
     userid = info.get("userid", 0)
@@ -2982,6 +3064,7 @@ def cmd_doctor(args: argparse.Namespace) -> None:
             "userid": userid,
             "username": username,
             "sitename": sitename,
+            "locations": locations,
         }):
         return
 
@@ -2992,6 +3075,8 @@ def cmd_doctor(args: argparse.Namespace) -> None:
         print(f"  User ID: {userid}")
     if sitename:
         print(f"  Site:   {sitename}")
+    print()
+    _print_locations(locations)
 
 
 def cmd_config(args: argparse.Namespace) -> None:
@@ -3020,6 +3105,11 @@ def cmd_config(args: argparse.Namespace) -> None:
     cache_path = default_cache_path()
     index_path = default_index_path()
     state_dir = default_state_dir()
+    # The same places again, with what the one-line answers above leave
+    # out: whether anything is there, how big it is, what moves it, the
+    # files that sit beside it, and the ones no variable above names (the
+    # demo-mode stores, the auto-sync record).
+    locations = storage_locations(creds_path=creds_path)
 
     if _emit_data(args, {
             "config_path": str(found) if found else str(DEFAULT_CONFIG_PATH),
@@ -3030,6 +3120,7 @@ def cmd_config(args: argparse.Namespace) -> None:
             "state_dir": str(state_dir),
             "found": found is not None,
             "os": os_name,
+            "locations": locations,
         }):
         return
 
@@ -3044,6 +3135,12 @@ def cmd_config(args: argparse.Namespace) -> None:
     print(f"Index:       {index_path}")
     print(f"State dir:   {state_dir}")
     print(f"OS:          {os_name}")
+    print()
+    _print_locations(locations)
+    print(
+        "\n'worsaga purge' lists what can be deleted; 'worsaga logout' "
+        "removes the stored token."
+    )
 
 
 #: What each purge selection is called on the command line, in the order
