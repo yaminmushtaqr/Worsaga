@@ -134,3 +134,107 @@ def test_messages_name_codes_without_control_sequences():
         resolve_course_id(None, "ZZ999", courses=courses)
     assert "\x1b" not in str(exc_info.value) and _OVERRIDE not in str(exc_info.value)
     assert "ECON101_A" in str(exc_info.value)
+
+
+# ── One spelling for what is shown and what is matched ───────────
+
+#: Shaped like a Moodle token, assembled so no tracked file holds one.
+_SECRET = "3c2b1a09" + "f8e7d6c5" + "b4a39281" + "7f6e5d4c"
+
+
+def test_codes_that_differ_only_in_line_breaks_are_ambiguous():
+    # The listing shows both as "AB 123"; resolving that used to select
+    # the second course, the one really spelt with a space.
+    courses = _named((7, "AB\r123"), (9, "AB 123"), (8, "CC303"))
+    with pytest.raises(CourseAmbiguousError) as exc_info:
+        resolve_course_id(None, "AB 123", courses=courses)
+    assert sorted(c["id"] for c in exc_info.value.candidates) == [7, 9]
+    assert "(id 7)" in str(exc_info.value) and "(id 9)" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    ("shortname", "typed"),
+    [
+        ("\rAB123", "AB123"),
+        ("AB123\t", "AB123"),
+        ("AB \u2028 123", "AB 123"),
+        ("AB  123", "AB 123"),
+        ("A?token=CLASSVALUE", "A?token=***"),
+    ],
+)
+def test_the_code_a_listing_shows_resolves(shortname, typed):
+    from worsaga.courses import shown_course_code
+
+    courses = _named((7, shortname), (8, "CC303"))
+    assert shown_course_code(shortname) == typed
+    assert resolve_course_id(None, typed, courses=courses) == 7
+
+
+@pytest.mark.parametrize(
+    ("shortname", "hidden"),
+    [
+        # An escape followed by a hexadecimal digit is a whole escape
+        # sequence: stripped before it was redacted, the code lost the
+        # secret's first character and showed the other 31.
+        (f"AB\x1b{_SECRET}", _SECRET[1:]),
+        ("AB\x1b&token=OTHER999", "OTHER999"),
+    ],
+)
+def test_a_code_is_redacted_before_it_is_stripped(shortname, hidden):
+    from worsaga.redact import remember_secret
+
+    remember_secret(_SECRET)
+    courses = _named((7, shortname), (8, "CC303"))
+    with pytest.raises(CourseResolutionError) as exc_info:
+        resolve_course_id(None, "ZZ999", courses=courses)
+    assert hidden not in str(exc_info.value)
+    assert "CC303" in str(exc_info.value)
+    # Both share the stem "AB", so the message lists both codes.
+    with pytest.raises(CourseAmbiguousError) as exc_info:
+        resolve_course_id(
+            None, "AB", courses=_named((7, f"AB_{shortname}"), (9, "AB_2526")),
+        )
+    assert "AB_2526" in str(exc_info.value)
+    assert hidden not in str(exc_info.value)
+
+_AWKWARD_CODES = [(101, "\rAA101"), (102, "A?token=CLASSVALUE"), (103, "BB  202\t")]
+
+
+def _awkward_client():
+    from worsaga.demo import DemoMoodleClient
+
+    class AwkwardCodes(DemoMoodleClient):
+        def get_courses(self):
+            courses = super().get_courses()
+            names = dict(_AWKWARD_CODES)
+            return [
+                {**course, "shortname": names.get(course["id"], course["shortname"])}
+                for course in courses
+            ]
+
+    return AwkwardCodes
+
+
+def test_every_listing_shows_the_code_the_resolver_matches(capsys):
+    import json
+    from unittest.mock import patch
+
+    from worsaga import cli, mcp_server
+
+    client_class = _awkward_client()
+    raw = client_class().get_courses()
+    with patch.object(cli, "DemoMoodleClient", client_class):
+        cli.main(["--demo", "--json", "courses"])
+        listed = json.loads(capsys.readouterr().out)
+        cli.main(["--demo", "courses"])
+        table = capsys.readouterr().out
+    with patch.object(mcp_server, "_get_client", return_value=client_class()):
+        records = mcp_server.list_courses()
+    expected = {101: "AA101", 102: "A?token=***", 103: "BB 202"}
+    for source in (listed, records):
+        shown = {course["id"]: course["shortname"] for course in source}
+        for course_id, code in expected.items():
+            assert shown[course_id] == code
+            assert resolve_course_id(None, code, courses=raw) == course_id
+    for code in expected.values():
+        assert f"  {code} " in table

@@ -63,6 +63,7 @@ from worsaga.courses import (
     CourseAmbiguousError,
     CourseResolutionError,  # noqa: F401  re-exported for backward compat / tests
     resolve_course_id as _resolve_course_id,
+    shown_course_code,
 )
 from worsaga.models import as_int
 from worsaga import credstore, secureio
@@ -1845,11 +1846,16 @@ def _print_setup_success(
 
 
 def _normalize_courses(courses: list[dict]) -> list[dict]:
-    """Return a stable, minimal representation of enrolled courses."""
+    """Return a stable, minimal representation of enrolled courses.
+
+    The short code is spelt as the resolver compares it
+    (:func:`worsaga.courses.shown_course_code`), so a code taken from
+    this listing names the same course when it is passed back.
+    """
     return [
         {
             "id": c["id"],
-            "shortname": c.get("shortname", ""),
+            "shortname": shown_course_code(c.get("shortname", "")),
             "fullname": c.get("fullname", ""),
         }
         for c in courses
@@ -1895,7 +1901,8 @@ def cmd_courses(args: argparse.Namespace) -> None:
         # leader (":.<20") made an uncut short code look exactly like a
         # truncated one now that "..." elsewhere really means "cut".
         print(
-            f"{c['id']:>8}  {truncate_cell(c.get('shortname', ''), 20):<20}  "
+            f"{c['id']:>8}  "
+            f"{truncate_cell(shown_course_code(c.get('shortname', '')), 20):<20}  "
             f"{c.get('fullname', '')}"
         )
 

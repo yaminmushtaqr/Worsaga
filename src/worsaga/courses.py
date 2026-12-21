@@ -20,7 +20,26 @@ from __future__ import annotations
 
 from typing import Any
 
-from worsaga.controls import strip_control_sequences
+from worsaga.redact import fit_to_leave
+
+
+def shown_course_code(shortname: object) -> str:
+    """Return a course short code spelt as every listing shows it.
+
+    The one spelling for what a person or an agent is shown and for what
+    the resolver compares, because the two drifting apart is how a code
+    copied off the screen came back "not found", or selected a different
+    course that really had that name. It is the code made fit to be shown
+    (:func:`worsaga.redact.fit_to_leave`: redacted, stripped of control
+    sequences, redacted again), with every run of whitespace - including
+    the line break a carriage return becomes - read as one space and none
+    at either end. A table cell shows a line break as a space, so a code
+    holding one and a code holding a space are shown identically; this
+    makes them identical here too, and two courses that end up under one
+    spelling are then reported as ambiguous rather than one of them being
+    picked.
+    """
+    return " ".join(fit_to_leave(str(shortname or "")).split())
 
 
 class CourseResolutionError(ValueError):
@@ -46,25 +65,18 @@ class CourseAmbiguousError(CourseResolutionError):
         self.candidates = candidates
         if message is None:
             shortnames = ", ".join(
-                sorted(
-                    strip_control_sequences(str(c.get("shortname", "?")))
-                    for c in candidates
-                )
+                sorted(_shown_code(c) or "?" for c in candidates)
             )
-            message = f"'{query}' is ambiguous - matches: {shortnames}"
+            message = (
+                f"'{shown_course_code(query)}' is ambiguous - matches: "
+                f"{shortnames}"
+            )
         super().__init__(message)
 
 
 def _shown_code(course: dict[str, Any]) -> str:
-    """Return a course's short code as every listing shows it.
-
-    A listing strips control sequences and the characters that reorder or
-    hide text from a short code, so that is the spelling a person reads
-    and an agent is handed. Resolution has to compare the same spelling:
-    comparing what Moodle sent meant the code on screen was "not found",
-    or, worse, selected a different course that really had that name.
-    """
-    return strip_control_sequences(str(course.get("shortname", "")))
+    """Return a course's short code as every listing shows it."""
+    return shown_course_code(course.get("shortname", ""))
 
 
 def _prefix_base(shortname: str) -> str:
@@ -141,12 +153,16 @@ def resolve_course_id(
 
     if courses is None:
         courses = client.get_courses()
-    needle = strip_control_sequences(text).strip().lower()
+    # Read the way a listing shows a code, so a code copied off the screen
+    # or out of an earlier result - with its spacing, or as it was sent -
+    # is the same code here.
+    shown_query = shown_course_code(text)
+    needle = shown_query.lower()
 
     # 1. Exact short-code match (case-insensitive) always wins - unless
     # more than one course is shown under that code, which only happens
-    # when two codes differ in nothing but characters nobody can see. No
-    # choice between them is right, so the caller is given both ids.
+    # when two codes differ in nothing a listing shows. No choice between
+    # them is right, so the caller is given both ids.
     exact: dict[Any, dict[str, Any]] = {}
     for course in courses:
         if _shown_code(course).lower() == needle:
@@ -160,8 +176,8 @@ def resolve_course_id(
         )
         raise CourseAmbiguousError(
             text, list(exact.values()),
-            f"'{text}' is the short code of more than one course: {listed}. "
-            "Use the numeric id.",
+            f"'{shown_query}' is the short code of more than one course: "
+            f"{listed}. Use the numeric id.",
         )
 
     # 2. Unambiguous prefix match against the short-code stem.
@@ -192,6 +208,6 @@ def resolve_course_id(
 
     available = ", ".join(sorted(_shown_code(c) or "?" for c in courses))
     raise CourseResolutionError(
-        f"no enrolled course matching '{text}'.\n"
+        f"no enrolled course matching '{shown_query}'.\n"
         f"Available short-codes: {available}"
     )

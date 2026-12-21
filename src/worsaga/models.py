@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from worsaga.controls import strip_control_sequences
+from worsaga.courses import shown_course_code
 from worsaga.redact import cut_to_leave, redact_text, redact_url
 from worsaga.time_utils import timestamp_to_display, timestamp_to_iso
 
@@ -145,10 +146,13 @@ def course_record(course: dict[str, Any]) -> dict[str, Any]:
     bulky, agent-irrelevant fields the raw ``core_enrol_get_users_courses``
     payload carries — HTML ``summary``, ``enrolledusercount``, the course
     image, progress, and so on. No HTML and no token-bearing URLs survive.
+    The short code is spelt as the resolver compares it
+    (:func:`worsaga.courses.shown_course_code`), so a code taken from this
+    record names the same course when an agent passes it back.
     """
     return {
         "id": as_int(course.get("id"), 0),
-        "shortname": plain_text(course.get("shortname")),
+        "shortname": shown_course_code(course.get("shortname")),
         "fullname": plain_text(course.get("fullname")),
         "category": as_int(course.get("category")),
         "start_at": as_int(course.get("startdate")),
