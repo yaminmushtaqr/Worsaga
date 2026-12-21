@@ -1641,9 +1641,19 @@ class CacheStore:
         *,
         since_ts: int | None = None,
         category: str | None = None,
+        categories: tuple[str, ...] | frozenset[str] | None = None,
         limit: int = 500,
     ) -> list[dict[str, Any]]:
         """Return recorded change events, newest first.
+
+        *categories*, when given, is the complete set of categories the
+        caller may be shown, and it is part of the query rather than a
+        pass over its result. Rows outside it are never selected, so they
+        cannot use up *limit*: filtering the page afterwards would let a
+        run of withheld rows fill it and return little or nothing while
+        permitted rows sat just beyond the cut. An empty set selects
+        nothing, and ``None`` (the default) withholds nothing. *category*
+        narrows within it.
 
         A stored detail that will not decode, or that decodes to something
         other than an event, is left out: there is no event in it to
@@ -1660,6 +1670,12 @@ class CacheStore:
         if category:
             query += " AND category = ?"
             params.append(category)
+        if categories is not None:
+            permitted = sorted({str(name) for name in categories})
+            if not permitted:
+                return []
+            query += f" AND category IN ({', '.join('?' for _ in permitted)})"
+            params.extend(permitted)
         query += " ORDER BY detected_at DESC, id DESC LIMIT ?"
         params.append(max(1, int(limit)))
         rows = self._conn.execute(query, params).fetchall()

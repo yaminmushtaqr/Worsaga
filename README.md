@@ -281,6 +281,13 @@ it has not been given:
 | `materials` | `download_material`, `extract_material`, `export_study_pack`, `get_weekly_summary` |
 | `index` | `build_search_index` |
 
+A capability covers a kind of content, not only the tools listed beside it.
+`get_changes` is in the default profile, but the change feed it replays can
+hold forum events — a `worsaga sync` you ran yourself records them — and it
+returns those only when `forums` is enabled. Without it they are left out,
+and asking for `category="forums"` returns an error that names the
+capability. `worsaga changes` on the command line still shows everything.
+
 Enable them with `WORSAGA_MCP_CAPABILITIES`, comma-separated, or `all`:
 
 ```json

@@ -60,6 +60,13 @@ start-up: ``forums``, ``messages``, ``notifications``, ``digest``,
 :data:`MCP_CAPABILITIES`. The active profile is printed to stderr when
 the server starts (stdout is the protocol stream).
 
+A capability withholds a kind of content, not only the tools named after
+it. ``get_changes`` is a default tool, and the change feed it replays can
+hold forum events a foreground ``worsaga sync`` recorded; it replays a
+category only when :data:`CHANGE_CATEGORY_CAPABILITIES` says the profile
+includes it, so content behind a capability does not come back through a
+tool that is not.
+
 Every tool keeps its input caps whatever the profile: day windows, result
 limits, and file budgets are clamped into a documented range rather than
 trusted, so no argument an agent invents turns into an unbounded fan-out
@@ -80,6 +87,7 @@ import functools
 import json
 import os
 import sys
+import time
 from typing import Any, Callable, get_origin
 
 from mcp.server.fastmcp import FastMCP
@@ -89,7 +97,7 @@ from mcp.types import ToolAnnotations
 from worsaga import __version__
 from worsaga.assignments import get_assignment_status as _get_assignment_status
 from worsaga.assignments import get_assignments as _get_assignments
-from worsaga.cache import sanitize_payload
+from worsaga.cache import CacheStore, sanitize_payload
 from worsaga.calendar import get_calendar_events as _get_calendar_events
 from pathlib import Path
 
@@ -162,7 +170,8 @@ from worsaga.textindex import (
 )
 from worsaga.sync import (
     SYNC_LOOKAHEAD_DAYS,
-    get_recent_changes as _get_recent_changes,
+    _warn_if_ambiguous,
+    _without_feedback_text,
     resolve_sync_categories as _resolve_sync_categories,
     run_sync as _run_sync,
 )
@@ -255,7 +264,11 @@ ERROR_CODES = (
     "assignment_not_found",  # assignment id does not exist / not accessible
     "forum_not_found",      # forum id is not one of the course's forums
     "week_not_found",       # week query matched no section
-    "invalid_categories",   # sync_now was given a category name that is not one
+    # sync_now or get_changes was given a category name that is not one.
+    # For get_changes that includes a category this server's capability
+    # profile does not replay: a withheld category is not offered, exactly
+    # as a withheld tool is not, and the message names the capability.
+    "invalid_categories",
     "invalid_output_dir",   # output_dir escaped the downloads directory
     "index_unavailable",    # local search index could not be opened
     # a local store (sync cache / search index) belongs to a different
@@ -356,13 +369,11 @@ MCP_CAPABILITIES: dict[str, tuple[str, ...]] = {
     #
     # ``get_changes`` is deliberately *not* here. It makes no request and
     # collects nothing: it replays events from data the user already chose
-    # to sync, and forums are outside the unattended collection default,
-    # so by default the feed it replays is the user's own deadlines,
-    # files, and grades. Gating a local, read-only view of the user's own
-    # material behind the capability that triggers collection would price
-    # the two very differently from what they cost. (Opening the cache can
-    # write to it once, when a database an older Worsaga wrote is migrated
-    # to remove stored feedback text. That write only ever deletes.)
+    # to sync. Gating a local view of the user's own deadlines, files, and
+    # grades behind the capability that triggers collection would price
+    # the two very differently from what they cost. What else the feed
+    # holds is decided per category rather than by this table; see
+    # CHANGE_CATEGORY_CAPABILITIES.
     "sync": ("sync_now",),
     # Fetches file *contents* from Moodle and (mostly) writes them to
     # disk. get_weekly_summary belongs here despite its name: it is not a
@@ -416,6 +427,43 @@ def resolve_capabilities(value: str | None = None) -> frozenset[str]:
 #: capability cannot be turned on mid-session, and the tool list a client
 #: caches during the handshake stays true for the life of the process.
 ACTIVE_CAPABILITIES = resolve_capabilities()
+
+#: Sync category -> the capability ``get_changes`` needs before it will
+#: replay that category's events. ``None`` means the default profile.
+#:
+#: The change feed is written by ``worsaga sync`` as well as by
+#: ``sync_now``, and a person at the keyboard can collect what no agent
+#: was given: a foreground sync includes forum discussions unless told
+#: otherwise. Replaying the whole feed would hand those subjects and
+#: authors to a host that was never granted ``forums``, through a tool
+#: that is in every profile. So a category is replayed only under the
+#: capability that governs reading that kind of content live.
+#:
+#: A category that is not in this table is withheld under every profile,
+#: ``all`` included. One added to the sync later therefore stays out of
+#: the replay until somebody decides, here, what it is.
+CHANGE_CATEGORY_CAPABILITIES: dict[str, str | None] = {
+    "deadlines": None,
+    "files": None,
+    "grades": None,
+    "forums": "forums",
+}
+
+
+def visible_change_categories(
+    capabilities: frozenset[str] | None = None,
+) -> tuple[str, ...]:
+    """Return the change categories a profile may be shown, in table order.
+
+    *capabilities* defaults to the profile this process started with.
+    """
+    active = ACTIVE_CAPABILITIES if capabilities is None else capabilities
+    return tuple(
+        name
+        for name, capability in CHANGE_CATEGORY_CAPABILITIES.items()
+        if capability is None or capability in active
+    )
+
 
 #: One line appended to the description of every tool whose result carries
 #: text other people wrote. It is advice to the agent reading the result,
@@ -1549,6 +1597,63 @@ def sync_now(
     return result
 
 
+def _replay_changes(
+    site: str,
+    *,
+    since_days: int,
+    categories: tuple[str, ...],
+    limit: int,
+    principal: int | None,
+) -> list[dict[str, Any]]:
+    """Return the recorded events in *categories*, newest first.
+
+    The read ``worsaga changes`` makes through
+    :func:`worsaga.sync.get_recent_changes` - the same account
+    resolution, the same removal of feedback text - with one difference,
+    and it has to be made where the rows are selected: *categories* goes
+    to the store, which never selects a row outside it. Dropping withheld
+    events from the page afterwards would let them use the page up, so
+    that a feed whose newest entries were forum events answered with
+    nothing while the caller's own deadlines sat just past the limit.
+    """
+    since_ts = int(time.time()) - since_days * 86400
+    with CacheStore() as cache:
+        scope = cache.read_scope(site, principal)
+        if scope is None:
+            _warn_if_ambiguous(cache, site)
+            return []
+        events = cache.get_changes(
+            scope, since_ts=since_ts, categories=categories, limit=limit,
+        )
+    return [_without_feedback_text(event) for event in events]
+
+
+def _category_not_replayed(
+    category: str, visible: tuple[str, ...],
+) -> dict[str, Any]:
+    """Return the structured error for a category ``get_changes`` will not replay.
+
+    One code for a name that is not a category and for one this profile
+    withholds: either way it is not something this server offers, which is
+    how a withheld tool is treated too. The message says which, because
+    the remedy differs, and names the capability, as the descriptions of
+    the default tools already do for the tools they cannot reach.
+    """
+    available = ", ".join(visible)
+    capability = CHANGE_CATEGORY_CAPABILITIES.get(category)
+    if capability is not None:
+        message = (
+            f"category '{category}' is not replayed by this server: it needs "
+            f"the '{capability}' capability, which was not enabled when the "
+            f"server started ({CAPABILITIES_ENV}). Ask the user to enable it "
+            "rather than looking for the same content another way. "
+            f"Categories available: {available}"
+        )
+    else:
+        message = f"unknown category '{category}'. Valid categories: {available}"
+    return {"error": message, "error_code": "invalid_categories"}
+
+
 @tool(
     third_party=True,
     # readOnlyHint stays True: in the steady state this tool only reads.
@@ -1567,12 +1672,19 @@ def get_changes(
     Reads the local cache only and makes no request. New changes are
     detected by a sync — ``sync_now()`` here (behind the ``sync``
     capability) or ``worsaga sync`` on the command line; when that tool is
-    absent, this still replays everything earlier syncs recorded. Each
-    event has ``kind`` (``new_deadline``,
-    ``deadline_changed``, ``new_file``, ``file_updated``,
-    ``grade_updated``, ``new_forum_discussion``,
-    ``forum_discussion_updated``), course context, a ``title``, compact
-    ``before``/``after`` views, and ``detected_at``.
+    absent, this still replays what earlier syncs recorded. Each event has
+    ``kind`` (``new_deadline``, ``deadline_changed``, ``new_file``,
+    ``file_updated``, ``grade_updated``), course context, a ``title``,
+    compact ``before``/``after`` views, and ``detected_at``.
+
+    Which categories are replayed follows the capability profile this
+    server started with. Deadlines, files, and grades always are. Forum
+    events (``new_forum_discussion``, ``forum_discussion_updated``) are
+    other people's writing: they are replayed only with the ``forums``
+    capability, and without it they are left out of every result and
+    ``category="forums"`` returns ``{"error", "error_code":
+    "invalid_categories"}`` naming the capability. If the user wants them,
+    say which capability to enable; do not look for another route.
 
     A ``grade_updated`` event reports feedback as ``feedback_present``
     and ``feedback_hash``, never as text: whether an instructor's comment
@@ -1591,18 +1703,24 @@ def get_changes(
     since_days : int
         Lookback window in days (default 7, clamped to 0-365).
     category : str
-        Optional filter: ``deadlines``, ``files``, ``grades``, or
-        ``forums``.
+        Optional filter: ``deadlines``, ``files``, or ``grades``, and
+        ``forums`` when that capability is enabled. An unknown name
+        returns ``{"error", "error_code": "invalid_categories"}``.
     limit : int
         Most events to return (default and maximum 500).
     """
+    visible = visible_change_categories()
+    wanted = str(category or "").strip().lower()
+    if wanted and wanted not in visible:
+        return [_category_not_replayed(wanted, visible)]
+    client = _get_client()
     try:
-        return _get_recent_changes(
-            _get_client().base_url,
+        return _replay_changes(
+            client.base_url,
             since_days=_bounded(
                 since_days, default=7, minimum=0, maximum=MAX_SINCE_DAYS,
             ),
-            category=category or None,
+            categories=(wanted,) if wanted else visible,
             limit=_bounded(
                 limit, default=MAX_CHANGES, minimum=1, maximum=MAX_CHANGES,
             ),
@@ -1610,7 +1728,7 @@ def get_changes(
             # sync_now() in the same session, say — so the no-network
             # contract holds. Without one the cache resolves the account
             # from what it holds.
-            principal=known_principal(_get_client()),
+            principal=known_principal(client),
         )
     except ValueError as exc:
         return [{"error": str(exc)}]

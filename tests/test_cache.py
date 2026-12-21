@@ -399,6 +399,77 @@ class TestCacheStore:
             ] == ["grade_updated"]
             assert store.get_changes("other-site") == []
 
+    def _feed_with_withheld_rows_on_top(self, store):
+        """Three permitted events, then five newer ones in another category."""
+        for when, (category, kind) in enumerate([
+            ("deadlines", "new_deadline"),
+            ("files", "new_file"),
+            ("grades", "grade_updated"),
+        ], start=100):
+            store.record_change(
+                "site", category, f"{category}:1", {"kind": kind}, now=when,
+            )
+        for when in range(200, 205):
+            store.record_change(
+                "site", "forums", f"forum:{when}",
+                {"kind": "new_forum_discussion"}, now=when,
+            )
+        store.commit()
+
+    def test_a_category_set_is_applied_before_the_limit(self, tmp_path):
+        """Withheld rows must not be able to use the page up.
+
+        The five newest rows are in a category the caller may not see. A
+        limit of two taken first and filtered afterwards returns nothing
+        at all, though three permitted events are sitting right behind
+        them.
+        """
+        permitted = ("deadlines", "files", "grades")
+        with self._store(tmp_path) as store:
+            self._feed_with_withheld_rows_on_top(store)
+
+            # The unfiltered page really is nothing but the withheld rows.
+            assert {
+                c["category"] for c in store.get_changes("site", limit=2)
+            } == {"forums"}
+
+            page = store.get_changes("site", categories=permitted, limit=2)
+            assert [c["kind"] for c in page] == ["grade_updated", "new_file"]
+
+            everything = store.get_changes("site", categories=permitted)
+            assert [c["category"] for c in everything] == [
+                "grades", "files", "deadlines",
+            ]
+
+    def test_a_category_set_accepts_any_collection(self, tmp_path):
+        with self._store(tmp_path) as store:
+            self._feed_with_withheld_rows_on_top(store)
+            assert [
+                c["category"] for c in
+                store.get_changes("site", categories=frozenset({"files"}))
+            ] == ["files"]
+
+    def test_an_empty_category_set_selects_nothing(self, tmp_path):
+        """Empty means "may see nothing", which is not "no filter"."""
+        with self._store(tmp_path) as store:
+            self._feed_with_withheld_rows_on_top(store)
+            assert store.get_changes("site", categories=()) == []
+            assert len(store.get_changes("site", categories=None)) == 8
+
+    def test_a_category_outside_the_set_is_not_selected_by_name(self, tmp_path):
+        """Asking for one category narrows the set; it cannot widen it."""
+        with self._store(tmp_path) as store:
+            self._feed_with_withheld_rows_on_top(store)
+            assert store.get_changes(
+                "site", category="forums", categories=("deadlines", "grades"),
+            ) == []
+            assert [
+                c["kind"] for c in store.get_changes(
+                    "site", category="grades",
+                    categories=("deadlines", "grades"),
+                )
+            ] == ["grade_updated"]
+
     def test_embedded_token_value_never_reaches_disk(self, tmp_path):
         path = tmp_path / "cache.db"
         with CacheStore(path) as store:

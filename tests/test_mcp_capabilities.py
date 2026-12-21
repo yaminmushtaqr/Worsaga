@@ -12,6 +12,8 @@ text says so in its description.
 """
 
 import importlib
+import json
+import time
 
 import pytest
 from unittest.mock import patch
@@ -20,6 +22,7 @@ pytest.importorskip("mcp")
 
 from worsaga import mcp_server  # noqa: E402
 from worsaga.client import OTHERS_PERSONAL_FUNCTIONS  # noqa: E402
+from worsaga.sync import SYNC_CATEGORIES  # noqa: E402
 
 #: The signed-off default profile. Written out rather than derived, so a
 #: tool silently joining or leaving it is a test failure and not a diff
@@ -38,9 +41,9 @@ DEFAULT_PROFILE = {
     "list_courses",
     "search_course_content",
     "search_text",
-    # Local, no-network replay of data the user already chose to sync.
-    # Forums are outside the unattended collection default, so the feed
-    # is the user's own material unless they asked for more.
+    # Local, no-network replay of data the user already chose to sync,
+    # limited to the categories the profile includes: a foreground sync
+    # records forum discussions, and those need the forums capability.
     "get_changes",
 }
 
@@ -302,6 +305,292 @@ class TestAnnotations:
             for registered in server.mcp._tool_manager.list_tools()
         }
         assert annotations["search_text"].openWorldHint is True
+def _seed_change_feed(client, *, forum_events=6, extra=()):
+    """Record a feed for *client*'s account whose newest events are forum ones.
+
+    One event each for deadlines, files, and grades an hour ago, then
+    *forum_events* forum discussions in the last minute - more of them
+    than any small page, so a limit applied before the category filter
+    returns no permitted event at all. *extra* adds ``(category, title)``
+    rows newer still.
+    """
+    from worsaga.cache import CacheStore
+    from worsaga.principal import scope_key
+
+    scope = scope_key(client.base_url, client.verified_userid)
+    now = int(time.time())
+    own = [
+        ("deadlines", "new_deadline", "Problem Set 3"),
+        ("files", "new_file", "Week 4 slides"),
+        ("grades", "grade_updated", "Quiz 2"),
+    ]
+    with CacheStore() as store:
+        store.bind_principal(scope, client.verified_userid)
+        for offset, (category, kind, title) in enumerate(own):
+            store.record_change(
+                scope, category, f"{category}:1",
+                {"kind": kind, "title": title}, now=now - 3600 + offset,
+            )
+        for number in range(forum_events):
+            store.record_change(
+                scope, "forums", f"forum:{number}",
+                {
+                    "kind": "new_forum_discussion",
+                    "title": f"Thread {number}",
+                    "after": {"author": "A. Student"},
+                },
+                now=now - 60 + number,
+            )
+        for number, (category, title) in enumerate(extra):
+            store.record_change(
+                scope, category, f"{category}:extra:{number}",
+                {"kind": "something_new", "title": title}, now=now - 5 + number,
+            )
+
+
+class TestChangeReplayFollowsTheProfile:
+    """``get_changes`` is a default tool; what it replays is not all default.
+
+    A foreground ``worsaga sync`` records forum discussions unless told
+    otherwise. Replayed unfiltered, their subjects and authors reached a
+    host that had never been given the ``forums`` capability.
+    """
+
+    @pytest.fixture
+    def demo(self):
+        from worsaga.demo import DemoMoodleClient
+
+        return DemoMoodleClient()
+
+    def _changes(self, server, client, **kwargs):
+        with patch.object(server, "_get_client", return_value=client):
+            return server.get_changes(**kwargs)
+
+    def test_the_category_table_is_the_decided_one(self):
+        assert mcp_server.CHANGE_CATEGORY_CAPABILITIES == {
+            "deadlines": None,
+            "files": None,
+            "grades": None,
+            "forums": "forums",
+        }
+
+    def test_every_sync_category_has_a_decision(self):
+        """A category added to the sync has to be classified here too.
+
+        Until it is, it is withheld (see the next test); this is what
+        makes somebody notice.
+        """
+        assert set(mcp_server.CHANGE_CATEGORY_CAPABILITIES) == set(SYNC_CATEGORIES)
+
+    def test_every_capability_the_table_names_exists(self):
+        named = {
+            capability
+            for capability in mcp_server.CHANGE_CATEGORY_CAPABILITIES.values()
+            if capability is not None
+        }
+        assert named <= set(mcp_server.MCP_CAPABILITIES)
+
+    @pytest.mark.parametrize(
+        "granted,expected",
+        [
+            (set(), ("deadlines", "files", "grades")),
+            ({"forums"}, ("deadlines", "files", "grades", "forums")),
+            # Capabilities that read forums by another road do not turn
+            # the replay on: it follows the one named for the content.
+            ({"sync", "digest", "messages", "notifications", "materials",
+              "index"}, ("deadlines", "files", "grades")),
+            (set(mcp_server.MCP_CAPABILITIES),
+             ("deadlines", "files", "grades", "forums")),
+        ],
+    )
+    def test_visible_categories_follow_the_capabilities(self, granted, expected):
+        assert mcp_server.visible_change_categories(frozenset(granted)) == expected
+
+    def test_the_default_profile_replays_no_forum_event(self, server_with, demo):
+        server = server_with(None)
+        _seed_change_feed(demo)
+
+        events = self._changes(server, demo, since_days=30)
+
+        assert [event["category"] for event in events] == [
+            "grades", "files", "deadlines",
+        ]
+        rendered = json.dumps(events)
+        assert "Thread" not in rendered
+        assert "A. Student" not in rendered
+
+    def test_withheld_events_do_not_use_up_the_limit(self, server_with, demo):
+        """Six forum events are newer than anything the profile may show.
+
+        With the limit applied first, a page of two is two forum events,
+        and filtering those out answers with nothing.
+        """
+        server = server_with(None)
+        _seed_change_feed(demo, forum_events=6)
+
+        events = self._changes(server, demo, since_days=30, limit=2)
+
+        assert [event["title"] for event in events] == ["Quiz 2", "Week 4 slides"]
+
+    def test_forum_events_are_replayed_once_forums_is_granted(
+        self, server_with, demo,
+    ):
+        server = server_with("forums")
+        _seed_change_feed(demo, forum_events=2)
+
+        events = self._changes(server, demo, since_days=30)
+
+        assert [event["category"] for event in events] == [
+            "forums", "forums", "grades", "files", "deadlines",
+        ]
+        assert events[0]["title"] == "Thread 1"
+
+    @pytest.mark.parametrize("granted", ["sync", "digest", "sync,digest,index"])
+    def test_another_capability_does_not_unlock_them(
+        self, server_with, demo, granted,
+    ):
+        server = server_with(granted)
+        _seed_change_feed(demo, forum_events=2)
+
+        events = self._changes(server, demo, since_days=30)
+
+        assert {event["category"] for event in events} == {
+            "deadlines", "files", "grades",
+        }
+
+    def test_a_category_nobody_classified_is_withheld_under_every_profile(
+        self, server_with, demo,
+    ):
+        """Hidden until decided, not shown until somebody objects."""
+        server = server_with("all")
+        _seed_change_feed(
+            demo, forum_events=1, extra=[("office_hours", "Not classified")],
+        )
+
+        events = self._changes(server, demo, since_days=30)
+
+        assert {event["category"] for event in events} == set(SYNC_CATEGORIES)
+        assert "Not classified" not in json.dumps(events)
+        assert self._changes(server, demo, category="office_hours") == [{
+            "error": (
+                "unknown category 'office_hours'. Valid categories: "
+                "deadlines, files, grades, forums"
+            ),
+            "error_code": "invalid_categories",
+        }]
+
+    def test_asking_for_a_withheld_category_is_refused_by_name(
+        self, server_with, demo,
+    ):
+        """Not silently empty, and not served: the same answer a name that
+        is no category gets, saying which capability would change it."""
+        server = server_with(None)
+        _seed_change_feed(demo)
+
+        def _must_not_read(*args, **kwargs):
+            raise AssertionError("the cache was read for a withheld category")
+
+        with patch.object(server, "_replay_changes", _must_not_read):
+            result = self._changes(server, demo, category="forums")
+
+        assert len(result) == 1 and set(result[0]) == {"error", "error_code"}
+        assert result[0]["error_code"] == "invalid_categories"
+        assert result[0]["error_code"] in server.ERROR_CODES
+        message = result[0]["error"]
+        assert "'forums' capability" in message
+        assert "WORSAGA_MCP_CAPABILITIES" in message
+        assert message.endswith("Categories available: deadlines, files, grades")
+        assert "Thread" not in message
+
+    def test_asking_for_it_once_granted_returns_only_it(self, server_with, demo):
+        server = server_with("forums")
+        _seed_change_feed(demo, forum_events=3)
+
+        events = self._changes(server, demo, category="forums", since_days=30)
+
+        assert [event["title"] for event in events] == [
+            "Thread 2", "Thread 1", "Thread 0",
+        ]
+
+    def test_a_name_that_is_no_category_lists_only_what_is_offered(
+        self, server_with, demo,
+    ):
+        server = server_with(None)
+        result = self._changes(server, demo, category="bogus")
+        assert result == [{
+            "error": (
+                "unknown category 'bogus'. Valid categories: "
+                "deadlines, files, grades"
+            ),
+            "error_code": "invalid_categories",
+        }]
+
+    def test_a_category_name_is_matched_the_way_sync_matches_it(
+        self, server_with, demo,
+    ):
+        server = server_with(None)
+        _seed_change_feed(demo)
+        events = self._changes(server, demo, category=" Grades ", since_days=30)
+        assert [event["title"] for event in events] == ["Quiz 2"]
+
+    def test_the_command_line_replay_is_not_filtered(
+        self, server_with, demo, capsys,
+    ):
+        """``worsaga changes`` is a person at the keyboard reading their
+        own cache; the capability profile is about what an agent is given."""
+        from worsaga.cli import main
+
+        server_with(None)
+        _seed_change_feed(demo, forum_events=2)
+
+        main(["--demo", "--json", "changes", "--since", "30d"])
+        replayed = json.loads(capsys.readouterr().out)
+
+        assert [event["category"] for event in replayed] == [
+            "forums", "forums", "grades", "files", "deadlines",
+        ]
+
+    def test_it_agrees_with_the_command_line_on_what_both_may_show(
+        self, server_with, demo,
+    ):
+        """The two replays are one read with one difference, and stay so."""
+        from worsaga.sync import get_recent_changes
+
+        server = server_with(None)
+        _seed_change_feed(demo)
+
+        from_cli = get_recent_changes(
+            demo.base_url, since_days=30, principal=demo.verified_userid,
+        )
+        assert self._changes(server, demo, since_days=30) == [
+            event for event in from_cli if event["category"] != "forums"
+        ]
+
+    def test_feedback_text_is_never_replayed(self, server_with, demo):
+        """A grade event recorded with the words in it loses them on the way out."""
+        from worsaga.cache import CacheStore
+        from worsaga.principal import scope_key
+
+        server = server_with(None)
+        scope = scope_key(demo.base_url, demo.verified_userid)
+        with CacheStore() as store:
+            store.bind_principal(scope, demo.verified_userid)
+            store.record_change(
+                scope, "grades", "101:9",
+                {
+                    "kind": "grade_updated",
+                    "title": "Essay 1",
+                    "before": {"grade": "58", "feedback": "Thin on evidence."},
+                    "after": {"grade": "64", "feedback": "Much improved."},
+                },
+                now=int(time.time()),
+            )
+
+        events = self._changes(server, demo)
+
+        assert [event["title"] for event in events] == ["Essay 1"]
+        assert events[0]["after"] == {"grade": "64"}
+        assert "improved" not in json.dumps(events)
 
 
 class TestInputCaps:
@@ -398,12 +687,21 @@ class TestInputCaps:
             mcp_server.build_search_index(max_files=10**6)
         assert seen["max_files"] == INDEX_MAX_FILES_PER_RUN
 
-    def test_changes_limit_is_bounded(self):
+    @pytest.mark.parametrize(
+        "since_days,limit,expected",
+        [
+            (10**9, 10**9, (mcp_server.MAX_SINCE_DAYS, mcp_server.MAX_CHANGES)),
+            (-4, -4, (0, 1)),
+            (0, 0, (0, 1)),
+            ("soon", None, (7, mcp_server.MAX_CHANGES)),
+        ],
+    )
+    def test_changes_window_and_limit_are_bounded(
+        self, since_days, limit, expected,
+    ):
         seen = {}
 
-        def _capture(
-            site, *, since_days=7, category=None, limit=0, principal=None,
-        ):
+        def _capture(site, *, since_days, categories, limit, principal):
             seen.update(since_days=since_days, limit=limit)
             return []
 
@@ -411,11 +709,10 @@ class TestInputCaps:
             base_url = "https://moodle.example.edu"
             verified_userid = None
 
-        with patch.object(mcp_server, "_get_recent_changes", _capture), \
+        with patch.object(mcp_server, "_replay_changes", _capture), \
                 patch.object(mcp_server, "_get_client", return_value=_Client()):
-            mcp_server.get_changes(since_days=10**9, limit=10**9)
-        assert seen["since_days"] == mcp_server.MAX_SINCE_DAYS
-        assert seen["limit"] == mcp_server.MAX_CHANGES
+            mcp_server.get_changes(since_days=since_days, limit=limit)
+        assert (seen["since_days"], seen["limit"]) == expected
 
     def test_a_non_numeric_argument_falls_back_to_the_default(self):
         assert mcp_server._bounded(
