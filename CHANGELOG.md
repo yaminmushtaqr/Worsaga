@@ -79,10 +79,12 @@ changes what a script or an MCP host sees.
   candidate lists are bounded and say how many were left out
   (`candidates_omitted`). A failed MCP session ends with a redacted
   `RuntimeError` ("the MCP server stopped: ...").
-- **Exit codes.** `worsaga index` exits 1 when nothing could be indexed;
-  `worsaga watch --cycles N` exits 1 when no cycle succeeded; `auto-sync
-  install` and `remove` exit non-zero when the scheduler did not do what
-  was asked. A partial sync still exits 0.
+- **Exit codes.** `worsaga index` exits 1 when no course's contents could
+  be fetched, or the index refused the write (files that fail to extract
+  are counted, not fatal); `worsaga watch --cycles N` exits 1 when at
+  least one cycle failed and none succeeded (skipped cycles count for
+  neither); `auto-sync install` and `remove` exit non-zero when the
+  scheduler did not do what was asked. A partial sync still exits 0.
 - **Auto-sync.** A scheduled sync installed by an older version is flagged
   by `worsaga auto-sync status` as needing a reinstall (it now schedules
   the Python that installed it). `auto-sync install` and `remove` are
@@ -125,8 +127,8 @@ changes what a script or an MCP host sees.
   link or does not parse, reports a credential-store entry it could not
   find or remove instead of claiming success, and refuses when a copy of
   the token would stay in another field of the config. Feedback text you
-  kept with `--store-feedback` is cache data: logout leaves it and
-  `purge --cache` removes it.
+  kept with `--store-feedback` is cache data: logout leaves it, and
+  `purge --cache --yes` removes it.
 - **Optional credential-store storage: the `secure` extra.** With
   `pip install "worsaga[secure]"` (or any `keyring` installed alongside),
   `worsaga setup` keeps the token in the operating system's credential
@@ -222,7 +224,8 @@ changes what a script or an MCP host sees.
   pages could not be read is indexed with a warning naming it. A malformed
   contents reply, or a file entry without a link, is a failed course whose
   existing documents are kept. Names with invalid Unicode no longer abort;
-  searching an existing index no longer writes to it; a file refused before
+  searching an index already in the current format no longer writes to it
+  (an older one is upgraded once, as any open does); a file refused before
   any request no longer uses up the download budget. `extract` no longer
   downloads a file it cannot read.
 - **Sync.** A malformed course list, forum listing or discussion reply fails

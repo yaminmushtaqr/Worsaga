@@ -51,7 +51,7 @@ left in a shell history, or read off a shared machine:
    older rows no account can be shown to own, need `--all-accounts` and
    `--quarantined` as well). Feedback text you chose to keep with
    `--store-feedback` is in the cache, not the configuration, so `logout`
-   leaves it and `purge --cache` removes it. Every path is in
+   leaves it and `purge --cache --yes` removes it. Every path is in
    [What Worsaga stores](README.md#what-worsaga-stores) in the README, and
    `worsaga config` prints where each one is on your machine.
 3. **Report it privately** — via the Security tab, as above — if you think

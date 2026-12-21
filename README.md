@@ -1340,8 +1340,9 @@ What that does and does not do:
   goes with it, so a cache you keep afterwards confirms nothing about the
   feedback it once saw; set up again and keep that cache, and its graded
   items with feedback are reported as updated once. Feedback text you chose
-  to keep with `--store-feedback` is cache data, not configuration: it
-  stays in the cache until `purge --cache` removes it. An entry for
+  to keep with `--store-feedback` is cache data, not configuration: logout
+  leaves it, and `purge --cache --yes` removes it (a later grades sync
+  without `--store-feedback` also replaces it with the digest). An entry for
   another site or account is left alone. If the config file says the
   token is in the credential store and the store cannot be reached, or
   has no such entry, logout says so and exits 1, and the file keeps saying
