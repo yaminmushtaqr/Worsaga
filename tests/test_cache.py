@@ -2,8 +2,12 @@
 
 import hashlib
 import json
+import os
 import sqlite3
-from pathlib import Path
+import stat
+import subprocess
+import sys
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pytest
 
@@ -733,6 +737,345 @@ class TestNewerCacheIsLeftAsItWasFound:
             store._conn.execute("DROP TABLE changes")
             with pytest.raises(sqlite3.OperationalError):
                 store.get_changes(self.SCOPE)
+
+
+def _fail_the_first_marker_read(monkeypatch):
+    """Make one read of the version marker fail, on whichever connection.
+
+    The read is refused by SQLite itself, through an authorizer, so the
+    code under test meets a real ``sqlite3.Error`` from a real statement
+    and every statement after it works. That is the shape of a lock that
+    clears a moment later, without the waiting.
+    """
+    real = sqlite3.connect
+    spent = []
+
+    def authorizer(action, table, column, database, source):
+        if (
+            action == sqlite3.SQLITE_READ and table == "meta"
+            and column == "value" and not spent
+        ):
+            spent.append(True)
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    def connect(*args, **kwargs):
+        conn = real(*args, **kwargs)
+        conn.set_authorizer(authorizer)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    return spent
+
+
+def _crash_inside_a_write(path, statement):
+    """Leave *path* as a process killed inside a write transaction does.
+
+    Enough is written to spill SQLite's page cache into the file, so the
+    journal left behind is one the next opener has to roll back.
+    """
+    script = (
+        "import os, sqlite3, sys\n"
+        "conn = sqlite3.connect(sys.argv[1], isolation_level=None)\n"
+        "conn.execute('PRAGMA cache_size = 5')\n"
+        "conn.execute('BEGIN IMMEDIATE')\n"
+        "conn.execute('CREATE TABLE filler (x TEXT)')\n"
+        "conn.executemany('INSERT INTO filler VALUES (?)',"
+        " [('a' * 500,)] * 2000)\n"
+        "conn.execute(sys.argv[2])\n"
+        "os._exit(0)\n"
+    )
+    subprocess.run(
+        [sys.executable, "-c", script, str(path), statement], check=True,
+    )
+    assert Path(f"{path}-journal").exists()
+
+
+def _mode(path):
+    return stat.S_IMODE(os.stat(path).st_mode)
+
+
+class TestAMarkerThatCouldNotBeReadIsNotAnAnswer:
+    """ "Could not look" used to be read as "nothing newer here".
+
+    Every failure to read the version marker came back as "no version",
+    which is what an uninitialised file answers, so a store a newer
+    Worsaga had written was given this build's tables whenever the read
+    happened to fail.
+    """
+
+    SCOPE = scope_key("https://moodle.example.com", 41)
+
+    def test_a_failed_read_does_not_open_the_cache_for_writing(
+        self, tmp_path, monkeypatch,
+    ):
+        from worsaga.cache import StoreRefusedError, StoreUnreadableError
+
+        path = tmp_path / "cache.db"
+        _newer_cache(path, with_tables=False)
+        digest, tables = _digest(path), _tables(path)
+
+        spent = _fail_the_first_marker_read(monkeypatch)
+        with pytest.raises(StoreUnreadableError) as exc:
+            CacheStore(path)
+        monkeypatch.undo()
+
+        assert spent, "the read was never attempted"
+        assert isinstance(exc.value, StoreRefusedError)
+        assert "could not be read" in str(exc.value)
+        assert str(path) in str(exc.value)
+        assert _tables(path) == tables
+        assert _digest(path) == digest
+
+    def test_the_preflight_refuses_instead_of_waving_the_run_through(
+        self, tmp_path, monkeypatch,
+    ):
+        from worsaga.cache import write_refusal
+
+        path = tmp_path / "cache.db"
+        _newer_cache(path, with_tables=False)
+        _fail_the_first_marker_read(monkeypatch)
+        refusal = write_refusal(path)
+        assert refusal is not None and "could not be read" in refusal
+        # The failure was the one read; nothing is wrong with the file.
+        assert "newer Worsaga" in write_refusal(path)
+
+    def test_a_file_that_is_not_a_database_refuses(self, tmp_path):
+        from worsaga.cache import StoreUnreadableError, write_refusal
+
+        path = tmp_path / "cache.db"
+        path.write_bytes(b"this is not a database, " * 64)
+        before = path.read_bytes()
+
+        assert "could not be read" in write_refusal(path)
+        with pytest.raises(StoreUnreadableError):
+            CacheStore(path)
+        assert path.read_bytes() == before
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["cache.db"]
+
+    def test_something_that_is_not_a_file_is_not_a_cache_that_is_not_there(
+        self, tmp_path,
+    ):
+        from worsaga.cache import (
+            StoreUnreadableError,
+            stored_schema_version,
+            write_refusal,
+        )
+
+        path = tmp_path / "cache.db"
+        path.mkdir()
+        with pytest.raises(StoreUnreadableError):
+            stored_schema_version(path)
+        assert "could not be read" in write_refusal(path)
+
+    def test_a_path_that_cannot_be_inspected_refuses(
+        self, tmp_path, monkeypatch,
+    ):
+        from worsaga.cache import write_refusal
+
+        path = tmp_path / "cache.db"
+        real = os.stat
+
+        def _stat(target, *args, **kwargs):
+            if Path(target) == path:
+                raise PermissionError(13, "Permission denied", str(target))
+            return real(target, *args, **kwargs)
+
+        monkeypatch.setattr(os, "stat", _stat)
+        refusal = write_refusal(path)
+        assert refusal is not None and "Permission denied" in refusal
+
+    def test_a_status_read_of_such_a_cache_still_just_says_unknown(
+        self, tmp_path,
+    ):
+        path = tmp_path / "cache.db"
+        path.mkdir()
+        assert read_last_sync_at("https://moodle.example.com", path) is None
+
+    def test_a_file_swapped_in_after_the_first_look_is_not_written(
+        self, tmp_path, monkeypatch,
+    ):
+        """The marker is read again under the lock that guards creation."""
+        from worsaga import cache as cache_module
+
+        path = tmp_path / "cache.db"
+        real = cache_module.ensure_private_file
+
+        def _swap(target, *args, **kwargs):
+            # After the look that found nothing there, before the store's
+            # own connection: another Worsaga creates the file first.
+            _newer_cache(target, with_tables=False)
+            return real(target, *args, **kwargs)
+
+        monkeypatch.setattr(cache_module, "ensure_private_file", _swap)
+        with CacheStore(path) as store:
+            assert store.refuses_writes is not None
+            with pytest.raises(sqlite3.OperationalError):
+                store._conn.execute("CREATE TABLE intruder (x)")
+        assert "items" not in _tables(path)
+        assert "intruder" not in _tables(path)
+
+    def test_a_crashed_write_does_not_lock_the_cache_out_for_good(
+        self, tmp_path,
+    ):
+        """One failure a read-only look cannot get past, and a writer can.
+
+        Refusing here would be refusing for ever: nothing but a writable
+        open rolls the journal back, and every open starts with the look.
+        """
+        from worsaga.cache import (
+            StoreUnreadableError,
+            stored_schema_version,
+            write_refusal,
+        )
+
+        path = tmp_path / "cache.db"
+        with CacheStore(path) as store:
+            store.record_sync_run(self.SCOPE, 1, 2, {})
+        _crash_inside_a_write(
+            path, "UPDATE meta SET value = '99' WHERE key = 'schema_version'",
+        )
+        with pytest.raises(StoreUnreadableError) as exc:
+            stored_schema_version(path)
+        assert exc.value.needs_writable_open
+
+        assert write_refusal(path) is None
+        with CacheStore(path) as store:
+            assert store.refuses_writes is None
+            assert store.last_sync_at(self.SCOPE) == 2
+        assert "filler" not in _tables(path)
+        assert not Path(f"{path}-journal").exists()
+        assert write_refusal(path) is None
+
+    def test_a_newer_cache_that_crashed_is_recovered_and_still_refused(
+        self, tmp_path,
+    ):
+        path = tmp_path / "cache.db"
+        _newer_cache(path, with_tables=False)
+        tables = _tables(path)
+        _crash_inside_a_write(
+            path, "UPDATE meta SET value = '1' WHERE key = 'schema_version'",
+        )
+
+        with CacheStore(path) as store:
+            assert store.refuses_writes is not None
+            assert "newer Worsaga" in store.refuses_writes
+        assert _tables(path) == tables
+
+    def test_a_locked_cache_is_not_blamed_on_its_format(
+        self, tmp_path, monkeypatch,
+    ):
+        """Only a missing table is a statement about a newer format."""
+        from worsaga import cache as cache_module
+        from worsaga.cache import StoreRefusedError
+
+        path = tmp_path / "cache.db"
+        _newer_cache(path, with_tables=True)
+        monkeypatch.setattr(cache_module, "_BUSY_TIMEOUT_MS", 0)
+        with CacheStore(path) as store:
+            holder = sqlite3.connect(path, isolation_level=None, timeout=0)
+            try:
+                holder.execute("BEGIN EXCLUSIVE")
+                with pytest.raises(sqlite3.OperationalError) as exc:
+                    store.get_items(self.SCOPE, "files")
+            finally:
+                holder.close()
+            assert not isinstance(exc.value, StoreRefusedError)
+            assert "locked" in str(exc.value)
+            # And the read works again once the other process is done.
+            assert store.get_items(self.SCOPE, "files") == {}
+
+
+class TestANewerCacheIsNotTouchedBeforeItIsRead:
+    """The file was re-permissioned and opened for writing, then checked."""
+
+    def test_its_permissions_are_left_as_they_were(self, tmp_path):
+        path = tmp_path / "cache.db"
+        _newer_cache(path, with_tables=True)
+        os.chmod(path, stat.S_IREAD)
+        mode = _mode(path)
+        try:
+            with CacheStore(path) as store:
+                assert store.refuses_writes is not None
+                assert store.known_scopes() == set()
+            assert _mode(path) == mode
+        finally:
+            os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+    @pytest.mark.parametrize("mode", [0o644, 0o640, 0o400])
+    def test_every_permission_bit_survives(self, tmp_path, mode):
+        path = tmp_path / "cache.db"
+        _newer_cache(path, with_tables=False)
+        os.chmod(path, mode)
+        directory = _mode(tmp_path)
+        with CacheStore(path) as store:
+            assert store.refuses_writes is not None
+        assert _mode(path) == mode
+        assert _mode(tmp_path) == directory
+
+    @pytest.mark.parametrize("with_tables", [True, False])
+    def test_nothing_appears_beside_it(self, tmp_path, with_tables):
+        path = tmp_path / "cache.db"
+        _newer_cache(path, with_tables=with_tables)
+        with CacheStore(path) as store:
+            assert store.bind_principal(scope_key("https://m.invalid", 4), 4) is False
+            assert sorted(p.name for p in tmp_path.iterdir()) == ["cache.db"]
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["cache.db"]
+
+    def test_it_is_held_on_a_connection_that_cannot_write(self, tmp_path):
+        path = tmp_path / "cache.db"
+        _newer_cache(path, with_tables=True)
+        digest = _digest(path)
+        with CacheStore(path) as store:
+            with pytest.raises(sqlite3.OperationalError) as exc:
+                store._conn.execute("INSERT INTO meta VALUES ('k', 'v')")
+            assert "readonly" in str(exc.value)
+        assert _digest(path) == digest
+
+    def test_an_ordinary_cache_is_still_tightened_and_writable(self, tmp_path):
+        path = tmp_path / "cache.db"
+        with CacheStore(path):
+            pass
+        os.chmod(path, stat.S_IREAD | stat.S_IWRITE | stat.S_IRGRP | stat.S_IROTH)
+        with CacheStore(path) as store:
+            assert store.refuses_writes is None
+            store.record_sync_run("scope", 1, 2, {})
+        if os.name != "nt":
+            assert _mode(path) == 0o600
+
+
+class TestTheReadOnlyLookFindsTheFile:
+    @pytest.mark.parametrize("path, uri", [
+        (PureWindowsPath(r"\\server\share\dir\cache.db"),
+         "file:////server/share/dir/cache.db?mode=ro"),
+        (PureWindowsPath(r"C:\data\cache.db"),
+         "file:///C:/data/cache.db?mode=ro"),
+        (PurePosixPath("/var/data/cache#1 a.db"),
+         "file:///var/data/cache%231%20a.db?mode=ro"),
+    ])
+    def test_the_uri_sqlite_is_given(self, path, uri):
+        """A UNC server went into the authority, which SQLite refuses."""
+        from worsaga.cache import _read_only_uri
+
+        assert _read_only_uri(path) == uri
+
+    @pytest.mark.skipif(os.name != "nt", reason="UNC paths are a Windows thing")
+    def test_a_real_unc_path_is_read(self, tmp_path):
+        from worsaga.cache import stored_schema_version, write_refusal
+
+        path = tmp_path / "cache.db"
+        _newer_cache(path, with_tables=False)
+        local = path.resolve()
+        unc = Path(f"\\\\127.0.0.1\\{local.drive[0]}$" + str(local)[2:])
+        try:
+            reachable = unc.is_file()
+        except OSError:
+            reachable = False
+        if not reachable:
+            pytest.skip("this machine does not expose an administrative share")
+        assert stored_schema_version(unc) == 99
+        assert "newer Worsaga" in write_refusal(unc)
 
 
 class TestRowKeysAreSanitized:

@@ -11,6 +11,7 @@ from worsaga.client import MoodleWriteAttemptError
 from worsaga.demo import DemoMoodleClient
 from worsaga.principal import scope_key
 from worsaga.textindex import (
+    TextIndexError,
     TextIndexStore,
     build_text_index,
     default_index_path,
@@ -784,6 +785,176 @@ class TestBuildOutcome:
         assert result["budget_exhausted"] is True
         assert result["outcome"] == "success"
         assert result["courses_failed"] == 0
+
+
+def _newer_index(path, *, with_tables):
+    """An index as a later Worsaga might leave it."""
+    if with_tables:
+        with TextIndexStore(path):
+            pass
+    conn = sqlite3.connect(path, isolation_level=None)
+    try:
+        if with_tables:
+            conn.execute(
+                "UPDATE meta SET value = '99' WHERE key = 'schema_version'",
+            )
+        else:
+            conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+            conn.execute("INSERT INTO meta VALUES ('schema_version', '99')")
+    finally:
+        conn.close()
+
+
+def _file_digest(path):
+    import hashlib
+
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+class _CountingIndexClient(_MutableClient):
+    """Counts every call that would have been a request to Moodle."""
+
+    def __init__(self):
+        super().__init__()
+        self.requests = 0
+
+    def __getattribute__(self, name):
+        if name.startswith("get_") or name == "download_file":
+            object.__setattr__(
+                self, "requests", object.__getattribute__(self, "requests") + 1,
+            )
+        return object.__getattribute__(self, name)
+
+
+class TestAnIndexThatCouldNotBeReadIsNotWritten:
+    """The index's half of the same rule the cache follows."""
+
+    def test_a_failed_marker_read_does_not_open_the_index_for_writing(
+        self, index_path, monkeypatch,
+    ):
+        from worsaga.textindex import IndexUnreadableError
+
+        _newer_index(index_path, with_tables=False)
+        digest = _file_digest(index_path)
+        real = sqlite3.connect
+        spent = []
+
+        def authorizer(action, table, column, database, source):
+            if (
+                action == sqlite3.SQLITE_READ and table == "meta"
+                and column == "value" and not spent
+            ):
+                spent.append(True)
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        def connect(*args, **kwargs):
+            conn = real(*args, **kwargs)
+            conn.set_authorizer(authorizer)
+            return conn
+
+        monkeypatch.setattr(sqlite3, "connect", connect)
+        with pytest.raises(IndexUnreadableError) as exc:
+            TextIndexStore(index_path)
+        monkeypatch.undo()
+
+        assert spent
+        assert isinstance(exc.value, TextIndexError)
+        assert "could not be read" in str(exc.value)
+        assert _file_digest(index_path) == digest
+
+    def test_no_request_is_made_for_an_index_nobody_could_read(
+        self, index_path,
+    ):
+        index_path.write_bytes(b"this is not a database, " * 64)
+        before = index_path.read_bytes()
+
+        client = _CountingIndexClient()
+        result = build_text_index(client, index_path=index_path)
+
+        assert client.requests == 0
+        assert result["outcome"] == "failed"
+        assert result["failure_reason"] == "write_refused"
+        assert result["write_refused"] is True
+        assert [w for w in result["warnings"] if "could not be read" in w]
+        assert index_path.read_bytes() == before
+
+    def test_an_index_that_went_unreadable_after_the_look_is_an_outcome(
+        self, index_path, monkeypatch,
+    ):
+        from worsaga import textindex
+        from worsaga.textindex import IndexUnreadableError
+
+        def _unreadable(path=None):
+            raise IndexUnreadableError(
+                "the search index could not be read (database is locked)"
+            )
+
+        monkeypatch.setattr(textindex, "TextIndexStore", _unreadable)
+        result = build_text_index(_MutableClient(), index_path=index_path)
+        assert result["outcome"] == "failed"
+        assert result["failure_reason"] == "write_refused"
+        assert [w for w in result["warnings"] if "database is locked" in w]
+
+    def test_a_refused_build_does_not_create_the_index_it_was_refused(
+        self, index_path,
+    ):
+        """Opening a store creates it; a build told no must not open one."""
+        client = _CountingIndexClient()
+        result = build_text_index(
+            client, index_path=index_path, refusal="somebody said no",
+        )
+        assert client.requests == 0
+        assert result["outcome"] == "failed"
+        assert result["write_refused"] is True
+        assert result["warnings"] == ["nothing was indexed: somebody said no"]
+        assert result["index_path"] == str(index_path)
+        assert not index_path.exists()
+
+    def test_a_refused_build_leaves_a_newer_index_and_its_folder_alone(
+        self, index_path,
+    ):
+        _newer_index(index_path, with_tables=True)
+        digest = _file_digest(index_path)
+        result = build_text_index(_CountingIndexClient(), index_path=index_path)
+        assert result["write_refused"] is True
+        assert _file_digest(index_path) == digest
+        assert [p.name for p in index_path.parent.iterdir()] == [index_path.name]
+
+    def test_a_newer_index_keeps_its_permissions(self, index_path):
+        import os
+        import stat
+
+        _newer_index(index_path, with_tables=True)
+        os.chmod(index_path, stat.S_IREAD)
+        mode = stat.S_IMODE(os.stat(index_path).st_mode)
+        try:
+            with TextIndexStore(index_path) as store:
+                assert store.refuses_writes is not None
+                assert store.search(SCOPE, "anything") == []
+                with pytest.raises(sqlite3.OperationalError):
+                    store._conn.execute("INSERT INTO meta VALUES ('k', 'v')")
+            assert stat.S_IMODE(os.stat(index_path).st_mode) == mode
+        finally:
+            os.chmod(index_path, stat.S_IREAD | stat.S_IWRITE)
+
+    def test_a_search_that_fails_is_not_blamed_on_the_format(self, index_path):
+        """Only a missing table is a statement about a newer format."""
+        build_text_index(_MutableClient(), index_path=index_path)
+        conn = sqlite3.connect(index_path, isolation_level=None)
+        try:
+            conn.execute(
+                "UPDATE meta SET value = '99' WHERE key = 'schema_version'",
+            )
+        finally:
+            conn.close()
+        with TextIndexStore(index_path) as store:
+            assert store.refuses_writes is not None
+            assert store.search(SCOPE, "gradient")
+            with pytest.raises(TextIndexError) as exc:
+                store.search(SCOPE, "grad\x00ient")
+        assert "search failed" in str(exc.value)
+        assert "newer Worsaga" not in str(exc.value)
 
 
 #: Shaped like a Moodle token; assembled so the literal is not in this file.

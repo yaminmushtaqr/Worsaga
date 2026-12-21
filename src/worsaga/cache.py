@@ -51,10 +51,13 @@ cache a newer Worsaga wrote is the one case where writing is refused
 outright, because there the migrations stood down over what the rows
 mean and a sync would be making that same guess. That is decided by
 reading the version marker and nothing else, **before** this build
-creates a table, records a version, or migrates a row: see
-:func:`stored_schema_version`, which :func:`write_refusal` also uses to
-answer the question without opening the store at all, so a sync can ask
-before it makes a single request.
+creates a table, records a version, tightens a permission or migrates a
+row: see :func:`stored_schema_version`, which :func:`write_refusal` also
+uses to answer the question without opening the store at all, so a sync
+can ask before it makes a single request. A marker that could not be
+read is not an answer in either direction: nothing is written and the
+caller is told (:class:`StoreUnreadableError`). See :func:`_open_store`
+for the order, and for the one failure only a writable open can cure.
 
 On POSIX the cache file is created owner-only (0600) *before* SQLite
 opens it, so the database and its rollback journal are private from the
@@ -74,8 +77,9 @@ import json
 import logging
 import os
 import sqlite3
+import stat
 import time
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any, Callable
 
 import platformdirs
@@ -102,7 +106,7 @@ from worsaga.principal import (
     scopes_for_origin,
 )
 from worsaga.redact import redact_text
-from worsaga.secureio import ensure_private_file
+from worsaga.secureio import _refuse_unsafe_destination, ensure_private_file
 
 logger = logging.getLogger(__name__)
 
@@ -185,6 +189,28 @@ _NEWER_SCHEMA_UNREADABLE = (
 )
 
 
+#: What a caller is told when a cache's version marker could not be read
+#: at all. Formatted with the file's path and the reason SQLite or the
+#: operating system gave.
+_UNREADABLE_STORE = (
+    "the sync cache at {path} could not be read ({reason}), so this build "
+    "cannot tell which Worsaga wrote it and has not written to it. If "
+    "another Worsaga command is running, let it finish and try again; if "
+    "this keeps happening the file is damaged - delete it and run 'worsaga "
+    "sync' to rebuild it."
+)
+
+#: How long a connection waits for another process's lock, in
+#: milliseconds, before the statement fails. One number for the look at
+#: the version marker and for the store's own connection.
+_BUSY_TIMEOUT_MS = 10_000
+
+#: SQLite's primary result code for "this connection may not write". The
+#: extended codes that share it are what a read-only connection reports
+#: when the file needs a writer before anything can read it.
+_SQLITE_READONLY = 8
+
+
 class StoreRefusedError(RuntimeError):
     """Raised when a store a newer Worsaga wrote is asked for too much.
 
@@ -196,49 +222,106 @@ class StoreRefusedError(RuntimeError):
     """
 
 
-def _open_read_only(path: Path) -> sqlite3.Connection | None:
-    """Open an existing database with ``mode=ro``, or return None.
+class StoreUnreadableError(StoreRefusedError):
+    """Raised when a store's version marker could not be read at all.
 
-    Never creates anything: a missing file, a path SQLite cannot turn
-    into a URI, and a file it cannot open all answer None.
+    Not a store with no marker, which is simply one nothing has
+    initialised yet. Here the read itself failed — a lock that outlasted
+    the wait, an I/O error, a file that is not a database — so nothing is
+    known about the file, and "nothing is known" must never be taken for
+    "safe to write into".
+
+    ``reason`` is the failure in SQLite's or the operating system's own
+    words. ``needs_writable_open`` marks the one failure a read-only look
+    cannot get past and a writable connection can: a transaction a
+    crashed process left half-finished, which SQLite rolls back for the
+    first connection allowed to. See :func:`_open_store`.
     """
-    if not path.is_file():
-        return None
-    # as_uri() percent-encodes '#', '%', spaces, etc. and renders UNC
-    # paths correctly — exactly the encoding SQLite's URI parser
-    # decodes. Hand-built URIs truncated at '#' and silently created a
-    # new database, breaking the read-only contract.
+
+    def __init__(
+        self, message: str, *, reason: str = "",
+        needs_writable_open: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.needs_writable_open = needs_writable_open
+
+
+def _read_only_uri(path: PurePath) -> str:
+    """Return the SQLite URI that opens *path* with ``mode=ro``.
+
+    ``as_uri()`` percent-encodes ``#``, ``%``, spaces and the rest in
+    exactly the encoding SQLite's URI parser decodes; a hand-built URI
+    was cut short at ``#`` and silently created a new database. The one
+    thing it gets wrong for SQLite is a UNC path, whose server it puts in
+    the URI's authority (``file://server/share/cache.db``). SQLite
+    accepts no authority but ``localhost`` and wants the whole UNC path
+    in the path component, which is four slashes.
+    """
+    uri = path.as_uri()
+    if not uri.startswith("file:///"):
+        uri = "file:////" + uri[len("file://"):]
+    return uri + "?mode=ro"
+
+
+def _open_read_only(path: Path) -> sqlite3.Connection | None:
+    """Open an existing database with ``mode=ro``; None if there is none.
+
+    Never creates anything. Only a file that is not there answers None:
+    a path that cannot be inspected, resolved or turned into a URI
+    raises, as does one that exists and is not a regular file, because
+    "could not look" is a different answer from "nothing there" and the
+    callers that decide whether to write must not confuse the two.
+    """
     try:
-        uri = path.resolve().as_uri() + "?mode=ro"
-    except ValueError:
+        info = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
         return None
-    try:
-        return sqlite3.connect(uri, uri=True)
-    except sqlite3.Error:
-        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError(f"'{path}' exists and is not a regular file")
+    return sqlite3.connect(
+        _read_only_uri(path.resolve()), uri=True,
+        timeout=_BUSY_TIMEOUT_MS / 1000, isolation_level=None,
+    )
 
 
 def _stored_version(conn: sqlite3.Connection, key: str) -> int | None:
     """Return the integer stored under *key* in ``meta``, reading only.
 
-    None for anything that is not a readable integer: no ``meta`` table
-    (a database nothing has initialised yet), no such row, a value that
-    is not a number, or a file SQLite cannot read. Deliberately one
-    answer for all of them — see :meth:`CacheStore._schema_is_newer` for
-    why "cannot tell" must not be read as "newer".
+    None means nothing has recorded one: no ``meta`` table (a database
+    nothing has initialised yet), no such row, or a value that is not a
+    number. That last one is deliberately not "newer": it means an old or
+    hand-edited store, and standing the migrations down on it for ever
+    would strand the privacy work they exist to do.
+
+    A read that *fails* is not any of those and is not answered here: the
+    ``sqlite3.Error`` is raised. A locked database, an I/O error and a
+    file that is not a database used to come back as None too, which let
+    a caller that could not see the marker go on to create tables in a
+    store a newer Worsaga had written.
     """
-    try:
-        row = conn.execute(
-            "SELECT value FROM meta WHERE key = ?", (key,),
-        ).fetchone()
-    except sqlite3.Error:
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'"
+    ).fetchone() is None:
         return None
+    row = conn.execute(
+        "SELECT value FROM meta WHERE key = ?", (key,),
+    ).fetchone()
     if row is None:
         return None
     try:
         return int(str(row[0]).strip())
     except (TypeError, ValueError):
         return None
+
+
+def _needs_writable_open(exc: BaseException) -> bool:
+    """Whether *exc* is a read-only connection asking for a writer."""
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None:
+        return code & 0xFF == _SQLITE_READONLY
+    # Python 3.10 does not expose the code; the message is SQLite's own.
+    return "readonly database" in str(exc).lower()
 
 
 def stored_schema_version(path: str | Path) -> int | None:
@@ -253,16 +336,138 @@ def stored_schema_version(path: str | Path) -> int | None:
     at all against such a store — a network fan-out whose results would
     have nowhere to go.
 
+    None for a store that is not there, or that records no version.
+    Raises :class:`StoreUnreadableError` when the marker could not be
+    read: that is not an answer, and no caller may treat it as one.
+
     Shared with :mod:`worsaga.textindex`, whose database keeps its
     version in the same table under the same key.
     """
-    conn = _open_read_only(Path(path))
-    if conn is None:
-        return None
+    target = Path(path)
     try:
-        return _stored_version(conn, "schema_version")
-    finally:
-        conn.close()
+        conn = _open_read_only(target)
+        if conn is None:
+            return None
+        try:
+            return _stored_version(conn, "schema_version")
+        finally:
+            conn.close()
+    except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+        reason = str(exc) or type(exc).__name__
+        raise StoreUnreadableError(
+            f"the store at {target} could not be read: {reason}",
+            reason=reason,
+            needs_writable_open=_needs_writable_open(exc),
+        ) from exc
+
+
+def _open_store(
+    path: Path, known_version: int,
+) -> tuple[sqlite3.Connection, bool]:
+    """Open the store at *path* for this build: ``(connection, newer)``.
+
+    Shared by both stores, and the order is the point of it.
+
+    *newer* is a forward-compatibility guard, not a special case for any
+    one format. Everything the migrations do is a rewrite — scrubbing a
+    payload re-encodes it, deleting an unreadable one destroys it, the
+    keying pass moves rows between keys — and so is every row a sync or
+    an index build adds. All of it assumes the rows mean what this build
+    thinks they mean, and against a store a later Worsaga wrote that
+    assumption is exactly what is missing, so nothing is touched at all.
+
+    The version marker is read first, through a read-only connection,
+    **before** the file's permissions are tightened and before SQLite is
+    given a connection that could write. A store a newer Worsaga wrote
+    (*newer* is True) stays on a read-only connection for as long as it
+    is open: it is found exactly as it was left, permissions and
+    directory included, and no mistake further down can write to it.
+
+    Otherwise the returned connection is writable and **inside a
+    ``BEGIN IMMEDIATE`` transaction**, in which the marker has been read
+    a second time. The caller creates its tables in that transaction and
+    commits it, so a file swapped for a newer one between the first look
+    and this one is still never written, and two processes cannot both
+    initialise one new file.
+
+    A marker that cannot be read raises :class:`StoreUnreadableError` and
+    nothing is written, with one exception. A process that died inside a
+    write leaves a journal behind, and SQLite will not let a read-only
+    connection read past it: only a writable one may roll the unfinished
+    transaction back. Refusing there would leave the store unusable for
+    good after one crash, by this build or any other, so that single
+    failure is answered by opening a writable connection and reading the
+    marker under the write lock. Rolling back is SQLite restoring the
+    last committed state, which every opener of the file is obliged to
+    do; nothing of this build's is written until the marker has been
+    read, and the permissions are left alone until then too.
+    """
+    _refuse_unsafe_destination(path)
+    recovering = False
+    try:
+        version = stored_schema_version(path)
+    except StoreUnreadableError as exc:
+        if not exc.needs_writable_open:
+            raise
+        version, recovering = None, True
+    if version is not None and version > known_version:
+        return _read_only_connection(path), True
+    if not recovering:
+        # Owner-only, and created before SQLite opens it so the database
+        # *and* the rollback journal SQLite derives from its mode are
+        # private from the start; a chmod afterwards would have missed
+        # the journal and left a readable window. (POSIX modes only; on
+        # Windows the file inherits the profile directory's ACLs.)
+        ensure_private_file(path)
+    conn = sqlite3.connect(path, isolation_level=None)
+    try:
+        conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
+        # Zero freed content at delete and update time on every SQLite
+        # build. Debian and Ubuntu compile theirs with this already on;
+        # the builds bundled on Windows and macOS usually leave it off,
+        # and what a scrub or a re-index frees must not linger in page
+        # free space only on some platforms. Not retroactive: pages an
+        # older Worsaga freed still need the scrub's file rebuild.
+        conn.execute("PRAGMA secure_delete = ON")
+        conn.execute("BEGIN IMMEDIATE")
+        version = _stored_version(conn, "schema_version")
+    except sqlite3.Error as exc:
+        _abandon(conn)
+        reason = str(exc) or type(exc).__name__
+        raise StoreUnreadableError(
+            f"the store at {path} could not be read: {reason}", reason=reason,
+        ) from exc
+    if version is not None and version > known_version:
+        _abandon(conn)
+        return _read_only_connection(path), True
+    if recovering:
+        ensure_private_file(path)
+    return conn, False
+
+
+def _read_only_connection(path: Path) -> sqlite3.Connection:
+    """Return the connection a store that refuses writes is kept on."""
+    try:
+        conn = _open_read_only(path)
+        if conn is None:
+            raise FileNotFoundError(f"'{path}' is no longer there")
+        conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
+        return conn
+    except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+        reason = str(exc) or type(exc).__name__
+        raise StoreUnreadableError(
+            f"the store at {path} could not be read: {reason}", reason=reason,
+        ) from exc
+
+
+def _abandon(conn: sqlite3.Connection) -> None:
+    """Roll back whatever *conn* has open and close it, raising nothing."""
+    try:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+    except sqlite3.Error:  # pragma: no cover - nothing left to do
+        pass
+    conn.close()
 
 
 def write_refusal(path: str | Path | None = None) -> str | None:
@@ -271,9 +476,21 @@ def write_refusal(path: str | Path | None = None) -> str | None:
     Read-only and non-creating (see :func:`stored_schema_version`), so a
     caller can ask before deciding to do anything else. A cache that does
     not exist yet refuses nothing: it will be created by this build.
+
+    A cache whose marker could not be read refuses too, in words that say
+    so: fetching for a store nobody could look at is the same wasted
+    fan-out as fetching for one known to be newer. The exception is the
+    one :func:`_open_store` makes, a store only a writable connection can
+    read. That is not answerable from here, so nothing is refused and the
+    store decides when it is opened.
     """
     cache_path = Path(path) if path else default_cache_path()
-    version = stored_schema_version(cache_path)
+    try:
+        version = stored_schema_version(cache_path)
+    except StoreUnreadableError as exc:
+        if exc.needs_writable_open:
+            return None
+        return _UNREADABLE_STORE.format(path=cache_path, reason=exc.reason)
     if version is not None and version > SCHEMA_VERSION:
         return _NEWER_SCHEMA_REFUSAL.format(path=cache_path)
     return None
@@ -301,9 +518,9 @@ def _reads(method: Callable[..., Any]) -> Callable[..., Any]:
     A newer Worsaga's file is opened without creating this build's
     tables in it, so a read can meet a table that is simply not there.
     That is a statement about the format, not a database fault, and it
-    should arrive as one. Only for a store that already refuses writes:
-    anywhere else an ``OperationalError`` is a real fault and is left
-    exactly as SQLite raised it.
+    should arrive as one. Only for a store that already refuses writes,
+    and only for that complaint (:func:`_is_missing_schema`): anything
+    else is a real fault and is left exactly as SQLite raised it.
     """
 
     @functools.wraps(method)
@@ -311,13 +528,26 @@ def _reads(method: Callable[..., Any]) -> Callable[..., Any]:
         try:
             return method(self, *args, **kwargs)
         except sqlite3.OperationalError as exc:
-            if self.refuses_writes is None:
+            if self.refuses_writes is None or not _is_missing_schema(exc):
                 raise
             raise self._refusal_error(
                 self._unreadable_refusal.format(path=self.path)
             ) from exc
 
     return guarded
+
+
+def _is_missing_schema(exc: sqlite3.Error) -> bool:
+    """Whether *exc* says a table or column this build reads is not there.
+
+    The only ``OperationalError`` that is a statement about a newer
+    store's format. A locked database, a full disk and a malformed query
+    raise the same class, and calling those a format difference sends
+    the reader off to upgrade over a fault that had nothing to do with
+    it.
+    """
+    text = str(exc).lower()
+    return "no such table" in text or "no such column" in text
 
 
 # Keys that must never be persisted, at any nesting depth. Any key whose
@@ -370,6 +600,19 @@ CREATE TABLE IF NOT EXISTS sync_runs (
     summary TEXT NOT NULL
 );
 """
+
+
+
+
+def _statements(script: str) -> tuple[str, ...]:
+    """Split a schema script into its statements.
+
+    ``executescript`` commits whatever transaction is open before it
+    runs, and the schema has to be created inside the one that read the
+    version marker. None of these scripts holds a semicolon that is not
+    a statement boundary.
+    """
+    return tuple(part.strip() for part in script.split(";") if part.strip())
 
 
 def default_cache_path() -> Path:
@@ -498,7 +741,10 @@ def read_last_sync_at(
     Being read-only is what makes the legacy-key handling necessary; see
     :func:`_last_sync_keys`.
     """
-    conn = _open_read_only(Path(path) if path else default_cache_path())
+    try:
+        conn = _open_read_only(Path(path) if path else default_cache_path())
+    except (OSError, RuntimeError, ValueError, sqlite3.Error):
+        return None
     if conn is None:
         return None
     try:
@@ -641,32 +887,23 @@ class CacheStore:
 
     def __init__(self, path: str | Path | None = None):
         self.path = Path(path) if path else default_cache_path()
-        # Cached metadata is course data — owner-only, like credentials.
-        # Created before SQLite opens it so the database *and* the
-        # rollback journal SQLite derives from its mode are private from
-        # the start; a chmod afterwards would have missed the journal and
-        # left a readable window. (POSIX modes only; on Windows the file
-        # inherits the profile directory's ACLs.)
-        ensure_private_file(self.path)
-        self._conn = sqlite3.connect(self.path, isolation_level=None)
-        self._conn.execute("PRAGMA busy_timeout = 10000")
-        # Zero freed content at delete and update time on every SQLite
-        # build. Debian and Ubuntu compile theirs with this already on;
-        # the builds bundled on Windows and macOS usually leave it off,
-        # and what the scrub below frees must not linger in page free
-        # space only on some platforms. Not retroactive: pages an older
-        # Worsaga freed still need the scrub's file rebuild.
-        self._conn.execute("PRAGMA secure_delete = ON")
         #: Why this store will not accept rows, or None when it will.
         #: Reads are unaffected — see :meth:`bind_principal`.
         self.refuses_writes: str | None = None
-        # Asked before anything below is allowed to touch the file. The
-        # schema script and the version marker used to run first, so a
-        # cache a newer Worsaga had written was given this build's tables
-        # and only then declared off limits — "left alone" after being
-        # altered. The two pragmas above are settings on this connection
-        # and write nothing.
-        if self._schema_is_newer():
+        # Cached metadata is course data — owner-only, like credentials —
+        # and :func:`_open_store` sees to that, but only after it has
+        # read the version marker: a cache a newer Worsaga wrote is not
+        # this build's to re-permission, let alone to give tables to.
+        # The schema script and the version marker used to run first, so
+        # such a cache was altered and only then declared off limits.
+        try:
+            self._conn, newer = _open_store(self.path, SCHEMA_VERSION)
+        except StoreUnreadableError as exc:
+            raise StoreUnreadableError(
+                _UNREADABLE_STORE.format(path=self.path, reason=exc.reason),
+                reason=exc.reason,
+            ) from exc
+        if newer:
             # A build that knows more has written this file. Reading its
             # rows is one thing; rewriting them to a shape this code
             # invented is another, and neither migration below is worth
@@ -677,11 +914,18 @@ class CacheStore:
                 "left %s alone: it was written by a newer Worsaga", self.path,
             )
             return
-        self._conn.executescript(_SCHEMA)
-        self._conn.execute(
-            "INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
-            ("schema_version", str(SCHEMA_VERSION)),
-        )
+        try:
+            # Still inside the transaction that read the marker.
+            for statement in _statements(_SCHEMA):
+                self._conn.execute(statement)
+            self._conn.execute(
+                "INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
+                ("schema_version", str(SCHEMA_VERSION)),
+            )
+            self._conn.execute("COMMIT")
+        except BaseException:
+            _abandon(self._conn)
+            raise
         if self._scrub_stored_feedback():
             # Strictly second, and gated on the first, which is the point.
             # The scrub finds rows by category and payload shape, wherever
@@ -752,30 +996,6 @@ class CacheStore:
             " ON CONFLICT (key) DO UPDATE SET value = excluded.value",
             (key, str(value)),
         )
-
-    def _schema_is_newer(self) -> bool:
-        """Whether this database was written by a newer schema than we know.
-
-        A forward-compatibility guard, not a special case for any one
-        format. Everything the migrations do is a *rewrite* — scrubbing a
-        payload re-encodes it, deleting an unreadable one destroys it, and
-        the keying pass moves rows between keys — and all three assume the
-        rows mean what this build thinks they mean. Against a store a
-        later Worsaga wrote, that assumption is exactly what is missing,
-        so nothing is touched at all. The same reasoning the scrub already
-        applies to its own marker, applied to the whole file — and to the
-        sync's own writes, which make the same assumption and are refused
-        here too (:meth:`bind_principal`).
-
-        An unreadable or absent value is *not* newer: it means an old or
-        hand-edited store, and blocking migrations on it forever would
-        strand the privacy work they exist to do.
-
-        Only reads, and tolerates a file with no tables at all, because it
-        runs before this build has created any (see ``__init__``).
-        """
-        version = _stored_version(self._conn, "schema_version")
-        return version is not None and version > SCHEMA_VERSION
 
     def _scrub_stored_feedback(self) -> bool:
         """Remove instructor feedback text left in rows written earlier.
@@ -1459,8 +1679,9 @@ class CacheStore:
         of implicitly, from whoever ran next.)
 
         It also returns ``False`` for a cache a newer Worsaga wrote, which
-        is where the second half of :meth:`_schema_is_newer` lands. That
-        guard already stands both migrations down against such a file
+        is where the second half of the version guard lands. That guard
+        (:func:`_open_store`) already stands both migrations down against
+        such a file
         because every rewrite they do assumes the rows mean what this
         build thinks they mean — and :meth:`upsert_item` makes exactly the
         same assumption about exactly the same columns, on rows the newer

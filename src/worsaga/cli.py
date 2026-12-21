@@ -1858,8 +1858,11 @@ def cmd_index(args: argparse.Namespace) -> None:
     course_id = None
     # Resolving a course name is a request to Moodle, and an index that
     # will take nothing from this build is known without making one. The
-    # build below then reports the refusal itself.
-    if args.course is not None and build_refusal(client) is None:
+    # answer is handed to the build, which reports it and stops: left to
+    # ask for itself it could be told something different, and would
+    # then index every course for a command that named one.
+    refusal = build_refusal(client)
+    if args.course is not None and refusal is None:
         course_id = _resolve_course_id(client, args.course)
 
     def _on_file(filename: str) -> None:
@@ -1872,6 +1875,7 @@ def cmd_index(args: argparse.Namespace) -> None:
         week=args.week,
         max_files=args.max_files,
         on_file=_on_file,
+        refusal=refusal,
     )
 
     outcome = result.get("outcome", "success")

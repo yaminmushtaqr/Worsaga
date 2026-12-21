@@ -88,6 +88,7 @@ from typing import Any, Callable, Sequence
 
 from worsaga.cache import (
     CacheStore,
+    StoreUnreadableError,
     default_cache_path,
     sanitize_key,
     write_refusal,
@@ -1025,7 +1026,14 @@ def _run_sync_locked(
     categories: dict[str, Any] = {}
     changes: list[dict[str, Any]] = []
 
-    with CacheStore(cache_path) as cache:
+    try:
+        opened = CacheStore(cache_path)
+    except StoreUnreadableError as exc:
+        # Readable when the run started and not now. Everything was
+        # fetched and none of it can be written, which is the same
+        # answer as a cache that refuses, in the cache's own words.
+        return _refused(str(exc), _resolved_cache_path(cache_path))
+    with opened as cache:
         # Asked again of the store itself, which is the authority (the
         # look above can be overtaken by another process), and asked
         # before the write lock rather than under it: a transaction on a

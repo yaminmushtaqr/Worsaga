@@ -1855,9 +1855,12 @@ def build_search_index(
     client = _get_client()
     resolved = None
     # Confirming a course is a request to Moodle, and an index that will
-    # take nothing from this build is known without making one; the build
-    # below then reports the refusal as its outcome.
-    if _index_build_refusal(client) is None:
+    # take nothing from this build is known without making one. The
+    # answer is handed to the build, which reports it as its outcome and
+    # stops: left to ask for itself it could be told something different,
+    # and would then index every course for a call that named one.
+    refusal = _index_build_refusal(client)
+    if refusal is None:
         # ``0`` is this tool's documented "all enrolled courses" sentinel,
         # not a course id to resolve.
         resolved, error = _resolve_course_arg(client, course_id or None)
@@ -1872,6 +1875,7 @@ def build_search_index(
                 max_files, default=INDEX_MAX_FILES_PER_RUN,
                 minimum=1, maximum=INDEX_MAX_FILES_PER_RUN,
             ),
+            refusal=refusal,
         )
     except PrincipalMismatchError as exc:
         return {"error": str(exc), "error_code": "principal_mismatch"}

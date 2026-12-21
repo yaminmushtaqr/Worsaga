@@ -877,6 +877,30 @@ class TestCliIndexExitCode:
         assert exc.value.code == 1
         assert "could not be updated" in capsys.readouterr().err
 
+    def test_a_refusal_that_goes_away_does_not_index_every_course(
+        self, capsys, tmp_path, monkeypatch,
+    ):
+        """The name was not resolved, so nothing may be built at all.
+
+        The build used to ask the question again for itself. Told
+        something different the second time, it went ahead with the
+        course filter the command never got to fill in: every course.
+        """
+        index = tmp_path / "search.db"
+        monkeypatch.setenv("WORSAGA_INDEX_PATH", str(index))
+        monkeypatch.setattr(
+            cli_module, "build_refusal", lambda client: "it said no, once",
+        )
+        with pytest.raises(SystemExit) as exc:
+            main(["--demo", "--json", "index", "ECON101"])
+        assert exc.value.code == 1
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["outcome"] == "failed"
+        assert payload["write_refused"] is True
+        assert payload["courses"] == []
+        assert payload["files_indexed"] == 0
+        assert payload["warnings"] == ["nothing was indexed: it said no, once"]
+
     def test_a_named_course_is_still_resolved_for_an_ordinary_index(
         self, capsys, tmp_path, monkeypatch,
     ):
@@ -924,6 +948,20 @@ class TestMcpBuildSearchIndex:
         assert result["write_refused"] is True
         assert result["files_indexed"] == 0
         assert [w for w in result["warnings"] if "newer Worsaga" in w]
+
+    def test_a_refusal_that_goes_away_does_not_index_every_course(
+        self, monkeypatch, tmp_path,
+    ):
+        mcp_server, _ = self._server(monkeypatch, tmp_path)
+        monkeypatch.setattr(
+            mcp_server, "_index_build_refusal",
+            lambda client: "it said no, once",
+        )
+        result = mcp_server.build_search_index(course_id="ECON101")
+        assert result["outcome"] == "failed"
+        assert result["write_refused"] is True
+        assert result["courses"] == []
+        assert result["files_indexed"] == 0
 
     def test_the_outcome_is_documented_for_the_agent(self):
         from worsaga import mcp_server

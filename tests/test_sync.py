@@ -618,6 +618,42 @@ class TestRefusedCacheCostsNoRequests:
         assert result["outcome"] == "failed"
         assert began == []
 
+    def test_no_request_is_made_for_a_cache_nobody_could_read(self, tmp_path):
+        """ "Could not look" is not "go ahead and fetch"."""
+        path = tmp_path / "cache.db"
+        path.write_bytes(b"this is not a database, " * 64)
+        before = path.read_bytes()
+
+        client = _CountingClient()
+        result = run_sync(client, cache_path=path)
+
+        assert client.requests == 0
+        assert result["outcome"] == "failed"
+        assert result["write_refused"] is True
+        assert [w for w in result["warnings"] if "could not be read" in w]
+        assert path.read_bytes() == before
+
+    def test_a_cache_that_went_unreadable_during_the_fetch_is_an_outcome(
+        self, cache_path, monkeypatch,
+    ):
+        """Not an exception out of a run that had already fetched everything."""
+        from worsaga import sync as sync_module
+        from worsaga.cache import StoreUnreadableError
+
+        def _unreadable(path=None):
+            raise StoreUnreadableError(
+                "the sync cache could not be read (database is locked)",
+                reason="database is locked",
+            )
+
+        monkeypatch.setattr(sync_module, "CacheStore", _unreadable)
+        result = run_sync(_FakeClient(), cache_path=cache_path)
+
+        assert result["outcome"] == "failed"
+        assert result["write_refused"] is True
+        assert [w for w in result["warnings"] if "database is locked" in w]
+        assert not cache_path.exists()
+
 
 #: Shaped like a Moodle token; assembled so the literal is not in this file.
 CREDENTIAL = "9a8b7c6d" * 4

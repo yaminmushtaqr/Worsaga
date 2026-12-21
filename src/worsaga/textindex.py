@@ -45,10 +45,12 @@ adopted as usual. See :meth:`TextIndexStore.record_course_rebuilt`, and
 :mod:`worsaga.principal` for the rules and the one gap in them.
 
 An index a newer Worsaga wrote is found exactly as it was left: the
-version marker is read before any table is created or any option set
+version marker is read, through a read-only connection, before any table
+is created, any option set or any permission tightened
 (:func:`write_refusal` answers the same question without opening the
 store, so a build can ask before it makes a request), nothing is written
 into it, and searches keep working wherever the tables they need exist.
+An index whose marker could not be read is not written to either.
 """
 
 from __future__ import annotations
@@ -65,10 +67,15 @@ from typing import TYPE_CHECKING, Any, Callable
 import platformdirs
 
 from worsaga.cache import (
+    StoreUnreadableError,
+    _abandon,
+    _is_missing_schema,
     _mutates,
+    _open_read_only,
+    _open_store,
     _principal_stamps,
     _reads,
-    _stored_version,
+    _statements,
     sanitize_key,
     sanitize_payload,
     stored_schema_version,
@@ -98,7 +105,6 @@ from worsaga.principal import (
 from worsaga.principal import (
     bind_principal as _bind_principal,
 )
-from worsaga.secureio import ensure_private_file
 
 if TYPE_CHECKING:
     from worsaga.client import MoodleClient
@@ -142,6 +148,16 @@ _NEWER_SCHEMA_UNREADABLE = (
     "one and does not hold the tables this build reads, so there is "
     "nothing here it can search. Run the newer Worsaga, or set "
     "WORSAGA_INDEX_PATH to a separate path for this one."
+)
+
+#: What a caller is told when an index's version marker could not be
+#: read at all. Formatted with the file's path and the reason given.
+_UNREADABLE_INDEX = (
+    "the search index at {path} could not be read ({reason}), so this "
+    "build cannot tell which Worsaga wrote it and has not written to it. "
+    "If another Worsaga command is running, let it finish and try again; "
+    "if this keeps happening the file is damaged - delete it and run "
+    "'worsaga index' to rebuild it."
 )
 
 #: Meta key prefix for the courses a build has rebuilt in full under one
@@ -197,16 +213,32 @@ class TextIndexError(RuntimeError):
     """
 
 
+class IndexUnreadableError(TextIndexError):
+    """Raised when an index's version marker could not be read at all.
+
+    The index's own spelling of
+    :class:`worsaga.cache.StoreUnreadableError`: nothing is known about
+    the file, so nothing is written to it.
+    """
+
+
 def write_refusal(path: str | Path | None = None) -> str | None:
     """Why the index at *path* would refuse a write, or None if it would not.
 
     Read-only and non-creating — see
     :func:`worsaga.cache.stored_schema_version` — so it can be asked
     before anything else is done. An index that does not exist yet
-    refuses nothing: this build will create it.
+    refuses nothing: this build will create it. One whose marker could
+    not be read refuses in words that say so, except where only opening
+    it can tell; see :func:`worsaga.cache.write_refusal`.
     """
     index_path = Path(path) if path else default_index_path()
-    version = stored_schema_version(index_path)
+    try:
+        version = stored_schema_version(index_path)
+    except StoreUnreadableError as exc:
+        if exc.needs_writable_open:
+            return None
+        return _UNREADABLE_INDEX.format(path=index_path, reason=exc.reason)
     if version is not None and version > SCHEMA_VERSION:
         return _NEWER_SCHEMA_REFUSAL.format(path=index_path)
     return None
@@ -335,29 +367,24 @@ class TextIndexStore:
 
     def __init__(self, path: str | Path | None = None):
         self.path = Path(path) if path else default_index_path()
-        # Indexed text is course data — owner-only, like the cache, and
-        # created before SQLite opens the path so the database and its
-        # journal are both private from the start. (POSIX modes only;
-        # on Windows the file inherits the profile directory's ACLs.)
-        ensure_private_file(self.path)
-        self._conn = sqlite3.connect(self.path, isolation_level=None)
-        self._conn.execute("PRAGMA busy_timeout = 10000")
-        # Zero freed content at delete and update time on every SQLite
-        # build — re-indexing deletes rows of course text, and those
-        # words must not linger in page free space just because the
-        # platform's SQLite defaults secure_delete off.
-        self._conn.execute("PRAGMA secure_delete = ON")
         #: Why this store will not accept documents, or None when it
         #: will. Reads are unaffected — see :meth:`bind_principal`.
         self.refuses_writes: str | None = None
-        # Asked before anything below touches the file, and everything
-        # below does: two schema scripts, an FTS5 option that is an
-        # INSERT, and the version marker. All of it used to run first, so
-        # an index a newer Worsaga had written was given this build's
-        # tables and shadow tables and only then declared off limits. The
-        # two pragmas above are settings on this connection and write
-        # nothing.
-        if self._schema_is_newer():
+        # Indexed text is course data — owner-only, like the cache — and
+        # :func:`worsaga.cache._open_store` sees to that, after it has
+        # read the version marker and never before. Everything this
+        # constructor does to a file is a write: two schema scripts, an
+        # FTS5 option that is an INSERT, and the marker itself. All of it
+        # used to run first, so an index a newer Worsaga had written was
+        # given this build's tables and shadow tables and only then
+        # declared off limits.
+        try:
+            self._conn, newer = _open_store(self.path, SCHEMA_VERSION)
+        except StoreUnreadableError as exc:
+            raise IndexUnreadableError(
+                _UNREADABLE_INDEX.format(path=self.path, reason=exc.reason)
+            ) from exc
+        if newer:
             # Written by a newer Worsaga; its rows are not this build's to
             # move, and not this build's to add to either. The same guard
             # the cache applies, for the same reason.
@@ -366,38 +393,42 @@ class TextIndexStore:
                 "left %s alone: it was written by a newer Worsaga", self.path,
             )
             return
-        self._conn.executescript(_SCHEMA)
         try:
-            self._conn.executescript(_FTS_SCHEMA)
-        except sqlite3.OperationalError as exc:
-            self._conn.close()
-            raise TextIndexError(
-                "This Python's SQLite lacks the FTS5 extension, which "
-                "full-text search requires. Rebuild Python against a "
-                "SQLite with FTS5 enabled (the python.org builds have it)."
-            ) from exc
-        # FTS5 removes deleted entries from its shadow tables lazily, so
-        # without this a removed page's words stay recoverable from the
-        # index structures the secure_delete pragma above never touches.
-        # Gated on the library version — the option landed in SQLite
-        # 3.42 — rather than by swallowing the error, because on a build
-        # that has it a failure here (a locked database, say) must
-        # surface instead of quietly downgrading deletes to the lazy
-        # behaviour. Persistent, but set on every open so an index
-        # created by an older Worsaga is covered too.
-        if sqlite3.sqlite_version_info >= (3, 42, 0):
+            # Still inside the transaction that read the marker.
+            for statement in _statements(_SCHEMA):
+                self._conn.execute(statement)
             try:
+                for statement in _statements(_FTS_SCHEMA):
+                    self._conn.execute(statement)
+            except sqlite3.OperationalError as exc:
+                raise TextIndexError(
+                    "This Python's SQLite lacks the FTS5 extension, which "
+                    "full-text search requires. Rebuild Python against a "
+                    "SQLite with FTS5 enabled (the python.org builds have "
+                    "it)."
+                ) from exc
+            # FTS5 removes deleted entries from its shadow tables lazily,
+            # so without this a removed page's words stay recoverable
+            # from the index structures the secure_delete pragma never
+            # touches. Gated on the library version — the option landed
+            # in SQLite 3.42 — rather than by swallowing the error,
+            # because on a build that has it a failure here (a locked
+            # database, say) must surface instead of quietly downgrading
+            # deletes to the lazy behaviour. Persistent, but set on every
+            # open so an index created by an older Worsaga is covered too.
+            if sqlite3.sqlite_version_info >= (3, 42, 0):
                 self._conn.execute(
                     "INSERT INTO pages(pages, rank)"
                     " VALUES ('secure-delete', 1)"
                 )
-            except BaseException:
-                self._conn.close()
-                raise
-        self._conn.execute(
-            "INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
-            ("schema_version", str(SCHEMA_VERSION)),
-        )
+            self._conn.execute(
+                "INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
+                ("schema_version", str(SCHEMA_VERSION)),
+            )
+            self._conn.execute("COMMIT")
+        except BaseException:
+            _abandon(self._conn)
+            raise
         self._namespace_legacy_documents()
 
     def __enter__(self) -> TextIndexStore:
@@ -611,21 +642,6 @@ class TextIndexStore:
         self._set_meta(
             f"{REBUILT_COURSES_META_PREFIX}{scope}", json.dumps(sorted(rebuilt)),
         )
-
-    def _schema_is_newer(self) -> bool:
-        """Whether a newer Worsaga's schema wrote this index.
-
-        The same forward-compatibility guard
-        :meth:`worsaga.cache.CacheStore._schema_is_newer` documents, on
-        the same reasoning: re-keying rows and adding rows both assume the
-        rows mean what this build thinks they mean, and against a file a
-        later Worsaga wrote that is the assumption that is missing.
-
-        Only reads, and tolerates a file with no tables at all, because it
-        runs before this build has created any (see ``__init__``).
-        """
-        version = _stored_version(self._conn, "schema_version")
-        return version is not None and version > SCHEMA_VERSION
 
     def _meta_version(self, key: str) -> int | None:
         """Return *key* as an integer, or None if absent or not one."""
@@ -978,7 +994,7 @@ class TextIndexStore:
         try:
             rows = self._conn.execute(sql, params).fetchall()
         except sqlite3.OperationalError as exc:
-            if self.refuses_writes is not None:
+            if self.refuses_writes is not None and _is_missing_schema(exc):
                 raise TextIndexError(
                     self._unreadable_refusal.format(path=self.path)
                 ) from exc
@@ -1012,18 +1028,7 @@ class TextIndexStore:
         when the file is full of somebody else's. A ``None`` scope counts
         nothing, for the reason :meth:`search` gives.
         """
-        docs, pages, courses, last = self._conn.execute(
-            "SELECT COUNT(*), COALESCE(SUM(page_count), 0),"
-            " COUNT(DISTINCT course_id), MAX(indexed_at)"
-            " FROM documents WHERE site = ?",
-            (scope,),
-        ).fetchone()
-        return {
-            "documents": int(docs),
-            "pages": int(pages),
-            "courses": int(courses),
-            "last_indexed_at": int(last) if last is not None else None,
-        }
+        return _coverage(self._conn, scope)
 
 
 # ── Build orchestration ──────────────────────────────────────────
@@ -1038,6 +1043,46 @@ def _supported(material: dict[str, Any]) -> bool:
 _NO_STATS = {"documents": 0, "pages": 0, "courses": 0, "last_indexed_at": None}
 
 
+def _coverage(conn: sqlite3.Connection, scope: str | None) -> dict[str, Any]:
+    """Count the documents, pages and courses indexed under *scope*."""
+    docs, pages, courses, last = conn.execute(
+        "SELECT COUNT(*), COALESCE(SUM(page_count), 0),"
+        " COUNT(DISTINCT course_id), MAX(indexed_at)"
+        " FROM documents WHERE site = ?",
+        (scope,),
+    ).fetchone()
+    return {
+        "documents": int(docs),
+        "pages": int(pages),
+        "courses": int(courses),
+        "last_indexed_at": int(last) if last is not None else None,
+    }
+
+
+def _coverage_without_opening(
+    index_path: Path, scope: str | None,
+) -> dict[str, Any]:
+    """Return coverage for an index this build is not going to write to.
+
+    Read through a read-only connection, never through the store: a
+    build that has been refused must not create the file, tighten its
+    permissions or initialise it on the way to reporting that it did
+    nothing. Anything that cannot be read counts as nothing.
+    """
+    try:
+        conn = _open_read_only(index_path)
+    except (OSError, RuntimeError, ValueError, sqlite3.Error):
+        return dict(_NO_STATS)
+    if conn is None:
+        return dict(_NO_STATS)
+    try:
+        return _coverage(conn, scope)
+    except sqlite3.Error:
+        return dict(_NO_STATS)
+    finally:
+        conn.close()
+
+
 def build_text_index(
     client: "MoodleClient",
     *,
@@ -1047,6 +1092,7 @@ def build_text_index(
     max_files: int = INDEX_MAX_FILES_PER_RUN,
     now: int | None = None,
     on_file: Callable[[str], None] | None = None,
+    refusal: str | None = None,
 ) -> dict[str, Any]:
     """Fetch, extract, and index material text for one or all courses.
 
@@ -1081,6 +1127,13 @@ def build_text_index(
     Individual files that fail to download or extract do not change the
     outcome; they are counted in ``files_failed`` and named in
     ``warnings``.
+
+    *refusal* is for a caller that has already asked :func:`build_refusal`
+    and been told no, usually to skip a request of its own. Passing the
+    answer in makes it final: the build reports it and does nothing else.
+    Asking again here instead would let the two answers differ, and a
+    caller that skipped resolving a course on the strength of the first
+    would then have every course indexed on the strength of the second.
     """
     started_at = int(time.time()) if now is None else int(now)
     site = client.base_url
@@ -1091,28 +1144,101 @@ def build_text_index(
         index_path, demo=bool(getattr(client, "is_demo", False)),
     )
 
-    # Asked before the first request, from a read-only look at the version
-    # marker. An index this build will not write into makes the course
-    # list, every course's contents, and every download pointless, and
-    # each of those is a request to somebody else's server.
-    refusal = write_refusal(index_path)
-    courses: list[dict[str, Any]] = []
-    if refusal is None:
-        courses = [
-            course for course in client.get_courses()
-            if course.get("id")
-            and (course_id is None or course["id"] == course_id)
-        ]
-        if course_id is not None and not courses:
-            raise ValueError(f"no enrolled course with id {course_id}")
+    store_path = Path(index_path) if index_path else default_index_path()
 
     indexed = unchanged = failed = unsupported = removed = 0
     pages_indexed = courses_failed = 0
     budget_exhausted = False
     failure_reason: str | None = None
     covered: list[dict[str, Any]] = []
+    courses: list[dict[str, Any]] = []
 
-    with TextIndexStore(index_path) as store:
+    def _summary(stats: dict[str, Any], resolved_path: str) -> dict[str, Any]:
+        """Return the result, from wherever the build got to."""
+        nonlocal failure_reason
+        if budget_exhausted:
+            warnings.append(
+                f"file budget reached ({max_files} fetches); run the index "
+                "again to continue where this run stopped."
+            )
+        if failure_reason is None and courses and courses_failed == len(courses):
+            # Every course was tried and none could be read. The counts
+            # are all zero, exactly as they are for a build with nothing
+            # new.
+            failure_reason = "fetch_failed"
+        if failure_reason is not None:
+            outcome = "failed"
+        else:
+            outcome = "partial" if courses_failed else "success"
+        summary: dict[str, Any] = {
+            "site": site,
+            "indexed_at": started_at,
+            "outcome": outcome,
+            # Whether the local store was what said no. Always present,
+            # so a caller reads it rather than testing for it.
+            "write_refused": failure_reason == "write_refused",
+            "courses": covered,
+            "courses_failed": courses_failed,
+            "files_indexed": indexed,
+            "files_unchanged": unchanged,
+            "files_failed": failed,
+            "files_removed": removed,
+            "files_skipped_unsupported": unsupported,
+            "pages_indexed": pages_indexed,
+            "budget_exhausted": budget_exhausted,
+            "index": stats,
+            "warnings": warnings,
+            "index_path": resolved_path,
+        }
+        if failure_reason is not None:
+            summary["failure_reason"] = failure_reason
+        # Belt-and-braces: nothing here should carry tokens, but every
+        # returned string passes through the same redaction as storage.
+        return sanitize_payload(summary)
+
+    def _refused(why: str) -> dict[str, Any]:
+        """Return the result of a build the index would take nothing from.
+
+        Without opening the store. Opening is not a neutral act — it
+        creates a file that is not there and initialises one that is —
+        and a build that has been told no has no business doing either
+        on its way to saying so.
+        """
+        nonlocal failure_reason
+        # Not the same thing as an unverified run, and not the same
+        # remedy either — see the sibling branch in ``run_sync``.
+        logger.warning("Nothing was indexed: %s", why)
+        warnings.append(f"nothing was indexed: {why}")
+        failure_reason = "write_refused"
+        principal = known_principal(client)
+        scope = None if principal is None else scope_key(site, principal)
+        return _summary(
+            _coverage_without_opening(store_path, scope), str(store_path),
+        )
+
+    # Asked before the first request, from a read-only look at the version
+    # marker. An index this build will not write into makes the course
+    # list, every course's contents, and every download pointless, and
+    # each of those is a request to somebody else's server.
+    refusal = refusal or write_refusal(index_path)
+    if refusal is not None:
+        return _refused(refusal)
+
+    courses = [
+        course for course in client.get_courses()
+        if course.get("id")
+        and (course_id is None or course["id"] == course_id)
+    ]
+    if course_id is not None and not courses:
+        raise ValueError(f"no enrolled course with id {course_id}")
+
+    try:
+        opened = TextIndexStore(index_path)
+    except IndexUnreadableError as exc:
+        # Readable a moment ago and not now; the courses were fetched for
+        # nothing, and nothing is written.
+        return _refused(str(exc))
+    with opened as store:
         # Before the first document is written, and read here rather than
         # earlier: the course list above is an authenticated call that
         # injects the user id, so reaching this point with data means the
@@ -1121,14 +1247,11 @@ def build_text_index(
         # one.
         principal = known_principal(client)
         scope = None if principal is None else scope_key(site, principal)
-        # The store is the authority; the look above can be overtaken by
-        # another process, and then the courses were fetched for nothing.
-        refusal = store.refuses_writes or refusal
-        if refusal is not None:
-            # Not the same thing as an unverified run, and not the same
-            # remedy either — see the sibling branch in ``run_sync``.
-            logger.warning("Nothing was indexed: %s", refusal)
-            warnings.append(f"nothing was indexed: {refusal}")
+        if store.refuses_writes is not None:
+            # The store is the authority; the look above was overtaken by
+            # another process, and the courses were fetched for nothing.
+            logger.warning("Nothing was indexed: %s", store.refuses_writes)
+            warnings.append(f"nothing was indexed: {store.refuses_writes}")
             failure_reason = "write_refused"
             courses = []
         else:
@@ -1271,46 +1394,7 @@ def build_text_index(
             stats = dict(_NO_STATS)
         resolved_path = str(store.path)
 
-    if budget_exhausted:
-        warnings.append(
-            f"file budget reached ({max_files} fetches); run the index "
-            "again to continue where this run stopped."
-        )
-
-    if failure_reason is None and courses and courses_failed == len(courses):
-        # Every course was tried and none could be read. The counts are
-        # all zero, exactly as they are for a build with nothing new.
-        failure_reason = "fetch_failed"
-    if failure_reason is not None:
-        outcome = "failed"
-    else:
-        outcome = "partial" if courses_failed else "success"
-
-    summary: dict[str, Any] = {
-        "site": site,
-        "indexed_at": started_at,
-        "outcome": outcome,
-        # Whether the local store was what said no. Always present, so a
-        # caller reads it rather than testing for it.
-        "write_refused": failure_reason == "write_refused",
-        "courses": covered,
-        "courses_failed": courses_failed,
-        "files_indexed": indexed,
-        "files_unchanged": unchanged,
-        "files_failed": failed,
-        "files_removed": removed,
-        "files_skipped_unsupported": unsupported,
-        "pages_indexed": pages_indexed,
-        "budget_exhausted": budget_exhausted,
-        "index": stats,
-        "warnings": warnings,
-        "index_path": resolved_path,
-    }
-    if failure_reason is not None:
-        summary["failure_reason"] = failure_reason
-    # Belt-and-braces: nothing here should carry tokens, but every
-    # returned string passes through the same redaction as storage.
-    return sanitize_payload(summary)
+    return _summary(stats, resolved_path)
 
 
 def search_text_index(
@@ -1375,6 +1459,7 @@ def search_text_index(
 
 __all__ = [
     "INDEX_MAX_FILES_PER_RUN",
+    "IndexUnreadableError",
     "TextIndexError",
     "TextIndexStore",
     "build_refusal",

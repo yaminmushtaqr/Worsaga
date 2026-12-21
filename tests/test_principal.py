@@ -1978,7 +1978,7 @@ class TestDeferredKeyingNeverClobbers:
 class TestNewerSchemaRefusesWrites:
     """A build that will not migrate a format will not write into it.
 
-    ``_schema_is_newer`` stands both migrations down against a file a
+    The version guard stands both migrations down against a file a
     later Worsaga wrote, because every rewrite they do assumes the rows
     mean what this build thinks they mean. An ordinary sync makes that
     same assumption about the same columns, so it is refused too — while
