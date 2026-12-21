@@ -108,6 +108,7 @@ from worsaga.materials import (
 )
 from worsaga.autosync import (
     DEFAULT_INTERVAL_MINUTES,
+    MAX_INTERVAL_MINUTES,
     MIN_INTERVAL_MINUTES,
     autosync_status,
     install_autosync,
@@ -3178,7 +3179,15 @@ def cmd_autosync(args: argparse.Namespace) -> None:
         print(f"Auto-sync: {state} ({result.get('method', '?')})")
         record = result.get("record")
         if record:
-            print(f"  interval: {record.get('interval_minutes', '?')} min")
+            # Only an interval an install could have registered; anything
+            # else in the file is somebody's edit, not the schedule.
+            interval = record.get("interval_minutes")
+            if (
+                isinstance(interval, bool) or not isinstance(interval, int)
+                or not MIN_INTERVAL_MINUTES <= interval <= MAX_INTERVAL_MINUTES
+            ):
+                interval = "?"
+            print(f"  interval: {interval} min")
             # The delay as status read and compared it, not the raw
             # field: a corrupt one would be printed here, right above a
             # warning saying the entry has none.

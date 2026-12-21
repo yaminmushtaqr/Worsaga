@@ -1231,6 +1231,39 @@ class TestNeedsReinstall:
         assert "jitter:" not in captured.out
         assert "without the random start delay" in captured.err
 
+    @pytest.mark.parametrize("raw", ["1e999", "-1e999", "NaN", '"lots"', "-5"])
+    @pytest.mark.parametrize("registered", [True, False])
+    def test_status_json_carries_the_record_as_it_was_read(
+        self, windows, capsys, raw, registered,
+    ):
+        # Hand-written: json cannot write 1e999, and reads it back as
+        # infinity, which it then writes out as "Infinity" - not JSON.
+        autosync.autosync_record_path().write_text(
+            '{"interval_minutes": ' + raw + ', "method": "schtasks", '
+            '"jitter_seconds": ' + raw + ', "installed_at": ' + raw + ', '
+            '"command": ["worsaga", "sync", "--quiet"]}',
+            encoding="utf-8",
+        )
+
+        def not_json(constant):
+            raise ValueError(f"{constant} is not JSON")
+
+        listing = _ok(_TASK_ROW if registered else "")
+        with patch.object(autosync, "_run", return_value=listing):
+            main(["--json", "auto-sync", "status"])
+            payload = json.loads(
+                capsys.readouterr().out, parse_constant=not_json,
+            )
+            main(["auto-sync", "status"])
+        record = payload["record"]
+        # The delay as status reads and compares it, whatever was there.
+        assert record["jitter_seconds"] == 0
+        if registered:
+            assert payload["jitter_seconds"] == 0
+        # Anything else JSON cannot carry is left out rather than sent.
+        assert record["interval_minutes"] in (None, -5, "lots")
+        assert "  interval: ? min" in capsys.readouterr().out
+
     def test_reinstalling_clears_it(self, windows):
         self._status({
             "interval_minutes": 30, "method": "schtasks",

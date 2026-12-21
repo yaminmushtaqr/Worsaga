@@ -51,6 +51,7 @@ runs with the API token stripped from its environment (see
 from __future__ import annotations
 
 import json
+import math
 import ntpath
 import os
 import re
@@ -259,6 +260,36 @@ def _recorded_jitter(record: dict[str, Any]) -> int:
         # OverflowError: a JSON number too large for a float reads back
         # as infinity, which int() refuses in a way of its own.
         return 0
+
+
+def _json_safe(value: Any) -> Any:
+    """Return *value* with every number JSON has no spelling for as None.
+
+    A record is read with Python's JSON reader, which takes ``1e999`` for
+    infinity and accepts ``NaN``; written back out, those become
+    ``Infinity`` and ``NaN``, which no strict JSON reader accepts.
+    """
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_json_safe(item) for item in value]
+    return value
+
+
+def _shown_record(record: dict[str, Any]) -> dict[str, Any]:
+    """Return *record* as status reports it.
+
+    The delay is the one status read and compared (see
+    :func:`_recorded_jitter`), so a caller of ``--json`` sees the value
+    the verdict rests on, not the text somebody typed; and nothing in it
+    is a number JSON cannot carry.
+    """
+    shown = _json_safe(record)
+    if "jitter_seconds" in record:
+        shown["jitter_seconds"] = _recorded_jitter(record)
+    return shown
 
 
 def _reinstall_reasons(record: dict[str, Any], method: str) -> list[str]:
@@ -1072,7 +1103,7 @@ def autosync_status(*, demo: bool = False) -> dict[str, Any]:
         "platform": platform,
         "installed": False,
         "state": "unknown",
-        "record": record,
+        "record": None if record is None else _shown_record(record),
         "record_stale": stale_record,
     }
     if stale_record:
