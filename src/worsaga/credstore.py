@@ -566,7 +566,9 @@ def _persist_setting(backend: Any) -> int | None:
 _UNREAD = -1
 
 
-def _entry_persistence(backend: Any, service: str, username: str) -> int | None:
+def _entry_persistence(
+    backend: Any, service: str, username: str, *, held: bool = False,
+) -> int | None:
     """The persistence the entry itself has now, in Windows' own numbers.
 
     Read from the credential, found the way the package's Windows backend
@@ -576,6 +578,12 @@ def _entry_persistence(backend: Any, service: str, username: str) -> int | None:
     such setting, and for no entry. :data:`_UNREAD` when the store has
     the setting and this entry's could not be read: that is not the same
     as a store without one, and is never taken for the persistence wanted.
+
+    *held* says the entry was just read holding something. Not finding it
+    then is not "no entry" but an entry gone while it was looked at, and
+    is :data:`_UNREAD` too: taken for a store with no such setting, it
+    passed as kept for as long as wanted, and a move took the file's copy
+    away from a store that held nothing.
     """
     if _persist_setting(backend) is None:
         return None
@@ -587,7 +595,7 @@ def _entry_persistence(backend: Any, service: str, username: str) -> int | None:
     except Exception:  # noqa: BLE001 - unknown, and said to be
         return _UNREAD
     if found is None:
-        return None
+        return _UNREAD if held else None
     persistence = _number(found.get("Persist")) if isinstance(found, dict) else None
     return _UNREAD if persistence is None else persistence
 
@@ -595,10 +603,10 @@ def _entry_persistence(backend: Any, service: str, username: str) -> int | None:
 def _persistence_kept(
     backend: Any, service: str, username: str, wanted: int | None,
 ) -> bool:
-    """Whether the entry is known to have the persistence *wanted*."""
+    """Whether the entry, just read holding a token, has the persistence *wanted*."""
     if wanted is None:
         return True
-    return _entry_persistence(backend, service, username) in (None, wanted)
+    return _entry_persistence(backend, service, username, held=True) in (None, wanted)
 
 
 def _write(
@@ -783,7 +791,7 @@ def _store_and_check(
         )
     if wanted is None:
         return None
-    kept = _entry_persistence(backend, service, username)
+    kept = _entry_persistence(backend, service, username, held=True)
     if kept == _UNREAD:
         return (
             f"{name} could not say how long it will keep the {label}, so it "
@@ -824,7 +832,7 @@ def save_token(
     previous = _read(backend, service, username, what=label)
     persistence = (
         None if previous is None
-        else _entry_persistence(backend, service, username)
+        else _entry_persistence(backend, service, username, held=True)
     )
     wanted = _persist_setting(backend)
     # An entry whose persistence could not be read is written again and

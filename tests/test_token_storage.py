@@ -1836,6 +1836,50 @@ class TestWindowsPersistenceIsReadNotAssumed:
         assert set(vault.held()) == {SERVICE}
         assert vault.held()[SERVICE][:2] == (USER, FILE_TOKEN)
 
+    @pytest.mark.parametrize("vanishes", ["once", "every time"])
+    def test_an_entry_gone_while_its_persistence_is_looked_up_is_not_kept(
+        self, vault, config_path, monkeypatch, vanishes,
+    ):
+        """It was just read, so not finding it is not "no such setting".
+
+        The entry held the token, and was gone by the time how long it is
+        kept was asked: that read as a store with no persistence at all,
+        which is taken for the one wanted, and the move took the file's
+        copy away from an empty store. Wherever the token ends up, it is
+        somewhere.
+        """
+        _hold(vault, FILE_TOKEN, LOCAL_MACHINE)
+        _write(config_path, url=SITE, userid=42, token=FILE_TOKEN)
+        before = config_path.read_bytes()
+        backend = credstore._find_backend()
+        real_resolve = backend._resolve_credential
+        looked = []
+
+        def reads(service, username):
+            found = real_resolve(service, username)
+            return found and found.value
+
+        def gone_by_now(service, username):
+            if vanishes == "every time" or not looked:
+                vault.credentials.clear()
+            looked.append(service)
+            return real_resolve(service, username)
+
+        monkeypatch.setattr(backend, "get_password", reads)
+        monkeypatch.setattr(backend, "_resolve_credential", gone_by_now)
+
+        try:
+            moved = config.move_token_to_store()["moved"]
+        except credstore.CredentialStoreError:
+            moved = False
+
+        assert looked
+        if moved:
+            assert vault.held() == {SERVICE: (USER, FILE_TOKEN, LOCAL_MACHINE)}
+        else:
+            assert config_path.read_bytes() == before
+        assert vanishes == "every time" or moved
+
 
 class TestTheCopyWindowsMovesAside:
     def test_an_interruption_while_it_is_removed_puts_the_earlier_token_back(
