@@ -5,6 +5,9 @@ none at all), never the store of the machine the suite runs on. The
 config file is the one ``conftest.py`` redirects into ``tmp_path``.
 """
 
+import builtins
+import contextlib
+import io
 import json
 import os
 import types
@@ -1579,15 +1582,66 @@ class TestLogoutFindsTheEntrySetupWrote:
 # ── demo mode ─────────────────────────────────────────────────────
 
 
+@contextlib.contextmanager
+def _reads_refused(path):
+    """Record, and refuse, every read of the file at *path* in the block.
+
+    A command that only reads the file leaves it exactly as it was, so
+    comparing its bytes afterwards cannot tell; this can. Reads through
+    the config module's loader and through ``open`` are both caught.
+    """
+    target = os.path.normcase(os.path.abspath(path))
+    reads = []
+
+    def named(file):
+        return isinstance(file, (str, os.PathLike)) and (
+            os.path.normcase(os.path.abspath(os.fspath(file))) == target
+        )
+
+    def refuse(how):
+        reads.append(how)
+        raise AssertionError(f"{path} was read ({how})")
+
+    real_load = config._load_config_file
+
+    def load(file):
+        return refuse("the config loader") if named(file) else real_load(file)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(config, "_load_config_file", load)
+        for owner in (builtins, io):
+            def guarded(file, mode="r", *args, _real=owner.open, **kwargs):
+                if named(file) and not any(flag in mode for flag in "wax+"):
+                    refuse("open")
+                return _real(file, mode, *args, **kwargs)
+
+            patch.setattr(owner, "open", guarded)
+        yield reads
+
+
+def _probes_recorded(monkeypatch, store):
+    """Count every time the credential store is looked for."""
+    probes = []
+
+    def find():
+        probes.append(1)
+        return store
+
+    monkeypatch.setattr(credstore, "_find_backend", find)
+    return probes
+
+
 class TestDemoModeNeverTouchesRealCredentials:
     def test_setup_move_to_keyring(self, memory_store, config_path, capsys):
         _write(config_path, url=SITE, userid=42, token=FILE_TOKEN)
         before = config_path.read_bytes()
 
-        code, out, err = _run(["--demo", "setup", "--move-to-keyring"], capsys)
+        with _reads_refused(config_path) as reads:
+            code, out, err = _run(["--demo", "setup", "--move-to-keyring"], capsys)
 
         assert code == 1
         assert "demo mode" in err
+        assert reads == []
         assert config_path.read_bytes() == before
         assert memory_store.calls == []
 
@@ -1598,11 +1652,36 @@ class TestDemoModeNeverTouchesRealCredentials:
         memory_store.entries[(SERVICE, USER)] = STORE_TOKEN
         before = config_path.read_bytes()
 
-        _run(["--demo", "purge", "--config", "--yes"], capsys)
-        _run(["--demo", "purge"], capsys)
+        with _reads_refused(config_path) as reads:
+            _run(["--demo", "purge", "--config", "--yes"], capsys)
+            _run(["--demo", "purge"], capsys)
 
+        assert reads == []
         assert memory_store.calls == []
         assert config_path.read_bytes() == before
+
+    @pytest.mark.parametrize("argv", [
+        ["--demo", "doctor"], ["--demo", "--json", "doctor"],
+        ["--demo", "config"], ["--demo", "--json", "config"],
+    ])
+    def test_diagnostics(
+        self, memory_store, no_env_token, config_path, monkeypatch, capsys, argv,
+    ):
+        _write(
+            config_path, url=SITE, userid=42, token=FILE_TOKEN,
+            token_store="keyring",
+        )
+        memory_store.entries[(SERVICE, USER)] = STORE_TOKEN
+        probes = _probes_recorded(monkeypatch, memory_store)
+
+        with _reads_refused(config_path) as reads:
+            code, out, err = _run(argv, capsys)
+
+        assert code == 0, err
+        assert reads == []
+        assert probes == []
+        assert memory_store.calls == []
+        assert "demo" in out.lower()
 
     def test_mcp_server_startup(
         self, memory_store, no_env_token, config_path, monkeypatch,

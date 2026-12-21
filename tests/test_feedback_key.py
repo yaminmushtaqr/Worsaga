@@ -555,18 +555,20 @@ class TestListedAndRemoved:
         value = config.load_feedback_key().hex()
 
         shown = []
-        for argv in (["--json", "config"], ["config"], ["--demo", "doctor"]):
+        for argv in (["--json", "config"], ["config"], ["--json", "doctor"]):
             _, out, err = _run(argv, capsys)
             shown.append(out + err)
 
-        entry = next(
-            item for item in json.loads(shown[0])["locations"]
-            if item["name"] == "feedback_key"
-        )
-        assert entry["path"] == str(config.feedback_key_path())
-        assert entry["exists"] is True
-        assert entry["remove_with"] == "worsaga logout"
-        assert "Feedback key:" in shown[1] and "Feedback key:" in shown[2]
+        listed = [
+            {item["name"]: item for item in json.loads(text)["locations"]}
+            for text in (shown[0], shown[2])
+        ]
+        for found in listed:
+            entry = found["feedback_key"]
+            assert entry["path"] == str(config.feedback_key_path())
+            assert entry["exists"] is True
+            assert entry["remove_with"] == "worsaga logout"
+        assert "Feedback key:" in shown[1]
         assert all(value not in text for text in shown)
 
     def test_the_listing_names_the_store_entry_when_it_is_kept_there(

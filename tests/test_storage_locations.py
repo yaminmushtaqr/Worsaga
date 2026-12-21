@@ -271,9 +271,7 @@ class TestConfigListsEveryLocation:
 class TestABrokenConfigurationStillGetsAnAnswer:
     """One location that cannot be worked out costs that entry, not the list."""
 
-    @pytest.mark.parametrize("argv", [
-        ("--json", "config"), ("--demo", "--json", "doctor"),
-    ])
+    @pytest.mark.parametrize("argv", [("--json", "config")])
     def test_a_store_override_naming_a_drive_root(
         self, argv, tmp_path, monkeypatch, capsys,
     ):
@@ -436,18 +434,22 @@ class TestSecretsAreKnownBeforeAnythingWarns:
 
 
 class TestDoctorListsThemToo:
-    def test_demo(self, capsys):
-        found = _locations(capsys, argv=("--demo", "doctor"))
+    def test_not_in_demo_mode(self, capsys):
+        """The listing reads the config file, which demo mode never does."""
+        code, out, _ = _run(["--demo", "--json", "doctor"], capsys)
 
-        assert list(found) == EVERY_LOCATION
+        payload = json.loads(out)
+        assert code == 0
+        assert payload["locations"] == []
+        assert "worsaga config" in payload["locations_note"]
 
-    def test_demo_human(self, capsys):
+    def test_not_in_demo_mode_human(self, capsys):
         code, out, _ = _run(["--demo", "doctor"], capsys)
 
         assert code == 0
         assert out.startswith("OK")
-        assert "Stored on this machine:" in out
-        assert "Demo sync cache:" in out
+        assert "Stored on this machine:" not in out
+        assert "without --demo" in out
 
     @patch("worsaga.cli.test_connection")
     def test_a_passing_check(self, connection, capsys):

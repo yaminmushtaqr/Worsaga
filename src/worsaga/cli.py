@@ -3738,15 +3738,28 @@ def _print_token_report(report: dict) -> None:
         print(f"  note: {note}")
 
 
+#: What demo-mode ``config`` and ``doctor`` say in place of the listing
+#: of stores: the listing reads the config file to say what it holds.
+_DEMO_LOCATIONS_NOTE = (
+    "Demo mode reads nothing of your own configuration, so where Worsaga "
+    "keeps things on this machine is not listed here: run 'worsaga config' "
+    "without --demo for that."
+)
+
+#: What demo-mode ``config`` says about the token: it uses none, and
+#: neither the config file nor the credential store is asked about one.
+_DEMO_TOKEN_REPORT = {
+    "in_use": "none",
+    "where": "not used: demo mode needs no token, and reads none of yours",
+    "notes": [],
+}
+
+
 def cmd_doctor(args: argparse.Namespace) -> None:
-    # Where things are is part of every answer this command gives, the
-    # failures included: "which config file was that?" is the first
-    # question a failed check raises.
-    locations = storage_locations(
-        creds_path=getattr(args, "creds_path", None),
-    )
     retention = _retention_settings()
     if _demo_mode(args):
+        # Before anything is looked at: demo mode reads neither the real
+        # config file nor the credential store.
         info = DemoMoodleClient().site_info()
         if _emit_data(args, {
                 "ok": True,
@@ -3754,7 +3767,8 @@ def cmd_doctor(args: argparse.Namespace) -> None:
                 "userid": info["userid"],
                 "username": info["username"],
                 "sitename": info["sitename"],
-                "locations": locations,
+                "locations": [],
+                "locations_note": _DEMO_LOCATIONS_NOTE,
                 "retention": retention,
             }):
             return
@@ -3762,10 +3776,16 @@ def cmd_doctor(args: argparse.Namespace) -> None:
         print(f"  User:   {info['username']} (id: {info['userid']})")
         print(f"  Site:   {info['sitename']}")
         print()
-        _print_locations(locations)
+        print(_DEMO_LOCATIONS_NOTE)
         print()
         _print_retention(retention)
         return
+    # Where things are is part of every answer this command gives, the
+    # failures included: "which config file was that?" is the first
+    # question a failed check raises.
+    locations = storage_locations(
+        creds_path=getattr(args, "creds_path", None),
+    )
 
     # Where the token is kept, looked at in the store itself: a missing
     # entry, or a token kept in two places, is exactly what this command
@@ -3883,16 +3903,23 @@ def cmd_config(args: argparse.Namespace) -> None:
     cache_path = default_cache_path()
     index_path = default_index_path()
     state_dir = default_state_dir()
-    # The same places again, with what the one-line answers above leave
-    # out: whether anything is there, how big it is, what moves it, the
-    # files that sit beside it, and the ones no variable above names (the
-    # demo-mode stores, the auto-sync record).
-    locations = storage_locations(creds_path=creds_path)
-    # Where the token is kept, as the configuration says it is. Reads no
-    # secret: 'worsaga doctor' asks the store itself.
-    token_report = describe_token(
-        token=getattr(args, "token", None), creds_path=creds_path,
-    )
+    demo = _demo_mode(args)
+    if demo:
+        # Demo mode reads neither the real config file nor the credential
+        # store: the listing below reads the one, the token report both.
+        locations: list[dict] = []
+        token_report = dict(_DEMO_TOKEN_REPORT)
+    else:
+        # The same places again, with what the one-line answers above
+        # leave out: whether anything is there, how big it is, what moves
+        # it, the files that sit beside it, and the ones no variable above
+        # names (the demo-mode stores, the auto-sync record).
+        locations = storage_locations(creds_path=creds_path)
+        # Where the token is kept, as the configuration says it is. Reads
+        # no secret: 'worsaga doctor' asks the store itself.
+        token_report = describe_token(
+            token=getattr(args, "token", None), creds_path=creds_path,
+        )
     retention = _retention_settings()
 
     if _emit_data(args, {
@@ -3906,6 +3933,7 @@ def cmd_config(args: argparse.Namespace) -> None:
             "os": os_name,
             "token": token_report,
             "locations": locations,
+            **({"demo": True, "locations_note": _DEMO_LOCATIONS_NOTE} if demo else {}),
             "retention": retention,
         }):
         return
@@ -3926,7 +3954,10 @@ def cmd_config(args: argparse.Namespace) -> None:
     print()
     _print_token_report(token_report)
     print()
-    _print_locations(locations)
+    if demo:
+        print(_DEMO_LOCATIONS_NOTE)
+    else:
+        _print_locations(locations)
     print()
     _print_retention(retention)
     print(
