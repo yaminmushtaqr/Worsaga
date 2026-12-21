@@ -1978,6 +1978,7 @@ class TestSyncNowPausesOnAStateFileItCannotUse:
 
         answer = received.structuredContent
         assert answer["error_code"] == "sync_paused"
+        assert answer["error_code"] in server.ERROR_CODES
         assert "no request was made" in answer["error"]
         assert "worsaga purge --state --yes" in answer["error"]
         assert client.course_fetches == 0

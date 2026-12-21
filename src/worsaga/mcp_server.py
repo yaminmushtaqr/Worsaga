@@ -477,6 +477,13 @@ ERROR_CODES = (
     # no requests at all. Retrying immediately will hit the same lock;
     # read the cache with get_changes(), or try again shortly.
     "sync_in_progress",
+    # sync_now made no request because Worsaga's sync state file cannot
+    # be used - unreadable, not its record, or a link or anything else
+    # it does not write through - so a token the site rejected could not
+    # be recorded and nothing would stop the next call presenting it.
+    # Retrying changes nothing until the user fixes or removes the file
+    # ('worsaga purge --state --yes'); a 'worsaga sync' they start runs.
+    "sync_paused",
     # DownloadError.code values (download_material / extract_material) and
     # get_connection_info auth/network failures. The full set is
     # :data:`worsaga.client.DOWNLOAD_ERROR_CODES`, and a test holds this
