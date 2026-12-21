@@ -75,19 +75,39 @@ def linux(monkeypatch):
 #: Where the source tree under test lives, for the child processes below.
 _SRC = str(Path(autosync.__file__).resolve().parents[1])
 
-#: What `sync_command` puts between the interpreter and `-m`.
-_SAFE_PATH = ["-P"] if sys.version_info >= (3, 11) else []
+#: Both branches of `sync_command`, whichever Python runs the suite: one
+#: without `-P` and one with it.
+PYTHONS = [
+    pytest.param((3, 10, 14), id="python3.10"),
+    pytest.param((3, 13, 5), id="python3.13"),
+]
+
+
+def _launcher(version):
+    """What `sync_command` puts between the interpreter and `sync`."""
+    if version >= (3, 11):
+        return ["-P", "-m", "worsaga.cli"]
+    return ["-c", autosync._SAFE_PATH_PROGRAM]
+
+
+@pytest.fixture(params=PYTHONS)
+def python_version(request, monkeypatch):
+    """Run the test once as Python 3.10 would see it and once as 3.11+."""
+    monkeypatch.setattr(sys, "version_info", request.param)
+    return request.param
 
 
 class TestSyncCommand:
-    def test_runs_this_interpreter_not_whatever_is_first_on_path(self):
+    def test_runs_this_interpreter_not_whatever_is_first_on_path(
+        self, python_version,
+    ):
         # Another copy earlier on PATH - a second virtualenv, an old pipx
         # install - must not be what the scheduler ends up running.
         with patch.object(autosync.shutil, "which",
                           return_value="C:\\other\\worsaga.exe") as which:
             command = sync_command()
         assert command == [
-            sys.executable, *_SAFE_PATH, "-m", "worsaga.cli",
+            sys.executable, *_launcher(python_version),
             "sync", "--quiet", "--unattended",
         ]
         assert "C:\\other\\worsaga.exe" not in command
@@ -441,7 +461,9 @@ class TestInstallWindows:
         assert task_command.startswith('"C:\\My Tools\\worsaga.exe"')
 
 
-    def test_dry_run_shows_the_command_that_would_be_registered(self, windows):
+    def test_dry_run_shows_the_command_that_would_be_registered(
+        self, windows, python_version,
+    ):
         with patch.object(autosync.shutil, "which",
                           return_value="C:\\other\\worsaga.exe"):
             result = install_autosync(30, dry_run=True)
@@ -449,7 +471,13 @@ class TestInstallWindows:
         task_command = run[run.index("/TR") + 1]
         assert result["command"] == sync_command()
         assert sys.executable in task_command
-        assert "-m worsaga.cli sync --quiet --unattended" in task_command
+        launcher = _launcher(python_version)
+        if launcher[0] == "-c":
+            # The program is one argument of the task's command line.
+            launcher = ["-c", f'"{launcher[1]}"']
+        assert task_command.endswith(
+            " ".join([*launcher, "sync", "--quiet", "--unattended"])
+        )
         assert "other" not in task_command
 
     def test_no_random_delay_is_claimed_where_schtasks_has_none(self, windows):
@@ -1534,12 +1562,16 @@ class TestCliSurface:
         assert f"  runs:   {autosync.render_command(sync_command())}" in out
 
     def test_a_command_with_a_space_in_it_is_shown_as_one_argument(
-        self, windows, capsys, monkeypatch,
+        self, windows, capsys, monkeypatch, python_version,
     ):
         monkeypatch.setattr(sys, "executable", "C:\\My Tools\\python.exe")
         main(["auto-sync", "install", "--dry-run"])
         out = capsys.readouterr().out
-        assert '  runs:   "C:\\My Tools\\python.exe" -P -m worsaga.cli' in out
+        shown = subprocess.list2cmdline(
+            ["C:\\My Tools\\python.exe", *_launcher(python_version)]
+        )
+        assert shown.startswith('"C:\\My Tools\\python.exe" -')
+        assert f"  runs:   {shown}" in out
         # /TR takes the whole command as one argument, and shown without
         # its quotes it would read as eight.
         task = autosync._windows_task_command(sync_command())
