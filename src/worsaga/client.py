@@ -169,6 +169,26 @@ ALLOWED_FUNCTION_POLICIES = {
         "params": frozenset({"courseid"}),
         "course_params": frozenset({"courseid"}),
     },
+    # core_course_get_updates_since and core_course_check_updates are
+    # deliberately NOT allowlisted, although both are read-only. They look
+    # like a cheap way to skip re-reading a course that has not changed,
+    # and they cannot be used that way:
+    #
+    # - Each takes a single course, so a sync would trade every
+    #   core_course_get_contents request for a check request, plus one more
+    #   for each course that did change. The request count never falls.
+    # - They judge a module only by when it, its files or its own records
+    #   were last modified, and only modules the user can already open are
+    #   asked. Material that is revealed rather than edited (a module or a
+    #   section made visible, or a restriction lifted by a date or by the
+    #   student's progress) changes none of those times, so its files would
+    #   go unreported until a full read of the course found them.
+    # - Both names contain "update", which BLOCKED_PATTERNS refuses for
+    #   every function.
+    #
+    # Add them only for a feature that needs exactly what they answer (were
+    # these modules modified since a given time), never as a stand-in for
+    # reading a course's contents.
     "core_calendar_get_calendar_events": {
         "purpose": "read calendar events",
         "changes_user_state": False,
