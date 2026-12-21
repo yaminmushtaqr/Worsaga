@@ -536,12 +536,16 @@ def resolve_capabilities(value: str | None = None) -> frozenset[str]:
     known = {name for name in names if name in MCP_CAPABILITIES}
     for name in names:
         if name not in MCP_CAPABILITIES:
-            print(
-                f"worsaga: ignoring unknown MCP capability '{name}'. Known "
-                f"capabilities: {', '.join(sorted(MCP_CAPABILITIES))}, "
-                f"or '{CAPABILITY_ALL}'.",
-                file=sys.stderr,
-            )
+            if sys.stderr is not None:
+                # With no error stream, print() would write to stdout,
+                # which for this server is the protocol.
+                print(
+                    f"worsaga: ignoring unknown MCP capability '{name}'. "
+                    f"Known capabilities: "
+                    f"{', '.join(sorted(MCP_CAPABILITIES))}, "
+                    f"or '{CAPABILITY_ALL}'.",
+                    file=sys.stderr,
+                )
     return frozenset(known)
 
 

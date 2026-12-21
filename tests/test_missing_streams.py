@@ -109,3 +109,46 @@ class TestTheServer:
         server.main()
         assert ran == [True]
         assert sys.stderr is closed
+
+
+class TestWarningsWithNoErrorStream:
+    """A warning meant for stderr goes nowhere when there is no stderr.
+
+    ``print(..., file=None)`` writes to stdout, and an MCP host that hands
+    the server only its two protocol pipes would then read a warning line
+    where it expects a JSON-RPC message.
+    """
+
+    def test_an_unknown_capability(self, server, monkeypatch, capsys):
+        monkeypatch.setattr(sys, "stderr", None)
+        assert server.resolve_capabilities("sync,not-a-capability") == {"sync"}
+        assert capsys.readouterr().out == ""
+
+    def test_a_relative_location_override(self, monkeypatch, capsys):
+        from worsaga import config
+
+        monkeypatch.setattr(sys, "stderr", None)
+        monkeypatch.setattr(config, "_reported_overrides", set())
+        assert config._absolute_override(
+            "WORSAGA_CACHE_PATH", "relative/cache.db",
+        ) is None
+        assert capsys.readouterr().out == ""
+
+    def test_a_windows_access_list_that_could_not_be_set(
+        self, monkeypatch, capsys, tmp_path,
+    ):
+        from worsaga import secureio
+
+        monkeypatch.setattr(sys, "stderr", None)
+        monkeypatch.setattr(secureio, "_reported_access_problems", set())
+        secureio._report_access_problem(
+            tmp_path / "cache.db", "access denied", directory=False,
+        )
+        assert capsys.readouterr().out == ""
+
+    def test_an_interrupted_config_write(self, monkeypatch, capsys):
+        from worsaga import config
+
+        monkeypatch.setattr(sys, "stderr", None)
+        config._warn_interrupted("the credential store was put back")
+        assert capsys.readouterr().out == ""

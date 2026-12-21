@@ -800,6 +800,10 @@ def _report_access_problem(path: Path, problem: str, *, directory: bool) -> None
         "It keeps the permissions of the folder above it" if directory
         else "They keep the permissions they would have had without Worsaga"
     )
+    if sys.stderr is None:
+        # print() would write to stdout, which for the MCP server is the
+        # protocol.
+        return
     print(
         f"Warning: Worsaga could not limit {subject} to your Windows "
         f"account: {problem}. {consequence}, so anyone allowed to read "

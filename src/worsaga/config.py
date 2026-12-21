@@ -95,6 +95,16 @@ FEEDBACK_KEY_WHAT = "feedback key"
 _reported_overrides: set[tuple[str, str]] = set()
 
 
+def _warn(text: str) -> None:
+    """Print *text* on stderr, or nowhere when the process has none.
+
+    ``print(file=None)`` writes to stdout, which for the MCP server is
+    the protocol, and for a ``--json`` command is the answer.
+    """
+    if sys.stderr is not None:
+        print(text, file=sys.stderr)
+
+
 def _forget_override_warnings() -> None:
     """Clear the once-per-process record of reported refusals (tests)."""
     _reported_overrides.clear()
@@ -137,11 +147,10 @@ def _absolute_override(env_name: str, value: str) -> Path | None:
         key = (env_name, raw)
         if key not in _reported_overrides:
             _reported_overrides.add(key)
-            print(
+            _warn(
                 f"Warning: {env_name} must be an absolute path "
                 f"(got '{raw}'); using the default location instead. "
                 "Run 'worsaga config' to see where that is.",
-                file=sys.stderr,
             )
         return None
     return _resolved(candidate)
@@ -933,10 +942,9 @@ def _warn_interrupted(problem: str) -> None:
     The interruption itself goes on up, and a handler that reports one
     says nothing about the credential store.
     """
-    print(
+    _warn(
         f"Warning: interrupted before the config file was written, and "
         f"{problem}",
-        file=sys.stderr,
     )
 
 
