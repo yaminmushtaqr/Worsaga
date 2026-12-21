@@ -494,6 +494,21 @@ class TestMovingTheToken:
         with pytest.raises(ValueError, match="cannot be used here"):
             config.move_token_to_store()
 
+    def test_already_moved_is_not_said_for_another_sites_entry(
+        self, memory_store, config_path,
+    ):
+        """The site in the file was edited after the move: the entry it
+        records holds the other site's token, not one for this site."""
+        other = credstore.entry_name(OTHER_SITE, 42)
+        memory_store.entries[other] = STORE_TOKEN
+        _write(
+            config_path, url=SITE, userid=42, token_store="keyring",
+            token_entry={"service": other[0], "username": other[1]},
+        )
+
+        with pytest.raises(ValueError, match="not the one its token was stored for"):
+            config.move_token_to_store()
+
 
 class TestRemovingTheFilesToken:
     def test_the_note_about_the_store_stays_unless_asked(self, config_path):

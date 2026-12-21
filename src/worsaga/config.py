@@ -1359,10 +1359,12 @@ def _already_moved(
     """The answer for a file that holds no token and points to the store.
 
     "Already moved" only once a usable store has given a token back from
-    the entry the file names: a marker alone says where the token was
-    put, not that it is still there.
+    the entry the file names, and only when that entry is the one for
+    the site and account the file names now: a marker alone says where
+    the token was put, not that it is still there, and an entry recorded
+    before the site was edited holds another site's token.
     """
-    service, user = token_entry(stored)
+    service, user = _entry_to_read(stored)
     result.update(service=service, username=user)
     if not status.ready:
         raise credstore.CredentialStoreError(
