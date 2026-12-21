@@ -24,7 +24,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import platformdirs
 
-from worsaga.redact import remember_secret
+from worsaga.redact import redact_server_text, remember_secret
 from worsaga.secureio import write_private_file
 
 _APP_NAME = "worsaga"
@@ -195,6 +195,26 @@ def _is_loopback_host(host: str) -> bool:
         return False
 
 
+#: Stands in for a rejected URL that cannot be quoted back at all.
+_URL_NOT_SHOWN = "<not shown: it holds an encoded credential>"
+
+
+def _quotable(url: str, *, secrets: tuple[str, ...] | None = None) -> str:
+    """Return *url* as an error message or a ``repr`` may repeat it.
+
+    A URL that is refused is quoted back so the user can see what was
+    read, and the mistake that gets a URL refused is often a token in it:
+    pasted into the wrong prompt, or written in as user-info. Registering
+    the token first makes its literal spelling safe at the CLI's output
+    boundary and nowhere else — not in the exception a library caller
+    holds, and not for a spelling behind percent-escapes. So the URL goes
+    through the scrub for server-chosen text before it becomes part of
+    any message: a credential as written is struck out in place, and a
+    URL hiding one deeper is not shown.
+    """
+    return redact_server_text(url, secrets=secrets, withheld=_URL_NOT_SHOWN)
+
+
 def canonical_moodle_url(url: str) -> str:
     """Validate a Moodle base URL and return its canonical origin form.
 
@@ -216,12 +236,27 @@ def canonical_moodle_url(url: str) -> str:
     ``https://moodle.university.example/moodle`` has to normalise to itself.
     """
     raw = str(url or "").strip()
-    parsed = urlsplit(raw)
+    shown = _quotable(raw)
+    # Both of the parser's own complaints are restated here, after their
+    # handlers have finished, rather than re-raised from inside them: one
+    # quotes the authority it rejected and the other the port, and an
+    # exception raised within the handler would carry that text along as
+    # its context however it was worded.
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        parsed = None
+    if parsed is None:
+        raise ValueError(
+            f"Moodle URL is not a usable address (got '{shown}'). Use the "
+            "address you open Moodle at in a browser, for example "
+            "https://moodle.example.edu."
+        )
     scheme = parsed.scheme.lower()
 
     if scheme not in {"http", "https"}:
         raise ValueError(
-            f"Moodle URL must start with https:// (got '{raw}'). Use the "
+            f"Moodle URL must start with https:// (got '{shown}'). Use the "
             "address you open Moodle at in a browser, for example "
             "https://moodle.example.edu."
         )
@@ -232,32 +267,36 @@ def canonical_moodle_url(url: str) -> str:
     if parsed.username is not None or parsed.password is not None:
         raise ValueError(
             f"Moodle URL must not carry a user name or password (got "
-            f"'{raw}'). Worsaga authenticates with the web-service token "
+            f"'{shown}'). Worsaga authenticates with the web-service token "
             "from your configuration, never with URL credentials."
         )
     if "?" in raw or "#" in raw:
         raise ValueError(
             f"Moodle URL must be a plain site address with no query string "
-            f"or fragment (got '{raw}'). Use just the site root, for "
+            f"or fragment (got '{shown}'). Use just the site root, for "
             "example https://moodle.example.edu."
         )
+    port: int | None = None
+    bad_port = False
     try:
         port = parsed.port
     except ValueError:
+        bad_port = True
+    if bad_port:
         raise ValueError(
-            f"Moodle URL has an invalid port (got '{raw}')."
-        ) from None
+            f"Moodle URL has an invalid port (got '{shown}')."
+        )
 
     host = (parsed.hostname or "").lower()
     if not host:
         raise ValueError(
-            f"Moodle URL must include a host name (got '{raw}'). Use the "
+            f"Moodle URL must include a host name (got '{shown}'). Use the "
             "address you open Moodle at in a browser, for example "
             "https://moodle.example.edu."
         )
     if scheme == "http" and not _is_loopback_host(host):
         raise ValueError(
-            f"Moodle URL must use https:// (got '{raw}'). The API token is "
+            f"Moodle URL must use https:// (got '{shown}'). The API token is "
             "sent with every request, so plain HTTP would expose it. "
             "http:// is allowed only for a Moodle running on this machine "
             "(localhost or a loopback IP address)."
@@ -293,8 +332,12 @@ class MoodleConfig:
         agent transcript never narrows the search space for the secret.
         """
         marker = "'***'" if self.token else "''"
+        # The URL too, against this object's own token: a site address
+        # is free to have the token in its path, and a ``repr`` is read
+        # where no output boundary stands.
+        shown = _quotable(self.url, secrets=(self.token,))
         return (
-            f"MoodleConfig(url={self.url!r}, token={marker}, "
+            f"MoodleConfig(url={shown!r}, token={marker}, "
             f"userid={self.userid!r})"
         )
 
@@ -332,9 +375,27 @@ class MoodleConfig:
 
         resolved_url = url or env_url
         resolved_token = token or env_token
+        # Registered the moment it is known, here and again below when it
+        # comes from the file. ``__post_init__`` registers it too, but
+        # this method can fail before an object is ever built, and what
+        # it fails on is the other fields of the same configuration —
+        # which is where a token pasted into the wrong one ends up.
+        remember_secret(resolved_token)
         resolved_userid = userid
+        # Neither user-id failure below repeats the value it could not
+        # read, or leaves the conversion's own error — which quotes it —
+        # attached to the one raised instead.
         if resolved_userid is None and env_userid:
-            resolved_userid = int(env_userid)
+            try:
+                resolved_userid = int(env_userid)
+            except ValueError:
+                resolved_userid = None
+            if resolved_userid is None:
+                raise ValueError(
+                    "WORSAGA_USERID must be a whole number: the numeric "
+                    "Moodle user id. The value it holds is not repeated "
+                    "here."
+                )
 
         need_file_url = not resolved_url
         need_file_token = not resolved_token
@@ -355,13 +416,20 @@ class MoodleConfig:
                     resolved_url = creds.get("url", "")
                 if need_file_token:
                     resolved_token = creds.get("token", "")
+                    remember_secret(resolved_token)
                 if need_file_userid:
                     try:
                         resolved_userid = int(creds.get("userid", 0) or 0)
                     except (TypeError, ValueError):
-                        if need_file_url or need_file_token:
-                            raise
-                        resolved_userid = 0
+                        resolved_userid = (
+                            None if need_file_url or need_file_token else 0
+                        )
+                    if resolved_userid is None:
+                        raise ValueError(
+                            "The 'userid' in the credentials file must be "
+                            "a whole number: the numeric Moodle user id. "
+                            "The value it holds is not repeated here."
+                        )
 
         if not resolved_url:
             raise ValueError(

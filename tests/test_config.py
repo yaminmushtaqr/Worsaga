@@ -343,17 +343,185 @@ class TestTheTokenIsRedactableBeforeTheUrlIsJudged:
         "https://moodle.example.edu/?key={token}",
     ]
 
+    @staticmethod
+    def _escaped(text: str, depth: int) -> str:
+        """*text* percent-encoded *depth* times, every character escaped."""
+        spelled = "".join(f"%{byte:02x}" for byte in text.encode())
+        for _ in range(depth - 1):
+            spelled = spelled.replace("%", "%25")
+        return spelled
+
+    def _assert_silent_about_the_token(self, error: BaseException) -> None:
+        """Nothing a caller holding *error* can read gives the token up."""
+        import urllib.parse
+
+        for surface in (str(error), repr(error), *map(str, error.args)):
+            reading = surface
+            for _ in range(32):
+                assert self.TOKEN not in reading, surface
+                reading = urllib.parse.unquote(reading)
+        # Not hidden behind ``from None``: not there at all.
+        assert error.__cause__ is None
+        assert error.__context__ is None
+
     @pytest.mark.parametrize("shape", REFUSED)
-    def test_a_refused_url_holding_the_token_cannot_print_it(self, shape):
+    def test_a_refused_url_holding_the_token_does_not_quote_it(self, shape):
+        """The exception itself, not only what the CLI prints of it.
+
+        Registering the token first made the literal spelling safe at the
+        output boundary. A caller using the library holds the exception,
+        and it quoted the URL exactly as given.
+        """
         from worsaga import redact
 
         redact.forget_secrets()
         with pytest.raises(ValueError) as exc_info:
             MoodleConfig(url=shape.format(token=self.TOKEN), token=self.TOKEN)
-        # The premise: the refusal really does quote what it was given.
-        assert self.TOKEN in str(exc_info.value)
         assert self.TOKEN in redact.known_secrets()
-        assert self.TOKEN not in redact.redact_text(str(exc_info.value))
+        self._assert_silent_about_the_token(exc_info.value)
+        # The rest of the URL is still quoted, with the value struck out.
+        assert redact.REDACTED in str(exc_info.value)
+        assert "example.edu" in str(exc_info.value)
+
+    @pytest.mark.parametrize("depth", [1, 2, 3, 9])
+    @pytest.mark.parametrize("shape", REFUSED)
+    def test_an_escaped_token_in_a_refused_url_is_not_quoted_either(
+        self, shape, depth,
+    ):
+        """No spelling of it to strike out, so the URL is not shown."""
+        hidden = self._escaped(self.TOKEN, depth)
+        with pytest.raises(ValueError) as exc_info:
+            MoodleConfig(url=shape.format(token=hidden), token=self.TOKEN)
+        self._assert_silent_about_the_token(exc_info.value)
+        assert "not shown" in str(exc_info.value)
+
+    @pytest.mark.parametrize("shape", [
+        "https://reader:{token}@moodle\u2100example.edu",
+        "https://[{token}",
+        "https://[::1/{token}",
+    ])
+    def test_a_url_the_parser_rejects_is_refused_in_worsagas_own_words(
+        self, shape,
+    ):
+        """The parser's complaint quotes the authority, user-info and all."""
+        with pytest.raises(ValueError) as exc_info:
+            MoodleConfig(url=shape.format(token=self.TOKEN), token=self.TOKEN)
+        self._assert_silent_about_the_token(exc_info.value)
+        assert "not a usable address" in str(exc_info.value)
+
+    def test_a_refusal_without_a_token_in_it_reads_as_it_always_did(self):
+        """Guards the guard: an ordinary mistake is still quoted back."""
+        with pytest.raises(ValueError) as exc_info:
+            MoodleConfig(url="http://moodle.example.edu/vle", token=self.TOKEN)
+        assert "(got 'http://moodle.example.edu/vle')" in str(exc_info.value)
+        with pytest.raises(ValueError) as exc_info:
+            MoodleConfig(url="https://moodle.example.edu:port", token=self.TOKEN)
+        assert str(exc_info.value) == (
+            "Moodle URL has an invalid port (got 'https://moodle.example.edu:port')."
+        )
+        assert exc_info.value.__context__ is None
+
+    def test_repr_scrubs_a_token_in_the_url(self):
+        """An accepted URL may hold the token; a ``repr`` is read anywhere."""
+        from worsaga import redact
+
+        config = MoodleConfig(
+            url=f"https://moodle.example.edu/{self.TOKEN}/site", token=self.TOKEN,
+        )
+        hidden = MoodleConfig(
+            url=f"https://moodle.example.edu/{self._escaped(self.TOKEN, 2)}",
+            token=self.TOKEN,
+        )
+        redact.forget_secrets()     # against the object's own token
+        assert repr(config) == (
+            "MoodleConfig(url='https://moodle.example.edu/***/site', "
+            "token='***', userid=0)"
+        )
+        assert self.TOKEN not in repr(hidden)
+        assert "%" not in repr(hidden)
+        # The object still holds what it was configured with.
+        assert self.TOKEN in config.url
+
+    def test_an_ordinary_repr_is_unchanged(self):
+        config = MoodleConfig(
+            url="https://moodle.example.edu/moodle", token=self.TOKEN, userid=7,
+        )
+        assert repr(config) == (
+            "MoodleConfig(url='https://moodle.example.edu/moodle', "
+            "token='***', userid=7)"
+        )
+
+    def test_a_token_in_the_user_id_of_the_credentials_file(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        """Read, and failed on, before any config object existed.
+
+        The user id is converted ahead of the constructor that registers
+        the token, and the conversion's error quotes the value — so a
+        token pasted into the wrong field was printed with nothing armed
+        to stop it.
+        """
+        from worsaga import redact
+        from worsaga.cli import main
+
+        creds = tmp_path / "creds.json"
+        creds.write_text(json.dumps({
+            "url": "https://moodle.example.edu",
+            "token": self.TOKEN,
+            "userid": self.TOKEN,
+        }))
+        for name in ("WORSAGA_URL", "WORSAGA_TOKEN", "WORSAGA_USERID"):
+            monkeypatch.delenv(name, raising=False)
+        redact.forget_secrets()
+
+        with pytest.raises(ValueError) as exc_info:
+            MoodleConfig.load(creds_path=creds)
+        self._assert_silent_about_the_token(exc_info.value)
+        assert "must be a whole number" in str(exc_info.value)
+        assert self.TOKEN in redact.known_secrets()
+
+        redact.forget_secrets()
+        monkeypatch.setenv("WORSAGA_CREDS_PATH", str(creds))
+        with pytest.raises(SystemExit) as exit_info:
+            main(["courses"])
+        assert exit_info.value.code != 0
+        captured = capsys.readouterr()
+        assert self.TOKEN not in captured.out + captured.err
+        assert "must be a whole number" in captured.err
+
+    @pytest.mark.parametrize("userid", ["{token}", "seven", "7.5", ""])
+    def test_a_user_id_variable_that_is_not_a_number(self, monkeypatch, userid):
+        from worsaga import redact
+
+        value = userid.format(token=self.TOKEN)
+        monkeypatch.setenv("WORSAGA_URL", "https://moodle.example.edu")
+        monkeypatch.setenv("WORSAGA_TOKEN", self.TOKEN)
+        monkeypatch.setenv("WORSAGA_USERID", value)
+        monkeypatch.setenv("WORSAGA_CREDS_PATH", "/nonexistent/creds.json")
+        redact.forget_secrets()
+        if not value:
+            assert MoodleConfig.load().userid == 0      # unset, not wrong
+            return
+        with pytest.raises(ValueError) as exc_info:
+            MoodleConfig.load()
+        self._assert_silent_about_the_token(exc_info.value)
+        assert "WORSAGA_USERID must be a whole number" in str(exc_info.value)
+        assert value not in str(exc_info.value)
+
+    def test_a_usable_user_id_is_still_read_from_either_place(
+        self, tmp_path, monkeypatch,
+    ):
+        """Guards the guard."""
+        creds = tmp_path / "creds.json"
+        creds.write_text(json.dumps({
+            "url": "https://moodle.example.edu", "token": self.TOKEN,
+            "userid": "42",
+        }))
+        for name in ("WORSAGA_URL", "WORSAGA_TOKEN", "WORSAGA_USERID"):
+            monkeypatch.delenv(name, raising=False)
+        assert MoodleConfig.load(creds_path=creds).userid == 42
+        monkeypatch.setenv("WORSAGA_USERID", "7")
+        assert MoodleConfig.load(creds_path=creds).userid == 7
 
     @pytest.mark.parametrize("shape", REFUSED)
     def test_writing_a_config_registers_the_token_first_too(
