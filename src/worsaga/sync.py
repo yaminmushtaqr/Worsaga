@@ -1904,11 +1904,13 @@ def _leave_out_unsendable_changes(result: dict[str, Any]) -> None:
     if not left_out:
         return
     result["changes"] = kept
+    one = left_out == 1
     result.setdefault("warnings", []).append(
-        f"{left_out} change {'event was' if left_out == 1 else 'events were'} "
-        "left out of this answer because the site sent text in it that "
-        "cannot be encoded as UTF-8; the cache has a record of it, which "
-        "the change history leaves out too"
+        f"{left_out} change {'event was' if one else 'events were'} left "
+        f"out of this answer because the site sent text in "
+        f"{'it' if one else 'them'} that cannot be encoded as UTF-8; the "
+        f"cache keeps {'it' if one else 'them'}, and the change history "
+        f"leaves {'it' if one else 'them'} out too"
     )
 
 
