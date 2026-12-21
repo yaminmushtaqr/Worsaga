@@ -2247,7 +2247,9 @@ def _store_preview(
     }, None
 
 
-def _feedback_key_actions(stored: dict[str, Any] | None) -> list[dict[str, Any]]:
+def _feedback_key_actions(
+    stored: dict[str, Any] | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Say what a logout would remove of the feedback key, changing nothing.
 
     The key the sync cache's feedback digests are made with is kept with
@@ -2259,8 +2261,15 @@ def _feedback_key_actions(stored: dict[str, Any] | None) -> list[dict[str, Any]]
     of "updated" reports for grades with feedback if this machine is set
     up again and keeps that cache. Read here, so it is registered with
     the output redactor before anything can print it.
+
+    ``(actions, problems)``: *problems* are what could not be looked at,
+    each as an entry of a logout's ``remaining``. A key that could not be
+    looked for is not a key known to be gone, and the logout says so;
+    one in the credential store keeps the config file's note of where it
+    is (see :func:`_carry_out_logout`).
     """
     actions: list[dict[str, Any]] = []
+    problems: list[dict[str, Any]] = []
     path = config.feedback_key_path()
     try:
         for candidate in (path, *_temp_leftovers(path)):
@@ -2275,18 +2284,29 @@ def _feedback_key_actions(stored: dict[str, Any] | None) -> list[dict[str, Any]]
                     ),
                     "bytes": size,
                 })
-    except OSError:
-        pass
+    except OSError as exc:
+        problems.append({"source": "feedback_key", "detail": (
+            f"the feedback key at {path}, or an unfinished write of it, could "
+            f"not be looked at ({_reason(exc)}), so whether it is still there "
+            "is not known"
+        )})
     entry = config.feedback_key_entry(stored)
     if entry is None:
-        return actions
+        return actions, problems
     status = credstore.status()
     if not status.ready:
-        return actions
+        # Already said: the token's entry beside it cannot be reached
+        # either (:func:`_store_preview`).
+        return actions, problems
     try:
         found = credstore.read_token(*entry, what=config.FEEDBACK_KEY_WHAT)
-    except credstore.CredentialStoreError:
+    except credstore.CredentialStoreError as exc:
         found = None
+        problems.append({"source": "credential_store", "detail": (
+            f"the feedback key's entry in {_store_label(status.backend)}, "
+            f"'{entry[0]}' for '{entry[1]}', could not be read ({exc}), so it "
+            "is not removed, and the config file keeps saying where it is"
+        )})
     remember_secret(found)
     if found is not None:
         actions.append({
@@ -2299,7 +2319,7 @@ def _feedback_key_actions(stored: dict[str, Any] | None) -> list[dict[str, Any]]
             "username": entry[1],
             "backend": status.backend,
         })
-    return actions
+    return actions, problems
 
 
 def _token_sources(
@@ -2492,6 +2512,7 @@ def _logout_decision(
         "store_action": None,
         "leftovers": [],
         "key_actions": [],
+        "key_entry_unknown": False,
         "refusal": None,
         "note": None,
         "token_stored": False,
@@ -2581,13 +2602,18 @@ def _logout_decision(
         return decision
     if decision["leftovers"]:
         decision["token_stored"] = True
-    decision["key_actions"] = _feedback_key_actions(stored)
+    decision["key_actions"], key_problems = _feedback_key_actions(stored)
+    decision["key_entry_unknown"] = any(
+        problem["source"] == "credential_store" for problem in key_problems
+    )
     if store_problem:
         # Said the way a token the environment supplies is said: in use,
         # and beyond what this run can remove.
         remaining = [*remaining, {
             "source": "credential_store", "detail": store_problem,
         }]
+    if store_problem or key_problems:
+        remaining = [*remaining, *key_problems]
         decision["remaining"] = remaining
     if remaining and not (
         holds or decision["leftovers"] or store_action or decision["key_actions"]
@@ -3991,11 +4017,15 @@ def _carry_out_logout(decision: dict[str, Any], result: dict[str, Any]) -> None:
     removed_from: list[dict[str, Any]] = result["removed_from"]
     # The feedback key before the token: its store entry is found from
     # the note in the config file that the token's removal drops, and a
-    # key nothing can find is a secret left behind.
+    # key nothing can find is a secret left behind. So an entry that
+    # could not be read, or not removed, keeps the note, as the token's
+    # own entry does below.
+    key_kept = bool(decision.get("key_entry_unknown"))
     for action in decision["key_actions"]:
         failure = _remove_feedback_key(action, result["feedback_key_removed"])
         if failure is not None:
             failures.append(failure)
+            key_kept = key_kept or "remove_key" in action
     # The credential store first, and the note in the file that points
     # there only once the store no longer holds the token: a note dropped
     # ahead of a failed removal would leave a token nothing can find. A
@@ -4036,11 +4066,12 @@ def _carry_out_logout(decision: dict[str, Any], result: dict[str, Any]) -> None:
     elif pointed:
         store_cleared = False
     # The file is rewritten for the token the decision found in it, or to
-    # drop the note pointing at a store entry just removed; for nothing
+    # drop the note pointing at store entries just removed; for nothing
     # else, so a token that arrived since the decision is not taken.
+    forget = store_cleared and not key_kept
     try:
-        if (decision["remove_token"] or (pointed and store_cleared)) and (
-            config.remove_stored_token(owned, forget_store=store_cleared)
+        if (decision["remove_token"] or (pointed and forget)) and (
+            config.remove_stored_token(owned, forget_store=forget)
         ):
             removed_from.append({"place": "config_file", "path": str(owned)})
     except (OSError, ValueError) as exc:

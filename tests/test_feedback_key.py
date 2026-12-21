@@ -748,6 +748,37 @@ class TestTheKeyFileIsALocationLikeAnyOther:
         assert moved.read_bytes() == before
 
 
+class TestAKeyEntryALogoutCouldNotRemove:
+    """Its entry is found from the config file's note, so the note stays."""
+
+    @pytest.mark.parametrize("argv", [["logout"], ["purge", "--config", "--yes"]])
+    @pytest.mark.parametrize("operation", ["read", "delete"])
+    def test_keeps_the_note_that_finds_it_and_says_so(
+        self, operation, argv, memory_store, monkeypatch, capsys,
+    ):
+        token_entry, key_entry = TestTheKeyInTheCredentialStore()._pointing(monkeypatch)
+        memory_store.entries[token_entry] = TestTheKeyInTheCredentialStore.TOKEN
+        config.load_feedback_key()
+        assert key_entry in memory_store.entries
+        real = getattr(credstore, f"{operation}_token")
+
+        def refuses_the_key(service, username, *, what="token"):
+            if what == config.FEEDBACK_KEY_WHAT:
+                raise credstore.CredentialStoreError("the store said no")
+            return real(service, username, what=what)
+
+        monkeypatch.setattr(credstore, f"{operation}_token", refuses_the_key)
+
+        code, out, err = _run(argv, capsys)
+
+        assert code == 1
+        assert key_entry in memory_store.entries
+        assert token_entry not in memory_store.entries  # what could go, went
+        kept = json.loads(Path(config.DEFAULT_CONFIG_PATH).read_text())
+        assert kept["token_store"] == "keyring"
+        assert "feedback key" in " ".join((out + err).split())
+
+
 def test_a_bare_fingerprint_the_pass_keys_stays_an_older_shape():
     """An older fingerprint is itself a digest over the grade; it is keyed too."""
     from worsaga.grademeta import rekey_grade_row
