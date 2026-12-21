@@ -44,6 +44,7 @@ from worsaga import client as client_module
 from worsaga import config as config_module
 from worsaga import ratelimit as ratelimit_module
 from worsaga import redact as redact_module
+from worsaga import secureio as secureio_module
 
 #: Deliberately unroutable (RFC 6761 reserves ``.invalid``) and obviously
 #: fake, so a value that escapes into an assertion message is recognisable.
@@ -102,6 +103,10 @@ def isolate_worsaga_environment(tmp_path, monkeypatch):
     # this the second test to try the same bad value would see no warning
     # and fail for a reason that has nothing to do with what it tests.
     config_module._forget_override_warnings()
+
+    # A permission problem is reported once per process; one test's must
+    # not silence the next test's.
+    secureio_module._reported_access_problems.clear()
 
     def _blocked(*args, **kwargs):
         raise AssertionError("unmocked network call in test")
