@@ -86,6 +86,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
+from worsaga import __version__
 from worsaga.assignments import get_assignment_status as _get_assignment_status
 from worsaga.assignments import get_assignments as _get_assignments
 from worsaga.cache import sanitize_payload
@@ -197,6 +198,35 @@ class RedactingFastMCP(FastMCP):
 
 
 mcp = RedactingFastMCP("worsaga")
+
+
+def _report_own_version(server: Any) -> bool:
+    """Make ``initialize`` report Worsaga's version rather than the SDK's.
+
+    ``FastMCP`` takes no version, and the low-level server it wraps falls
+    back to the installed ``mcp`` package's version when its own is unset,
+    so a client asking which server it had reached was told which SDK
+    release that server was built on. The low-level server does carry a
+    ``version``, and that is where this sets it.
+
+    Both names are looked for rather than assumed: ``_mcp_server`` is a
+    private attribute and ``version`` a detail of how the 1.x line builds
+    its initialization options. A release that renames either should cost
+    this server its version string and nothing else, so anything
+    unexpected here is a ``False`` and never an exception at import, which
+    for a stdio server is start-up.
+    """
+    low_level = getattr(server, "_mcp_server", None)
+    if low_level is None or not hasattr(low_level, "version"):
+        return False
+    try:
+        low_level.version = __version__
+    except Exception:
+        return False
+    return True
+
+
+_report_own_version(mcp)
 
 # Lazily initialised so the server module can be imported without
 # credentials (e.g. for tests or tooling introspection).

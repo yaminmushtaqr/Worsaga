@@ -1164,6 +1164,80 @@ class TestSecondAccountMcp:
         assert "999" in result["error"]
 
 
+# ── What the server says it is ─────────────────────────────────────────
+
+
+class TestServerIdentity:
+    def _initialize(self):
+        """Run a real initialize handshake against the server, in memory."""
+        import anyio
+        from mcp.client.session import ClientSession
+        from mcp.shared.memory import create_client_server_memory_streams
+
+        low_level = mcp_server.mcp._mcp_server
+
+        async def _handshake():
+            async with create_client_server_memory_streams() as (
+                client_streams, server_streams,
+            ):
+                async with anyio.create_task_group() as group:
+                    group.start_soon(
+                        lambda: low_level.run(
+                            server_streams[0],
+                            server_streams[1],
+                            # What the stdio transport passes too.
+                            low_level.create_initialization_options(),
+                        )
+                    )
+                    async with ClientSession(
+                        client_streams[0], client_streams[1],
+                    ) as session:
+                        result = await session.initialize()
+                    group.cancel_scope.cancel()
+            return result
+
+        return anyio.run(_handshake)
+
+    def test_initialize_reports_worsagas_version_not_the_sdks(self):
+        from importlib.metadata import version
+
+        import worsaga
+
+        info = self._initialize().serverInfo
+        assert info.name == "worsaga"
+        assert info.version == worsaga.__version__
+        # The two differ, or this would pass with the bug in place.
+        assert worsaga.__version__ != version("mcp")
+
+    def test_an_sdk_without_the_attribute_costs_only_the_version(self):
+        """Start-up must survive an SDK that keeps its version elsewhere."""
+
+        class _NoLowLevelServer:
+            pass
+
+        class _LowLevelWithoutVersion:
+            name = "worsaga"
+
+        class _Wrapper:
+            _mcp_server = _LowLevelWithoutVersion()
+
+        assert mcp_server._report_own_version(_NoLowLevelServer()) is False
+        assert mcp_server._report_own_version(_Wrapper()) is False
+        # Nothing was invented on an object that never had it.
+        assert not hasattr(_Wrapper._mcp_server, "version")
+
+    def test_a_version_that_cannot_be_set_is_not_an_error(self):
+        class _ReadOnlyVersion:
+            @property
+            def version(self):
+                return None
+
+        class _Wrapper:
+            _mcp_server = _ReadOnlyVersion()
+
+        assert mcp_server._report_own_version(_Wrapper()) is False
+
+
 # ── ISSUE 3: extract_material response is deterministically bounded ────
 
 
