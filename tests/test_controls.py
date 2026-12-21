@@ -95,6 +95,35 @@ class TestStringSequences:
             "0;one\ntwothree"
         )
 
+    def test_a_payload_stops_at_an_eight_bit_csi(self):
+        # A CSI starts a sequence of its own, in either spelling; the
+        # eight-bit one let the string run on and took "keep" and "red".
+        assert strip_control_sequences("\x9dkeep\x9b31mred\x07end") == "keepredend"
+        assert strip_control_sequences(f"{ESC}]keep{ESC}[31mred{BEL}end") == (
+            "keepredend"
+        )
+
+    @pytest.mark.parametrize(
+        "separator", ["\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x1f", "\x85",
+                      "\u2028", "\u2029"],
+    )
+    @pytest.mark.parametrize("opener", [ESC + "]", "\x9d", "\x90"])
+    def test_a_sequence_does_not_reach_across_any_line_break(self, opener, separator):
+        # Every character that becomes a line break here ends a payload,
+        # as a newline does, so text on the next line is not taken.
+        cleaned = strip_control_sequences(f"{opener}0;one{separator}kept text{BEL}end")
+        assert cleaned.endswith("\nkept textend"), repr(cleaned)
+        assert not _obeyed(cleaned)
+
+    @pytest.mark.parametrize("separator", ["\u2028", "\x85", "\x9b"])
+    def test_an_unfinished_sequence_ends_where_a_finished_one_would(self, separator):
+        # What is held back for the next write is never more than a
+        # finished sequence could have covered.
+        text = f"a{ESC}]0;one{separator}two"
+        complete, held = split_unfinished(text)
+        assert held == ""
+        assert complete == text
+
 
 class TestCarriageReturns:
     @pytest.mark.parametrize(

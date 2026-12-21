@@ -59,13 +59,18 @@ _FLAG = (
 
 # What opens a string sequence, in both spellings, and what its payload
 # may hold. The payload stops at anything that ends a sequence, at the
-# end of the line, and - this is what keeps the whole pattern linear - at
-# anything that could *start* one. A failed match therefore never reads
-# past the next introducer, so no character is read twice however densely
-# introducers are packed, and an unterminated introducer cannot swallow
-# the text between it and some later, unrelated terminator.
+# end of the line - every character that :data:`_LINE_BREAK_RE` below
+# turns into one, not only the newline - and, which is what keeps the
+# whole pattern linear, at anything that could *start* one, the eight-bit
+# CSI included. A failed match therefore never reads past the next
+# introducer, so no character is read twice however densely introducers
+# are packed, and an unterminated introducer cannot swallow the text
+# between it and some later, unrelated terminator.
 _STRING_START = r"(?:\x1b[\]PX^_]|[\x90\x98\x9d-\x9f])"
-_STRING_PAYLOAD = r"[^\x07\x1b\x90\x98\x9c-\x9f\n]{0,%d}" % MAX_STRING_PAYLOAD
+_STRING_PAYLOAD = (
+    r"[^\x07\x1b\x90\x98\x9b-\x9f\n\x0b\x0c\x1c-\x1f\x85\u2028\u2029]{0,%d}"
+    % MAX_STRING_PAYLOAD
+)
 
 # What is removed outright. The alternatives are tried in this order at
 # each position, so a whole sequence goes before its introducer can be
