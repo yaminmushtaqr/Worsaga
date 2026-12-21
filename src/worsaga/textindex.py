@@ -33,17 +33,28 @@ search their own documents out of one index file. Opening the store runs
 the one-time migration that moves site-keyed rows an older Worsaga wrote
 into the scope of the account it recorded as their owner; documents it
 cannot attribute are quarantined, matched by no search and counted in no
-stats. So are documents it *can* attribute to an account whose scope a
-build has already refilled — the migration is allowed to defer itself,
-and a set that a later build has rebuilt and reconciled against Moodle
-must not have a pre-migration snapshot merged back into it, or material
-the user removed comes back. See :mod:`worsaga.principal` for the rules
-and the one gap in them.
+stats. So are documents it *can* attribute, for any course a build has
+already rebuilt **in full** under the account's own key — the migration
+is allowed to defer itself, and a course that a later build has rebuilt
+and reconciled against Moodle must not have a pre-migration snapshot
+merged back into it, or material the user removed comes back. Only for
+those courses, though: a build that was filtered, ran out of its file
+budget, lost a course to a failed fetch, or stopped halfway proves
+nothing about the courses it did not finish, and their documents are
+adopted as usual. See :meth:`TextIndexStore.record_course_rebuilt`, and
+:mod:`worsaga.principal` for the rules and the one gap in them.
+
+An index a newer Worsaga wrote is found exactly as it was left: the
+version marker is read before any table is created or any option set
+(:func:`write_refusal` answers the same question without opening the
+store, so a build can ask before it makes a request), nothing is written
+into it, and searches keep working wherever the tables they need exist.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import sqlite3
@@ -53,7 +64,15 @@ from typing import TYPE_CHECKING, Any, Callable
 
 import platformdirs
 
-from worsaga.cache import sanitize_payload
+from worsaga.cache import (
+    _mutates,
+    _principal_stamps,
+    _reads,
+    _stored_version,
+    sanitize_key,
+    sanitize_payload,
+    stored_schema_version,
+)
 from worsaga.client import DownloadError, MoodleWriteAttemptError
 from worsaga.config import _absolute_override
 from worsaga.demo import DEMO_BASE_URL
@@ -69,10 +88,10 @@ from worsaga.principal import (
     is_scoped_key,
     known_principal,
     principal_meta_key,
+    read_candidates,
     report_quarantine,
     report_superseded,
     resolve_read_scope,
-    scope_from_meta_key,
     scope_key,
     scopes_for_origin,
 )
@@ -116,6 +135,21 @@ _NEWER_SCHEMA_REFUSAL = (
     "Worsaga, or set WORSAGA_INDEX_PATH to a separate path for this one."
 )
 
+#: What a read says when a newer Worsaga's index does not have the tables
+#: this build reads. Formatted with the file's path.
+_NEWER_SCHEMA_UNREADABLE = (
+    "the search index at {path} was written by a newer Worsaga than this "
+    "one and does not hold the tables this build reads, so there is "
+    "nothing here it can search. Run the newer Worsaga, or set "
+    "WORSAGA_INDEX_PATH to a separate path for this one."
+)
+
+#: Meta key prefix for the courses a build has rebuilt in full under one
+#: scope while the keying migration was still waiting. The scope follows
+#: the prefix; the value is a JSON list of course ids. See
+#: :meth:`TextIndexStore.record_course_rebuilt`.
+REBUILT_COURSES_META_PREFIX = "rebuilt_courses:"
+
 #: Default cap on files fetched per build run. Unchanged files are
 #: skipped without a fetch, so repeated runs make incremental progress
 #: even when a single run cannot cover everything.
@@ -155,7 +189,43 @@ CREATE VIRTUAL TABLE IF NOT EXISTS pages USING fts5(
 
 
 class TextIndexError(RuntimeError):
-    """Raised when the full-text index cannot be created or queried."""
+    """Raised when the full-text index cannot be created or queried.
+
+    Also what an index a newer Worsaga wrote raises for anything this
+    build must not or cannot do with it: a call that would change it, or
+    a read of a table it does not have.
+    """
+
+
+def write_refusal(path: str | Path | None = None) -> str | None:
+    """Why the index at *path* would refuse a write, or None if it would not.
+
+    Read-only and non-creating — see
+    :func:`worsaga.cache.stored_schema_version` — so it can be asked
+    before anything else is done. An index that does not exist yet
+    refuses nothing: this build will create it.
+    """
+    index_path = Path(path) if path else default_index_path()
+    version = stored_schema_version(index_path)
+    if version is not None and version > SCHEMA_VERSION:
+        return _NEWER_SCHEMA_REFUSAL.format(path=index_path)
+    return None
+
+
+def build_refusal(
+    client: Any, *, index_path: str | Path | None = None,
+) -> str | None:
+    """Why a build with *client* would be refused before it starts, or None.
+
+    :func:`write_refusal` for the file :func:`build_text_index` would
+    pick, demo routing included. Makes no request and creates nothing, so
+    a caller that has network work of its own to do ahead of the build —
+    resolving a course name, say — can skip it for an index that will
+    take nothing.
+    """
+    return write_refusal(_resolved_index_path(
+        index_path, demo=bool(getattr(client, "is_demo", False)),
+    ))
 
 
 def default_index_path() -> Path:
@@ -236,7 +306,10 @@ def material_fingerprint(material: dict[str, Any]) -> str:
         str(material.get(field, ""))
         for field in ("dedupe_key", "file_name", "file_size", "time_modified")
     )
-    return hashlib.sha256(parts.encode("utf-8")).hexdigest()
+    # surrogatepass, so a file name JSON decoded with a lone surrogate in
+    # it is hashed rather than aborting the build; identical to strict
+    # UTF-8 for every other name, so no stored fingerprint changes.
+    return hashlib.sha256(parts.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 class TextIndexStore:
@@ -252,8 +325,13 @@ class TextIndexStore:
     it and nothing else, which is what keeps two accounts' documents
     apart; ``build_text_index`` owns the rule that no document is written
     without a verified identity. See the same note on
-    :class:`worsaga.cache.CacheStore`.
+    :class:`worsaga.cache.CacheStore`, and the one there about a store a
+    newer Worsaga wrote: opened untouched, ``refuses_writes`` set, every
+    mutator raising :class:`TextIndexError`.
     """
+
+    _refusal_error = TextIndexError
+    _unreadable_refusal = _NEWER_SCHEMA_UNREADABLE
 
     def __init__(self, path: str | Path | None = None):
         self.path = Path(path) if path else default_index_path()
@@ -269,6 +347,25 @@ class TextIndexStore:
         # words must not linger in page free space just because the
         # platform's SQLite defaults secure_delete off.
         self._conn.execute("PRAGMA secure_delete = ON")
+        #: Why this store will not accept documents, or None when it
+        #: will. Reads are unaffected — see :meth:`bind_principal`.
+        self.refuses_writes: str | None = None
+        # Asked before anything below touches the file, and everything
+        # below does: two schema scripts, an FTS5 option that is an
+        # INSERT, and the version marker. All of it used to run first, so
+        # an index a newer Worsaga had written was given this build's
+        # tables and shadow tables and only then declared off limits. The
+        # two pragmas above are settings on this connection and write
+        # nothing.
+        if self._schema_is_newer():
+            # Written by a newer Worsaga; its rows are not this build's to
+            # move, and not this build's to add to either. The same guard
+            # the cache applies, for the same reason.
+            self.refuses_writes = _NEWER_SCHEMA_REFUSAL.format(path=self.path)
+            logger.debug(
+                "left %s alone: it was written by a newer Worsaga", self.path,
+            )
+            return
         self._conn.executescript(_SCHEMA)
         try:
             self._conn.executescript(_FTS_SCHEMA)
@@ -301,19 +398,7 @@ class TextIndexStore:
             "INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
             ("schema_version", str(SCHEMA_VERSION)),
         )
-        #: Why this store will not accept documents, or None when it
-        #: will. Reads are unaffected — see :meth:`bind_principal`.
-        self.refuses_writes: str | None = None
-        if self._schema_is_newer():
-            # Written by a newer Worsaga; its rows are not this build's to
-            # move, and not this build's to add to either. The same guard
-            # the cache applies, for the same reason.
-            self.refuses_writes = _NEWER_SCHEMA_REFUSAL.format(path=self.path)
-            logger.debug(
-                "left %s alone: it was written by a newer Worsaga", self.path,
-            )
-        else:
-            self._namespace_legacy_documents()
+        self._namespace_legacy_documents()
 
     def __enter__(self) -> TextIndexStore:
         return self
@@ -391,19 +476,13 @@ class TextIndexStore:
         """Re-key every legacy site; returns the three verdict counts.
 
         ``(adopted, quarantined, superseded)``. A legacy site is *adopted*
-        when the stamp says whose it is and the account's scope is not
-        already filled, *quarantined* when no stamp names anybody, and
-        *superseded* when a build got to that scope first — the case
-        below.
+        when the stamp says whose it is and all of its documents moved,
+        *quarantined* when no stamp names anybody, and *superseded* when
+        some of its documents were left behind because a build had
+        already rebuilt their course — the case below.
         """
         adopted = quarantined = superseded = 0
-        # Read once, before anything moves, and used for both the walk and
-        # the occupancy test — so a scope *this* migration fills is not
-        # then mistaken for one somebody else filled. Two spellings of one
-        # origin land in the same scope, and the second must still merge
-        # into the first.
-        occupied = self.known_scopes()
-        for legacy in sorted(occupied):
+        for legacy in sorted(self.known_scopes()):
             if is_scoped_key(legacy):
                 continue
             principal = self.get_principal(legacy)
@@ -411,40 +490,54 @@ class TextIndexStore:
                 quarantined += 1
                 continue
             scope = scope_key(legacy, principal)
-            if scope in occupied:
-                # A build has already been here under the account's own
-                # key, which can only happen because this migration
-                # deferred itself once (a contended write) while the index
-                # stayed writable. That build enumerated the courses and
-                # reconciled deletions against what Moodle actually
-                # offers, so its set is current and complete; these
-                # documents are the snapshot from before it, and the
-                # difference between the two is precisely the material
-                # that has since been withdrawn. Merging them puts a
-                # document the user's own rebuild had already dropped back
-                # where a search will find it — an index that un-deletes
-                # course material, which is the worst thing a
-                # privacy-motivated store can do.
-                #
-                # So they stay where they are: read by nothing, deleted by
-                # nothing, purgeable, and reported with the command that
-                # rebuilds whatever they held. Adopting them is the only
-                # option ruled out, because it is the only one that lies.
-                superseded += 1
-                continue
+            # Courses a build has rebuilt in full under the account's own
+            # key, which can only have happened because this migration
+            # deferred itself once (a contended write) while the index
+            # stayed writable. For such a course the build enumerated the
+            # material and reconciled deletions against what Moodle
+            # actually offers, so its set is current and complete; the
+            # legacy documents are the snapshot from before it, and the
+            # difference between the two is precisely the material that
+            # has since been withdrawn. Merging them puts a document the
+            # user's own rebuild had already dropped back where a search
+            # will find it — an index that un-deletes course material,
+            # which is the worst thing a privacy-motivated store can do.
+            #
+            # So those stay where they are: read by nothing, deleted by
+            # nothing, purgeable, and reported with the command that
+            # rebuilds whatever they held.
+            #
+            # **Only** those. That the scope exists, is stamped, or holds
+            # documents proves nothing about any other course: the stamp
+            # is written before a build enumerates anything, and a build
+            # can be limited to one course or one week, stop at its file
+            # budget, lose a course to a failed fetch, or die halfway.
+            # Treating any of those as a complete rebuild hid every
+            # document the build never reached, with nothing left to
+            # bring them back but re-downloading the lot.
+            rebuilt = sorted(self._rebuilt_courses(scope))
+            unbuilt = ""
+            if rebuilt:
+                unbuilt = (
+                    " AND {course_id} NOT IN"
+                    f" ({', '.join('?' for _ in rebuilt)})"
+                )
             # Delete before updating, rather than ``UPDATE OR REPLACE``.
             # A document owns its pages through ``doc_id``, and REPLACE
             # would drop the row while leaving its pages behind as
             # unreachable text — the opposite of what a privacy-motivated
-            # migration should do. Only reachable when two spellings of
-            # one origin canonicalise together; the row already in the
-            # scope wins, and the duplicate goes with its pages.
+            # migration should do. Reached when two spellings of one
+            # origin canonicalise together, and when a partial build
+            # wrote some of a course before this ran; either way the row
+            # already in the scope wins — it is the newer one — and the
+            # duplicate goes with its pages.
             for (doc_id,) in self._conn.execute(
                 "SELECT legacy.id FROM documents legacy"
                 " JOIN documents kept ON kept.site = ?"
                 " AND kept.doc_key = legacy.doc_key"
-                " WHERE legacy.site = ?",
-                (scope, legacy),
+                " WHERE legacy.site = ?"
+                + unbuilt.format(course_id="legacy.course_id"),
+                (scope, legacy, *rebuilt),
             ).fetchall():
                 self._conn.execute(
                     "DELETE FROM pages WHERE doc_id = ?", (doc_id,),
@@ -453,14 +546,71 @@ class TextIndexStore:
                     "DELETE FROM documents WHERE id = ?", (doc_id,),
                 )
             self._conn.execute(
-                "UPDATE documents SET site = ? WHERE site = ?", (scope, legacy),
+                "UPDATE documents SET site = ? WHERE site = ?"
+                + unbuilt.format(course_id="course_id"),
+                (scope, legacy, *rebuilt),
             )
+            self._set_meta(principal_meta_key(scope), principal)
+            if self.holds_site_data(legacy):
+                # What is left is the stale copy of the rebuilt courses.
+                # Its stamp stays with it: that is the only record of
+                # whose documents these were.
+                superseded += 1
+                continue
             self._conn.execute(
                 "DELETE FROM meta WHERE key = ?", (principal_meta_key(legacy),),
             )
-            self._set_meta(principal_meta_key(scope), principal)
             adopted += 1
+        # Spent: the records exist to answer this one pass, and the marker
+        # written straight after means it never runs again.
+        for (key,) in self._conn.execute("SELECT key FROM meta").fetchall():
+            if str(key).startswith(REBUILT_COURSES_META_PREFIX):
+                self._conn.execute("DELETE FROM meta WHERE key = ?", (key,))
         return adopted, quarantined, superseded
+
+    def _keying_is_pending(self) -> bool:
+        """Whether the per-account keying pass has yet to run on this file."""
+        done = self._meta_version(SCOPE_MIGRATION_META_KEY)
+        return done is None or done < SCOPE_MIGRATION_VERSION
+
+    def _rebuilt_courses(self, scope: str) -> set[int]:
+        """Return the course ids recorded as rebuilt in full under *scope*."""
+        row = self._conn.execute(
+            "SELECT value FROM meta WHERE key = ?",
+            (f"{REBUILT_COURSES_META_PREFIX}{scope}",),
+        ).fetchone()
+        if row is None:
+            return set()
+        try:
+            return {int(course_id) for course_id in json.loads(row[0])}
+        except (TypeError, ValueError, RecursionError):
+            # Unreadable evidence is no evidence: the documents are
+            # adopted, which is what happens to every other course.
+            return set()
+
+    @_mutates
+    def record_course_rebuilt(self, scope: str, course_id: int) -> None:
+        """Record that a build has rebuilt *course_id* in full under *scope*.
+
+        The evidence :meth:`_namespace_documents_locked` needs before it
+        may leave a course's older documents behind as stale, and the
+        caller's claim is a strong one: every indexable file the course
+        offers is in the index under *scope* as of this build, and
+        everything else was removed from it. :func:`build_text_index`
+        makes it only for a whole-course build that fetched the course's
+        contents, was not cut short by the file budget, and lost no file
+        to a failed download.
+
+        Recorded only while the keying pass is still waiting. Once it has
+        run there are no legacy documents left for the answer to matter
+        to, and an ordinary build writes nothing here.
+        """
+        if not self._keying_is_pending():
+            return
+        rebuilt = self._rebuilt_courses(scope) | {int(course_id)}
+        self._set_meta(
+            f"{REBUILT_COURSES_META_PREFIX}{scope}", json.dumps(sorted(rebuilt)),
+        )
 
     def _schema_is_newer(self) -> bool:
         """Whether a newer Worsaga's schema wrote this index.
@@ -470,11 +620,11 @@ class TextIndexStore:
         the same reasoning: re-keying rows and adding rows both assume the
         rows mean what this build thinks they mean, and against a file a
         later Worsaga wrote that is the assumption that is missing.
+
+        Only reads, and tolerates a file with no tables at all, because it
+        runs before this build has created any (see ``__init__``).
         """
-        try:
-            version = self._meta_version("schema_version")
-        except sqlite3.Error:  # pragma: no cover - unreadable meta
-            return False
+        version = _stored_version(self._conn, "schema_version")
         return version is not None and version > SCHEMA_VERSION
 
     def _meta_version(self, key: str) -> int | None:
@@ -496,6 +646,7 @@ class TextIndexStore:
             (key, str(value)),
         )
 
+    @_reads
     def known_scopes(self) -> set[str]:
         """Return every key this index holds documents under **or stamped**.
 
@@ -508,29 +659,35 @@ class TextIndexStore:
         rows = self._conn.execute(
             "SELECT DISTINCT site FROM documents"
         ).fetchall()
-        scopes = {str(row[0]) for row in rows}
-        for (key,) in self._conn.execute("SELECT key FROM meta").fetchall():
-            stamped = scope_from_meta_key(str(key))
-            if stamped:
-                scopes.add(stamped)
-        return scopes
+        return {str(row[0]) for row in rows} | set(_principal_stamps(self._conn))
+
+    @_reads
+    def _read_candidates(self) -> set[str]:
+        """Return the scopes an offline search has to choose between.
+
+        See :func:`worsaga.principal.read_candidates`: an account whose
+        documents are still waiting under a stamped legacy key counts.
+        """
+        return read_candidates(
+            self.known_scopes(), _principal_stamps(self._conn),
+        )
 
     def scopes_for(self, site: str) -> list[str]:
         """Return the accounts' scopes this index holds for *site*."""
-        return scopes_for_origin(self.known_scopes(), site)
+        return scopes_for_origin(self._read_candidates(), site)
 
     def read_scope(self, site: str, principal: int | None = None) -> str | None:
         """Return the scope an offline search of *site* should look in."""
-        return resolve_read_scope(self.known_scopes(), site, principal)
+        return resolve_read_scope(self._read_candidates(), site, principal)
 
     def quarantined_scopes(self, site: str | None = None) -> list[str]:
         """Return the legacy keys the migration did not adopt.
 
         Two reasons land here: no stamp names an owner, or an owner is
-        named but a build had already refilled that account's scope (see
-        :meth:`_namespace_documents_locked`). Either way the documents are
-        matched by no search, counted in no stats, and removed only by
-        :meth:`purge_scope`.
+        named but a build had already rebuilt those documents' courses in
+        full (see :meth:`_namespace_documents_locked`). Either way the
+        documents are matched by no search, counted in no stats, and
+        removed only by :meth:`purge_scope`.
         """
         origin = None if site is None else canonical_origin(site)
         return sorted(
@@ -539,6 +696,7 @@ class TextIndexStore:
             and (origin is None or canonical_origin(key) == origin)
         )
 
+    @_mutates
     def purge_scope(self, scope: str) -> int:
         """Delete every document, page, and stamp under *scope*.
 
@@ -563,7 +721,11 @@ class TextIndexStore:
             )
             self._conn.execute("DELETE FROM documents WHERE site = ?", (scope,))
             self._conn.execute(
-                "DELETE FROM meta WHERE key = ?", (principal_meta_key(scope),),
+                "DELETE FROM meta WHERE key IN (?, ?)",
+                (
+                    principal_meta_key(scope),
+                    f"{REBUILT_COURSES_META_PREFIX}{scope}",
+                ),
             )
             self._conn.execute("COMMIT")
         except BaseException:
@@ -573,6 +735,7 @@ class TextIndexStore:
 
     # ── Account binding ───────────────────────────────────────────
 
+    @_reads
     def get_principal(self, scope: str) -> int | None:
         """Return the Moodle user id this index's *scope* documents came from."""
         row = self._conn.execute(
@@ -585,6 +748,7 @@ class TextIndexStore:
         except (TypeError, ValueError):
             return None
 
+    @_reads
     def holds_site_data(self, scope: str) -> bool:
         """Return True if any document under *scope* is already indexed."""
         row = self._conn.execute(
@@ -642,14 +806,20 @@ class TextIndexStore:
 
     # ── Documents ─────────────────────────────────────────────────
 
+    @_reads
     def get_fingerprint(self, scope: str, doc_key: str) -> str | None:
-        """Return the stored fingerprint for a document, or None."""
+        """Return the stored fingerprint for a document, or None.
+
+        Looked up by the key the document is *stored* under, which is the
+        sanitized one; see :meth:`upsert_document`.
+        """
         row = self._conn.execute(
             "SELECT fingerprint FROM documents WHERE site = ? AND doc_key = ?",
-            (scope, doc_key),
+            (scope, sanitize_key(doc_key)),
         ).fetchone()
         return row[0] if row else None
 
+    @_mutates
     def upsert_document(
         self,
         scope: str,
@@ -664,9 +834,14 @@ class TextIndexStore:
 
         *pages* is ``[(page_number, text), ...]``; empty texts are
         skipped. All stored strings are sanitized here so no caller can
-        accidentally persist token-bearing values.
+        accidentally persist token-bearing values — the document key
+        included, which is built from a server-chosen file name and URL
+        path and so can carry a credential exactly as a stored string
+        can (:func:`worsaga.cache.sanitize_key`; a key holding none is
+        stored unchanged).
         """
         now = int(time.time()) if now is None else int(now)
+        doc_key = sanitize_key(doc_key)
         clean = {
             key: sanitize_payload(str(meta.get(key, "")))
             for key in (
@@ -719,6 +894,7 @@ class TextIndexStore:
             self._conn.execute("ROLLBACK")
             raise
 
+    @_mutates
     def delete_missing(
         self, scope: str, course_id: int, keep_keys: set[str],
     ) -> int:
@@ -727,7 +903,14 @@ class TextIndexStore:
         Used by full-course builds to reconcile files deleted or
         renamed on Moodle. Returns the number of documents removed
         (their pages are removed with them).
+
+        *keep_keys* are sanitized as they would be on the way in, and
+        compared with the keys as stored. So a document an earlier
+        Worsaga filed under a key that carried a credential is not kept:
+        it goes here, and the build has already re-indexed the file under
+        the key it is stored by now.
         """
+        keep_keys = {sanitize_key(key) for key in keep_keys}
         rows = self._conn.execute(
             "SELECT id, doc_key FROM documents"
             " WHERE site = ? AND course_id = ?",
@@ -795,6 +978,10 @@ class TextIndexStore:
         try:
             rows = self._conn.execute(sql, params).fetchall()
         except sqlite3.OperationalError as exc:
+            if self.refuses_writes is not None:
+                raise TextIndexError(
+                    self._unreadable_refusal.format(path=self.path)
+                ) from exc
             raise TextIndexError(f"search failed: {exc}") from exc
         return [
             {
@@ -816,6 +1003,7 @@ class TextIndexStore:
 
     # ── Stats ─────────────────────────────────────────────────────
 
+    @_reads
     def stats(self, scope: str | None) -> dict[str, Any]:
         """Return index coverage under *scope* (documents, pages, courses).
 
@@ -846,6 +1034,10 @@ def _supported(material: dict[str, Any]) -> bool:
     return PurePosixPath(name).suffix.lower() in SUPPORTED_EXTENSIONS
 
 
+#: What ``index`` reports for an index this build cannot read at all.
+_NO_STATS = {"documents": 0, "pages": 0, "courses": 0, "last_indexed_at": None}
+
+
 def build_text_index(
     client: "MoodleClient",
     *,
@@ -870,6 +1062,25 @@ def build_text_index(
     (``build_search_index``). Returns a summary dict — courses covered,
     per-outcome file counts, pages indexed, warnings, and the index
     path. **No tokens or authenticated URLs are stored or returned.**
+
+    The summary carries an ``outcome``, on the pattern of
+    :func:`worsaga.sync.run_sync`, because zero counts alone cannot tell
+    a build that found nothing new from a build that did not happen:
+
+    - ``success`` — every course asked for was read (which includes
+      finding nothing to index);
+    - ``partial`` — some courses' contents could not be fetched
+      (``courses_failed`` says how many);
+    - ``failed`` — nothing could be indexed at all, with a
+      ``failure_reason``: ``write_refused`` (the index was written by a
+      newer Worsaga; ``write_refused`` is also ``True``, and no request
+      was made), ``unverified_account`` (no Moodle account was verified,
+      so there is nobody to file documents under), or ``fetch_failed``
+      (every course's contents fetch failed).
+
+    Individual files that fail to download or extract do not change the
+    outcome; they are counted in ``files_failed`` and named in
+    ``warnings``.
     """
     started_at = int(time.time()) if now is None else int(now)
     site = client.base_url
@@ -880,16 +1091,25 @@ def build_text_index(
         index_path, demo=bool(getattr(client, "is_demo", False)),
     )
 
-    courses = [
-        course for course in client.get_courses()
-        if course.get("id") and (course_id is None or course["id"] == course_id)
-    ]
-    if course_id is not None and not courses:
-        raise ValueError(f"no enrolled course with id {course_id}")
+    # Asked before the first request, from a read-only look at the version
+    # marker. An index this build will not write into makes the course
+    # list, every course's contents, and every download pointless, and
+    # each of those is a request to somebody else's server.
+    refusal = write_refusal(index_path)
+    courses: list[dict[str, Any]] = []
+    if refusal is None:
+        courses = [
+            course for course in client.get_courses()
+            if course.get("id")
+            and (course_id is None or course["id"] == course_id)
+        ]
+        if course_id is not None and not courses:
+            raise ValueError(f"no enrolled course with id {course_id}")
 
     indexed = unchanged = failed = unsupported = removed = 0
-    pages_indexed = 0
+    pages_indexed = courses_failed = 0
     budget_exhausted = False
+    failure_reason: str | None = None
     covered: list[dict[str, Any]] = []
 
     with TextIndexStore(index_path) as store:
@@ -901,26 +1121,37 @@ def build_text_index(
         # one.
         principal = known_principal(client)
         scope = None if principal is None else scope_key(site, principal)
-        if store.refuses_writes is not None:
+        # The store is the authority; the look above can be overtaken by
+        # another process, and then the courses were fetched for nothing.
+        refusal = store.refuses_writes or refusal
+        if refusal is not None:
             # Not the same thing as an unverified run, and not the same
             # remedy either — see the sibling branch in ``run_sync``.
-            logger.warning(
-                "Nothing was indexed: %s", store.refuses_writes,
-            )
-            warnings.append(f"nothing was indexed: {store.refuses_writes}")
+            logger.warning("Nothing was indexed: %s", refusal)
+            warnings.append(f"nothing was indexed: {refusal}")
+            failure_reason = "write_refused"
             courses = []
-        elif scope is None or not store.bind_principal(scope, principal):
-            logger.warning(
-                "The account behind this run was never verified, so the "
-                "documents it fetched could not be attributed to anybody; "
-                "nothing was indexed into %s.", store.path,
-            )
-            warnings.append(
-                "nothing was indexed: this run verified no Moodle account, "
-                "and every indexed document is filed under the account that "
-                "fetched it"
-            )
-            courses = []
+        else:
+            # A keying pass that deferred itself when the store opened (a
+            # contended write) gets one more try before this build writes
+            # beside the documents it has not moved yet. Landing it now
+            # means the build finds them under the account's key and
+            # skips every unchanged file; left waiting, each of them is
+            # fetched from Moodle a second time.
+            store._namespace_legacy_documents()
+            if scope is None or not store.bind_principal(scope, principal):
+                logger.warning(
+                    "The account behind this run was never verified, so the "
+                    "documents it fetched could not be attributed to anybody; "
+                    "nothing was indexed into %s.", store.path,
+                )
+                warnings.append(
+                    "nothing was indexed: this run verified no Moodle "
+                    "account, and every indexed document is filed under the "
+                    "account that fetched it"
+                )
+                failure_reason = "unverified_account"
+                courses = []
         for course in courses:
             cid = course["id"]
             shortname = str(course.get("shortname", ""))
@@ -931,6 +1162,7 @@ def build_text_index(
                 raise
             except Exception as exc:
                 warnings.append(f"{shortname or cid}: contents fetch failed: {exc}")
+                courses_failed += 1
                 continue
             if week is None:
                 materials = extract_materials(
@@ -950,6 +1182,11 @@ def build_text_index(
                 for material in materials
                 if material.get("file_url") and _supported(material)
             }
+            # Whether every file this course offers is in the index once
+            # the loop below ends. One failed download is enough to say
+            # no: that file's older copy, if there is one, is still the
+            # best the index has.
+            course_complete = week is None
 
             for material in materials:
                 if not material.get("file_url") or not _supported(material):
@@ -962,6 +1199,7 @@ def build_text_index(
                     continue
                 if indexed + failed >= max_files:
                     budget_exhausted = True
+                    course_complete = False
                     break
 
                 file_name = str(material.get("file_name", ""))
@@ -971,10 +1209,12 @@ def build_text_index(
                     data = client.download_file(material["file_url"])
                 except DownloadError as exc:
                     failed += 1
+                    course_complete = False
                     warnings.append(f"{shortname or cid}: {file_name}: {exc}")
                     continue
                 if not data:
                     failed += 1
+                    course_complete = False
                     warnings.append(
                         f"{shortname or cid}: {file_name}: empty download"
                     )
@@ -1013,10 +1253,22 @@ def build_text_index(
                 # is no longer listed was deleted or renamed on Moodle.
                 # Week-scoped builds see only a slice and never delete.
                 removed += store.delete_missing(scope, cid, observed_keys)
+            if course_complete:
+                # Said only now, and only for this course: its documents
+                # are current and complete, so an older copy still
+                # waiting to be re-keyed is stale. Nothing is claimed for
+                # a course this run filtered out, could not fetch, or did
+                # not finish.
+                store.record_course_rebuilt(scope, cid)
             if budget_exhausted:
                 break
 
-        stats = store.stats(scope)
+        try:
+            stats = store.stats(scope)
+        except TextIndexError:
+            # Only an index this build has just declined to write into
+            # can fail here, for want of a table a newer format dropped.
+            stats = dict(_NO_STATS)
         resolved_path = str(store.path)
 
     if budget_exhausted:
@@ -1025,12 +1277,24 @@ def build_text_index(
             "again to continue where this run stopped."
         )
 
-    # Belt-and-braces: nothing here should carry tokens, but every
-    # returned string passes through the same redaction as storage.
-    return sanitize_payload({
+    if failure_reason is None and courses and courses_failed == len(courses):
+        # Every course was tried and none could be read. The counts are
+        # all zero, exactly as they are for a build with nothing new.
+        failure_reason = "fetch_failed"
+    if failure_reason is not None:
+        outcome = "failed"
+    else:
+        outcome = "partial" if courses_failed else "success"
+
+    summary: dict[str, Any] = {
         "site": site,
         "indexed_at": started_at,
+        "outcome": outcome,
+        # Whether the local store was what said no. Always present, so a
+        # caller reads it rather than testing for it.
+        "write_refused": failure_reason == "write_refused",
         "courses": covered,
+        "courses_failed": courses_failed,
         "files_indexed": indexed,
         "files_unchanged": unchanged,
         "files_failed": failed,
@@ -1041,7 +1305,12 @@ def build_text_index(
         "index": stats,
         "warnings": warnings,
         "index_path": resolved_path,
-    })
+    }
+    if failure_reason is not None:
+        summary["failure_reason"] = failure_reason
+    # Belt-and-braces: nothing here should carry tokens, but every
+    # returned string passes through the same redaction as storage.
+    return sanitize_payload(summary)
 
 
 def search_text_index(
@@ -1108,10 +1377,12 @@ __all__ = [
     "INDEX_MAX_FILES_PER_RUN",
     "TextIndexError",
     "TextIndexStore",
+    "build_refusal",
     "build_text_index",
     "default_index_path",
     "demo_index_path",
     "fts_match_expression",
     "material_fingerprint",
     "search_text_index",
+    "write_refusal",
 ]

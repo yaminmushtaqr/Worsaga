@@ -1372,7 +1372,10 @@ class TestStoredFeedbackScrub:
         self._write_old_shape(cache_path, _FakeClient(feedback=self.OLD_TEXT))
 
         def _explode(payload):
-            raise RecursionError("maximum recursion depth exceeded")
+            # Not one of the errors a malformed value raises: those cost
+            # the row they came from, and the scrub carries on. This is
+            # the other kind, which says nothing about any row.
+            raise MemoryError()
 
         monkeypatch.setattr(cache_module, "scrub_feedback", _explode)
         with CacheStore(cache_path) as store:

@@ -5,8 +5,10 @@ three call sites: the sync cache, the full-text index, and the auto-sync
 record.
 """
 
+import hashlib
 import json
 import logging
+import sqlite3
 import subprocess
 from unittest.mock import patch
 
@@ -14,7 +16,8 @@ import pytest
 
 from worsaga import autosync
 from worsaga.autosync import install_autosync
-from worsaga.cache import CacheStore
+from worsaga.cache import CacheStore, read_last_sync_at
+from worsaga.client import DownloadError
 from worsaga.demo import DEMO_USERID, DemoMoodleClient
 from worsaga.principal import (
     SCOPE_SEPARATOR,
@@ -33,6 +36,7 @@ from worsaga.principal import (
 )
 from worsaga.sync import get_recent_changes, run_sync
 from worsaga.textindex import (
+    TextIndexError,
     TextIndexStore,
     build_text_index,
     search_text_index,
@@ -1403,6 +1407,155 @@ class TestScrubThenNamespaceOrdering:
         assert raw_site_keys(path) == {SITE}
         assert self._markers(path) == (None, None, None)
 
+    def _add_grade_row(self, path, item_key, payload_json):
+        conn = sqlite3.connect(path, isolation_level=None)
+        try:
+            conn.execute(
+                "INSERT INTO items (site, category, item_key, fingerprint,"
+                " payload, first_seen_at, last_seen_at, updated_at)"
+                " VALUES (?, 'grades', ?, ?, ?, 100, 100, 100)",
+                (SITE, item_key, "c" * 64, payload_json),
+            )
+        finally:
+            conn.close()
+
+    def _add_grade_event(self, path, detail_json):
+        conn = sqlite3.connect(path, isolation_level=None)
+        try:
+            conn.execute(
+                "INSERT INTO changes (site, category, item_key, kind, detail,"
+                " detected_at) VALUES (?, 'grades', '101:10', 'grade_updated',"
+                " ?, 150)",
+                (SITE, detail_json),
+            )
+        finally:
+            conn.close()
+
+    #: Valid JSON, and a string strict UTF-8 cannot encode: an escaped
+    #: lone surrogate, which the decoder turns into one without complaint.
+    UNENCODABLE = "Good effort \\ud83d overall"
+
+    def test_feedback_utf8_cannot_encode_does_not_stall_both_migrations(
+        self, tmp_path,
+    ):
+        """One odd grade row used to fail the scrub on every open, forever.
+
+        The row decodes, so it was not treated as unreadable; hashing its
+        feedback then raised, outside the per-row guard, and the handler
+        rolled the whole scrub back. The keying migration is gated on the
+        scrub, so that never ran either.
+        """
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, principal=41)
+        self._add_grade_row(
+            path, "101:10",
+            '{"course_id": 101, "item_id": 10, "feedback": "%s"}'
+            % self.UNENCODABLE,
+        )
+        self._add_grade_event(
+            path,
+            '{"kind": "grade_updated", "before": {"feedback": "%s"},'
+            ' "after": {"feedback": "Fine."}}' % self.UNENCODABLE,
+        )
+        scope = scope_key(SITE, 41)
+
+        with CacheStore(path) as store:
+            rows = store.get_items(scope, "grades")
+            events = store.get_changes(scope, since_ts=0)
+
+        # Both migrations landed on the first open.
+        assert self._markers(path) == ("2", "2", "1")
+        assert raw_site_keys(path) == {scope}
+        # The healthy row and the odd one are both scrubbed, and both kept.
+        assert set(rows) == {"101:9", "101:10"}
+        for row in rows.values():
+            assert "feedback" not in row["payload"]
+            assert row["payload"]["feedback_present"] is True
+            assert len(row["payload"]["feedback_hash"]) == 16
+        odd = [e for e in events if e.get("before")]
+        assert len(odd) == 1
+        assert "feedback" not in odd[0]["before"]
+        assert "feedback" not in odd[0]["after"]
+        assert b"Good effort" not in path.read_bytes()
+        assert LEGACY_FEEDBACK.encode() not in path.read_bytes()
+
+        # And a second open finds nothing left to do.
+        with CacheStore(path):
+            pass
+        assert self._markers(path) == ("2", "2", "1")
+
+    def test_a_row_that_cannot_be_processed_is_treated_as_unreadable(
+        self, tmp_path, monkeypatch,
+    ):
+        """The rule for a readable row whose value will not process.
+
+        Its text is in there and cannot be written back out without it, so
+        the row goes — and only that row: the healthy one beside it is
+        scrubbed and kept, and the migrations do not wait for it.
+        """
+        from worsaga import cache as cache_module
+
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, principal=41)
+        self._add_grade_row(
+            path, "101:10",
+            '{"course_id": 101, "item_id": 10, "feedback": "Unprocessable."}',
+        )
+        self._add_grade_event(
+            path,
+            '{"kind": "grade_updated", "before": {"feedback": "Unprocessable."},'
+            ' "after": {"feedback": "Unprocessable."}}',
+        )
+        real = cache_module.scrub_feedback
+
+        def _chokes_on_one(payload):
+            if payload.get("feedback") == "Unprocessable.":
+                raise ValueError("no hash for this one")
+            return real(payload)
+
+        monkeypatch.setattr(cache_module, "scrub_feedback", _chokes_on_one)
+        scope = scope_key(SITE, 41)
+        with CacheStore(path) as store:
+            rows = store.get_items(scope, "grades")
+            events = store.get_changes(scope, since_ts=0)
+
+        assert self._markers(path) == ("2", "2", "1")
+        assert set(rows) == {"101:9"}
+        assert "feedback" not in rows["101:9"]["payload"]
+        assert [e["title"] for e in events] == ["Problem Set 1"]
+        assert b"Unprocessable." not in path.read_bytes()
+
+    def test_a_fault_that_is_not_about_the_row_deletes_nothing(
+        self, tmp_path, monkeypatch,
+    ):
+        """Only a row's own shape may cost it its place.
+
+        A failure that says nothing about the row — here, memory — rolls
+        the scrub back with every row intact and both migrations waiting,
+        and the next open does the whole job.
+        """
+        from worsaga import cache as cache_module
+
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, principal=41)
+
+        def _out_of_memory(payload):
+            raise MemoryError()
+
+        monkeypatch.setattr(cache_module, "scrub_feedback", _out_of_memory)
+        with CacheStore(path) as store:
+            assert store._conn.in_transaction is False
+        monkeypatch.undo()
+
+        assert self._markers(path) == (None, None, None)
+        assert raw_site_keys(path) == {SITE}
+        assert LEGACY_FEEDBACK.encode() in path.read_bytes()
+
+        with CacheStore(path) as store:
+            rows = store.get_items(scope_key(SITE, 41), "grades")
+        assert self._markers(path) == ("2", "2", "1")
+        assert set(rows) == {"101:9"}
+
     def test_a_malformed_legacy_row_is_deleted_rather_than_quarantined(
         self, tmp_path,
     ):
@@ -1695,6 +1848,9 @@ class TestDeferredKeyingNeverClobbers:
             # The full-course build's own deletion pass: the course no
             # longer offers 101:withdrawn, and this scope never had it.
             assert store.delete_missing(scope, 101, {"101:kept"}) == 0
+            # And its claim, made only once the whole course is in: the
+            # set under this scope is everything course 101 offers.
+            store.record_course_rebuilt(scope, 101)
             assert store.search(scope, "retracted") == []
         monkeypatch.undo()
 
@@ -2138,3 +2294,699 @@ class TestAutosyncRecordGuard:
         ]
         assert len(notices) == 1
         assert self._record()["principal_userid"] == 41
+
+
+class TestRowsStillWaitingToBeKeyedAreAnAccountToo:
+    """A deferred migration must not make two accounts look like one.
+
+    While the keying pass waits, one account's rows sit under the bare
+    site key — stamped, not yet moved — and a second account can write a
+    fresh scope beside them. Those waiting rows are not a scope, so the
+    store used to look as if it held the second account alone, and an
+    unattributed read handed that account's rows to whoever asked.
+    """
+
+    def test_a_waiting_stamped_key_stands_in_as_its_scope(self):
+        from worsaga.principal import read_candidates
+
+        fresh = scope_key(SITE, 77)
+        assert read_candidates(
+            {SITE, fresh}, {SITE: 41, fresh: 77},
+        ) == {scope_key(SITE, 41), fresh}
+
+    def test_an_unstamped_legacy_key_is_nobody(self):
+        from worsaga.principal import read_candidates
+
+        fresh = scope_key(SITE, 77)
+        assert read_candidates({SITE, fresh}, {fresh: 77}) == {fresh}
+        assert read_candidates({SITE}, {SITE: None}) == set()
+
+    def test_the_cache_refuses_to_guess_while_the_migration_waits(
+        self, tmp_path, monkeypatch, caplog,
+    ):
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, principal=41)
+        other = scope_key(SITE, 77)
+        defer_the_keying(monkeypatch, CacheStore, "_namespace_rows_locked")
+        with CacheStore(path) as cache:
+            assert cache.bind_principal(other, 77) is True
+            cache.record_change(
+                other, "grades", "101:1",
+                {"kind": "grade_updated", "title": "Somebody else's"},
+                now=500,
+            )
+            assert cache.read_scope(SITE) is None
+            assert len(cache.scopes_for(SITE)) == 2
+
+        with caplog.at_level(logging.WARNING, logger="worsaga.sync"):
+            assert get_recent_changes(SITE, cache_path=path, since_ts=0) == []
+        assert "more than one Moodle account" in caplog.text
+        # Naming the account still answers exactly.
+        named = get_recent_changes(
+            SITE, cache_path=path, since_ts=0, principal=77,
+        )
+        assert [event["title"] for event in named] == ["Somebody else's"]
+
+    def test_the_index_refuses_to_guess_while_the_migration_waits(
+        self, tmp_path, monkeypatch,
+    ):
+        path = tmp_path / "search.db"
+        TestIndexNamespaceMigration()._seed(path, principal=41)
+        other = scope_key(SITE, 77)
+        defer_the_keying(
+            monkeypatch, TextIndexStore, "_namespace_documents_locked",
+        )
+        with TextIndexStore(path) as store:
+            assert store.bind_principal(other, 77) is True
+            store.upsert_document(
+                other, "101:theirs", "fp",
+                {"course_id": 101, "course_shortname": "ECON101",
+                 "file_name": "theirs.pdf"},
+                [(1, "comparative advantage")], now=500,
+            )
+            assert store.read_scope(SITE) is None
+
+        assert search_text_index(
+            SITE, "comparative", index_path=path,
+        )["hits"] == []
+        assert search_text_index(
+            SITE, "comparative", index_path=path, principal=77,
+        )["hits"]
+
+    def test_one_waiting_account_alone_is_still_one_account(
+        self, tmp_path, monkeypatch,
+    ):
+        """Nothing to guess between, and nothing readable yet either."""
+        path = tmp_path / "cache.db"
+        seed_legacy_cache(path, principal=41)
+        defer_the_keying(monkeypatch, CacheStore, "_namespace_rows_locked")
+        with CacheStore(path) as cache:
+            assert cache.read_scope(SITE) == scope_key(SITE, 41)
+        assert get_recent_changes(SITE, cache_path=path, since_ts=0) == []
+
+
+class _CourseFilesClient:
+    """An offline Moodle offering two courses of text files to index."""
+
+    base_url = SITE
+
+    def __init__(self, userid=41):
+        self.verified_userid = userid
+        self.files = {
+            101: {
+                "week1.txt": b"Elasticity of demand and supply.",
+                "week2.txt": b"Marginal utility and indifference curves.",
+            },
+            102: {"lecture1.txt": b"Binary search trees and heaps."},
+        }
+        self.failing_courses = set()
+        self.failing_files = set()
+        self.crash_on = None
+        self.requests = []
+
+    def get_courses(self):
+        self.requests.append("courses")
+        return [
+            {"id": 101, "shortname": "ECON101"},
+            {"id": 102, "shortname": "CS210"},
+        ]
+
+    def get_course_contents(self, course_id):
+        self.requests.append(f"contents:{course_id}")
+        if course_id in self.failing_courses:
+            raise OSError("network down")
+        return [
+            {"id": course_id * 10 + week, "section": week,
+             "name": f"Week {week}",
+             "modules": [{
+                 "id": course_id * 100 + week, "name": name,
+                 "modname": "resource",
+                 "contents": [{
+                     "type": "file", "filename": name, "filepath": "/",
+                     "fileurl": f"{self.base_url}/pluginfile.php/{name}",
+                     "filesize": len(data), "timemodified": 1000,
+                 }],
+             }]}
+            for week, (name, data) in enumerate(
+                sorted(self.files[course_id].items()), start=1,
+            )
+        ]
+
+    def download_file(self, fileurl):
+        name = fileurl.rsplit("/", 1)[-1]
+        self.requests.append(f"download:{name}")
+        if name == self.crash_on:
+            raise RuntimeError("the process died here")
+        if name in self.failing_files:
+            raise DownloadError("http_error", f"could not fetch {name}")
+        for files in self.files.values():
+            if name in files:
+                return files[name]
+        raise AssertionError(f"unexpected download: {name}")
+
+
+def _legacy_index(path, *, stamped=True):
+    """Build a real index, then put it back in the layout 0.8.2 left.
+
+    Built by the real build so the document keys are exactly the ones a
+    later build computes; then the rows go back under the bare site key,
+    the stamp with them, and the keying marker is removed.
+    """
+    build_text_index(_CourseFilesClient(), index_path=path)
+    scope = scope_key(SITE, 41)
+    conn = sqlite3.connect(path, isolation_level=None)
+    try:
+        conn.execute("UPDATE documents SET site = ? WHERE site = ?", (SITE, scope))
+        conn.execute(
+            "DELETE FROM meta WHERE key IN (?, 'store_scope_namespaced')",
+            (principal_meta_key(scope),),
+        )
+        if stamped:
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES (?, '41')",
+                (principal_meta_key(SITE),),
+            )
+    finally:
+        conn.close()
+    assert raw_site_keys(path, "documents") == {SITE}
+
+
+def _hits(path, query, principal=41):
+    return search_text_index(
+        SITE, query, index_path=path, principal=principal,
+    )["hits"]
+
+
+class TestOnlyAFinishedCourseSupersedesItsOlderDocuments:
+    """What a build did not finish, it says nothing about.
+
+    A build that runs while the keying migration is still waiting writes
+    under the account's own key, beside the older documents that have not
+    been moved yet. For a course it rebuilt in full, those older documents
+    are a stale copy and must stay out of search. For everything else they
+    are all the index has, and hiding them — on the strength of a scope
+    that merely exists — threw away documents nothing had replaced.
+
+    Every test here withdraws ``week2.txt`` from ECON101 before the build,
+    so "stale" has something to mean: that text must never come back for a
+    course that was rebuilt in full.
+    """
+
+    def _deferred_build(self, path, monkeypatch, **build):
+        """Run one build while the keying pass cannot land; then let it."""
+        _legacy_index(path)
+        client = build.pop("client", None) or _CourseFilesClient()
+        del client.files[101]["week2.txt"]
+        defer_the_keying(
+            monkeypatch, TextIndexStore, "_namespace_documents_locked",
+        )
+        try:
+            result = build_text_index(client, index_path=path, **build)
+        except RuntimeError as exc:
+            result = exc
+        monkeypatch.undo()
+        return result
+
+    def test_a_course_filter_leaves_the_other_course_searchable(
+        self, tmp_path, monkeypatch,
+    ):
+        path = tmp_path / "search.db"
+        self._deferred_build(path, monkeypatch, course_id=101)
+
+        # CS210 was never looked at: its documents are adopted, not hidden.
+        assert _hits(path, "binary")
+        # ECON101 was rebuilt in full: current text in, withdrawn text out.
+        assert _hits(path, "elasticity")
+        assert _hits(path, "marginal") == []
+        with TextIndexStore(path) as store:
+            assert store.quarantined_scopes() == [SITE]
+            assert store.stats(scope_key(SITE, 41))["documents"] == 2
+
+    def test_a_week_filter_proves_nothing_about_any_course(
+        self, tmp_path, monkeypatch,
+    ):
+        path = tmp_path / "search.db"
+        self._deferred_build(path, monkeypatch, course_id=101, week=1)
+
+        assert _hits(path, "binary")
+        assert _hits(path, "elasticity")
+        # Not reconciled yet, exactly as after an ordinary upgrade...
+        assert _hits(path, "marginal")
+        with TextIndexStore(path) as store:
+            assert store.quarantined_scopes() == []
+            assert store.stats(scope_key(SITE, 41))["documents"] == 3
+
+        # ...and the next whole-course build is what removes it.
+        client = _CourseFilesClient()
+        del client.files[101]["week2.txt"]
+        result = build_text_index(client, index_path=path)
+        assert result["files_removed"] == 1
+        assert _hits(path, "marginal") == []
+
+    def test_a_build_that_ran_out_of_budget_hides_nothing_it_did_not_fetch(
+        self, tmp_path, monkeypatch,
+    ):
+        path = tmp_path / "search.db"
+        client = _CourseFilesClient()
+        # Keep both ECON101 files on offer so the budget stops mid-course.
+        _legacy_index(path)
+        defer_the_keying(
+            monkeypatch, TextIndexStore, "_namespace_documents_locked",
+        )
+        result = build_text_index(client, index_path=path, max_files=1)
+        monkeypatch.undo()
+
+        assert result["budget_exhausted"] is True
+        assert result["files_indexed"] == 1
+        for query in ("elasticity", "marginal", "binary"):
+            assert _hits(path, query), query
+        with TextIndexStore(path) as store:
+            assert store.quarantined_scopes() == []
+
+    def test_a_course_whose_fetch_failed_keeps_its_older_documents(
+        self, tmp_path, monkeypatch,
+    ):
+        path = tmp_path / "search.db"
+        client = _CourseFilesClient()
+        client.failing_courses = {102}
+        result = self._deferred_build(path, monkeypatch, client=client)
+
+        assert result["outcome"] == "partial"
+        assert _hits(path, "binary")
+        assert _hits(path, "elasticity")
+        assert _hits(path, "marginal") == []
+
+    def test_a_course_with_a_failed_download_keeps_its_older_documents(
+        self, tmp_path, monkeypatch,
+    ):
+        path = tmp_path / "search.db"
+        client = _CourseFilesClient()
+        client.failing_files = {"week1.txt"}
+        self._deferred_build(path, monkeypatch, client=client)
+
+        # The only copy of week1 the index has is the older one.
+        assert _hits(path, "elasticity")
+        assert _hits(path, "binary")
+
+    def test_a_build_that_died_halfway_covers_only_what_it_finished(
+        self, tmp_path, monkeypatch,
+    ):
+        path = tmp_path / "search.db"
+        client = _CourseFilesClient()
+        client.crash_on = "lecture1.txt"
+        result = self._deferred_build(path, monkeypatch, client=client)
+
+        assert isinstance(result, RuntimeError)
+        assert _hits(path, "binary")
+        assert _hits(path, "elasticity")
+        assert _hits(path, "marginal") == []
+
+    def test_a_stamp_and_nothing_else_supersedes_nothing(
+        self, tmp_path, monkeypatch,
+    ):
+        """A build that got as far as binding the account, and no further."""
+        path = tmp_path / "search.db"
+        _legacy_index(path)
+        defer_the_keying(
+            monkeypatch, TextIndexStore, "_namespace_documents_locked",
+        )
+        with TextIndexStore(path) as store:
+            assert store.bind_principal(scope_key(SITE, 41), 41) is True
+        monkeypatch.undo()
+
+        for query in ("elasticity", "marginal", "binary"):
+            assert _hits(path, query), query
+        with TextIndexStore(path) as store:
+            assert store.quarantined_scopes() == []
+
+    def test_a_whole_build_still_keeps_withdrawn_material_out(
+        self, tmp_path, monkeypatch,
+    ):
+        """The case the supersession rule exists for, through a real build."""
+        path = tmp_path / "search.db"
+        result = self._deferred_build(path, monkeypatch)
+
+        assert result["outcome"] == "success"
+        assert _hits(path, "marginal") == []
+        assert _hits(path, "elasticity") and _hits(path, "binary")
+        with TextIndexStore(path) as store:
+            assert store.quarantined_scopes() == [SITE]
+            # The older copy is still there, unread, and removable.
+            assert store.purge_scope(SITE) == 3
+
+    def test_the_evidence_is_spent_once_the_migration_has_run(
+        self, tmp_path, monkeypatch,
+    ):
+        path = tmp_path / "search.db"
+        self._deferred_build(path, monkeypatch)
+
+        def _records():
+            conn = sqlite3.connect(path)
+            try:
+                return [
+                    key for (key,) in conn.execute("SELECT key FROM meta")
+                    if key.startswith("rebuilt_courses:")
+                ]
+            finally:
+                conn.close()
+
+        assert len(_records()) == 1
+        with TextIndexStore(path):
+            pass
+        assert _records() == []
+        # An ordinary build, with nothing waiting, records nothing.
+        build_text_index(_CourseFilesClient(), index_path=path)
+        assert _records() == []
+
+    def test_a_keying_pass_that_was_only_delayed_lands_before_the_build(
+        self, tmp_path, monkeypatch,
+    ):
+        """The build retries it rather than fetching every file again.
+
+        A deferral is usually a contended write that has cleared by the
+        time a build is ready to write. Left waiting, the build finds
+        nothing under the account's key and downloads the whole index a
+        second time from somebody else's server.
+        """
+        path = tmp_path / "search.db"
+        _legacy_index(path)
+        real = TextIndexStore._namespace_documents_locked
+        attempts = []
+
+        def _busy_once(self):
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return real(self)
+
+        monkeypatch.setattr(
+            TextIndexStore, "_namespace_documents_locked", _busy_once,
+        )
+        client = _CourseFilesClient()
+        result = build_text_index(client, index_path=path)
+
+        assert len(attempts) == 2
+        assert result["files_unchanged"] == 3
+        assert result["files_indexed"] == 0
+        assert not [r for r in client.requests if r.startswith("download:")]
+        assert raw_site_keys(path, "documents") == {scope_key(SITE, 41)}
+
+
+def _digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+class TestEveryIndexLayout:
+    """Reads and builds against each shape of index a user can have."""
+
+    def _newer(self, path, *, with_tables):
+        if with_tables:
+            build_text_index(_CourseFilesClient(), index_path=path)
+            conn = sqlite3.connect(path, isolation_level=None)
+            try:
+                conn.execute(
+                    "UPDATE meta SET value = '99' WHERE key = 'schema_version'",
+                )
+            finally:
+                conn.close()
+            return
+        conn = sqlite3.connect(path, isolation_level=None)
+        try:
+            conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+            conn.execute("CREATE TABLE segments_v99 (id INTEGER PRIMARY KEY)")
+            conn.execute("INSERT INTO meta VALUES ('schema_version', '99')")
+        finally:
+            conn.close()
+
+    def test_an_index_that_does_not_exist_yet(self, tmp_path):
+        path = tmp_path / "not-yet" / "search.db"
+        client = _CourseFilesClient()
+        result = build_text_index(client, index_path=path)
+        assert result["outcome"] == "success"
+        assert result["write_refused"] is False
+        assert result["files_indexed"] == 3
+        assert _hits(path, "binary", principal=None)
+
+    def test_an_index_0_8_2_wrote_is_adopted_and_nothing_is_refetched(
+        self, tmp_path,
+    ):
+        path = tmp_path / "search.db"
+        _legacy_index(path)
+        # Offline, with no account named: the single owner is found.
+        assert _hits(path, "binary", principal=None)
+        client = _CourseFilesClient()
+        result = build_text_index(client, index_path=path)
+        assert result["outcome"] == "success"
+        assert (result["files_unchanged"], result["files_indexed"]) == (3, 0)
+        assert not [r for r in client.requests if r.startswith("download:")]
+
+    def test_an_index_with_no_account_stamp_is_quarantined_and_rebuilt(
+        self, tmp_path,
+    ):
+        path = tmp_path / "search.db"
+        _legacy_index(path, stamped=False)
+        for principal in (None, 41, 77):
+            assert _hits(path, "binary", principal=principal) == []
+        result = build_text_index(_CourseFilesClient(), index_path=path)
+        assert result["outcome"] == "success"
+        assert result["files_indexed"] == 3
+        assert _hits(path, "binary")
+        with TextIndexStore(path) as store:
+            assert store.quarantined_scopes() == [SITE]
+
+    def test_an_index_whose_migration_is_waiting_still_builds_and_searches(
+        self, tmp_path, monkeypatch,
+    ):
+        path = tmp_path / "search.db"
+        _legacy_index(path)
+        defer_the_keying(
+            monkeypatch, TextIndexStore, "_namespace_documents_locked",
+        )
+        # Waiting rows are under a key no search builds: empty, not wrong.
+        assert _hits(path, "binary") == []
+        result = build_text_index(_CourseFilesClient(), index_path=path)
+        assert result["outcome"] == "success"
+        assert result["files_indexed"] == 3
+        assert _hits(path, "binary")
+
+    @pytest.mark.parametrize("with_tables", [True, False])
+    def test_an_index_from_a_newer_worsaga_is_opened_and_left_alone(
+        self, tmp_path, with_tables,
+    ):
+        path = tmp_path / "search.db"
+        self._newer(path, with_tables=with_tables)
+        digest = _digest(path)
+
+        with TextIndexStore(path) as store:
+            assert "newer Worsaga" in store.refuses_writes
+            for call in (
+                lambda: store.upsert_document(
+                    scope_key(SITE, 41), "k", "fp", {}, [(1, "text")],
+                ),
+                lambda: store.delete_missing(scope_key(SITE, 41), 101, set()),
+                lambda: store.purge_scope(scope_key(SITE, 41)),
+                lambda: store.record_course_rebuilt(scope_key(SITE, 41), 101),
+            ):
+                with pytest.raises(TextIndexError) as exc:
+                    call()
+                assert "newer Worsaga" in str(exc.value)
+            assert store.bind_principal(scope_key(SITE, 41), 41) is False
+
+        assert _digest(path) == digest
+
+    @pytest.mark.parametrize("with_tables", [True, False])
+    def test_a_build_against_a_newer_index_makes_no_request(
+        self, tmp_path, with_tables,
+    ):
+        path = tmp_path / "search.db"
+        self._newer(path, with_tables=with_tables)
+        digest = _digest(path)
+
+        client = _CourseFilesClient()
+        # An unknown course would be a ValueError once the course list had
+        # been fetched; it must not get that far.
+        result = build_text_index(client, course_id=999, index_path=path)
+
+        assert client.requests == []
+        assert result["outcome"] == "failed"
+        assert result["failure_reason"] == "write_refused"
+        assert result["write_refused"] is True
+        assert result["files_indexed"] == 0
+        assert [w for w in result["warnings"] if "newer Worsaga" in w]
+        assert _digest(path) == digest
+
+    def test_a_newer_index_with_today_s_tables_still_searches(self, tmp_path):
+        path = tmp_path / "search.db"
+        self._newer(path, with_tables=True)
+        digest = _digest(path)
+        assert _hits(path, "binary")
+        assert _hits(path, "binary", principal=None)
+        assert _digest(path) == digest
+
+    def test_a_newer_index_without_them_says_so_instead_of_crashing(
+        self, tmp_path,
+    ):
+        path = tmp_path / "search.db"
+        self._newer(path, with_tables=False)
+        digest = _digest(path)
+        with pytest.raises(TextIndexError) as exc:
+            search_text_index(SITE, "binary", index_path=path)
+        assert "newer Worsaga" in str(exc.value)
+        assert "WORSAGA_INDEX_PATH" in str(exc.value)
+        assert _digest(path) == digest
+
+
+class TestEveryCacheLayout:
+    """Reads and syncs against each shape of cache a user can have."""
+
+    def _synced(self, path):
+        result = run_sync(DemoMoodleClient(), cache_path=path)
+        assert result["outcome"] == "success"
+        return result["synced_at"]
+
+    def _as_legacy(self, path, *, stamped):
+        """Put a cache this build wrote back in the layout 0.8.2 left."""
+        conn = sqlite3.connect(path, isolation_level=None)
+        try:
+            for table in ("items", "changes", "category_syncs", "sync_runs"):
+                conn.execute(
+                    f"UPDATE {table} SET site = ? WHERE site = ?",
+                    (DEMO_SITE, DEMO_SCOPE),
+                )
+            conn.execute(
+                "DELETE FROM meta WHERE key IN (?, 'store_scope_namespaced')",
+                (principal_meta_key(DEMO_SCOPE),),
+            )
+            if stamped:
+                conn.execute(
+                    "INSERT INTO meta (key, value) VALUES (?, ?)",
+                    (principal_meta_key(DEMO_SITE), str(DEMO_USERID)),
+                )
+            conn.execute(
+                "INSERT INTO changes (site, category, item_key, kind, detail,"
+                " detected_at) VALUES (?, 'files', 'k', 'new_file', ?, ?)",
+                (DEMO_SITE, json.dumps({"kind": "new_file", "title": "Old"}),
+                 1_700_000_000),
+            )
+        finally:
+            conn.close()
+
+    def _titles(self, path, principal=None):
+        return [
+            event.get("title") for event in get_recent_changes(
+                DEMO_SITE, cache_path=path, since_ts=0, principal=principal,
+            )
+        ]
+
+    def test_a_cache_that_does_not_exist_yet(self, tmp_path):
+        path = tmp_path / "not-yet" / "cache.db"
+        assert read_last_sync_at(DEMO_SITE, path) is None
+        assert not path.parent.exists()
+        synced_at = self._synced(path)
+        assert read_last_sync_at(DEMO_SITE, path) >= synced_at
+        assert self._titles(path) == []
+
+    def test_a_cache_0_8_2_wrote_is_adopted_without_a_new_baseline(
+        self, tmp_path,
+    ):
+        path = tmp_path / "cache.db"
+        synced_at = self._synced(path)
+        self._as_legacy(path, stamped=True)
+
+        # Read-only, before anything has re-keyed it.
+        assert read_last_sync_at(DEMO_SITE, path) >= synced_at
+        assert read_last_sync_at(
+            DEMO_SITE, path, principal=DEMO_USERID,
+        ) >= synced_at
+        assert read_last_sync_at(DEMO_SITE, path, principal=77) is None
+
+        assert self._titles(path) == ["Old"]
+        result = run_sync(DemoMoodleClient(), cache_path=path)
+        assert result["outcome"] == "success"
+        assert result["changes"] == []
+        assert not any(
+            stats["baseline"] for stats in result["categories"].values()
+        )
+
+    def test_a_cache_with_no_account_stamp_is_quarantined_and_resynced(
+        self, tmp_path,
+    ):
+        path = tmp_path / "cache.db"
+        synced_at = self._synced(path)
+        self._as_legacy(path, stamped=False)
+
+        # Not judged yet, and all the cache has: the status line survives
+        # the upgrade until something opens the cache for writing.
+        assert read_last_sync_at(DEMO_SITE, path) >= synced_at
+        assert read_last_sync_at(
+            DEMO_SITE, path, principal=DEMO_USERID,
+        ) is None
+
+        assert self._titles(path) == []
+        assert self._titles(path, principal=DEMO_USERID) == []
+        assert read_last_sync_at(DEMO_SITE, path) is None
+        result = run_sync(DemoMoodleClient(), cache_path=path)
+        assert result["outcome"] == "success"
+        assert all(
+            stats["baseline"] for stats in result["categories"].values()
+        )
+        with CacheStore(path) as cache:
+            assert cache.quarantined_scopes() == [DEMO_SITE]
+
+    def test_a_cache_whose_migration_is_waiting_still_syncs_then_merges(
+        self, tmp_path, monkeypatch,
+    ):
+        path = tmp_path / "cache.db"
+        self._synced(path)
+        self._as_legacy(path, stamped=True)
+
+        defer_the_keying(monkeypatch, CacheStore, "_namespace_rows_locked")
+        assert self._titles(path) == []
+        result = run_sync(DemoMoodleClient(), cache_path=path)
+        assert result["outcome"] == "success"
+        assert raw_site_keys(path) == {DEMO_SITE, DEMO_SCOPE}
+        monkeypatch.undo()
+
+        assert self._titles(path) == ["Old"]
+        assert raw_site_keys(path) == {DEMO_SCOPE}
+        with CacheStore(path) as cache:
+            assert cache.quarantined_scopes() == []
+
+    def test_a_cache_from_a_newer_worsaga_with_today_s_tables(self, tmp_path):
+        path = tmp_path / "cache.db"
+        synced_at = self._synced(path)
+        conn = sqlite3.connect(path, isolation_level=None)
+        try:
+            conn.execute(
+                "UPDATE meta SET value = '99' WHERE key = 'schema_version'",
+            )
+        finally:
+            conn.close()
+        digest = _digest(path)
+
+        assert self._titles(path) == []
+        assert read_last_sync_at(DEMO_SITE, path) >= synced_at
+        result = run_sync(DemoMoodleClient(), cache_path=path)
+        assert (result["outcome"], result["write_refused"]) == ("failed", True)
+        assert _digest(path) == digest
+
+    def test_a_cache_from_a_newer_worsaga_without_them(self, tmp_path):
+        from worsaga.cache import StoreRefusedError
+
+        path = tmp_path / "cache.db"
+        conn = sqlite3.connect(path, isolation_level=None)
+        try:
+            conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+            conn.execute("CREATE TABLE entries_v99 (id INTEGER PRIMARY KEY)")
+            conn.execute("INSERT INTO meta VALUES ('schema_version', '99')")
+        finally:
+            conn.close()
+        digest = _digest(path)
+
+        assert read_last_sync_at(DEMO_SITE, path) is None
+        with pytest.raises(StoreRefusedError) as exc:
+            get_recent_changes(DEMO_SITE, cache_path=path, since_ts=0)
+        assert "newer Worsaga" in str(exc.value)
+        result = run_sync(DemoMoodleClient(), cache_path=path)
+        assert (result["outcome"], result["write_refused"]) == ("failed", True)
+        assert _digest(path) == digest

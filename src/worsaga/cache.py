@@ -49,8 +49,12 @@ sync wrote under the new key *after* the legacy rows it is moving, so it
 never overwrites what it finds: see :meth:`CacheStore._move_scope`. A
 cache a newer Worsaga wrote is the one case where writing is refused
 outright, because there the migrations stood down over what the rows
-mean and a sync would be making that same guess — see
-:meth:`CacheStore.bind_principal`.
+mean and a sync would be making that same guess. That is decided by
+reading the version marker and nothing else, **before** this build
+creates a table, records a version, or migrates a row: see
+:func:`stored_schema_version`, which :func:`write_refusal` also uses to
+answer the question without opening the store at all, so a sync can ask
+before it makes a single request.
 
 On POSIX the cache file is created owner-only (0600) *before* SQLite
 opens it, so the database and its rollback journal are private from the
@@ -65,13 +69,14 @@ for that rule and its one honest gap.
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import platformdirs
 
@@ -88,10 +93,12 @@ from worsaga.principal import (
     canonical_origin,
     is_scoped_key,
     principal_meta_key,
+    read_candidates,
     report_quarantine,
     resolve_read_scope,
     scope_from_meta_key,
     scope_key,
+    scope_principal,
     scopes_for_origin,
 )
 from worsaga.redact import redact_text
@@ -167,6 +174,151 @@ _NEWER_SCHEMA_REFUSAL = (
     "it cannot be sure it understands. Run the newer Worsaga, or set "
     "WORSAGA_CACHE_PATH to a separate path for this one."
 )
+
+#: What a read says when a newer Worsaga's cache does not have the tables
+#: this build reads. Formatted with the file's path.
+_NEWER_SCHEMA_UNREADABLE = (
+    "the sync cache at {path} was written by a newer Worsaga than this one "
+    "and does not hold the tables this build reads, so there is nothing "
+    "here it can show. Run the newer Worsaga, or set WORSAGA_CACHE_PATH to "
+    "a separate path for this one."
+)
+
+
+class StoreRefusedError(RuntimeError):
+    """Raised when a store a newer Worsaga wrote is asked for too much.
+
+    Two things raise it: any call that would change such a store (the
+    orchestration layers ask :func:`write_refusal` or ``refuses_writes``
+    first and never get this far, so it is what a direct caller of a
+    mutator sees), and a read that needs a table the newer format does
+    not have. Reads of tables that *are* there go on working.
+    """
+
+
+def _open_read_only(path: Path) -> sqlite3.Connection | None:
+    """Open an existing database with ``mode=ro``, or return None.
+
+    Never creates anything: a missing file, a path SQLite cannot turn
+    into a URI, and a file it cannot open all answer None.
+    """
+    if not path.is_file():
+        return None
+    # as_uri() percent-encodes '#', '%', spaces, etc. and renders UNC
+    # paths correctly — exactly the encoding SQLite's URI parser
+    # decodes. Hand-built URIs truncated at '#' and silently created a
+    # new database, breaking the read-only contract.
+    try:
+        uri = path.resolve().as_uri() + "?mode=ro"
+    except ValueError:
+        return None
+    try:
+        return sqlite3.connect(uri, uri=True)
+    except sqlite3.Error:
+        return None
+
+
+def _stored_version(conn: sqlite3.Connection, key: str) -> int | None:
+    """Return the integer stored under *key* in ``meta``, reading only.
+
+    None for anything that is not a readable integer: no ``meta`` table
+    (a database nothing has initialised yet), no such row, a value that
+    is not a number, or a file SQLite cannot read. Deliberately one
+    answer for all of them — see :meth:`CacheStore._schema_is_newer` for
+    why "cannot tell" must not be read as "newer".
+    """
+    try:
+        row = conn.execute(
+            "SELECT value FROM meta WHERE key = ?", (key,),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return None
+    try:
+        return int(str(row[0]).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def stored_schema_version(path: str | Path) -> int | None:
+    """Return the schema version recorded in the store at *path*, read-only.
+
+    The one place either store learns which Worsaga wrote a file, and it
+    is side-effect free by construction: the database is opened with
+    SQLite's ``mode=ro`` and only ``meta`` is read, so asking the question
+    cannot create a file, a table, or a journal. That matters twice over.
+    A store that turns out to be newer must be found exactly as it was
+    left, and the answer is wanted *before* work that should not happen
+    at all against such a store — a network fan-out whose results would
+    have nowhere to go.
+
+    Shared with :mod:`worsaga.textindex`, whose database keeps its
+    version in the same table under the same key.
+    """
+    conn = _open_read_only(Path(path))
+    if conn is None:
+        return None
+    try:
+        return _stored_version(conn, "schema_version")
+    finally:
+        conn.close()
+
+
+def write_refusal(path: str | Path | None = None) -> str | None:
+    """Why the cache at *path* would refuse a write, or None if it would not.
+
+    Read-only and non-creating (see :func:`stored_schema_version`), so a
+    caller can ask before deciding to do anything else. A cache that does
+    not exist yet refuses nothing: it will be created by this build.
+    """
+    cache_path = Path(path) if path else default_cache_path()
+    version = stored_schema_version(cache_path)
+    if version is not None and version > SCHEMA_VERSION:
+        return _NEWER_SCHEMA_REFUSAL.format(path=cache_path)
+    return None
+
+
+def _mutates(method: Callable[..., Any]) -> Callable[..., Any]:
+    """Refuse *method* outright on a store a newer Worsaga wrote.
+
+    Shared by both stores: the instance says which exception is its own
+    (``_refusal_error``), and ``refuses_writes`` is the message.
+    """
+
+    @functools.wraps(method)
+    def guarded(self: Any, *args: Any, **kwargs: Any) -> Any:
+        if self.refuses_writes is not None:
+            raise self._refusal_error(self.refuses_writes)
+        return method(self, *args, **kwargs)
+
+    return guarded
+
+
+def _reads(method: Callable[..., Any]) -> Callable[..., Any]:
+    """Turn a missing table in a newer store into the store's own refusal.
+
+    A newer Worsaga's file is opened without creating this build's
+    tables in it, so a read can meet a table that is simply not there.
+    That is a statement about the format, not a database fault, and it
+    should arrive as one. Only for a store that already refuses writes:
+    anywhere else an ``OperationalError`` is a real fault and is left
+    exactly as SQLite raised it.
+    """
+
+    @functools.wraps(method)
+    def guarded(self: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return method(self, *args, **kwargs)
+        except sqlite3.OperationalError as exc:
+            if self.refuses_writes is None:
+                raise
+            raise self._refusal_error(
+                self._unreadable_refusal.format(path=self.path)
+            ) from exc
+
+    return guarded
+
 
 # Keys that must never be persisted, at any nesting depth. Any key whose
 # lowercased name *contains* "token" is dropped as well.
@@ -276,6 +428,50 @@ def sanitize_payload(value: Any) -> Any:
     return value
 
 
+def sanitize_key(key: Any) -> str:
+    """Return a row key safe to persist and to hand back.
+
+    A key is not a payload, and used to be stored exactly as it was
+    built. But it is built from the same server-chosen text the payload
+    is — a file's key is its name and its URL path — so a token a server
+    put in a file name went to disk in the key, into every change event
+    recorded against it, and back out through the replay, past a payload
+    sanitizer that never saw it.
+
+    The rule is the payload's rule (:func:`worsaga.redact.redact_text`),
+    which has the property the keys need: text that holds no secret comes
+    back **byte-identical**. That is what keeps this from being a
+    migration. Every row an existing cache holds under an ordinary key is
+    found under the same key afterwards, so nothing is reported as new;
+    only a key that actually carried a credential changes, and
+    :meth:`CacheStore.scrub_keys` moves the row that was stored under it.
+
+    Lone surrogates are escaped, because SQLite refuses to bind them and
+    one file name JSON decoded that way would otherwise abort a whole
+    sync at the first write.
+    """
+    text = redact_text(str(key))
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        text = text.encode("utf-8", "backslashreplace").decode("utf-8")
+    return text
+
+
+def _decoded(stored: Any) -> Any:
+    """Return one stored JSON column, or None when it will not decode.
+
+    For readers, which must survive a row they cannot use. Not for the
+    migrations: there the difference between a stored ``null`` and a
+    column that does not parse decides whether a row is deleted, and
+    :meth:`CacheStore._decode_row` keeps the two apart.
+    """
+    try:
+        return json.loads(stored)
+    except (TypeError, ValueError, RecursionError):
+        return None
+
+
 def read_last_sync_at(
     site: str,
     path: str | Path | None = None,
@@ -291,48 +487,112 @@ def read_last_sync_at(
     callers must never create state, and this one must not migrate
     either.
 
-    Being read-only is what makes the fallback below necessary. A cache
-    an older Worsaga wrote still has its rows under the bare site key and
-    will not be namespaced until something opens it for writing. Those
-    rows are *pending*, not quarantined — quarantine is a verdict the
-    migration reaches, and it has not run yet — so while the marker is
-    absent the bare key is read directly. Once the migration has run,
-    only scopes are consulted and anything it left behind stays invisible
-    here too.
+    The account is resolved exactly as every other offline read resolves
+    it — from every table that holds rows *and* from the account stamps,
+    see :meth:`CacheStore.known_scopes` — not from the run history alone.
+    An account that authenticated and synced nothing has a stamp and no
+    run, and counting only runs made a cache holding two accounts look
+    like a cache holding one, so the other account's timestamp was
+    reported to whoever asked.
+
+    Being read-only is what makes the legacy-key handling necessary; see
+    :func:`_last_sync_keys`.
     """
-    cache_path = Path(path) if path else default_cache_path()
-    if not cache_path.is_file():
-        return None
-    # as_uri() percent-encodes '#', '%', spaces, etc. and renders UNC
-    # paths correctly — exactly the encoding SQLite's URI parser
-    # decodes. Hand-built URIs truncated at '#' and silently created a
-    # new database, breaking the read-only contract.
-    try:
-        uri = cache_path.resolve().as_uri() + "?mode=ro"
-    except ValueError:
+    conn = _open_read_only(Path(path) if path else default_cache_path())
+    if conn is None:
         return None
     try:
-        conn = sqlite3.connect(uri, uri=True)
-    except sqlite3.Error:
-        return None
-    try:
-        keys = [
-            str(row[0]) for row in
-            conn.execute("SELECT DISTINCT site FROM sync_runs").fetchall()
-        ]
-        scope = resolve_read_scope(keys, site, principal)
-        if scope is None and _migration_is_pending(conn):
-            scope = site if site in keys else None
-        if scope is None:
+        keys = _last_sync_keys(conn, site, principal)
+        if not keys:
             return None
         row = conn.execute(
-            "SELECT MAX(finished_at) FROM sync_runs WHERE site = ?", (scope,)
+            "SELECT MAX(finished_at) FROM sync_runs WHERE site IN"
+            f" ({', '.join('?' for _ in keys)})", keys,
         ).fetchone()
     except sqlite3.Error:
         return None
     finally:
         conn.close()
     return int(row[0]) if row and row[0] is not None else None
+
+
+def _last_sync_keys(
+    conn: sqlite3.Connection, site: str, principal: int | None,
+) -> list[str]:
+    """Return the keys whose run history answers a read-only last-sync read.
+
+    Always the scope the read resolves to, when it resolves to one. While
+    the keying migration has not run, also the legacy keys that migration
+    *would* file under that same account — a cache an older Worsaga wrote
+    still has its rows under the bare site key, and nothing re-keys them
+    until something opens the cache for writing. So the migration's own
+    rule is applied here by reading instead of by moving:
+
+    - a legacy key whose stamp names the account being read is that
+      account's history, whether the account was named by a verified
+      *principal* or was the only one the cache holds;
+    - a legacy key no stamp attributes is read only when it is all the
+      cache has for this site. Those rows are *pending*, not quarantined —
+      quarantine is a verdict the migration reaches, and it has not run
+      yet — so the upgrade does not blank the status line. With any
+      attributable account present they are nobody's, exactly as they
+      will be once the migration has run.
+
+    Legacy keys are matched by canonical origin, the comparison the
+    migration makes: an older Worsaga stored the site as it was typed, so
+    ``https://example.edu/`` and ``https://EXAMPLE.edu`` are the same
+    pending rows. Once the migration has run only scopes are consulted,
+    and anything it left behind stays invisible here too.
+    """
+    known = _known_scopes(conn)
+    stamps = _principal_stamps(conn)
+    candidates = read_candidates(known, stamps)
+    scope = resolve_read_scope(candidates, site, principal)
+    keys = [] if scope is None else [scope]
+    if not _migration_is_pending(conn):
+        return keys
+    origin = canonical_origin(site)
+    legacy = sorted(
+        key for key in known
+        if not is_scoped_key(key) and canonical_origin(key) == origin
+    )
+    if scope is not None:
+        owner = scope_principal(scope)
+        keys += [key for key in legacy if stamps.get(key) == owner]
+    elif not scopes_for_origin(candidates, site):
+        keys += [key for key in legacy if stamps.get(key) is None]
+    return keys
+
+
+def _known_scopes(conn: sqlite3.Connection) -> set[str]:
+    """Return every key *conn*'s cache holds rows under or has stamped."""
+    rows = conn.execute(
+        " UNION ".join(f"SELECT site FROM {table}" for table in _SCOPED_TABLES)
+    ).fetchall()
+    return {str(row[0]) for row in rows} | set(_principal_stamps(conn))
+
+
+def _principal_stamps(conn: sqlite3.Connection) -> dict[str, int | None]:
+    """Return ``{key: user id}`` for every account stamp in ``meta``.
+
+    The key is whatever the stamp was written against: a scope, or a bare
+    site for a stamp an older Worsaga left. A stamp that does not hold a
+    number maps to ``None`` — it still marks the key as known, it just
+    names nobody.
+
+    Filtered in Python rather than with LIKE: the prefix contains an
+    underscore, which LIKE reads as a wildcard, and meta is small.
+    """
+    stamps: dict[str, int | None] = {}
+    for key, value in conn.execute("SELECT key, value FROM meta").fetchall():
+        stamped = scope_from_meta_key(str(key))
+        if not stamped:
+            continue
+        try:
+            stamps[stamped] = int(value)
+        except (TypeError, ValueError):
+            stamps[stamped] = None
+    return stamps
 
 
 def _migration_is_pending(conn: sqlite3.Connection) -> bool:
@@ -368,7 +628,16 @@ class CacheStore:
     layer (``run_sync``) owns the rule that no row is written without a
     verified identity, and :meth:`bind_principal` is where that rule is
     checked.
+
+    A cache a newer Worsaga wrote is opened exactly as it was found: no
+    table is created in it and nothing is migrated. ``refuses_writes``
+    then holds the reason, every call that would change the file raises
+    :class:`StoreRefusedError`, and reads work wherever the tables they
+    need exist.
     """
+
+    _refusal_error = StoreRefusedError
+    _unreadable_refusal = _NEWER_SCHEMA_UNREADABLE
 
     def __init__(self, path: str | Path | None = None):
         self.path = Path(path) if path else default_cache_path()
@@ -388,14 +657,15 @@ class CacheStore:
         # space only on some platforms. Not retroactive: pages an older
         # Worsaga freed still need the scrub's file rebuild.
         self._conn.execute("PRAGMA secure_delete = ON")
-        self._conn.executescript(_SCHEMA)
-        self._conn.execute(
-            "INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
-            ("schema_version", str(SCHEMA_VERSION)),
-        )
         #: Why this store will not accept rows, or None when it will.
         #: Reads are unaffected — see :meth:`bind_principal`.
         self.refuses_writes: str | None = None
+        # Asked before anything below is allowed to touch the file. The
+        # schema script and the version marker used to run first, so a
+        # cache a newer Worsaga had written was given this build's tables
+        # and only then declared off limits — "left alone" after being
+        # altered. The two pragmas above are settings on this connection
+        # and write nothing.
         if self._schema_is_newer():
             # A build that knows more has written this file. Reading its
             # rows is one thing; rewriting them to a shape this code
@@ -406,7 +676,13 @@ class CacheStore:
             logger.debug(
                 "left %s alone: it was written by a newer Worsaga", self.path,
             )
-        elif self._scrub_stored_feedback():
+            return
+        self._conn.executescript(_SCHEMA)
+        self._conn.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
+            ("schema_version", str(SCHEMA_VERSION)),
+        )
+        if self._scrub_stored_feedback():
             # Strictly second, and gated on the first, which is the point.
             # The scrub finds rows by category and payload shape, wherever
             # they are keyed, so it would still "work" after the move —
@@ -436,8 +712,14 @@ class CacheStore:
 
     # ── Transactions ──────────────────────────────────────────────
 
+    @_mutates
     def begin_immediate(self) -> None:
-        """Open a write transaction now, blocking other writers."""
+        """Open a write transaction now, blocking other writers.
+
+        Refused on a cache a newer Worsaga wrote, like every other call
+        that exists only to write: a write lock on a file this build will
+        not write into holds up the build that can.
+        """
         self._conn.execute("BEGIN IMMEDIATE")
 
     def commit(self) -> None:
@@ -488,11 +770,11 @@ class CacheStore:
         An unreadable or absent value is *not* newer: it means an old or
         hand-edited store, and blocking migrations on it forever would
         strand the privacy work they exist to do.
+
+        Only reads, and tolerates a file with no tables at all, because it
+        runs before this build has created any (see ``__init__``).
         """
-        try:
-            version = self._meta_version("schema_version")
-        except sqlite3.Error:  # pragma: no cover - unreadable meta
-            return False
+        version = _stored_version(self._conn, "schema_version")
         return version is not None and version > SCHEMA_VERSION
 
     def _scrub_stored_feedback(self) -> bool:
@@ -744,10 +1026,8 @@ class CacheStore:
                 # is an ordinary grade row that never had one or a shape
                 # this build has never seen. Either way, nothing to do.
                 continue
-            faithful = fingerprint == legacy_grade_fingerprint(payload)
-            scrubbed = scrub_feedback(payload)
-            text = self._encode_row(scrubbed)
-            if text is None:
+            replacement = self._scrubbed_grade_row(fingerprint, payload)
+            if replacement is None:
                 # The words are in there and cannot be written back out
                 # without them. Removing the row is the only way to
                 # remove the text.
@@ -757,15 +1037,47 @@ class CacheStore:
             self._conn.execute(
                 "UPDATE items SET payload = ?, fingerprint = ?"
                 " WHERE site = ? AND category = 'grades' AND item_key = ?",
-                (
-                    text,
-                    grade_fingerprint(scrubbed) if faithful else fingerprint,
-                    site,
-                    item_key,
-                ),
+                (*replacement, site, item_key),
             )
             rewritten += 1
         return rewritten, deleted
+
+    def _scrubbed_grade_row(
+        self, fingerprint: Any, payload: dict[str, Any],
+    ) -> tuple[str, Any] | None:
+        """Return ``(payload, fingerprint)`` to store for one grade row.
+
+        ``None`` when the row cannot be turned into one. A payload can
+        decode cleanly and still be impossible to process: feedback
+        holding a lone surrogate, which JSON reads without complaint, used
+        to raise out of the hash, past the encoder's guard and into the
+        handler that rolls the whole scrub back. One such row then failed
+        the scrub on every open, forever, and held the keying migration
+        behind it. A row that cannot be processed is in the same position
+        as a row that cannot be read — its text is there and cannot be
+        written back out without it — so it gets the same answer.
+
+        "Cannot be processed" means exactly what "cannot be read" means
+        in :meth:`_decode_row`: the errors a value of the wrong shape
+        raises. Anything else — memory, a fault nobody foresaw — is not a
+        verdict on this row, and still rolls the whole scrub back to be
+        tried again, because deleting grades over a failure that had
+        nothing to do with them is the wrong direction to be wrong in.
+        Only computation happens here, never a statement, so a database
+        fault cannot be mistaken for a bad row either.
+        """
+        try:
+            faithful = fingerprint == legacy_grade_fingerprint(payload)
+            scrubbed = scrub_feedback(payload)
+            text = self._encode_row(scrubbed)
+            if text is None:
+                return None
+            return text, grade_fingerprint(scrubbed) if faithful else fingerprint
+        except (TypeError, ValueError, RecursionError) as exc:
+            logger.debug(
+                "deleting a grade row that could not be scrubbed: %s", exc,
+            )
+            return None
 
     def _delete_item(self, site: str, item_key: str) -> None:
         self._conn.execute(
@@ -810,14 +1122,24 @@ class CacheStore:
                 continue
             scrubbed = dict(detail)
             touched = False
-            for side in ("before", "after"):
-                view = scrubbed.get(side)
-                if isinstance(view, dict) and "feedback" in view:
-                    scrubbed[side] = scrub_feedback(view)
-                    touched = True
+            try:
+                for side in ("before", "after"):
+                    view = scrubbed.get(side)
+                    if isinstance(view, dict) and "feedback" in view:
+                        touched = True
+                        scrubbed[side] = scrub_feedback(view)
+                text = self._encode_row(scrubbed) if touched else None
+            except (TypeError, ValueError, RecursionError) as exc:
+                # Carries feedback and cannot be processed: the same case
+                # as a detail that will not re-encode, and the same
+                # answer. See :meth:`_scrubbed_grade_row`.
+                logger.debug(
+                    "deleting a change event that could not be scrubbed: %s",
+                    exc,
+                )
+                text = None
             if not touched:
                 continue
-            text = self._encode_row(scrubbed)
             if text is None:
                 self._conn.execute(
                     "DELETE FROM changes WHERE id = ?", (row_id,),
@@ -971,6 +1293,7 @@ class CacheStore:
 
     # ── Scopes ────────────────────────────────────────────────────
 
+    @_reads
     def known_scopes(self) -> set[str]:
         """Return every key this cache holds rows under **or has stamped**.
 
@@ -984,30 +1307,30 @@ class CacheStore:
         the cross-account read this whole keying exists to stop, arriving
         through the resolver instead of around it.
         """
-        rows = self._conn.execute(
-            " UNION ".join(
-                f"SELECT site FROM {table}" for table in _SCOPED_TABLES
-            )
-        ).fetchall()
-        scopes = {str(row[0]) for row in rows}
-        # Filtered in Python rather than with LIKE: the prefix contains an
-        # underscore, which LIKE reads as a wildcard, and meta is small.
-        for (key,) in self._conn.execute("SELECT key FROM meta").fetchall():
-            stamped = scope_from_meta_key(str(key))
-            if stamped:
-                scopes.add(stamped)
-        return scopes
+        return _known_scopes(self._conn)
+
+    @_reads
+    def _read_candidates(self) -> set[str]:
+        """Return the scopes an offline read has to choose between.
+
+        See :func:`worsaga.principal.read_candidates`: an account whose
+        rows are still waiting under a stamped legacy key counts, though
+        nothing can be read from it until the keying pass has moved them.
+        """
+        return read_candidates(
+            _known_scopes(self._conn), _principal_stamps(self._conn),
+        )
 
     def scopes_for(self, site: str) -> list[str]:
         """Return the accounts' scopes this cache holds for *site*."""
-        return scopes_for_origin(self.known_scopes(), site)
+        return scopes_for_origin(self._read_candidates(), site)
 
     def read_scope(self, site: str, principal: int | None = None) -> str | None:
         """Return the scope an offline read of *site* should look in.
 
         See :func:`worsaga.principal.resolve_read_scope` for the rule.
         """
-        return resolve_read_scope(self.known_scopes(), site, principal)
+        return resolve_read_scope(self._read_candidates(), site, principal)
 
     def quarantined_scopes(self, site: str | None = None) -> list[str]:
         """Return the legacy keys the migration could not attribute.
@@ -1024,6 +1347,7 @@ class CacheStore:
             and (origin is None or canonical_origin(key) == origin)
         )
 
+    @_mutates
     def purge_scope(self, scope: str) -> int:
         """Delete every row and the stamp under *scope*; returns the count.
 
@@ -1031,6 +1355,10 @@ class CacheStore:
         as narrow as that: rows under any other scope — another account on
         the same Moodle, the same account on another one — are untouched,
         because they are keyed differently and this deletes by key.
+
+        Refused on a cache a newer Worsaga wrote. Deleting by a key this
+        build constructed assumes the key still means what it meant, which
+        is the one assumption that store has withdrawn.
         """
         removed = 0
         self._conn.execute("BEGIN IMMEDIATE")
@@ -1049,8 +1377,53 @@ class CacheStore:
             raise
         return removed
 
+    @_mutates
+    def scrub_keys(self, scope: str) -> int:
+        """Re-key the rows under *scope* whose key carries a credential.
+
+        Returns how many keys were rewritten. Writing a key now passes it
+        through :func:`sanitize_key`, but a row an earlier Worsaga stored
+        is still under whatever its key held, and the next sync — which
+        looks the item up by its sanitized key — would not find it: the
+        item would be announced as new and the old row, credential and
+        all, would stay in the file for good. So the sync calls this
+        first, inside its own transaction, and the row moves to the key
+        it would be written under today.
+
+        Every key is read and nearly none is touched: a key that holds no
+        secret is byte-identical after sanitizing and is skipped, which is
+        every key in an ordinary cache. Where both spellings somehow
+        exist, the row already under the clean key wins, as in
+        :meth:`_move_scope`.
+        """
+        rows = self._conn.execute(
+            "SELECT category, item_key FROM items WHERE site = ?"
+            " UNION SELECT category, item_key FROM changes WHERE site = ?",
+            (scope, scope),
+        ).fetchall()
+        rewritten = 0
+        for category, stored in rows:
+            clean = sanitize_key(stored)
+            if clean == stored:
+                continue
+            where = " WHERE site = ? AND category = ? AND item_key = ?"
+            self._conn.execute(
+                "UPDATE OR IGNORE items SET item_key = ?" + where,
+                (clean, scope, category, stored),
+            )
+            self._conn.execute(
+                "DELETE FROM items" + where, (scope, category, stored),
+            )
+            self._conn.execute(
+                "UPDATE changes SET item_key = ?" + where,
+                (clean, scope, category, stored),
+            )
+            rewritten += 1
+        return rewritten
+
     # ── Account binding ───────────────────────────────────────────
 
+    @_reads
     def get_principal(self, scope: str) -> int | None:
         """Return the Moodle user id this cache's *scope* rows belong to."""
         row = self._conn.execute(
@@ -1063,6 +1436,7 @@ class CacheStore:
         except (TypeError, ValueError):
             return None
 
+    @_reads
     def holds_site_data(self, scope: str) -> bool:
         """Return True if any earlier sync recorded something under *scope*."""
         row = self._conn.execute(
@@ -1120,18 +1494,29 @@ class CacheStore:
 
     # ── Items ─────────────────────────────────────────────────────
 
+    @_reads
     def get_items(self, scope: str, category: str) -> dict[str, dict[str, Any]]:
-        """Return cached items as ``{item_key: {fingerprint, payload}}``."""
+        """Return cached items as ``{item_key: {fingerprint, payload}}``.
+
+        A payload that will not decode comes back as ``None`` rather than
+        raising. The row is still listed, because the sync diffs against
+        this map and a row left out would be announced as a brand-new
+        item; one unreadable payload must cost that row its "before"
+        view, not every category its sync. The next sync of the item
+        overwrites it. A payload that decodes is returned whatever shape
+        it is.
+        """
         rows = self._conn.execute(
             "SELECT item_key, fingerprint, payload FROM items "
             "WHERE site = ? AND category = ?",
             (scope, category),
         ).fetchall()
         return {
-            key: {"fingerprint": fingerprint, "payload": json.loads(payload)}
+            key: {"fingerprint": fingerprint, "payload": _decoded(payload)}
             for key, fingerprint, payload in rows
         }
 
+    @_mutates
     def upsert_item(
         self,
         scope: str,
@@ -1142,8 +1527,14 @@ class CacheStore:
         *,
         now: int | None = None,
     ) -> None:
-        """Insert or refresh one cached item (payload is sanitized here)."""
+        """Insert or refresh one cached item.
+
+        The payload **and the key** are sanitized here. The key is built
+        from names a server chose, so it can carry a credential as easily
+        as a payload string can; see :func:`sanitize_key`.
+        """
         now = int(time.time()) if now is None else int(now)
+        item_key = sanitize_key(item_key)
         text = json.dumps(sanitize_payload(payload), sort_keys=True, default=str)
         self._conn.execute(
             "INSERT INTO items (site, category, item_key, fingerprint, payload,"
@@ -1160,6 +1551,7 @@ class CacheStore:
 
     # ── Category sync state (baselines) ───────────────────────────
 
+    @_reads
     def get_category_state(
         self, scope: str, category: str,
     ) -> dict[str, Any] | None:
@@ -1174,6 +1566,12 @@ class CacheStore:
         which now means the store key this row is filed under, and the two
         are unrelated: one is which courses were reachable, the other is
         whose cache this is.
+
+        A stored coverage that will not decode, or is not a list, is
+        reported as an empty one: no course is known to have been covered.
+        The sync then adopts what it finds quietly instead of announcing
+        it, which is the direction every other "cannot tell" in the diff
+        already takes, and the run rewrites the value on its way out.
         """
         row = self._conn.execute(
             "SELECT last_synced_at, scope FROM category_syncs"
@@ -1183,9 +1581,17 @@ class CacheStore:
         if row is None:
             return None
         last_synced_at, coverage_text = row
-        coverage = json.loads(coverage_text) if coverage_text else None
+        coverage = None
+        if coverage_text:
+            try:
+                coverage = json.loads(coverage_text)
+            except (TypeError, ValueError, RecursionError):
+                coverage = []
+            if coverage is not None and not isinstance(coverage, list):
+                coverage = []
         return {"last_synced_at": int(last_synced_at), "coverage": coverage}
 
+    @_mutates
     def set_category_state(
         self,
         scope: str,
@@ -1208,6 +1614,7 @@ class CacheStore:
 
     # ── Changes ───────────────────────────────────────────────────
 
+    @_mutates
     def record_change(
         self,
         scope: str,
@@ -1217,8 +1624,9 @@ class CacheStore:
         *,
         now: int | None = None,
     ) -> None:
-        """Persist one change event (detail is sanitized here)."""
+        """Persist one change event (detail and key are sanitized here)."""
         now = int(time.time()) if now is None else int(now)
+        item_key = sanitize_key(item_key)
         detail = json.dumps(sanitize_payload(change), sort_keys=True, default=str)
         self._conn.execute(
             "INSERT INTO changes (site, category, item_key, kind, detail,"
@@ -1226,6 +1634,7 @@ class CacheStore:
             (scope, category, item_key, str(change.get("kind", "")), detail, now),
         )
 
+    @_reads
     def get_changes(
         self,
         scope: str,
@@ -1234,7 +1643,15 @@ class CacheStore:
         category: str | None = None,
         limit: int = 500,
     ) -> list[dict[str, Any]]:
-        """Return recorded change events, newest first."""
+        """Return recorded change events, newest first.
+
+        A stored detail that will not decode, or that decodes to something
+        other than an event, is left out: there is no event in it to
+        replay, and one such row must not take the whole history down
+        with it. The key is passed through :func:`sanitize_key` on the
+        way out as well as on the way in, so a row written before keys
+        were scrubbed is not replayed with whatever its key held.
+        """
         query = "SELECT category, item_key, detail FROM changes WHERE site = ?"
         params: list[Any] = [scope]
         if since_ts is not None:
@@ -1248,14 +1665,21 @@ class CacheStore:
         rows = self._conn.execute(query, params).fetchall()
         results = []
         for row_category, item_key, detail in rows:
-            change = json.loads(detail)
+            change = _decoded(detail)
+            if not isinstance(change, dict):
+                logger.debug(
+                    "skipped a recorded %s change that is not an event",
+                    row_category,
+                )
+                continue
             change["category"] = row_category
-            change["item_key"] = item_key
+            change["item_key"] = sanitize_key(item_key)
             results.append(change)
         return results
 
     # ── Sync runs ─────────────────────────────────────────────────
 
+    @_mutates
     def record_sync_run(
         self,
         scope: str,
@@ -1274,6 +1698,7 @@ class CacheStore:
             ),
         )
 
+    @_reads
     def last_sync_at(self, scope: str) -> int | None:
         row = self._conn.execute(
             "SELECT MAX(finished_at) FROM sync_runs WHERE site = ?", (scope,)

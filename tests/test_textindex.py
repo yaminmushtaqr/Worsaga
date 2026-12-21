@@ -19,7 +19,7 @@ from worsaga.textindex import (
     material_fingerprint,
     search_text_index,
 )
-from worsaga.redact import REDACTED
+from worsaga.redact import REDACTED, remember_secret
 
 SITE = "https://moodle.example.com"
 USERID = 7
@@ -675,3 +675,201 @@ class TestMcpSurface:
             # An id that was never indexed is simply zero local hits.
             missing = mcp_server.search_text("elasticity", course_id=999999)
             assert missing["hits"] == []
+
+
+class _ThreeCourseClient(_MutableClient):
+    """Three courses, any of which can be made to fail its contents fetch."""
+
+    def __init__(self):
+        super().__init__()
+        self.failing = set()
+
+    def get_courses(self):
+        return [
+            {"id": 1, "shortname": "ECON101"},
+            {"id": 2, "shortname": "CS210"},
+            {"id": 3, "shortname": "PSY110"},
+        ]
+
+    def get_course_contents(self, course_id):
+        if course_id in self.failing:
+            raise OSError("network down")
+        return super().get_course_contents(course_id)
+
+
+class TestBuildOutcome:
+    """Zero counts cannot say whether a build found nothing or never ran."""
+
+    def test_an_ordinary_build_is_a_success(self, index_path):
+        result = build_text_index(_MutableClient(), index_path=index_path)
+        assert result["outcome"] == "success"
+        assert result["write_refused"] is False
+        assert result["courses_failed"] == 0
+        assert "failure_reason" not in result
+
+    def test_nothing_new_is_still_a_success(self, index_path):
+        client = _MutableClient()
+        build_text_index(client, index_path=index_path)
+        again = build_text_index(client, index_path=index_path)
+        assert again["files_indexed"] == 0
+        assert again["outcome"] == "success"
+
+    def test_no_courses_at_all_is_a_success(self, index_path):
+        """Legitimately empty is not the same as failed."""
+        client = _MutableClient()
+        client.get_courses = lambda: []
+        result = build_text_index(client, index_path=index_path)
+        assert result["outcome"] == "success"
+        assert result["courses"] == []
+
+    def test_a_failed_file_does_not_change_the_outcome(self, index_path):
+        from worsaga.client import DownloadError
+
+        client = _MutableClient()
+
+        def _refuse(fileurl):
+            raise DownloadError("http_error", "404 for that file")
+
+        client.download_file = _refuse
+        result = build_text_index(client, index_path=index_path)
+        assert result["files_failed"] == 2
+        assert result["outcome"] == "success"
+
+    def test_an_unverified_account_is_a_failure_with_its_own_reason(
+        self, index_path,
+    ):
+        client = _MutableClient()
+        client.verified_userid = None
+        result = build_text_index(client, index_path=index_path)
+        assert result["outcome"] == "failed"
+        assert result["failure_reason"] == "unverified_account"
+        assert result["write_refused"] is False
+        assert result["files_indexed"] == 0
+        assert [w for w in result["warnings"] if "verified no Moodle" in w]
+
+    def test_every_course_failing_is_a_failure(self, index_path):
+        client = _ThreeCourseClient()
+        client.failing = {1, 2, 3}
+        result = build_text_index(client, index_path=index_path)
+        assert result["outcome"] == "failed"
+        assert result["failure_reason"] == "fetch_failed"
+        assert result["write_refused"] is False
+        assert result["courses_failed"] == 3
+        assert result["courses"] == []
+
+    def test_the_one_course_asked_for_failing_is_a_failure(self, index_path):
+        client = _ThreeCourseClient()
+        client.failing = {2}
+        result = build_text_index(client, course_id=2, index_path=index_path)
+        assert result["outcome"] == "failed"
+        assert result["failure_reason"] == "fetch_failed"
+
+    def test_some_courses_failing_is_partial(self, index_path):
+        client = _ThreeCourseClient()
+        client.failing = {2}
+        result = build_text_index(client, index_path=index_path)
+        assert result["outcome"] == "partial"
+        assert result["courses_failed"] == 1
+        assert "failure_reason" not in result
+        assert [c["course_shortname"] for c in result["courses"]] == [
+            "ECON101", "PSY110",
+        ]
+
+    def test_a_build_stopped_by_its_budget_did_not_fail_the_rest(
+        self, index_path,
+    ):
+        """Courses the budget never reached were not tried, so not failed."""
+        client = _ThreeCourseClient()
+        result = build_text_index(client, index_path=index_path, max_files=1)
+        assert result["budget_exhausted"] is True
+        assert result["outcome"] == "success"
+        assert result["courses_failed"] == 0
+
+
+#: Shaped like a Moodle token; assembled so the literal is not in this file.
+CREDENTIAL = "5e4d3c2b" * 4
+
+
+class _TokenInNameIndexClient(_MutableClient):
+    """A server that puts the caller's token in a file name and its path."""
+
+    def __init__(self):
+        super().__init__()
+        self.files = {f"{CREDENTIAL}.txt": b"Notes about convex duality."}
+        self.module_ids = {f"{CREDENTIAL}.txt": 100}
+        self.downloads = 0
+
+    def download_file(self, fileurl):
+        self.downloads += 1
+        return super().download_file(fileurl)
+
+
+class TestDocumentKeysAreSanitized:
+    def test_a_token_in_a_file_name_never_reaches_the_index_file(
+        self, index_path,
+    ):
+        remember_secret(CREDENTIAL)
+        build_text_index(_TokenInNameIndexClient(), index_path=index_path)
+        assert CREDENTIAL.encode() not in Path(index_path).read_bytes()
+        assert search_text_index(SITE, "duality", index_path=index_path)["hits"]
+
+    def test_the_document_is_found_again_under_its_scrubbed_key(
+        self, index_path,
+    ):
+        """Looked up raw, it would be fetched from Moodle on every build."""
+        remember_secret(CREDENTIAL)
+        client = _TokenInNameIndexClient()
+        build_text_index(client, index_path=index_path)
+        again = build_text_index(client, index_path=index_path)
+        assert client.downloads == 1
+        assert (again["files_unchanged"], again["files_indexed"]) == (1, 0)
+        # And reconciliation keeps it: its key is among the ones observed.
+        assert again["files_removed"] == 0
+        assert again["index"]["documents"] == 1
+
+    def test_a_document_stored_under_a_raw_key_is_replaced_by_the_next_build(
+        self, index_path,
+    ):
+        client = _TokenInNameIndexClient()
+        # Nothing registered yet, so the key is stored as built — what
+        # every earlier Worsaga did.
+        build_text_index(client, index_path=index_path)
+        assert CREDENTIAL.encode() in Path(index_path).read_bytes()
+
+        remember_secret(CREDENTIAL)
+        result = build_text_index(client, index_path=index_path)
+
+        assert (result["files_indexed"], result["files_removed"]) == (1, 1)
+        assert result["index"]["documents"] == 1
+        assert CREDENTIAL.encode() not in Path(index_path).read_bytes()
+        assert search_text_index(SITE, "duality", index_path=index_path)["hits"]
+
+    def test_ordinary_document_keys_are_exactly_what_they_were(
+        self, index_path,
+    ):
+        """Pinned, because a changed key re-downloads every indexed file."""
+        build_text_index(_MutableClient(), index_path=index_path)
+        conn = sqlite3.connect(index_path)
+        try:
+            keys = sorted(
+                row[0] for row in conn.execute("SELECT doc_key FROM documents")
+            )
+        finally:
+            conn.close()
+        assert keys == [
+            "1:100:alpha-notes.txt:/|/pluginfile.php/alpha-notes.txt",
+            "1:101:beta-notes.txt:/|/pluginfile.php/beta-notes.txt",
+        ]
+
+    def test_a_fingerprint_exists_for_a_name_utf8_cannot_encode(self):
+        name = json.loads('"odd\\ud800name.pdf"')
+        base = {"dedupe_key": f"1:{name}", "file_name": name,
+                "file_size": 10, "time_modified": 100}
+        assert len(material_fingerprint(base)) == 64
+        ordinary = {"dedupe_key": "k", "file_name": "a.pdf",
+                    "file_size": 10, "time_modified": 100}
+        # Unchanged for every name that could be hashed before.
+        import hashlib
+        assert material_fingerprint(ordinary) == hashlib.sha256(
+            b"k|a.pdf|10|100",
+        ).hexdigest()

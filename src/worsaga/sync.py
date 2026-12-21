@@ -86,7 +86,12 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from worsaga.cache import CacheStore, default_cache_path
+from worsaga.cache import (
+    CacheStore,
+    default_cache_path,
+    sanitize_key,
+    write_refusal,
+)
 from worsaga.client import MoodleClient, MoodleWriteAttemptError
 from worsaga.concurrency import ProgressCallback, run_parallel
 from worsaga.deadlines import get_upcoming_deadlines
@@ -943,10 +948,8 @@ def _run_sync_locked(
     store_feedback: bool = False,
 ) -> dict[str, Any]:
     """Collect, diff, and write one sync run. The lock is already held."""
-    snapshots, scopes, warnings, failures = _collect_snapshots(
-        client, lookahead_days=lookahead_days, on_progress=on_progress,
-        heartbeat=heartbeat, categories=selected,
-    )
+    warnings: list[str] = []
+    failures: list[str] = []
 
     def _finish(result: dict[str, Any]) -> dict[str, Any]:
         """Attach the outcome, record it for later runs, and return it."""
@@ -962,10 +965,67 @@ def _run_sync_locked(
             )
         return result
 
+    def _nothing_written(path: str, *, refused: bool) -> dict[str, Any]:
+        """Return the result of a run that wrote no rows at all.
+
+        Every category is unsynced here, so this is "failed" — which is
+        the point: a run that wrote nothing used to be indistinguishable
+        from a completely successful one that happened to find nothing.
+        """
+        return _finish({
+            "site": site,
+            "synced_at": started_at,
+            "categories": _empty_categories(selected),
+            "selected_categories": list(selected),
+            "changes": [],
+            "warnings": warnings,
+            "cache_path": path,
+            # Which of the two it was, for anything that reports this
+            # run in its own words. Both write nothing and both are
+            # "failed", but only one of them failed to *fetch*: a
+            # store this build declines to write into is not a Moodle
+            # that could not be reached, and a caller that says
+            # otherwise sends the user to check a connection that is
+            # fine.
+            "write_refused": refused,
+        })
+
+    def _refused(refusal: str, path: str) -> dict[str, Any]:
+        # Not the words for an unverified run: a cache a newer Worsaga
+        # wrote is not a run that failed to authenticate, and telling
+        # somebody to check their credentials when the answer is
+        # "upgrade" wastes their evening.
+        logger.warning(
+            "Nothing was written to the local sync cache: %s", refusal,
+        )
+        warnings.append(f"nothing was written to the local cache: {refusal}")
+        return _nothing_written(path, refused=True)
+
+    # Asked before the fan-out, and without opening the cache: the answer
+    # comes from a read-only look at the version marker. A cache this
+    # build will not write into makes every request below pointless, and
+    # each of them is a request to somebody else's server — a sync of a
+    # few courses is a dozen or more.
+    refusal = write_refusal(cache_path)
+    if refusal is not None:
+        return _refused(refusal, _resolved_cache_path(cache_path))
+
+    snapshots, scopes, warnings, failures = _collect_snapshots(
+        client, lookahead_days=lookahead_days, on_progress=on_progress,
+        heartbeat=heartbeat, categories=selected,
+    )
+
     categories: dict[str, Any] = {}
     changes: list[dict[str, Any]] = []
 
     with CacheStore(cache_path) as cache:
+        # Asked again of the store itself, which is the authority (the
+        # look above can be overtaken by another process), and asked
+        # before the write lock rather than under it: a transaction on a
+        # file this run will not write into only holds up the build that
+        # can.
+        if cache.refuses_writes is not None:
+            return _refused(cache.refuses_writes, str(cache.path))
         # Serialize the diff/write phase: a concurrent sync waits here
         # and then diffs against the committed state instead of racing
         # this one and double-recording the same events.
@@ -978,20 +1038,7 @@ def _run_sync_locked(
         # that holds for an empty cache as much as for a full one.
         principal = known_principal(client)
         scope = None if principal is None else scope_key(site, principal)
-        # Two unrelated reasons this run may write nothing, and they need
-        # different words: a cache a newer Worsaga wrote is not a run that
-        # failed to authenticate, and telling somebody to check their
-        # credentials when the answer is "upgrade" wastes their evening.
-        refusal = cache.refuses_writes
-        if refusal is not None:
-            logger.warning(
-                "Nothing was written to the local sync cache: %s", refusal,
-            )
-            warnings.append(f"nothing was written to the local cache: {refusal}")
-        unattributed = refusal is None and (
-            scope is None or not cache.bind_principal(scope, principal)
-        )
-        if unattributed:
+        if scope is None or not cache.bind_principal(scope, principal):
             logger.warning(
                 "Nothing could be fetched from %s this run, so the account "
                 "behind it was never verified. Every cached row is filed "
@@ -1005,27 +1052,11 @@ def _run_sync_locked(
                 "succeeded, so this run could not be attributed to any "
                 "account"
             )
-        if refusal is not None or unattributed:
-            # Every category is unsynced here, so this returns "failed" —
-            # which is the point: a principal-suppressed run used to be
-            # indistinguishable from a completely successful one that
-            # happened to find nothing.
-            return _finish({
-                "site": site,
-                "synced_at": started_at,
-                "categories": _empty_categories(selected),
-                "selected_categories": list(selected),
-                "changes": [],
-                "warnings": warnings,
-                "cache_path": str(cache.path),
-                # Which of the two it was, for anything that reports this
-                # run in its own words. Both write nothing and both are
-                # "failed", but only one of them failed to *fetch*: a
-                # store this build declines to write into was read from
-                # Moodle perfectly well, and a caller that says otherwise
-                # sends the user to check a connection that is fine.
-                "write_refused": refusal is not None,
-            })
+            return _nothing_written(str(cache.path), refused=False)
+        # Rows an earlier Worsaga stored under a key that carried a
+        # credential move to the key they would be written under now,
+        # before anything is looked up by it.
+        cache.scrub_keys(scope)
         for name in SYNC_CATEGORIES:
             if name not in snapshots:
                 # Not selected. Nothing is fetched, diffed, written, or
@@ -1063,7 +1094,11 @@ def _run_sync_locked(
                 payload = spec.prepare(
                     raw_payload, store_feedback=store_feedback,
                 )
-                item_key = spec.key_fn(payload)
+                # The key the store will file this under, which is what
+                # the lookup has to use as well: a key holding a
+                # credential is stored without it, and looking it up raw
+                # would miss the row on every run and report it as new.
+                item_key = sanitize_key(spec.key_fn(payload))
                 fingerprint = spec.fingerprint(payload)
                 old = prior.get(item_key)
 
@@ -1092,7 +1127,8 @@ def _run_sync_locked(
                         updated_count += 1
                         change = _build_change(
                             spec, spec.updated_kind, payload,
-                            before=old["payload"], detected_at=started_at,
+                            before=_stored_record(old),
+                            detected_at=started_at,
                         )
                     elif state == "legacy":
                         # The row was written by a Worsaga that
@@ -1109,11 +1145,12 @@ def _run_sync_locked(
                         # really did move is reported on this run as well.
                         # Migration and a real change are not alternatives.
                         migrated_count += 1
-                        if spec.migration_changed(old["payload"], payload):
+                        if spec.migration_changed(_stored_record(old), payload):
                             updated_count += 1
                             change = _build_change(
                                 spec, spec.updated_kind, payload,
-                                before=old["payload"], detected_at=started_at,
+                                before=_stored_record(old),
+                                detected_at=started_at,
                             )
                     else:
                         # Empty, truncated, or tagged with a version this
@@ -1179,6 +1216,19 @@ def _run_sync_locked(
         "warnings": warnings,
         "cache_path": resolved_path,
     })
+
+
+def _stored_record(old: dict[str, Any]) -> dict[str, Any] | None:
+    """Return a cached row's payload when it is a record, else ``None``.
+
+    The diff reads fields off it, and the cache hands back whatever a row
+    decodes to — ``None`` for one that would not decode, and any JSON
+    value for one that did. Something that is not a record has no fields
+    to compare, so the change is reported with no "before" view rather
+    than raising out of the write transaction and failing the whole run.
+    """
+    payload = old.get("payload")
+    return payload if isinstance(payload, dict) else None
 
 
 def _build_change(

@@ -1,6 +1,8 @@
 """Tests for the local SQLite cache store."""
 
+import hashlib
 import json
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -11,8 +13,12 @@ from worsaga.cache import (
     read_last_sync_at,
     sanitize_payload,
 )
-from worsaga.principal import scope_key
-from worsaga.redact import REDACTED
+from worsaga.principal import principal_meta_key, scope_key
+from worsaga.redact import REDACTED, remember_secret
+
+#: Shaped like a Moodle token, and assembled so the literal never appears
+#: in this file.
+CREDENTIAL = "0f1e2d3c" * 4
 
 
 class TestDefaultCachePath:
@@ -88,6 +94,148 @@ class TestReadLastSyncAt:
             store.record_sync_run(self.SCOPE, 100, 200, {})
         before = path.read_bytes()
         read_last_sync_at(self.SITE, path)
+        assert path.read_bytes() == before
+
+    def test_an_account_with_a_stamp_and_no_run_is_still_an_account(
+        self, tmp_path,
+    ):
+        """Two accounts, one of which has synced nothing yet.
+
+        Counted by run history alone, account 77 does not exist and the
+        cache holds one account — so 41's timestamp went to whoever asked.
+        """
+        path = tmp_path / "cache.db"
+        with CacheStore(path) as store:
+            store.record_sync_run(self.SCOPE, 100, 200, {})
+            assert store.bind_principal(scope_key(self.SITE, 77), 77)
+        assert read_last_sync_at(self.SITE, path) is None
+        assert read_last_sync_at(self.SITE, path, principal=41) == 200
+        assert read_last_sync_at(self.SITE, path, principal=77) is None
+
+    @pytest.mark.parametrize("table", ["items", "changes", "category_syncs"])
+    def test_rows_in_any_table_make_an_account_a_candidate(
+        self, tmp_path, table,
+    ):
+        other = scope_key(self.SITE, 77)
+        path = tmp_path / "cache.db"
+        with CacheStore(path) as store:
+            store.record_sync_run(self.SCOPE, 100, 200, {})
+            if table == "items":
+                store.upsert_item(other, "files", "k", "fp", {}, now=1)
+            elif table == "changes":
+                store.record_change(other, "files", "k", {"kind": "x"}, now=1)
+            else:
+                store.set_category_state(other, "files", now=1)
+        assert read_last_sync_at(self.SITE, path) is None
+        assert read_last_sync_at(self.SITE, path, principal=41) == 200
+
+    def _unmigrated(self, path, runs, stamps=()):
+        """A cache nothing has re-keyed yet: raw rows, no keying marker."""
+        from worsaga.cache import _SCHEMA
+
+        conn = sqlite3.connect(path, isolation_level=None)
+        try:
+            conn.executescript(_SCHEMA)
+            for key, finished_at in runs:
+                conn.execute(
+                    "INSERT INTO sync_runs (site, started_at, finished_at,"
+                    " summary) VALUES (?, ?, ?, ?)",
+                    (key, finished_at - 1, finished_at, "{}"),
+                )
+            for key, principal in stamps:
+                conn.execute(
+                    "INSERT INTO meta (key, value) VALUES (?, ?)",
+                    (principal_meta_key(key), str(principal)),
+                )
+        finally:
+            conn.close()
+
+    def test_a_verified_account_reads_its_own_unmigrated_rows(self, tmp_path):
+        """The migration would file these under account 41, so 41 reads them.
+
+        Naming the account used to skip the legacy rows altogether: the
+        scope it resolved to was not empty-handed, just empty.
+        """
+        path = tmp_path / "cache.db"
+        self._unmigrated(path, [(self.SITE, 200)], [(self.SITE, 41)])
+        assert read_last_sync_at(self.SITE, path, principal=41) == 200
+        # Somebody else's stamp is not this account's history.
+        assert read_last_sync_at(self.SITE, path, principal=77) is None
+        assert read_last_sync_at(self.SITE, path) == 200
+
+    def test_unstamped_unmigrated_rows_belong_to_no_named_account(
+        self, tmp_path,
+    ):
+        """What the migration will quarantine, no verified account reads."""
+        path = tmp_path / "cache.db"
+        self._unmigrated(path, [(self.SITE, 200)])
+        assert read_last_sync_at(self.SITE, path, principal=41) is None
+        assert read_last_sync_at(self.SITE, path) == 200
+
+    @pytest.mark.parametrize("stored", [
+        "https://moodle.example.com/",
+        "https://MOODLE.example.com",
+        "https://moodle.example.com:443",
+    ])
+    @pytest.mark.parametrize("stamped", [True, False])
+    def test_unmigrated_rows_are_matched_by_origin_not_by_spelling(
+        self, tmp_path, stored, stamped,
+    ):
+        """An older Worsaga stored the site exactly as it was typed."""
+        path = tmp_path / "cache.db"
+        self._unmigrated(
+            path, [(stored, 200)], [(stored, 41)] if stamped else [],
+        )
+        assert read_last_sync_at(self.SITE, path) == 200
+        if stamped:
+            assert read_last_sync_at(self.SITE, path, principal=41) == 200
+
+    def test_a_second_account_beside_unmigrated_rows_is_two_accounts(
+        self, tmp_path,
+    ):
+        """A deferred migration: 41's rows still waiting, 77 already synced.
+
+        The waiting rows are not a scope yet, so the cache looked as if it
+        held account 77 alone and an unattributed read took 77's answer.
+        """
+        path = tmp_path / "cache.db"
+        self._unmigrated(
+            path,
+            [(self.SITE, 200), (scope_key(self.SITE, 77), 400)],
+            [(self.SITE, 41), (scope_key(self.SITE, 77), 77)],
+        )
+        assert read_last_sync_at(self.SITE, path) is None
+        assert read_last_sync_at(self.SITE, path, principal=41) == 200
+        assert read_last_sync_at(self.SITE, path, principal=77) == 400
+
+    def test_an_ambiguous_cache_does_not_fall_back_to_unstamped_rows(
+        self, tmp_path,
+    ):
+        """Two accounts and some rows nobody owns is still two accounts.
+
+        The fallback used to read the bare key whenever resolution came
+        back empty — which it also does when the answer is "cannot tell".
+        """
+        path = tmp_path / "cache.db"
+        self._unmigrated(
+            path,
+            [(self.SITE, 200), (scope_key(self.SITE, 41), 300),
+             (scope_key(self.SITE, 77), 400)],
+        )
+        assert read_last_sync_at(self.SITE, path) is None
+
+    def test_a_cache_from_a_newer_worsaga_without_today_s_tables(
+        self, tmp_path,
+    ):
+        path = tmp_path / "cache.db"
+        conn = sqlite3.connect(path, isolation_level=None)
+        try:
+            conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+            conn.execute("INSERT INTO meta VALUES ('schema_version', '99')")
+        finally:
+            conn.close()
+        before = path.read_bytes()
+        assert read_last_sync_at(self.SITE, path) is None
         assert path.read_bytes() == before
 
     def test_non_database_file_returns_none(self, tmp_path):
@@ -308,3 +456,456 @@ class TestCacheStore:
             store.commit()
             assert store.last_sync_at("site") == 210
             assert store.last_sync_at("other") is None
+
+
+def _digest(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def _tables(path):
+    conn = sqlite3.connect(path)
+    try:
+        return sorted(
+            row[0] for row in
+            conn.execute("SELECT name FROM sqlite_master").fetchall()
+        )
+    finally:
+        conn.close()
+
+
+def _newer_cache(path, *, with_tables):
+    """A cache as a later Worsaga might leave it: a version this build lacks.
+
+    ``with_tables`` keeps today's tables (a compatible newer format);
+    without them the file holds the version marker and one table this
+    build has never heard of, which is the shape a real format change
+    would have.
+    """
+    from worsaga.cache import _SCHEMA
+
+    conn = sqlite3.connect(path, isolation_level=None)
+    try:
+        if with_tables:
+            conn.executescript(_SCHEMA)
+        else:
+            conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+            conn.execute("CREATE TABLE entries_v99 (id INTEGER PRIMARY KEY)")
+        conn.execute("INSERT INTO meta VALUES ('schema_version', '99')")
+    finally:
+        conn.close()
+
+
+class TestNewerCacheIsLeftAsItWasFound:
+    """Declining a format has to happen before touching it.
+
+    The schema script and the version marker used to run ahead of the
+    check, so a cache written by a later Worsaga was given this build's
+    tables and then declared off limits.
+    """
+
+    SCOPE = scope_key("https://moodle.example.com", 41)
+
+    @pytest.mark.parametrize("with_tables", [True, False])
+    def test_opening_it_changes_nothing(self, tmp_path, with_tables):
+        path = tmp_path / "cache.db"
+        _newer_cache(path, with_tables=with_tables)
+        digest, tables = _digest(path), _tables(path)
+
+        with CacheStore(path) as store:
+            assert store.refuses_writes is not None
+            assert "newer Worsaga" in store.refuses_writes
+
+        assert _tables(path) == tables
+        assert _digest(path) == digest
+
+    def test_the_preflight_answers_without_opening_the_store(self, tmp_path):
+        from worsaga.cache import stored_schema_version, write_refusal
+
+        path = tmp_path / "cache.db"
+        _newer_cache(path, with_tables=False)
+        digest = _digest(path)
+
+        assert stored_schema_version(path) == 99
+        assert "WORSAGA_CACHE_PATH" in write_refusal(path)
+        assert _digest(path) == digest
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["cache.db"]
+
+    def test_the_preflight_creates_no_cache_that_is_not_there(self, tmp_path):
+        from worsaga.cache import stored_schema_version, write_refusal
+
+        path = tmp_path / "not-yet" / "cache.db"
+        assert stored_schema_version(path) is None
+        assert write_refusal(path) is None
+        assert not path.parent.exists()
+
+    def test_a_cache_this_build_wrote_refuses_nothing(self, tmp_path):
+        from worsaga.cache import SCHEMA_VERSION, stored_schema_version
+        from worsaga.cache import write_refusal
+
+        path = tmp_path / "cache.db"
+        with CacheStore(path) as store:
+            assert store.refuses_writes is None
+        assert stored_schema_version(path) == SCHEMA_VERSION
+        assert write_refusal(path) is None
+
+    @pytest.mark.parametrize("value", ["", "soon", "1.5", None])
+    def test_an_unreadable_version_is_not_a_newer_one(self, tmp_path, value):
+        """An old or hand-edited store must still be migrated and written."""
+        from worsaga.cache import write_refusal
+
+        path = tmp_path / "cache.db"
+        with CacheStore(path):
+            pass
+        conn = sqlite3.connect(path, isolation_level=None)
+        try:
+            if value is None:
+                conn.execute("DELETE FROM meta WHERE key = 'schema_version'")
+            else:
+                conn.execute(
+                    "UPDATE meta SET value = ? WHERE key = 'schema_version'",
+                    (value,),
+                )
+        finally:
+            conn.close()
+        assert write_refusal(path) is None
+        with CacheStore(path) as store:
+            assert store.refuses_writes is None
+
+    @pytest.mark.parametrize("with_tables", [True, False])
+    def test_every_mutator_refuses(self, tmp_path, with_tables):
+        from worsaga.cache import StoreRefusedError
+
+        path = tmp_path / "cache.db"
+        _newer_cache(path, with_tables=with_tables)
+        digest = _digest(path)
+
+        with CacheStore(path) as store:
+            calls = [
+                lambda: store.begin_immediate(),
+                lambda: store.upsert_item(self.SCOPE, "files", "k", "fp", {}),
+                lambda: store.record_change(
+                    self.SCOPE, "files", "k", {"kind": "new_file"},
+                ),
+                lambda: store.set_category_state(self.SCOPE, "files"),
+                lambda: store.record_sync_run(self.SCOPE, 1, 2, {}),
+                lambda: store.purge_scope(self.SCOPE),
+                lambda: store.scrub_keys(self.SCOPE),
+            ]
+            for call in calls:
+                with pytest.raises(StoreRefusedError) as exc:
+                    call()
+                assert "newer Worsaga" in str(exc.value)
+            # Binding answers "no" rather than raising, as it always has.
+            assert store.bind_principal(self.SCOPE, 41) is False
+            assert store._conn.in_transaction is False
+
+        assert _digest(path) == digest
+
+    def test_reads_stay_open_where_the_tables_exist(self, tmp_path):
+        path = tmp_path / "cache.db"
+        with CacheStore(path) as store:
+            store.bind_principal(self.SCOPE, 41)
+            store.upsert_item(self.SCOPE, "files", "k", "fp", {"n": 1}, now=5)
+            store.record_change(
+                self.SCOPE, "files", "k", {"kind": "new_file"}, now=5,
+            )
+            store.record_sync_run(self.SCOPE, 1, 2, {})
+        conn = sqlite3.connect(path, isolation_level=None)
+        try:
+            conn.execute(
+                "UPDATE meta SET value = '99' WHERE key = 'schema_version'",
+            )
+        finally:
+            conn.close()
+
+        with CacheStore(path) as store:
+            assert store.refuses_writes is not None
+            assert store.get_items(self.SCOPE, "files")["k"]["payload"] == {
+                "n": 1,
+            }
+            assert [e["kind"] for e in store.get_changes(self.SCOPE)] == [
+                "new_file",
+            ]
+            assert store.last_sync_at(self.SCOPE) == 2
+            assert store.read_scope("https://moodle.example.com") == self.SCOPE
+
+    def test_a_read_of_a_missing_table_is_a_refusal_not_a_database_error(
+        self, tmp_path,
+    ):
+        from worsaga.cache import StoreRefusedError
+
+        path = tmp_path / "cache.db"
+        _newer_cache(path, with_tables=False)
+        with CacheStore(path) as store:
+            reads = [
+                lambda: store.known_scopes(),
+                lambda: store.read_scope("https://moodle.example.com"),
+                lambda: store.scopes_for("https://moodle.example.com"),
+                lambda: store.get_items(self.SCOPE, "files"),
+                lambda: store.get_changes(self.SCOPE),
+                lambda: store.get_category_state(self.SCOPE, "files"),
+                lambda: store.last_sync_at(self.SCOPE),
+                lambda: store.holds_site_data(self.SCOPE),
+            ]
+            for read in reads:
+                with pytest.raises(StoreRefusedError) as exc:
+                    read()
+                assert "newer Worsaga" in str(exc.value)
+                assert isinstance(exc.value.__cause__, sqlite3.OperationalError)
+
+    def test_a_missing_table_in_an_ordinary_cache_is_still_a_real_fault(
+        self, tmp_path,
+    ):
+        """Only a store that declared itself newer gets the kinder answer."""
+        path = tmp_path / "cache.db"
+        with CacheStore(path) as store:
+            store._conn.execute("DROP TABLE changes")
+            with pytest.raises(sqlite3.OperationalError):
+                store.get_changes(self.SCOPE)
+
+
+class TestRowKeysAreSanitized:
+    """A key is built from server-chosen text, exactly as a payload is."""
+
+    SCOPE = scope_key("https://moodle.example.com", 41)
+    TOKEN_KEY = (
+        f"201:10:{CREDENTIAL}.pdf:/|/webservice/pluginfile.php/10/"
+        f"{CREDENTIAL}.pdf"
+    )
+
+    @pytest.mark.parametrize("key", [
+        "assignment:1",
+        "quiz:Week 3 quiz",
+        "201:9",
+        "201:Problem Set 1",
+        "6:301",
+        "201:10:week1.pdf:/|/webservice/pluginfile.php/10/week1.pdf",
+        "201:10:notes (final).pdf:/sub dir/|/pluginfile.php/10/a%20b.pdf"
+        "?forcedownload=1",
+        "201:12::/mod/url/view.php?id=12",
+        "201:13:caf\u00e9 \u2014 r\u00e9sum\u00e9.pdf:/",
+        "",
+    ])
+    def test_an_ordinary_key_comes_out_byte_identical(self, key):
+        """Or every item in an existing cache would be reported as new."""
+        from worsaga.cache import sanitize_key
+
+        remember_secret(CREDENTIAL)
+        assert sanitize_key(key) == key
+
+    def test_a_token_in_a_key_never_reaches_disk_or_the_replay(self, tmp_path):
+        remember_secret(CREDENTIAL)
+        path = tmp_path / "cache.db"
+        with CacheStore(path) as store:
+            store.upsert_item(
+                self.SCOPE, "files", self.TOKEN_KEY, "fp",
+                {"file_name": "notes"}, now=100,
+            )
+            store.record_change(
+                self.SCOPE, "files", self.TOKEN_KEY,
+                {"kind": "new_file", "title": "notes"}, now=100,
+            )
+            items = store.get_items(self.SCOPE, "files")
+            events = store.get_changes(self.SCOPE)
+
+        assert CREDENTIAL.encode() not in path.read_bytes()
+        assert CREDENTIAL not in json.dumps([sorted(items), events])
+        # Scrubbed, not dropped: the row is still there under one key.
+        assert len(items) == 1 and len(events) == 1
+        assert events[0]["item_key"] == next(iter(items))
+
+    def test_a_credential_parameter_is_scrubbed_with_no_token_registered(
+        self, tmp_path,
+    ):
+        key = "201:12::/mod/url/view.php?id=12&sesskey=SESSIONSECRET"
+        path = tmp_path / "cache.db"
+        with CacheStore(path) as store:
+            store.upsert_item(self.SCOPE, "files", key, "fp", {}, now=100)
+            (stored,) = store.get_items(self.SCOPE, "files")
+        assert b"SESSIONSECRET" not in path.read_bytes()
+        assert stored == f"201:12::/mod/url/view.php?id=12&sesskey={REDACTED}"
+
+    def test_the_same_item_keeps_one_row_across_writes(self, tmp_path):
+        """Sanitizing is stable, so a second write updates the first."""
+        remember_secret(CREDENTIAL)
+        path = tmp_path / "cache.db"
+        with CacheStore(path) as store:
+            for stamp in (100, 200):
+                store.upsert_item(
+                    self.SCOPE, "files", self.TOKEN_KEY, "fp", {}, now=stamp,
+                )
+            assert len(store.get_items(self.SCOPE, "files")) == 1
+
+    def _stored_raw(self, path):
+        """Rows as an earlier Worsaga left them: the key exactly as built."""
+        with CacheStore(path) as store:
+            store.bind_principal(self.SCOPE, 41)
+        conn = sqlite3.connect(path, isolation_level=None)
+        try:
+            conn.execute(
+                "INSERT INTO items (site, category, item_key, fingerprint,"
+                " payload, first_seen_at, last_seen_at, updated_at)"
+                " VALUES (?, 'files', ?, 'old-fp', '{\"n\": 1}', 50, 50, 50)",
+                (self.SCOPE, self.TOKEN_KEY),
+            )
+            conn.execute(
+                "INSERT INTO items (site, category, item_key, fingerprint,"
+                " payload, first_seen_at, last_seen_at, updated_at)"
+                " VALUES (?, 'files', 'plain', 'plain-fp', '{}', 50, 50, 50)",
+                (self.SCOPE,),
+            )
+            conn.execute(
+                "INSERT INTO changes (site, category, item_key, kind, detail,"
+                " detected_at) VALUES (?, 'files', ?, 'new_file',"
+                " '{\"kind\": \"new_file\"}', 50)",
+                (self.SCOPE, self.TOKEN_KEY),
+            )
+        finally:
+            conn.close()
+        assert CREDENTIAL.encode() in path.read_bytes()
+
+    def test_the_replay_scrubs_a_key_stored_before_keys_were_scrubbed(
+        self, tmp_path,
+    ):
+        remember_secret(CREDENTIAL)
+        path = tmp_path / "cache.db"
+        self._stored_raw(path)
+        with CacheStore(path) as store:
+            events = store.get_changes(self.SCOPE)
+        assert len(events) == 1
+        assert CREDENTIAL not in json.dumps(events)
+
+    def test_stored_rows_move_to_the_key_they_would_be_written_under(
+        self, tmp_path,
+    ):
+        from worsaga.cache import sanitize_key
+
+        remember_secret(CREDENTIAL)
+        path = tmp_path / "cache.db"
+        self._stored_raw(path)
+
+        with CacheStore(path) as store:
+            assert store.scrub_keys(self.SCOPE) == 1
+            items = store.get_items(self.SCOPE, "files")
+            # Idempotent: there is nothing left for a second pass.
+            assert store.scrub_keys(self.SCOPE) == 0
+
+        clean = sanitize_key(self.TOKEN_KEY)
+        assert set(items) == {clean, "plain"}
+        # The same row, not a new one: its history came with it.
+        assert items[clean]["fingerprint"] == "old-fp"
+        assert items["plain"]["fingerprint"] == "plain-fp"
+        assert CREDENTIAL.encode() not in path.read_bytes()
+
+    def test_the_row_already_under_the_clean_key_wins(self, tmp_path):
+        from worsaga.cache import sanitize_key
+
+        remember_secret(CREDENTIAL)
+        path = tmp_path / "cache.db"
+        self._stored_raw(path)
+        clean = sanitize_key(self.TOKEN_KEY)
+        with CacheStore(path) as store:
+            store.upsert_item(self.SCOPE, "files", clean, "new-fp", {}, now=90)
+            assert store.scrub_keys(self.SCOPE) == 1
+            items = store.get_items(self.SCOPE, "files")
+        assert items[clean]["fingerprint"] == "new-fp"
+        assert set(items) == {clean, "plain"}
+
+    def test_a_key_sqlite_cannot_bind_is_made_storable(self, tmp_path):
+        """A lone surrogate, which JSON decodes and SQLite refuses."""
+        from worsaga.cache import sanitize_key
+
+        key = json.loads('"201:10:odd\\ud800name.pdf:/"')
+        assert sanitize_key(key) == sanitize_key(sanitize_key(key))
+        with CacheStore(tmp_path / "cache.db") as store:
+            store.upsert_item(self.SCOPE, "files", key, "fp", {}, now=1)
+            store.upsert_item(self.SCOPE, "files", key, "fp", {}, now=2)
+            assert len(store.get_items(self.SCOPE, "files")) == 1
+
+
+class TestReadersSurviveRowsTheyCannotUse:
+    """One odd row must cost that row, not the read."""
+
+    SCOPE = scope_key("https://moodle.example.com", 41)
+
+    def _raw(self, path, statement, *params):
+        with CacheStore(path):
+            pass
+        conn = sqlite3.connect(path, isolation_level=None)
+        try:
+            conn.execute(statement, params)
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize("detail", [
+        "[1, 2, 3]", '"just a string"', "42", "null", "{not json",
+    ])
+    def test_a_detail_that_is_not_an_event_is_left_out_of_the_replay(
+        self, tmp_path, detail,
+    ):
+        path = tmp_path / "cache.db"
+        self._raw(
+            path,
+            "INSERT INTO changes (site, category, item_key, kind, detail,"
+            " detected_at) VALUES (?, 'files', 'odd', 'new_file', ?, 100)",
+            self.SCOPE, detail,
+        )
+        with CacheStore(path) as store:
+            store.record_change(
+                self.SCOPE, "files", "k", {"kind": "new_file"}, now=200,
+            )
+            events = store.get_changes(self.SCOPE)
+        assert [event["item_key"] for event in events] == ["k"]
+
+    @pytest.mark.parametrize("payload, expected", [
+        ("{not json", None),
+        ("[1, 2]", [1, 2]),
+        ('"text"', "text"),
+        ("null", None),
+    ])
+    def test_an_item_that_is_not_a_record_is_still_listed(
+        self, tmp_path, payload, expected,
+    ):
+        path = tmp_path / "cache.db"
+        self._raw(
+            path,
+            "INSERT INTO items (site, category, item_key, fingerprint,"
+            " payload, first_seen_at, last_seen_at, updated_at)"
+            " VALUES (?, 'files', 'odd', 'fp', ?, 1, 1, 1)",
+            self.SCOPE, payload,
+        )
+        with CacheStore(path) as store:
+            items = store.get_items(self.SCOPE, "files")
+        assert items == {"odd": {"fingerprint": "fp", "payload": expected}}
+
+    @pytest.mark.parametrize("coverage", ["{not json", "7", '{"a": 1}', '"x"'])
+    def test_a_coverage_that_is_not_a_list_covers_nothing(
+        self, tmp_path, coverage,
+    ):
+        path = tmp_path / "cache.db"
+        self._raw(
+            path,
+            "INSERT INTO category_syncs (site, category, last_synced_at,"
+            " scope) VALUES (?, 'grades', 100, ?)",
+            self.SCOPE, coverage,
+        )
+        with CacheStore(path) as store:
+            state = store.get_category_state(self.SCOPE, "grades")
+        assert state == {"last_synced_at": 100, "coverage": []}
+
+    @pytest.mark.parametrize("coverage, expected", [
+        ("[2, 1]", [2, 1]), ("[]", []), ("null", None), (None, None),
+    ])
+    def test_a_coverage_that_is_one_reads_as_it_always_did(
+        self, tmp_path, coverage, expected,
+    ):
+        path = tmp_path / "cache.db"
+        self._raw(
+            path,
+            "INSERT INTO category_syncs (site, category, last_synced_at,"
+            " scope) VALUES (?, 'grades', 100, ?)",
+            self.SCOPE, coverage,
+        )
+        with CacheStore(path) as store:
+            state = store.get_category_state(self.SCOPE, "grades")
+        assert state == {"last_synced_at": 100, "coverage": expected}

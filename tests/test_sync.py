@@ -1,14 +1,18 @@
 """Tests for metadata sync and change detection."""
 
+import hashlib
 import json
+import sqlite3
 import time
 from pathlib import Path
 
 import pytest
 
+from worsaga.cache import CacheStore
 from worsaga.client import MoodleWriteAttemptError
 from worsaga.demo import DemoMoodleClient
 from worsaga.principal import scope_key
+from worsaga.redact import remember_secret
 from worsaga.sync import (
     SYNC_CATEGORIES,
     collect_snapshots,
@@ -511,3 +515,245 @@ class TestMcpSurface:
         result = self.mcp_server.get_changes(category="bogus")
         assert len(result) == 1
         assert "unknown category" in result[0]["error"]
+
+
+class _CountingClient(_FakeClient):
+    """Counts every call that would have been a request to Moodle."""
+
+    def __init__(self):
+        super().__init__()
+        self.requests = 0
+
+    def __getattribute__(self, name):
+        if name.startswith("get_"):
+            object.__setattr__(
+                self, "requests", object.__getattribute__(self, "requests") + 1,
+            )
+        return object.__getattribute__(self, name)
+
+
+def _mark_newer(path):
+    conn = sqlite3.connect(path, isolation_level=None)
+    try:
+        conn.execute("UPDATE meta SET value = '99' WHERE key = 'schema_version'")
+    finally:
+        conn.close()
+
+
+class TestRefusedCacheCostsNoRequests:
+    """A cache this build will not write into is known before the fan-out."""
+
+    def test_the_counter_sees_an_ordinary_sync(self, cache_path):
+        """The control: without it, zero below would prove nothing."""
+        client = _CountingClient()
+        run_sync(client, cache_path=cache_path)
+        assert client.requests > 5
+
+    def test_no_request_is_made_for_a_cache_that_will_take_nothing(
+        self, cache_path,
+    ):
+        run_sync(_FakeClient(), cache_path=cache_path)
+        _mark_newer(cache_path)
+        before = hashlib.sha256(cache_path.read_bytes()).hexdigest()
+
+        client = _CountingClient()
+        result = run_sync(client, cache_path=cache_path)
+
+        assert client.requests == 0
+        assert result["outcome"] == "failed"
+        assert result["write_refused"] is True
+        assert [w for w in result["warnings"] if "newer Worsaga" in w]
+        assert set(result["categories"]) == set(SYNC_CATEGORIES)
+        assert result["cache_path"] == str(cache_path)
+        assert hashlib.sha256(cache_path.read_bytes()).hexdigest() == before
+
+    def test_a_newer_cache_without_today_s_tables_is_refused_the_same_way(
+        self, cache_path,
+    ):
+        conn = sqlite3.connect(cache_path, isolation_level=None)
+        try:
+            conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+            conn.execute("INSERT INTO meta VALUES ('schema_version', '99')")
+        finally:
+            conn.close()
+        before = cache_path.read_bytes()
+
+        client = _CountingClient()
+        result = run_sync(client, cache_path=cache_path)
+
+        assert client.requests == 0
+        assert result["write_refused"] is True
+        assert cache_path.read_bytes() == before
+
+    def test_a_cache_that_does_not_exist_yet_is_created_and_synced(
+        self, tmp_path,
+    ):
+        path = tmp_path / "fresh" / "cache.db"
+        result = run_sync(_FakeClient(), cache_path=path)
+        assert result["outcome"] == "success"
+        assert "write_refused" not in result
+        assert path.is_file()
+
+    def test_a_refusal_found_only_on_opening_takes_no_write_lock(
+        self, cache_path, monkeypatch,
+    ):
+        """The look before the fan-out can be overtaken by another process.
+
+        The store is then the one that says no, and it has to be asked
+        before the write transaction is opened rather than under it.
+        """
+        from worsaga import sync as sync_module
+
+        run_sync(_FakeClient(), cache_path=cache_path)
+        _mark_newer(cache_path)
+        monkeypatch.setattr(sync_module, "write_refusal", lambda path: None)
+        began = []
+        monkeypatch.setattr(
+            CacheStore, "begin_immediate", lambda self: began.append(1),
+        )
+
+        result = run_sync(_FakeClient(), cache_path=cache_path)
+
+        assert result["write_refused"] is True
+        assert result["outcome"] == "failed"
+        assert began == []
+
+
+#: Shaped like a Moodle token; assembled so the literal is not in this file.
+CREDENTIAL = "9a8b7c6d" * 4
+
+
+class _TokenInNameClient(_FakeClient):
+    """A server that puts the caller's token in a file name and its path."""
+
+    def __init__(self):
+        super().__init__()
+        entry = self.contents[0]["modules"][0]["contents"][0]
+        entry["filename"] = f"{CREDENTIAL}.pdf"
+        entry["fileurl"] = (
+            f"{self.base_url}/webservice/pluginfile.php/10/{CREDENTIAL}.pdf"
+        )
+
+
+class TestKeysBuiltFromServerText:
+    def test_a_token_in_a_file_name_reaches_neither_disk_nor_the_result(
+        self, cache_path,
+    ):
+        remember_secret(CREDENTIAL)
+        client = _TokenInNameClient()
+        run_sync(client, cache_path=cache_path)
+        # A changed file is the path that records an event against the key.
+        client.contents[0]["modules"][0]["contents"][0]["filesize"] = 999
+        second = run_sync(client, cache_path=cache_path)
+
+        assert [c["kind"] for c in second["changes"]] == ["file_updated"]
+        assert CREDENTIAL.encode() not in cache_path.read_bytes()
+        # The key the run reports is the key it stored. (The event's own
+        # fields are the live payload, which the output boundaries scrub;
+        # what is replayed from disk below was scrubbed on the way in.)
+        assert CREDENTIAL not in second["changes"][0]["item_key"]
+        replayed = get_recent_changes(SITE, cache_path=cache_path)
+        assert len(replayed) == 1
+        assert CREDENTIAL not in json.dumps(replayed)
+
+    def test_the_item_is_found_again_under_its_scrubbed_key(self, cache_path):
+        """Looked up raw, it would be missed and reported as new every run."""
+        remember_secret(CREDENTIAL)
+        client = _TokenInNameClient()
+        run_sync(client, cache_path=cache_path)
+        again = run_sync(client, cache_path=cache_path)
+        assert again["changes"] == []
+        assert again["categories"]["files"]["new"] == 0
+        with CacheStore(cache_path) as cache:
+            assert len(cache.get_items(SCOPE, "files")) == 1
+
+    def test_a_row_an_earlier_version_stored_raw_is_not_announced_as_new(
+        self, cache_path,
+    ):
+        """The upgrade path: the key on disk still holds the token."""
+        client = _TokenInNameClient()
+        # No secret registered yet, so this run stores the key as built —
+        # which is what every earlier Worsaga did.
+        run_sync(client, cache_path=cache_path)
+        assert CREDENTIAL.encode() in cache_path.read_bytes()
+
+        remember_secret(CREDENTIAL)
+        result = run_sync(client, cache_path=cache_path)
+
+        assert result["changes"] == []
+        assert result["categories"]["files"]["new"] == 0
+        assert CREDENTIAL.encode() not in cache_path.read_bytes()
+        with CacheStore(cache_path) as cache:
+            assert len(cache.get_items(SCOPE, "files")) == 1
+
+    def test_ordinary_keys_are_exactly_what_they_were(self, cache_path):
+        """Pinned, because changing one re-reports every item in a cache."""
+        run_sync(_FakeClient(), cache_path=cache_path)
+        with CacheStore(cache_path) as cache:
+            keys = {
+                name: sorted(cache.get_items(SCOPE, name))
+                for name in SYNC_CATEGORIES
+            }
+        assert keys == {
+            "deadlines": ["assignment:1"],
+            "files": [
+                "201:10:week1.pdf:/|/webservice/pluginfile.php/10/week1.pdf",
+            ],
+            "grades": ["201:8", "201:9"],
+            "forums": ["6:301"],
+        }
+
+    def test_a_file_name_sqlite_cannot_bind_does_not_fail_the_sync(
+        self, cache_path,
+    ):
+        client = _FakeClient()
+        entry = client.contents[0]["modules"][0]["contents"][0]
+        entry["filename"] = json.loads('"odd\\ud800name.pdf"')
+        for _ in range(2):
+            result = run_sync(client, cache_path=cache_path)
+            assert result["outcome"] == "success"
+            assert result["changes"] == []
+
+
+class TestStoredRowsTheDiffCannotUse:
+    """A stored row that is not a record must not fail the whole run."""
+
+    FILE_KEY = "201:10:week1.pdf:/|/webservice/pluginfile.php/10/week1.pdf"
+
+    @pytest.mark.parametrize("payload", ["{not json", "[1, 2]", '"text"', "7"])
+    def test_a_changed_item_is_reported_without_a_before_view(
+        self, cache_path, payload,
+    ):
+        run_sync(_FakeClient(), cache_path=cache_path)
+        conn = sqlite3.connect(cache_path, isolation_level=None)
+        try:
+            conn.execute(
+                "UPDATE items SET payload = ?, fingerprint = ?"
+                " WHERE category = 'files' AND item_key = ?",
+                (payload, "0" * 64, self.FILE_KEY),
+            )
+        finally:
+            conn.close()
+
+        result = run_sync(_FakeClient(), cache_path=cache_path)
+
+        assert result["outcome"] == "success"
+        (change,) = result["changes"]
+        assert change["kind"] == "file_updated"
+        assert change["before"] is None
+        assert change["after"]["file_name"] == "week1.pdf"
+        # And the run healed the row it could not read.
+        with CacheStore(cache_path) as cache:
+            stored = cache.get_items(SCOPE, "files")[self.FILE_KEY]
+        assert stored["payload"]["file_name"] == "week1.pdf"
+
+    def test_a_feedback_string_utf8_cannot_encode_does_not_fail_the_sync(
+        self, cache_path,
+    ):
+        client = _FakeClient()
+        client.grades["usergrades"][0]["gradeitems"][0]["feedback"] = (
+            json.loads('"well done \\ud83d"')
+        )
+        result = run_sync(client, cache_path=cache_path)
+        assert result["outcome"] == "success"
+        assert result["categories"]["grades"]["synced"] is True

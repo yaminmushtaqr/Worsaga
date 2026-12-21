@@ -27,10 +27,14 @@ Three rules follow from that, and they are the whole model:
   The one-time migration (in each store) adopts those into a principal's
   scope *only* where the store's own recorded stamp says whose they are,
   which is the ordinary single-account upgrade — and, in the search
-  index, only where nothing has refilled that scope since (the migration
-  may defer itself, and a set that a later run has already rebuilt and
-  reconciled must not be merged back into). Anything left is quarantined:
-  ignored by every query, and removed only by purging it.
+  index, only for courses no later build has rebuilt in full since (the
+  migration may defer itself, and a course that a later run has already
+  rebuilt and reconciled must not have its older documents merged back
+  in). Anything left is quarantined: ignored by every query, and kept in
+  the file. Nothing deletes it short of deleting the store file itself —
+  there is no purge command yet, only :meth:`purge_scope` on each store
+  for a program that wants one — and ``worsaga sync`` / ``worsaga index``
+  rebuild what the account needs alongside it.
 - **A read needs a scope too.** With a verified principal the scope is
   exact. Without one, an offline read uses the single scope the store
   holds for that origin — the single-account case, which is unchanged —
@@ -62,7 +66,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import re
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
@@ -232,6 +236,39 @@ def resolve_read_scope(
         return scope_key(site, principal)
     candidates = scopes_for_origin(keys, site)
     return candidates[0] if len(candidates) == 1 else None
+
+
+def read_candidates(
+    keys: Iterable[str], stamps: Mapping[str, int | None],
+) -> set[str]:
+    """Return the account scopes an offline read has to choose between.
+
+    Every scope among *keys*, plus the scope each **stamped legacy key**
+    is waiting to become. *stamps* maps a key to the user id its account
+    stamp names (``None`` for a stamp that names nobody).
+
+    The keying migration may defer itself while the store stays writable.
+    In that window one account's rows can still be sitting under the bare
+    site key — stamped, not yet moved — when a second account writes a
+    fresh scope beside them. Counted by scopes alone that store holds one
+    account, so an unattributed read resolves to it and hands the second
+    account's rows to whoever asked. The waiting rows cannot be *read*
+    until they are moved, but they are evidence of another account, and
+    evidence is all an ambiguity needs.
+
+    A legacy key with no stamp contributes nothing: it names nobody, and
+    the migration will quarantine it rather than give it to anyone.
+    """
+    candidates: set[str] = set()
+    for key in keys:
+        text = str(key)
+        if is_scoped_key(text):
+            candidates.add(text)
+            continue
+        owner = stamps.get(text)
+        if owner is not None:
+            candidates.add(scope_key(text, owner))
+    return candidates
 
 
 def report_quarantine(
@@ -453,6 +490,7 @@ __all__ = [
     "is_scoped_key",
     "known_principal",
     "principal_meta_key",
+    "read_candidates",
     "report_quarantine",
     "report_superseded",
     "resolve_read_scope",
