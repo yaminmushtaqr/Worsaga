@@ -24,7 +24,11 @@ import re
 from typing import Callable
 
 from worsaga.client import DownloadError
-from worsaga.extraction import clean_text, extract_file_text
+from worsaga.extraction import (
+    clean_text,
+    extract_file_text,
+    strip_control_sequences,
+)
 from worsaga.sections import (
     WeekNotFoundError,
     find_best_section,
@@ -275,7 +279,10 @@ def build_weekly_summary(
     if section is None:
         raise WeekNotFoundError(
             week,
-            available_sections=section_names(sections),
+            available_sections=[
+                strip_control_sequences(name)
+                for name in section_names(sections)
+            ],
             course_label=course_id,
         )
 
@@ -287,12 +294,17 @@ def build_weekly_summary(
             url = finfo["fileurl"]
             if not url:
                 continue
+            # A file name is printed as progress and quoted in warnings;
+            # it is somebody else's text like the file's contents are.
+            shown = strip_control_sequences(str(finfo["filename"]))
             if on_extract is not None:
-                on_extract(finfo["filename"])
+                on_extract(shown)
             try:
                 data = client.download_file(url)
             except DownloadError as exc:
-                warnings.append(f"Skipped {finfo['filename']}: {exc}")
+                warnings.append(
+                    strip_control_sequences(f"Skipped {shown}: {exc}")
+                )
                 continue
             if data:
                 text = extract_file_text(data, finfo["filename"], clean=True)
@@ -300,7 +312,7 @@ def build_weekly_summary(
                     file_texts.append((finfo["filename"], text))
 
     result = build_summary(file_texts, section_type=section_type)
-    result["section_name"] = section_name
+    result["section_name"] = strip_control_sequences(str(section_name or ""))
     result["week"] = week
     result["course_id"] = course_id
     result["warnings"] = warnings

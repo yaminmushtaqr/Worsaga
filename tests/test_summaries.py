@@ -1386,6 +1386,62 @@ class TestBuildWeeklySummary:
         # No content extracted, so fallback bullets kick in.
         assert result["method"] == "fallback"
 
+    def test_names_and_notes_carry_no_control_sequences(self):
+        """What this returns is printed: the section, the file, the notes."""
+        esc = "\x1b[31m\x1b]0;owned\x07\x9b2J\u202e"
+        sections = [
+            _make_section(f"Week 1: Intro{esc}", 1, [
+                _make_module(10, "Slides", contents=[
+                    _make_file_content(f"w1{esc}.txt"),
+                ]),
+            ]),
+        ]
+        client = _StubClient(
+            sections=sections,
+            file_bytes=(
+                b"Markets tend toward \x1b[8mequilibrium\x1b[0m because prices "
+                b"adjust to shortages.\rSupply and demand forces determine the "
+                b"prevailing market price."
+            ),
+        )
+        seen: list[str] = []
+        result = build_weekly_summary(client, 42, 1, on_extract=seen.append)
+        assert seen == ["w1.txt"]
+        assert result["section_name"] == "Week 1: Intro"
+        assert result["method"] == "extractive"
+        text = "\n".join([result["section_name"], *result["bullets"]])
+        assert not any(
+            (ord(ch) < 0x20 and ch != "\n") or 0x7F <= ord(ch) <= 0x9F
+            or ch == "\u202e" for ch in text
+        )
+        assert any("equilibrium" in bullet for bullet in result["bullets"])
+
+    def test_a_skipped_file_is_named_without_control_sequences(self):
+        from worsaga.client import DownloadError
+
+        sections = [
+            _make_section("Week 1: Intro", 1, [
+                _make_module(10, "Slides", contents=[
+                    _make_file_content("w1\x1b[31m.pdf"),
+                ]),
+            ]),
+        ]
+
+        class _FailingClient(_StubClient):
+            def download_file(self, fileurl, *, max_bytes=None):
+                raise DownloadError("network", "connection reset\x1b[2J")
+
+        result = build_weekly_summary(_FailingClient(sections=sections), 42, 1)
+        assert result["warnings"] == ["Skipped w1.pdf: connection reset"]
+
+    def test_an_unmatched_week_lists_sections_without_control_sequences(self):
+        sections = [_make_section("Week 3: Markets\x1b]0;owned\x07", 3, [])]
+        with pytest.raises(WeekNotFoundError) as exc_info:
+            build_weekly_summary(
+                _StubClient(sections=sections), 42, "zzz_nonsense",
+            )
+        assert exc_info.value.available_sections == ["Week 3: Markets"]
+
 
 # ── format_bullets ──────────────────────────────────────────────
 
