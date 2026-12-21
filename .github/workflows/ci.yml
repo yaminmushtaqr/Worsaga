@@ -134,8 +134,10 @@ jobs:
     # the extra is pinned to >=1.28,<2. The lock holds one release from
     # that window and the test job runs it; latest-dependencies runs the
     # newest. This job holds the other end, the declared floor, which
-    # neither of those would ever install. Another release can be held the
-    # same way by adding it to the list.
+    # neither of those would ever install. The floor is named as one
+    # exact release: a selection like 1.28.* installs the newest release
+    # it allows, and would be testing 1.28.1 under the floor's name.
+    # Another release can be held the same way by adding it to the list.
     #
     # Everything else stays as the lock has it. uv changes mcp, and with
     # it only what that release of mcp cannot work with, and `uv pip
@@ -144,7 +146,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mcp-spec: ["mcp==1.28.*"]
+        mcp-spec: ["mcp==1.28.0"]
     runs-on: ubuntu-latest
     env:
       UV_PYTHON: "3.12"

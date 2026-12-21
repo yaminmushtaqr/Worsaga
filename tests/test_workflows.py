@@ -1188,14 +1188,38 @@ class TestWhatTheJobsInstall:
                     ), (name, job)
 
     def test_the_declared_mcp_floor_is_one_of_the_releases_held(self):
-        """The floor is a promise in pyproject.toml that nothing else installs."""
-        floor = re.search(
-            r'^mcp = \["mcp>=([\d.]+),<', _optional_dependencies(), re.M,
-        ).group(1)
+        """The floor is a promise in pyproject.toml that nothing else installs.
+
+        And it is held as one release, the floor itself: a selection with
+        room in it, such as 1.28.*, installs the newest release it allows,
+        and a job that says the floor works would be running 1.28.1.
+        """
+        requirements = pytest.importorskip("packaging.requirements")
+        version = pytest.importorskip("packaging.version")
+        (declared,) = re.findall(
+            r'^mcp = \["([^"]+)"\]$', _optional_dependencies(), re.M,
+        )
+        (floor,) = [
+            spec.version
+            for spec in requirements.Requirement(declared).specifier
+            if spec.operator == ">="
+        ]
         around = dict(_around_the_steps("ci.yml", "mcp-compat"))
+        held = around[("strategy", "matrix", "mcp-spec")]
+        assert held.startswith("[") and held.endswith("]")
+        selected = [
+            list(requirements.Requirement(_as_written(item)[0]).specifier)
+            for item in _items(held[1:-1])
+        ]
         commands = _commands("ci.yml", "mcp-compat")
 
-        assert f'"mcp=={floor}.*"' in around[("strategy", "matrix", "mcp-spec")]
+        assert any(
+            len(specs) == 1
+            and specs[0].operator == "=="
+            and "*" not in specs[0].version
+            and version.Version(specs[0].version) == version.Version(floor)
+            for specs in selected
+        ), held
         assert commands[:3] == [
             "uv sync --locked --all-extras",
             'uv pip install "${{ matrix.mcp-spec }}"',
