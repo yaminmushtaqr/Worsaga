@@ -10,5 +10,7 @@ Notable dependencies:
 - platformdirs for platform-native config paths.
 - MCP Python SDK when the `mcp` extra is installed.
 - PyYAML when the `yaml` extra is installed.
+- keyring (MIT) when the `secure` extra is installed, with the packages it
+  uses to reach each operating system's credential store.
 
 See `pyproject.toml` for the current dependency list.

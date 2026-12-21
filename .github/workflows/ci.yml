@@ -336,7 +336,7 @@ jobs:
         run: |
           unset PYTHONPATH
           python -m venv test-wheel
-          test-wheel/${{ matrix.venv-bin }}/python -m pip install --constraint "$RUNNER_TEMP/constraints.txt" "$(ls dist/*.whl)[mcp,yaml]"
+          test-wheel/${{ matrix.venv-bin }}/python -m pip install --constraint "$RUNNER_TEMP/constraints.txt" "$(ls dist/*.whl)[mcp,secure,yaml]"
           test-wheel/${{ matrix.venv-bin }}/worsaga --help
           test-wheel/${{ matrix.venv-bin }}/python -m worsaga.cli --help
           test-wheel/${{ matrix.venv-bin }}/worsaga config --json
@@ -347,7 +347,7 @@ jobs:
         run: |
           unset PYTHONPATH
           python -m venv test-sdist
-          test-sdist/${{ matrix.venv-bin }}/python -m pip install --constraint "$RUNNER_TEMP/constraints.txt" "$(ls dist/*.tar.gz)[mcp,yaml]"
+          test-sdist/${{ matrix.venv-bin }}/python -m pip install --constraint "$RUNNER_TEMP/constraints.txt" "$(ls dist/*.tar.gz)[mcp,secure,yaml]"
           test-sdist/${{ matrix.venv-bin }}/worsaga --help
           test-sdist/${{ matrix.venv-bin }}/python -m worsaga.cli --help
           test-sdist/${{ matrix.venv-bin }}/worsaga config --json
