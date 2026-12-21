@@ -261,32 +261,63 @@ the ones that describe your own academic picture:
 `list_courses`, `get_deadlines`, `get_grades`, `get_grade_summary`,
 `get_assignments`, `get_assignment_status`, `get_calendar_events`,
 `get_course_contents`, `get_week_materials` (discovery),
-`search_course_content`, `search_text` (offline full-text search),
+`search_course_content`, `search_text` (full-text search of an index you
+have already built),
 `get_changes` (replay what earlier syncs recorded, no network),
 `get_autosync_status` (read-only scheduled-sync check), and
 `get_connection_info` (read-only auth/site/user check).
+
+`search_text` reads the local index and nothing else when it is given a
+numeric course id or none. Given a course short-code it has to look the
+code up in your enrolled courses, which is one request to Moodle. Its hits
+carry excerpts of the indexed text, so once you have built an index — with
+`worsaga index`, or by enabling the `index` capability — the default
+profile can read passages from those files.
 
 The other 12 read other people's writing, fetch file *contents*, or write
 to Worsaga's local stores, so they are behind a named capability and are
 **not listed at all** until you enable them — an agent cannot see a tool
 it has not been given:
 
-| Capability | Tools |
-|---|---|
-| `forums` | `get_course_forums`, `get_forum_discussions`, `get_latest_updates` |
-| `messages` | `get_messages` |
-| `notifications` | `get_notifications` |
-| `digest` | `get_digest` |
-| `sync` | `sync_now` |
-| `materials` | `download_material`, `extract_material`, `export_study_pack`, `get_weekly_summary` |
-| `index` | `build_search_index` |
+| Capability | Tools | What it adds |
+|---|---|---|
+| `forums` | `get_course_forums`, `get_forum_discussions`, `get_latest_updates` | Forum discussions: titles, authors, post text |
+| `messages` | `get_messages` | Your private messages |
+| `notifications` | `get_notifications` | Your notifications. Those Moodle sends for forum posts are included only with `forums` as well |
+| `digest` | `get_digest` | Your deadlines and assignments in one call. Its forum, notification and message sections are each filled only with that content's own capability as well |
+| `sync` | `sync_now` | Collects deadlines, file metadata and grades into the local cache. Forum discussions are collected only with `forums` as well |
+| `materials` | `download_material`, `extract_material`, `export_study_pack`, `get_weekly_summary` | File contents; downloads and study packs are saved to disk |
+| `index` | `build_search_index` | File contents, into the local search index |
 
-A capability covers a kind of content, not only the tools listed beside it.
-`get_changes` is in the default profile, but the change feed it replays can
-hold forum events — a `worsaga sync` you ran yourself records them — and it
-returns those only when `forums` is enabled. Without it they are left out,
-and asking for `category="forums"` returns an error that names the
-capability. `worsaga changes` on the command line still shows everything.
+A capability authorises an operation, and each protected kind of content
+that operation would read needs a grant of its own. The protected kinds are
+forum discussions, private messages and notifications. So:
+
+- `get_changes` is in the default profile, but the change feed it replays
+  can hold forum events — a `worsaga sync` you ran yourself records them —
+  and it returns those only when `forums` is enabled. Without it they are
+  left out, and asking for `category="forums"` returns an error that names
+  the capability. `worsaga changes` on the command line still shows
+  everything.
+- `sync_now` with `sync` alone collects deadlines, files and grades. Asking
+  it for `forums`, or for `all`, returns that same error before any request
+  is made. If you have set `WORSAGA_SYNC_CATEGORIES` to include forums for
+  your own syncs, `sync_now` still leaves them out and says so in its
+  result.
+- `get_digest` with `digest` alone returns your deadlines and assignments.
+  The forum updates, notifications and messages sections stay empty, with a
+  note naming the capability each one needs.
+- `get_notifications` without `forums` leaves out the notifications Moodle's
+  forum module sends — each one carries a post's subject, author and
+  opening text — and says how many it left out. A notification that does
+  not say which part of Moodle sent it is returned.
+
+What is *not* protected in this sense is the name and description of a
+forum as an activity in a course. Those appear in course contents, in
+calendar events and beside grade items, they are written by course staff
+like an assignment's name, and they are part of the default profile. The
+line is between a forum's place in the course, which is course structure,
+and what people have posted in it.
 
 Enable them with `WORSAGA_MCP_CAPABILITIES`, comma-separated, or `all`:
 
@@ -317,7 +348,19 @@ Each tool also carries the standard MCP annotations, so a host can tell what
 a call may do before making it. Twelve of the default tools are marked
 read-only. `search_text` and `get_changes` are not: they add no course data,
 but opening the index or the cache creates the file on first use and
-upgrades one an older Worsaga wrote.
+upgrades one an older Worsaga wrote. Both are also marked as possibly
+destructive, which is a statement about that upgrade and not about a normal
+call: the hint means a tool *may* remove something, and bringing an older
+cache up to date deletes instructor feedback text it used to store, as
+filing an older index's documents under their account can drop a duplicate.
+
+"Read-only" here is about your course data: downloads, the sync cache, the
+search index. It does not cover two small records in the state directory
+that any tool talking to Moodle can leave behind. One is the cooldown
+written when a site answers 429 or 503, so that the next request waits. The
+other is the note that the one-time notice about other people's writing has
+been shown for a site. Neither holds anything from a course. If your host
+treats read-only as "writes no file at all", those two are the exceptions.
 
 Every tool that takes a `course_id` accepts either the numeric id or a
 course short-code — an exact match or an unambiguous prefix, e.g.
@@ -338,11 +381,24 @@ capability profile as the real boundary: it is what bounds the questions a
 host is able to ask in the first place, since a withheld tool is absent from
 the list rather than present and refusing. The default profile — the
 [capability table](#mcp-server) above — keeps wholesale reads of other
-people's writing and all file contents out of reach until you deliberately
-enable them. The one nuance is your own gradebook: `get_grades` is in the
-default profile because it is your own record, and an instructor's feedback
-on your work travels with it — its description carries the third-party
-content warning for exactly that reason.
+people's writing, and the fetching of file contents, out of reach until you
+deliberately enable them. There are two nuances. Your own gradebook:
+`get_grades` is in the default profile because it is your own record, and an
+instructor's feedback on your work travels with it — its description
+carries the third-party content warning for exactly that reason. And a
+search index you have already built: `search_text` is in the default
+profile and returns excerpts from it, so file text you chose to index is
+within a default host's reach even though fetching more is not.
+
+Results say as little about your machine as they can. A tool names a local
+file only where the file is the point: `download_material` and
+`export_study_pack` return the path they saved to so that an agent working
+on your machine can open it, `get_connection_info` reports which
+credentials file is in use, and `get_autosync_status` reports the scheduled
+command. Everything else — including the errors for a cache or index that
+cannot be used, or that belongs to a different Moodle account — leaves out
+paths and other accounts' ids and points you to `worsaga config`, which
+prints the locations in your own terminal.
 
 Worsaga's supported deployment is described in
 [One machine, one user](#one-machine-one-user).

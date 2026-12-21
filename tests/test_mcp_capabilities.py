@@ -281,9 +281,9 @@ class TestThirdPartyDescriptions:
             # text, the same class as the calendar events they mirror.
             "get_deadlines", "get_assignments", "get_assignment_status",
             # Names somebody typed, even where the result is mostly
-            # metadata: course and category names, the site's display
-            # name, and the file, module, and section names a download
-            # or an index build reports back.
+            # metadata: a course's short and full names, the site's
+            # display name, and the file, module, and section names a
+            # download or an index build reports back.
             "list_courses", "get_connection_info", "download_material",
             "build_search_index",
         }

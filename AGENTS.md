@@ -110,6 +110,11 @@ The first sync for a site is a baseline and reports no changes.
 `worsaga changes [--since 7d] [--category deadlines|files|grades|forums]` /
 `get_changes(since_days=..., category=...)` replay recorded changes from the
 cache without touching the network — run a sync first to detect new ones.
+Over MCP the replay follows the capability profile: deadlines, files and
+grades always, forum events only with `forums`. Without it they are left
+out of every result and `category="forums"` returns `invalid_categories`
+naming the capability; `sync_now` applies the same rule to what it
+collects. `worsaga changes` shows everything.
 
 Which categories a run collects is not fixed. An **unattended** run —
 `worsaga watch`, the scheduled auto-sync, `sync_now()` — collects

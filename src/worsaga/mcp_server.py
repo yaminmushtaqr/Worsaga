@@ -14,7 +14,10 @@ and ``search_text`` opens the index, and opening either creates it on
 first use and brings one an older Worsaga wrote up to date. Neither adds
 course data, but both are annotated as not read-only, because that is
 what a host deciding whether to run a tool unasked needs to know. See
-:func:`_annotations` for what each hint claims.
+:func:`_annotations` for what each hint claims, including what "read-only"
+leaves out: the per-site cooldown recorded when Moodle answers 429 or 503,
+and the record that the one-time notice was shown. The README says the
+same to the people who configure hosts.
 
 Tools in the default profile:
     - list_courses
@@ -53,12 +56,13 @@ Not every tool above is registered. The default profile is the balanced
 one: the authenticated user's **own** academic picture — courses,
 deadlines, assignments, grades, calendar, course-material *metadata*, the
 connection check, the auto-sync status, and search over an index that was
-already built. Everything that reads other people's writing (forums,
-messages, notifications, the digest that folds them together), everything
-that fetches file *contents*, and everything that writes to the local
-stores is behind a named capability and is **absent from the tool list**
-until it is enabled — not present and refusing, because a tool an agent
-can see is a tool an agent will try to talk its way into.
+already built, which returns excerpts of whatever text the user chose
+to index. Everything that reads other people's writing (forums, messages,
+notifications, the digest that can fold them together), everything that
+fetches file *contents*, and everything that writes to the local stores
+is behind a named capability and is **absent from the tool list** until
+it is enabled — not present and refusing, because a tool an agent can see
+is a tool an agent will try to talk its way into.
 
 ``WORSAGA_MCP_CAPABILITIES`` turns them on, comma-separated, read once at
 start-up: ``forums``, ``messages``, ``notifications``, ``digest``,
@@ -66,12 +70,34 @@ start-up: ``forums``, ``messages``, ``notifications``, ``digest``,
 :data:`MCP_CAPABILITIES`. The active profile is printed to stderr when
 the server starts (stdout is the protocol stream).
 
-A capability withholds a kind of content, not only the tools named after
-it. ``get_changes`` is a default tool, and the change feed it replays can
-hold forum events a foreground ``worsaga sync`` recorded; it replays a
-category only when :data:`CHANGE_CATEGORY_CAPABILITIES` says the profile
-includes it, so content behind a capability does not come back through a
-tool that is not.
+A capability authorises an operation; each protected kind of content the
+operation would read needs a grant of its own. The protected kinds are
+forum discussions (titles, authors, post text), private messages, and
+notifications, and four tools could otherwise reach one of them by
+another road:
+
+- ``get_changes`` is a default tool, and the change feed it replays can
+  hold forum events a foreground ``worsaga sync`` recorded. It replays a
+  category only when :data:`CHANGE_CATEGORY_CAPABILITIES` says the
+  profile includes it.
+- ``sync_now`` collects by the same table: forum discussions need
+  ``forums`` as well as ``sync``, whether they were asked for by name or
+  arrived through the user's own ``WORSAGA_SYNC_CATEGORIES``.
+- ``get_digest`` reads its forum, notification, and message sections only
+  with those capabilities; see :data:`DIGEST_SECTION_CAPABILITIES`.
+- ``get_notifications`` leaves out, without ``forums``, the notifications
+  Moodle's forum module sends about posts.
+
+Not protected in this sense: the name and description of a forum as an
+*activity* in a course, as it appears in course contents, calendar events,
+and grade items. That is course structure written by course staff, the
+same class as an assignment's name, and it is in the default profile. The
+line is between a forum's place in the course and what people posted in
+it.
+
+What a result says about this machine is kept to what the caller asked
+for: a local path only where a file is the point, never another account's
+id. See the note above :func:`_store_problem`.
 
 Every tool keeps its input caps whatever the profile: day windows, result
 limits, and file budgets are clamped into a documented range rather than
@@ -325,7 +351,7 @@ ERROR_CODES = (
     # (scheme downgrade, user-info, a non-routable address, a target that
     # would echo a credential, too many hops). The file was not fetched
     # and retrying will meet the same redirect; the message names the
-    # destination's origin and path, never its query.
+    # destination's origin only, never its path or its query.
     "redirect",
 )
 
@@ -971,7 +997,8 @@ def _means_all_courses(course_id: int | str | None) -> bool:
 
 
 @tool(
-    # Course and category names are typed by whoever set the course up.
+    # A course's short and full names are typed by whoever set it up.
+    # (``category`` in the record is a number, not a name.)
     third_party=True,
     annotations=_annotations(title="List enrolled courses"),
 )
@@ -979,7 +1006,8 @@ def list_courses() -> list[dict[str, Any]]:
     """List all Moodle courses the authenticated user is enrolled in.
 
     Returns one compact record per course — ``id``, ``shortname``,
-    ``fullname``, ``category``, ``start_at``, ``end_at`` — normalized
+    ``fullname``, ``category`` (the category's numeric id, not its name),
+    ``start_at``, ``end_at`` — normalized
     through Worsaga's record layer. The bulky, agent-irrelevant fields the
     raw Moodle payload carries (HTML course ``summary``, the course image,
     ``enrolledusercount``, progress) are dropped; no HTML and no
@@ -1851,7 +1879,8 @@ def sync_now(
     """Sync metadata into the local cache and return detected changes.
 
     Fetches metadata-only snapshots — deadlines, file metadata, grades,
-    and (when selected) forum discussions; never file contents — into the
+    and (when selected, which needs the ``forums`` capability too) forum
+    discussions; never file contents — into the
     local SQLite cache and diffs them against the previous sync. Detected
     changes (new deadlines, new files, grade updates, forum updates) are
     returned and recorded so ``get_changes()`` can replay them later.
@@ -2274,7 +2303,10 @@ def search_text(
     course_id: int | str = 0,
     limit: int = 20,
 ) -> dict[str, Any]:
-    """Full-text search over indexed material text (no network).
+    """Full-text search over indexed material text (local; see course_id).
+
+    Makes no request unless *course_id* is a short-code, which has to be
+    looked up; with a numeric id or none it reads the local index only.
 
     Searches the local index built by ``build_search_index()`` (behind the
     ``index`` capability) or by ``worsaga index`` on the command line, and
