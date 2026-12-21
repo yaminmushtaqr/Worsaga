@@ -1456,10 +1456,12 @@ class TestAKeyThatChangedKeepsItsIdentity:
                 store.upsert_item(self.SCOPE, "files", key, "fp", {}, now=1)
             assert len(store.get_items(self.SCOPE, "files")) == 2
 
-    def _newer_cache_with_a_raw_key(self, path, *, and_its_clean_twin=False):
+    def _newer_cache_with_a_raw_key(
+        self, path, *, and_its_clean_twin=False, starts="1",
+    ):
         from worsaga.cache import sanitize_key
 
-        raw = f"1:7:{CREDENTIAL}.txt:/files/{CREDENTIAL}.txt"
+        raw = f"{starts}:7:{CREDENTIAL}.txt:/files/{CREDENTIAL}.txt"
         with CacheStore(path) as store:
             store.bind_principal(self.SCOPE, 41)
             if and_its_clean_twin:
@@ -1491,9 +1493,19 @@ class TestAKeyThatChangedKeepsItsIdentity:
         assert list(items) == [clean]
         assert CREDENTIAL not in json.dumps(sorted(items))
 
-    def test_the_row_under_the_clean_key_is_the_one_returned(self, tmp_path):
+    @pytest.mark.parametrize("starts", ["!", "z"])
+    def test_the_row_under_the_clean_key_is_the_one_returned(
+        self, tmp_path, starts,
+    ):
+        """Whichever of the two the store happens to hand over last.
+
+        A clean key opens with hex digits, so one raw key here sorts
+        before its clean twin and the other after it.
+        """
         path = tmp_path / "cache.db"
-        clean = self._newer_cache_with_a_raw_key(path, and_its_clean_twin=True)
+        clean = self._newer_cache_with_a_raw_key(
+            path, and_its_clean_twin=True, starts=starts,
+        )
         with CacheStore(path) as store:
             items = store.get_items(self.SCOPE, "files")
         assert {key: row["fingerprint"] for key, row in items.items()} == {
