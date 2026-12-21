@@ -40,6 +40,7 @@ Demo mode (no credentials, no network):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import getpass
 import json
 import os
@@ -1158,22 +1159,28 @@ def _client(args: argparse.Namespace) -> MoodleClient:
 def _emit_data(args: argparse.Namespace, payload) -> bool:
     """Print JSON/YAML payload when requested, returning whether it did.
 
-    The payload is redacted on the way out. The stream wrapper installed
-    by :func:`main` would catch a token in the rendered text anyway; doing
-    it to the structure as well means the redaction survives however the
-    renderer decides to escape things — a token inside a JSON string is
-    ``\\u0074...``-escapable, and a wrapper matching raw characters would
-    not see it.
+    The payload is made fit to leave as a structure, every string in it
+    redacted and stripped of control sequences, before it is rendered:
+    a string inside JSON reaches its reader with its escapes decoded,
+    which a stream matching raw characters never sees.
+
+    The rendered document is then printed as it is
+    (:meth:`worsaga.redact.RedactingStream.structured_output`). The
+    stream's text rules read a document as prose, and a credential
+    parameter's value as running on to the next delimiter - past the
+    JSON escapes after it - so applied a second time they broke the
+    document they had nothing left to find in.
     """
     if not wants_structured(args):
         return False
-    print(
-        render_structured(
-            redact_payload(payload),
-            json_mode=getattr(args, "json", False),
-            yaml_mode=getattr(args, "yaml", False),
-        )
+    rendered = render_structured(
+        redact_payload(payload),
+        json_mode=getattr(args, "json", False),
+        yaml_mode=getattr(args, "yaml", False),
     )
+    as_rendered = getattr(sys.stdout, "structured_output", None)
+    with as_rendered() if callable(as_rendered) else contextlib.nullcontext():
+        print(rendered)
     return True
 
 

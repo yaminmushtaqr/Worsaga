@@ -1144,6 +1144,33 @@ class TestRedactionCannotUndoTheEscaping:
         assert _shape(out) == _ONE_FILE_SHAPE
         _assert_passive(out)
 
+    def test_printed_as_json_its_markdown_is_still_passive(self, capsys):
+        # A redacted value at the end of one file's text, and a line that
+        # closes a backtick fence in the next. Rewritten again as text
+        # after it was serialised, the value took the JSON escapes after it
+        # - the newline and the first fence's closing line - and the image
+        # below came out as raw HTML in the decoded Markdown.
+        from worsaga import cli as cli_module
+
+        client = _PackClient({
+            "first.txt": (
+                b"Prices adjust because supply is limited in the short run.\n"
+                b"The notes finish with ?token=x"
+            ),
+            "second.txt": (
+                b"``````\n"
+                b'<img src="https://example.invalid/image">\n'
+                b"Demand responds to price when buyers can wait.\n"
+            ),
+        })
+        with patch.object(cli_module, "DemoMoodleClient", lambda: client):
+            main(["--demo", "--json", "study-pack", "AA101", "--week", "1",
+                  "--stdout", "-q"])
+        markdown = json.loads(capsys.readouterr().out)["markdown"]
+        assert "buyers can wait" in markdown
+        _assert_passive(markdown)
+        assert [info for info, _ in _fences(markdown)] == ["text", "text"]
+
     @_PARAMETER
     def test_returned_by_the_mcp_tool_it_is_still_passive(self, hostile, tmp_path):
         from worsaga import mcp_server

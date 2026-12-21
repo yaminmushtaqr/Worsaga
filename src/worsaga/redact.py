@@ -695,6 +695,9 @@ class _HoldingCleaner(_HoldingRedactor):
 
     ``keep_controls`` switches the stripping off, for the one caller that
     writes control sequences of its own (:meth:`RedactingStream.own_styling`).
+    ``finished`` switches off the stripping and the parameter rule both,
+    for a document every string of which has already been made fit to
+    leave (:meth:`RedactingStream.structured_output`).
     """
 
     #: How far back from a mid-line cut a space is looked for.
@@ -703,6 +706,17 @@ class _HoldingCleaner(_HoldingRedactor):
     def __init__(self, secrets: Sequence[str] | None = None):
         super().__init__(secrets)
         self.keep_controls = False
+        self.finished = False
+
+    def _redact(self, text: str) -> str:
+        if not self.finished:
+            return redact_text(text, secrets=self._secrets)
+        # The exact-secret rule alone, which only ever replaces the
+        # secret's own characters.
+        for form in _forms(self._secrets):
+            if form and form in text:
+                text = text.replace(form, REDACTED)
+        return text
 
     def _strip(self, text: str) -> str:
         stripped = strip_control_sequences(text)
@@ -711,7 +725,7 @@ class _HoldingCleaner(_HoldingRedactor):
         return redact_text(stripped, secrets=self._secrets)
 
     def feed(self, text: str) -> str:
-        buffer = redact_text(self._pending + text, secrets=self._secrets)
+        buffer = self._redact(self._pending + text)
         cut = 0
         if self._newline_is_a_boundary():
             cut = buffer.rfind("\n") + 1
@@ -722,7 +736,7 @@ class _HoldingCleaner(_HoldingRedactor):
             if space != -1:
                 cut = space + 1
         emit, self._pending = buffer[:cut], buffer[cut:]
-        if self.keep_controls:
+        if self.keep_controls or self.finished:
             return emit
         emit, unfinished = split_unfinished(emit)
         self._pending = unfinished + self._pending
@@ -732,8 +746,10 @@ class _HoldingCleaner(_HoldingRedactor):
         pending, self._pending = self._pending, ""
         if not pending:
             return ""
-        pending = redact_text(pending, secrets=self._secrets)
-        return pending if self.keep_controls else self._strip(pending)
+        pending = self._redact(pending)
+        if self.keep_controls or self.finished:
+            return pending
+        return self._strip(pending)
 
 
 #: Attribute names that hand back the stream *underneath* a wrapper.
@@ -847,6 +863,37 @@ class RedactingStream:
         finally:
             self._drain()
             self._redactor.keep_controls = False
+
+    @contextlib.contextmanager
+    def structured_output(self) -> Iterator[None]:
+        """Print what is written inside the block as the document it is.
+
+        For a JSON or YAML document rendered from a payload that
+        :func:`redact_payload` has already been through: every string in
+        it is redacted and stripped, and it holds nothing else that came
+        from outside. Read again as text, a rendered document is a
+        different thing from the strings it holds. A parameter's value
+        runs to the next delimiter, and in JSON the next delimiter comes
+        after the escapes that follow the value - a newline, the quotation
+        mark that ends the string - so rewriting it took those escapes
+        with it: text after the value was lost, the document stopped
+        parsing, or a Markdown fence inside a string lost its closing line.
+
+        So inside the block neither the parameter rule nor the stripping
+        is applied. A registered secret is still replaced wherever it
+        appears: that rule touches nothing but the secret's own
+        characters, which for a real token are hexadecimal digits and
+        never part of a document's structure. What was written before the
+        block, and what is written after it, is treated as usual, exactly
+        as for :meth:`own_styling`.
+        """
+        self._drain()
+        self._redactor.finished = True
+        try:
+            yield
+        finally:
+            self._drain()
+            self._redactor.finished = False
 
     @property
     def buffer(self) -> Any:

@@ -214,6 +214,84 @@ class TestPrintedOutput:
         assert time.perf_counter() - started < 3.0
 
 
+# ── A structured document is printed as it was rendered ──────────
+
+
+class _AwkwardNamesClient(DemoMoodleClient):
+    """Course names whose credential parameter sits next to a JSON escape."""
+
+    def get_courses(self):
+        courses = super().get_courses()
+        courses[0]["fullname"] = 'x?to\x00ken=hello" end'
+        courses[1]["fullname"] = "a?token=x\nrest of the name"
+        return courses
+
+
+class TestStructuredDocuments:
+    def test_a_document_written_as_structured_output_is_left_as_it_was(self):
+        document = json.dumps(
+            {"a": f"token={REDACTED}\nrest", "b": f'x?token={REDACTED}" end'},
+            indent=2,
+        )
+        sink = io.StringIO()
+        stream = RedactingStream(sink)
+        with stream.structured_output():
+            stream.write(document)
+            stream.write("\n")
+        stream.flush()
+        assert sink.getvalue() == document + "\n"
+        assert json.loads(sink.getvalue())["a"] == f"token={REDACTED}\nrest"
+
+    def test_a_registered_secret_is_still_replaced_inside_one(self):
+        remember_secret(TOKEN_LIKE)
+        sink = io.StringIO()
+        stream = RedactingStream(sink)
+        with stream.structured_output():
+            stream.write(json.dumps({"name": f"notes {TOKEN_LIKE}"}))
+        stream.flush()
+        assert json.loads(sink.getvalue()) == {"name": f"notes {REDACTED}"}
+
+    def test_what_is_written_either_side_of_one_gets_every_rule(self):
+        sink = io.StringIO()
+        stream = RedactingStream(sink)
+        stream.write(f"before token=abc {ESC}[2J")
+        with stream.structured_output():
+            stream.write('{"a": "b"}\n')
+        stream.write(f"after token=def {ESC}]0;owned{BEL}\n")
+        stream.flush()
+        assert sink.getvalue() == (
+            f"before token={REDACTED} "
+            '{"a": "b"}\n'
+            f"after token={REDACTED} \n"
+        )
+
+    def test_json_from_a_command_parses_and_keeps_the_text_after_a_value(
+        self, capsys,
+    ):
+        with patch.object(cli, "DemoMoodleClient", _AwkwardNamesClient):
+            main(["--demo", "--json", "courses"])
+        names = [course["fullname"] for course in json.loads(capsys.readouterr().out)]
+        assert names[:2] == [
+            f'x?token={REDACTED}" end',
+            f"a?token={REDACTED}\nrest of the name",
+        ]
+
+    def test_yaml_from_a_command_parses_and_keeps_the_text_after_a_value(
+        self, capsys,
+    ):
+        yaml = pytest.importorskip("yaml")
+        with patch.object(cli, "DemoMoodleClient", _AwkwardNamesClient):
+            main(["--demo", "--yaml", "courses"])
+        names = [
+            course["fullname"]
+            for course in yaml.safe_load(capsys.readouterr().out)
+        ]
+        assert names[:2] == [
+            f'x?token={REDACTED}" end',
+            f"a?token={REDACTED}\nrest of the name",
+        ]
+
+
 # ── Worsaga's own styling ────────────────────────────────────────
 
 
@@ -461,10 +539,10 @@ def test_a_commands_json_holds_nothing_a_terminal_would_obey(
     out, err = _run(["--json", *argv], capsys)
     assert _obeyed(err) == [], err[:300]
     assert _obeyed(out) == [], out[:300]
-    if out.strip().startswith(("{", "[")):
-        # A string inside JSON reaches its reader with the escapes decoded,
-        # which the stream that printed it never saw.
-        assert _obeyed(json.loads(out)) == [], out[:300]
+    # Every one of them prints one JSON document, and it has to parse: a
+    # string inside JSON reaches its reader with the escapes decoded,
+    # which the stream that printed it never saw.
+    assert _obeyed(json.loads(out)) == [], out[:300]
 
 
 #: Arguments for every MCP tool. A tool with no entry fails the sweep, so
