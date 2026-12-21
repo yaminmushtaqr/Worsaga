@@ -2779,6 +2779,14 @@ def _logout_decision(
         return decision
     decision["remaining"] = remaining
     decision["token_stored"] = bool(remaining)
+    # The store is asked before the address is settled, whichever way the
+    # decision goes from here. An entry left for a site and account the
+    # file no longer says are in the store is found only by this look,
+    # and the token in it is in reach as much as any other: an address
+    # can hold it in a spelling the redactor does not strike.
+    stored = _read_stored(owned) or {}
+    store_action, store_problem, store_token = _store_preview(stored)
+    reach.add(store_token)
     site = _revocation_site(
         url=url, external=external, owned=owned if owned_in_use else None,
         shadowed=owned,
@@ -2829,9 +2837,7 @@ def _logout_decision(
         decision["refusal"] = problem + "."
         decision["token_stored"] = True
         return decision
-    stored = _read_stored(owned) or {}
     holds = bool(stored.get("token"))
-    store_action, store_problem, store_token = _store_preview(stored)
     left_behind = _copy_left_behind(stored, store_token)
     if left_behind is not None:
         decision.update(refusal=left_behind, token_stored=True)
@@ -3283,7 +3289,44 @@ def preview_purge(
         ]
         if withheld:
             preview["withheld"] = withheld
+        hidden = sorted(
+            {address for address in _addresses(preview) if _withheld(address, reach)},
+            key=len, reverse=True,
+        )
+        if hidden:
+            preview["withheld_addresses"] = hidden
     return preview
+
+
+#: What stands in for a withheld address wherever a result repeats it.
+ADDRESS_NOT_SHOWN = "site address not shown"
+
+
+def _addresses(result: dict[str, Any]) -> set[str]:
+    """Every site address *result* names in a field of its own.
+
+    The account's and the one given for the command, the site and page a
+    token target names for revoking it, and the site of each account
+    whose rows a store holds. Sentences elsewhere in the result - what
+    stays, why not, what was done - repeat these, and nothing else.
+    """
+    found: list[object] = [(result.get("account") or {}).get("site"), result.get("url")]
+    for target in result.get("targets") or []:
+        found.extend((target.get("site"), target.get("revoke_url")))
+        found.extend(group.get("site") for group in target.get("contents") or [])
+    return {value for value in found if isinstance(value, str) and value.strip()}
+
+
+def _hiding(value: Any, hidden: list[str]) -> Any:
+    """*value* with every one of *hidden* replaced, at any depth, in a copy."""
+    if isinstance(value, dict):
+        return {key: _hiding(item, hidden) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_hiding(item, hidden) for item in value]
+    if isinstance(value, str):
+        for address in hidden:
+            value = value.replace(address, ADDRESS_NOT_SHOWN)
+    return value
 
 
 def shown(result: dict[str, Any]) -> dict[str, Any]:
@@ -3291,16 +3334,23 @@ def shown(result: dict[str, Any]) -> dict[str, Any]:
 
     A purge's preview keeps the account and the site it was made for
     exactly as they are, because the run goes by them and by nothing else
-    (:func:`run_purge`). One of them that holds a token, or may - a token
-    the credential store could not hand over is one nothing can rule out
-    (:func:`_withheld`) - is named in ``withheld``, and comes out here as
-    None. The account itself, its user id and everything else are said as
-    ever. *result* is not changed.
+    (:func:`run_purge`), and so does each store's record of whose rows it
+    holds. One of them that holds a token, or may - a token the
+    credential store could not hand over is one nothing can rule out
+    (:func:`_withheld`) - is listed in ``withheld_addresses``. Here it is
+    replaced by :data:`ADDRESS_NOT_SHOWN` wherever the result repeats it:
+    each account's rows, what stays, what was done and why not. The
+    account's own site and the address given for the command, when they
+    are such an address, are named in ``withheld`` and come out as None.
+    The account itself, its user id and everything else are said as ever.
+    *result* is not changed.
     """
     withheld = result.get("withheld") or ()
-    if not withheld:
+    hidden = list(result.get("withheld_addresses") or ())
+    if not withheld and not hidden:
         return result
-    out = dict(result)
+    out = _hiding(result, hidden) if hidden else dict(result)
+    out.pop("withheld_addresses", None)
     if "account.site" in withheld and isinstance(out.get("account"), dict):
         out["account"] = {**out["account"], "site": None}
     if "url" in withheld:

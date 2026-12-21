@@ -8,6 +8,8 @@ thing a logout cannot remove, and has tests of its own below.
 
 import json
 import os
+import sqlite3
+import time
 from pathlib import Path
 
 import pytest
@@ -18,7 +20,9 @@ from worsaga.cache import CacheStore, default_cache_path
 from worsaga.cli import main
 from worsaga.config import default_downloads_dir
 from worsaga.principal import scope_key
+from worsaga.purge import ADDRESS_NOT_SHOWN
 from worsaga.redact import REDACTED, decoded_readings
+from worsaga.textindex import default_index_path
 
 SITE = "https://moodle.test.invalid"
 STORED_TOKEN = "stored-token-for-logout-tests"
@@ -830,6 +834,126 @@ class TestWhatTheChecksFindIsNotPrinted:
 
         assert self.TOKEN not in _as_read(out + err)
         assert path.read_bytes() == before
+
+    @pytest.mark.parametrize(
+        "extra",
+        [{}, {"token_backup": TOKEN}, "elsewhere"],
+        ids=["plain", "copy-refused", "file-not-in-use"],
+    )
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["purge", "--config"], ["--json", "purge", "--config"],
+            ["--json", "purge", "--config", "--yes"], ["logout"],
+            ["--json", "logout"],
+        ],
+    )
+    def test_a_token_only_the_logouts_own_look_finds_is_withheld_too(
+        self, memory_store, monkeypatch, capsys, tmp_path, argv, extra,
+    ):
+        """The file names the site and the account and no longer says the
+        token is in the store, but an entry for them is still there. The
+        logout's own look in the store finds it; the address given beside
+        it, with one letter escaped, is checked against it before it is
+        shown, whether the logout goes ahead or is refused."""
+        content = {"url": SITE, "userid": 42}
+        given = []
+        if extra == "elsewhere":
+            # Another credentials file is the one in use, so Worsaga's own
+            # is left as it is, and so is its entry.
+            other = tmp_path / "other.json"
+            other.write_text(json.dumps({"url": SITE, "userid": 42}))
+            given = ["--creds-path", str(other)]
+        else:
+            content.update(extra)
+        self._owned(monkeypatch, content)
+        memory_store.entries[credstore.entry_name(SITE, 42)] = self.TOKEN
+        address = f"{SITE}/{self.TOKEN[:10]}%61{self.TOKEN[11:]}"
+
+        _, out, err = _run(["--url", address, *given, *argv], capsys)
+
+        assert self.TOKEN not in _as_read(out + err)
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["--json", "purge", "--index"], ["purge", "--index"],
+            ["--json", "purge", "--index", "--yes"],
+            ["--json", "purge", "--index", "--all-accounts"],
+            ["--json", "purge", "--cache", "--index", "--all-accounts", "--yes"],
+        ],
+    )
+    def test_an_address_a_store_repeats_is_withheld_with_the_account(
+        self, monkeypatch, capsys, argv,
+    ):
+        """Every place the result names the site: each account's rows,
+        what stays, what is done, and why not, as well as the account."""
+        from worsaga.textindex import TextIndexStore
+
+        address = f"{SITE}/{self.TOKEN[:10]}%61{self.TOKEN[11:]}"
+        monkeypatch.setenv("WORSAGA_URL", address)
+        monkeypatch.setenv("WORSAGA_TOKEN", self.TOKEN)
+        monkeypatch.setenv("WORSAGA_USERID", "42")
+        for user in (42, 77):
+            with CacheStore() as cache:
+                scope = scope_key(address, user)
+                cache.begin_immediate()
+                cache.bind_principal(scope, user)
+                cache.upsert_item(
+                    scope, "files", "file:1", "fp", {"title": "notes"},
+                    now=int(time.time()),
+                )
+                cache.commit()
+            with TextIndexStore() as store:
+                scope = scope_key(address, user)
+                store.bind_principal(scope, user)
+                store.upsert_document(
+                    scope, "doc:1", "fp1", {"course_id": 1, "file_name": "a.pdf"},
+                    [(1, "elasticity")],
+                )
+
+        _, out, err = _run(argv, capsys)
+
+        # The other account is still described, only not its address.
+        assert "user id 77" in out + err or '"user_id": 77' in out
+        assert ADDRESS_NOT_SHOWN in out + err
+        assert self.TOKEN not in _as_read(out + err)
+
+    def test_the_run_still_goes_by_the_address_it_withholds(
+        self, monkeypatch, capsys,
+    ):
+        """Guards the guard: only what is shown changes, not what is done."""
+        from worsaga.textindex import TextIndexStore
+
+        address = f"{SITE}/{self.TOKEN[:10]}%61{self.TOKEN[11:]}"
+        monkeypatch.setenv("WORSAGA_URL", address)
+        monkeypatch.setenv("WORSAGA_TOKEN", self.TOKEN)
+        monkeypatch.setenv("WORSAGA_USERID", "42")
+        for user in (42, 77):
+            with TextIndexStore() as store:
+                scope = scope_key(address, user)
+                store.bind_principal(scope, user)
+                store.upsert_document(
+                    scope, "doc:1", "fp1", {"course_id": 1, "file_name": "a.pdf"},
+                    [(1, "elasticity")],
+                )
+
+        code, out, _ = _run(["--json", "purge", "--index", "--yes"], capsys)
+
+        assert code == 0
+        result = json.loads(out)
+        groups = result["targets"][0]["contents"]
+        assert [group["result"] for group in groups if group["selected"]] == [
+            "removed",
+        ]
+        conn = sqlite3.connect(default_index_path())
+        try:
+            left = {
+                row[0] for row in conn.execute("SELECT site FROM documents")
+            }
+        finally:
+            conn.close()
+        assert left == {scope_key(address, 77)}
 
     def test_a_withheld_site_still_leaves_the_account_and_the_advice(
         self, unusable_store, monkeypatch, capsys,
