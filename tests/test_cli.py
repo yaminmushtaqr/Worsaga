@@ -951,7 +951,7 @@ class TestUpdateCommand:
         from worsaga import cli
 
         env = _Environment(tmp_path)
-        python = rf"C:\Users\O{quote}Neil\python.exe"
+        python = rf"D:\Tools\O{quote}Neil\python.exe"
         advice = cli._upgrade_advice(
             cli._detect_install(**env.facts()), python=python, os_name="nt",
         )
@@ -959,7 +959,7 @@ class TestUpdateCommand:
         assert powershell == [{
             "label": "in PowerShell",
             "command": (
-                rf"& 'C:\Users\O{quote}{quote}Neil\python.exe'"
+                rf"& 'D:\Tools\O{quote}{quote}Neil\python.exe'"
                 ' -m pip install --upgrade "worsaga[mcp]"'
             ),
         }]
@@ -971,7 +971,7 @@ class TestUpdateCommand:
             # Each would be printed as a different path, or a shorter one:
             # the output boundary removes the override and the escape, and
             # redacts what follows "token=".
-            "C:\\Users\\a\u202eb\\python.exe",
+            "D:\\Tools\\a\u202eb\\python.exe",
             "/opt/a\u202eb/python3",
             "C:\\token=stuff\\python.exe",
             "/srv/token=stuff/bin/python3",
