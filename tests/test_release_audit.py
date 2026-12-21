@@ -148,6 +148,22 @@ def _can_symlink() -> bool:
 SYMLINKS = _can_symlink() if not _REASON else False
 
 
+def _named_in_bytes(directory: Path, name: bytes, payload: bytes) -> bool:
+    """Write *payload* to a file called *name*, which need not be text.
+
+    False where there can be no such file. APFS and NTFS keep names as
+    Unicode: one refuses a name that is not valid UTF-8, and other file
+    systems of the kind store it as something else.
+    """
+    where = os.fsencode(directory)
+    try:
+        with open(os.path.join(where, name), "wb") as sink:
+            sink.write(payload)
+    except (OSError, ValueError):
+        return False
+    return name in os.listdir(where)
+
+
 def _worktree(tmp_path: Path) -> Path:
     """Return an empty git work tree to run the script in."""
     worktree = tmp_path / "tree"
@@ -624,19 +640,21 @@ class TestTrackedFileScan:
             "Public release audit FAILED with 1 finding(s).",
         ]
 
-    @POSIX_NAMES
     def test_a_name_that_is_not_text_is_still_read(self, tmp_path):
         """A file name is bytes, and need not be valid in any encoding.
 
         Writing such a name into a list as text stopped the program that
         sorts the files, half way through its lists.
+
+        Only where there can be such a file. Some file systems keep names
+        as Unicode and will not take this one; what the audit makes of the
+        name without the file is the next test, which runs everywhere.
         """
         worktree = _worktree(tmp_path)
         _track(worktree, "plain.txt", CREDENTIAL_LINE.encode())
         name = b"caf\xe9-" + CREDENTIAL.encode() + b".txt"
-        Path(os.fsdecode(os.path.join(os.fsencode(worktree), name))).write_bytes(
-            b"ordinary\n"
-        )
+        if not _named_in_bytes(worktree, name, b"ordinary\n"):
+            pytest.skip("this file system has no file of that name")
         subprocess.run(
             [b"git", b"add", b"--", name], cwd=worktree, check=True,
             capture_output=True,
@@ -653,18 +671,18 @@ class TestTrackedFileScan:
         assert "could not read" not in result.stderr
         assert CREDENTIAL not in _printed(result)
 
-    @pytest.mark.skipif(
-        os.name != "nt", reason="elsewhere such a name is a file like any other",
-    )
-    def test_a_name_that_cannot_be_a_file_here_fails_in_so_many_words(
-        self, tmp_path,
-    ):
-        """git can list a name this file system has no way to hold.
+    def test_a_name_with_no_file_to_read_fails_in_so_many_words(self, tmp_path):
+        """git can list a name there is no file for, or can be none for.
 
         It is in the index, so it is in the repository that gets pushed,
         and it cannot be opened here to be read. That is a finding. It
         used to be a traceback, with the scans after it running over
         whatever lists had been written by then.
+
+        The name is put straight into the index, so this asks nothing of
+        the file system and runs on all of them. Where names are Unicode
+        the entry cannot even be named and is given by its position;
+        elsewhere it is a file that is not there.
         """
         worktree = _worktree(tmp_path)
         _track(worktree, "plain.txt", CREDENTIAL_LINE.encode())
@@ -684,7 +702,13 @@ class TestTrackedFileScan:
         assert "Traceback" not in result.stderr
         lines = result.stderr.splitlines()
         failed = lines.index("AUDIT FAIL: could not read and list every tracked file")
-        assert lines[failed - 1] == "     entry 1 has a name that cannot be read here"
+        if os.name == "nt":
+            assert lines[failed - 1] == (
+                "     entry 1 has a name that cannot be read here"
+            )
+        else:
+            assert lines[failed - 1].startswith("     cannot read caf")
+            assert lines[failed - 1].endswith(".txt: not a regular file")
         # The files that can be read still are.
         assert "     plain.txt:1" in lines
 
