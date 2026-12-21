@@ -1371,8 +1371,15 @@ class TestStoredFeedbackScrub:
         It is caught for the row rather than for the migration: the row is
         deleted, the open completes, everything else is scrubbed, and
         nothing is left holding a write transaction on the cache.
+
+        How deep is deep enough depends on the interpreter and the
+        platform's stack: 4000 levels parse on Linux with Python 3.12 and
+        raise on Windows with 3.13. A hundred thousand raise on both.
         """
-        nested = '{"a":' * 4000 + '{"feedback": "deep"}' + "}" * 4000
+        depth = 100_000
+        nested = '{"a":' * depth + '{"feedback": "deep"}' + "}" * depth
+        with pytest.raises(RecursionError):
+            json.loads(nested)
         self._write_old_shape(
             cache_path, _FakeClient(feedback=self.OLD_TEXT),
             extra_rows=[("grades", "101:deep", "a" * 64, nested)],
