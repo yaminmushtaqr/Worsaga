@@ -339,7 +339,7 @@ def test_course_contents_records_carry_no_control_sequences():
                     course_module_file_record(
                         file_name=f"week3{_HOSTILE}.pdf",
                         mime_type=f"application/pdf{_HOSTILE}",
-                        dedupe_key="7:week3.pdf",
+                        dedupe_key=f"7:week3{_HOSTILE}.pdf:/pluginfile.php/7",
                     ),
                 ],
             ),
@@ -351,6 +351,9 @@ def test_course_contents_records_carry_no_control_sequences():
     assert module["view_url"] == "https://moodle.example.com/mod/resource/view.php"
     assert module["files"][0]["file_name"] == "week3.pdf"
     assert module["files"][0]["mime_type"] == "application/pdf"
+    # The key is built around the file name, so it is the same key for the
+    # same file however the name was dressed up.
+    assert module["files"][0]["dedupe_key"] == "7:week3.pdf:/pluginfile.php/7"
 
 
 def test_every_other_record_carries_no_control_sequences():

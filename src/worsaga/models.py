@@ -127,7 +127,8 @@ def course_module_file_record(
         "file_size": as_int(file_size, 0),
         "mime_type": plain_text(mime_type),
         "time_modified": as_int(time_modified, 0),
-        "dedupe_key": dedupe_key,
+        # Built around the file name, so it carries whatever the name did.
+        "dedupe_key": plain_text(dedupe_key),
     }
 
 
