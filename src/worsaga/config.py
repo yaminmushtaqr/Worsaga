@@ -1253,14 +1253,54 @@ def load_feedback_key(*, create: bool = True) -> bytes | None:
     Raises :class:`FeedbackKeyError` when the key can be neither read
     nor made — a credential store that cannot be reached, a key file
     that cannot be read or written — so a sync can say so rather than
-    make a key it would have to discard.
+    make a key it would have to discard. So it does for a config file
+    that is there and cannot be read, since that file says which of the
+    two places the key is in, and for a key file whose name overrides
+    have made another location's file, which is not replaced or written.
     """
-    stored = read_config_quietly(_key_config_path())
+    owned = _key_config_path()
+    try:
+        stored = _load_config_file(owned)
+    except FileNotFoundError:
+        stored = None
+    except (OSError, ValueError) as exc:
+        reason = getattr(exc, "strerror", None) or type(exc).__name__
+        raise FeedbackKeyError(
+            f"the config file {owned} could not be read ({reason}), so "
+            "whether the feedback key is in the credential store or beside "
+            "it is not known"
+        ) from None
+    if stored is not None and not isinstance(stored, dict):
+        raise FeedbackKeyError(
+            f"the config file {owned} does not hold a JSON object, so whether "
+            "the feedback key is in the credential store or beside it is "
+            "not known"
+        )
     entry = feedback_key_entry(stored)
     path = feedback_key_path()
     if entry is None:
+        if create:
+            _refuse_a_shared_key_file()
         return _file_feedback_key(path, create=create)
     return _store_feedback_key(entry, path, create=create)
+
+
+def _refuse_a_shared_key_file() -> None:
+    """Raise if the key file's name is, by overrides, another location's file.
+
+    ``WORSAGA_CREDS_PATH`` naming ``feedback.key`` beside the config file,
+    or a store moved there: a key written to that name would replace the
+    credentials file, or the store, as a damaged key.
+    """
+    # Imported here: the inventory of every location imports this module.
+    from worsaga.purge import _colliding_targets
+
+    try:
+        clash = _colliding_targets().get("feedback_key")
+    except (OSError, ValueError):
+        clash = None
+    if clash is not None:
+        raise FeedbackKeyError(clash)
 
 
 def _store_failure(status: credstore.StoreStatus) -> str:

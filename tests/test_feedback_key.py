@@ -264,6 +264,34 @@ class TestTheKeyFile:
         assert len(key) == 32
         assert path.read_text().strip() == key.hex()
 
+    def test_a_config_file_that_cannot_be_read_makes_no_key(self):
+        """It says whether the key is in the credential store or beside it,
+        so no key is made, and none read, until it can be read."""
+        owned = Path(config.DEFAULT_CONFIG_PATH)
+        owned.parent.mkdir(parents=True, exist_ok=True)
+        owned.write_text('{"url": "https://moodle.example.edu", "token_st')
+
+        for create in (True, False):
+            with pytest.raises(config.FeedbackKeyError, match="config file"):
+                config.load_feedback_key(create=create)
+        assert not config.feedback_key_path().exists()
+
+    def test_a_credentials_file_where_the_key_goes_is_not_replaced(
+        self, cache_path, monkeypatch,
+    ):
+        """WORSAGA_CREDS_PATH naming feedback.key beside the config file."""
+        creds = config.feedback_key_path()
+        creds.parent.mkdir(parents=True, exist_ok=True)
+        creds.write_text(json.dumps({"url": SITE, "token": "t" * 32}))
+        monkeypatch.setenv("WORSAGA_CREDS_PATH", str(creds))
+        before = creds.read_bytes()
+
+        result = _sync(_Gradebook(), cache_path)
+
+        assert creds.read_bytes() == before
+        assert result["categories"]["grades"]["synced"] is False
+        assert any("same file" in warning for warning in result["warnings"])
+
     def test_a_key_that_cannot_be_read_is_said_not_replaced(self):
         path = config.feedback_key_path()
         path.mkdir(parents=True)  # a directory where the file should be
