@@ -983,9 +983,14 @@ def _index_problem(client: Any, exc: TextIndexError) -> dict[str, Any]:
     if problem is not None:
         return _store_problem("index", problem)
     message = str(exc)
-    if "/" in message or "\\" in message:
+    if _may_name_a_place(message):
         return _store_problem("index", "unopenable")
     return {"error": message, "error_code": "index_unavailable"}
+
+
+def _may_name_a_place(message: str) -> bool:
+    """Whether *message* could be naming a file: it has a path separator."""
+    return "/" in message or "\\" in message
 
 
 def _for_a_host(result: Any, store: str, client: Any, *, path_key: str) -> Any:
@@ -1001,14 +1006,27 @@ def _for_a_host(result: Any, store: str, client: Any, *, path_key: str) -> Any:
     Which sentence is decided by a look at the store made here, and a
     store that looks fine by now is reported as one that could not be
     opened: it refused, and that is all that is known.
+
+    Except, for the index, where the look finds nothing against it and
+    the build's own account names no place: it is passed on, as
+    :func:`_index_problem` passes it on for a search. That is how an
+    index this SQLite cannot read is answered - the version marker is
+    fine, the full-text tables are not - and the account says which
+    SQLite and how to rebuild, which the fixed sentence cannot.
     """
     if not isinstance(result, dict):
         return result
     shown = {name: value for name, value in result.items() if name != path_key}
     if shown.get("write_refused"):
-        shown["warnings"] = [_store_message(
-            store, _store_state(store, client) or "unopenable",
-        )]
+        problem = _store_state(store, client)
+        said = [str(warning) for warning in shown.get("warnings") or []]
+        if not (
+            store == "index" and problem is None and said
+            and not any(_may_name_a_place(warning) for warning in said)
+        ):
+            shown["warnings"] = [
+                _store_message(store, problem or "unopenable"),
+            ]
     return shown
 
 

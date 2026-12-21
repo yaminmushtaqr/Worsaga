@@ -118,6 +118,20 @@ def test_the_mcp_search_passes_the_words_and_no_path(broken, monkeypatch):
     _check_message(result["error"], broken)
 
 
+def test_the_mcp_build_passes_the_words_and_no_path(broken, monkeypatch):
+    # The version marker is fine, so a look at it finds nothing to say,
+    # and the fixed sentence for a store that would not open said less.
+    from worsaga import mcp_server
+
+    monkeypatch.setenv("WORSAGA_INDEX_PATH", str(broken))
+    with patch.object(mcp_server, "_get_client", return_value=_Client()):
+        result = mcp_server.build_search_index()
+    assert result["outcome"] == "failed"
+    assert result["write_refused"] is True
+    assert len(result["warnings"]) == 1
+    _check_message(result["warnings"][0], broken)
+
+
 def test_the_command_line_says_it_and_exits_one(broken, monkeypatch, capsys):
     from worsaga import cli
 
