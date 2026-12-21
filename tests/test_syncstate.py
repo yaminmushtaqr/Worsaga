@@ -867,6 +867,25 @@ class TestAStateFileThatCannotBeUsed:
         assert path.read_text(encoding="utf-8") == body
         assert not (tmp_path / "cache.db").exists()
 
+    def test_the_command_line_says_it_paused_not_that_it_fetched_nothing(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        """A scheduled 'worsaga sync --unattended' made no request at all."""
+        from worsaga import cli
+
+        self._plant("{bad")
+        monkeypatch.setenv("WORSAGA_CACHE_PATH", str(tmp_path / "cache.db"))
+        monkeypatch.setattr(cli, "_client", lambda args: _NoRequests())
+
+        with pytest.raises(SystemExit) as exc:
+            cli.main(["sync", "--unattended"])
+
+        assert exc.value.code == 1
+        err = capsys.readouterr().err
+        assert "nothing could be fetched" not in err
+        assert "paused" in err
+        assert "worsaga purge --state --yes" in err
+
     def test_one_that_cannot_be_opened_stops_it_too(self, tmp_path, monkeypatch):
         path = self._plant('{"version": 1, "sites": {}}')
 

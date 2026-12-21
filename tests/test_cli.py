@@ -2542,6 +2542,33 @@ class TestSetupMessaging:
         assert "User ID must be a number" in capsys.readouterr().err
         mock_test_conn.assert_not_called()
 
+    @patch("worsaga.cli._stdin_is_interactive", return_value=True)
+    @patch("worsaga.cli.test_connection")
+    def test_interactive_reads_no_token_a_terminal_would_echo(
+        self, mock_test_conn, mock_tty, monkeypatch, capsys,
+    ):
+        """getpass reads with echo on, after a warning, when it cannot hide
+        input: the token prompt stops there and reads nothing."""
+        import getpass
+        import io
+        import warnings
+
+        typed = io.StringIO("https://m.example.com\ntyped-where-it-shows\n")
+        monkeypatch.setattr(sys, "stdin", typed)
+        monkeypatch.setattr("getpass.getpass", getpass.fallback_getpass)
+        filters = list(warnings.filters)
+
+        with pytest.raises(SystemExit) as exc:
+            main(["setup"])
+
+        assert exc.value.code == 1
+        assert typed.read() == "typed-where-it-shows\n"
+        captured = capsys.readouterr()
+        assert "typed-where-it-shows" not in captured.out + captured.err
+        assert "could not hide" in captured.err
+        mock_test_conn.assert_not_called()
+        assert warnings.filters == filters
+
     @patch("worsaga.cli.test_connection")
     @patch("worsaga.cli.MoodleConfig.write_config")
     def test_noninteractive_does_not_use_getpass(self, mock_write, mock_test_conn, capsys, tmp_path):

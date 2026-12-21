@@ -3163,6 +3163,15 @@ def _fail_sync(result: dict) -> None:
             "the local cache.",
             file=sys.stderr,
         )
+    elif result.get("state_unreadable"):
+        # Stopped before the first request: the sync state file that
+        # records whether the site turned away an earlier sync could not
+        # be used. Nothing was tried, so nothing "could not be fetched";
+        # the warning below says what to do.
+        print(
+            "Error: the sync was not run - unattended syncs are paused.",
+            file=sys.stderr,
+        )
     else:
         print(
             "Error: the sync failed - nothing could be fetched from "
@@ -5129,7 +5138,17 @@ def cmd_setup(args: argparse.Namespace) -> None:
     # Ctrl-C must produce a clean one-line message, never a traceback.
     try:
         url = input("Moodle URL: ").strip()
-        token = getpass.getpass("API token: ").strip()
+        try:
+            token = _read_hidden("API token: ").strip()
+        except getpass.GetPassWarning:
+            print(
+                "Error: setup could not hide what is typed at this terminal, "
+                "so the token was not asked for. Provide it without typing "
+                "it here: '<command that prints it> | worsaga setup --url "
+                "<URL> --token-stdin'.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
         userid_raw = input("User ID (press Enter to auto-detect): ").strip()
     except EOFError:
         # stdin reached EOF mid-prompt (piped, closed, or the Windows NUL
