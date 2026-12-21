@@ -6,6 +6,7 @@ import html
 import re
 from typing import Any
 
+from worsaga.extraction import strip_control_sequences
 from worsaga.redact import redact_url
 from worsaga.time_utils import timestamp_to_display, timestamp_to_iso
 
@@ -50,13 +51,36 @@ def as_bool(value: Any, default: bool | None = None) -> bool | None:
 
 
 def clean_text(value: Any, *, limit: int | None = None) -> str:
-    """Return compact plain text from a Moodle string or HTML fragment."""
+    """Return compact plain text from a Moodle string or HTML fragment.
+
+    Entities are decoded and tags dropped, then terminal control sequences
+    and the invisible characters that reorder or hide text are removed
+    (:func:`worsaga.extraction.strip_control_sequences`), and whitespace
+    is collapsed last. The order matters: an entity can spell a character
+    this has to remove, so decoding comes first, and a control that stood
+    between two words leaves a break the collapse then tidies.
+    """
     text = html.unescape(str(value or ""))
     text = re.sub(r"<[^>]+>", " ", text)
+    text = strip_control_sequences(text)
     text = re.sub(r"\s+", " ", text).strip()
     if limit is not None and len(text) > limit:
         return text[: max(0, limit - 1)].rstrip() + "..."
     return text
+
+
+def plain_text(value: Any) -> str:
+    """Return *value* as text a terminal will not obey, otherwise unchanged.
+
+    For the fields :func:`clean_text` would damage: a course short code, a
+    file name, a MIME type, a URL. They are compared, typed back and
+    matched against what Moodle sent, so entities, markup and spacing are
+    left exactly as they arrived. They are still somebody else's text on
+    its way to a terminal or an agent host, though, so control sequences
+    and the characters that reorder or hide text come out of them like
+    anywhere else.
+    """
+    return strip_control_sequences(str(value or ""))
 
 
 # Cap plain-text section summaries so a pathological inline-styled summary
@@ -76,8 +100,8 @@ def course_record(course: dict[str, Any]) -> dict[str, Any]:
     """
     return {
         "id": as_int(course.get("id"), 0),
-        "shortname": str(course.get("shortname") or ""),
-        "fullname": str(course.get("fullname") or ""),
+        "shortname": plain_text(course.get("shortname")),
+        "fullname": plain_text(course.get("fullname")),
         "category": as_int(course.get("category")),
         "start_at": as_int(course.get("startdate")),
         "end_at": as_int(course.get("enddate")),
@@ -99,9 +123,9 @@ def course_module_file_record(
     raw ``file_url``. Downloads always go through the authenticated path.
     """
     return {
-        "file_name": str(file_name or ""),
+        "file_name": plain_text(file_name),
         "file_size": as_int(file_size, 0),
-        "mime_type": str(mime_type or ""),
+        "mime_type": plain_text(mime_type),
         "time_modified": as_int(time_modified, 0),
         "dedupe_key": dedupe_key,
     }
@@ -124,10 +148,10 @@ def course_module_record(
     record: dict[str, Any] = {
         "module_id": as_int(module_id, 0),
         "module_name": clean_text(module_name),
-        "module_type": str(module_type or ""),
+        "module_type": plain_text(module_type),
     }
     if view_url:
-        record["view_url"] = view_url
+        record["view_url"] = plain_text(view_url)
     if files:
         record["files"] = files
     return record
@@ -173,7 +197,7 @@ def assignment_record(
     """Build a normalized assignment record."""
     return {
         "course_id": course_id,
-        "course_shortname": course_shortname,
+        "course_shortname": plain_text(course_shortname),
         "id": as_int(assignment.get("id"), 0),
         "cmid": as_int(assignment.get("cmid"), 0),
         "name": clean_text(assignment.get("name")),
@@ -181,13 +205,13 @@ def assignment_record(
         "cutoff_at": as_int(assignment.get("cutoffdate")),
         "allows_submissions_from": as_int(assignment.get("allowsubmissionsfromdate")),
         "submitted": submitted,
-        "submission_status": submission_status,
+        "submission_status": plain_text(submission_status),
         "late": late,
         "overdue": overdue,
         "graded": graded,
         "feedback_available": feedback_available,
         "days_left": days_left,
-        "view_url": redact_url(view_url),
+        "view_url": redact_url(plain_text(view_url)),
     }
 
 
@@ -220,7 +244,7 @@ def grade_record(
     """
     return {
         "course_id": course_id,
-        "course_shortname": course_shortname,
+        "course_shortname": plain_text(course_shortname),
         "item_id": item_id,
         "item_name": clean_text(item_name),
         "category": clean_text(category),
@@ -279,7 +303,7 @@ def forum_discussion_record(
         "unread_count": unread_count,
         "pinned": pinned,
         "locked": locked,
-        "view_url": redact_url(view_url),
+        "view_url": redact_url(plain_text(view_url)),
     }
 
 
@@ -309,7 +333,7 @@ def notification_record(
     """
     return {
         "id": notification_id,
-        "type": notification_type,
+        "type": plain_text(notification_type),
         "subject": clean_text(subject),
         "body_preview": clean_text(body, limit=180),
         "sender": clean_text(sender),
@@ -318,7 +342,7 @@ def notification_record(
         "created_iso": timestamp_to_iso(created_at),
         "created_str": timestamp_to_display(created_at),
         "read": read,
-        "view_url": redact_url(view_url),
+        "view_url": redact_url(plain_text(view_url)),
     }
 
 
@@ -336,7 +360,7 @@ def change_record(
     return {
         "kind": kind,
         "course_id": course_id,
-        "course_shortname": course_shortname,
+        "course_shortname": plain_text(course_shortname),
         "title": clean_text(title),
         "before": before,
         "after": after,

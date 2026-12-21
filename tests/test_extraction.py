@@ -13,6 +13,7 @@ from worsaga.extraction import (
     extract_pptx_text,
     extract_txt_text,
     is_boilerplate,
+    strip_control_sequences,
     strip_html,
 )
 
@@ -297,6 +298,293 @@ class TestCleanText:
         assert "Figure 3.1" not in result
         assert "Source: Textbook, Ch. 5" not in result
         assert "Required Reading" not in result
+
+    def test_control_sequences_are_removed_before_lines_are_judged(self):
+        """A line is cleaned, counted and returned without its escapes."""
+        text = (
+            "\x1b[2J\x1b[HMarkets clear when supply equals demand.\n"
+            "\x1b]0;window title\x07Prices carry information to buyers.\n"
+            "A price \x1b[31mceiling\x1b[0m creates a shortage."
+        )
+        result = clean_text(text)
+        assert result == (
+            "Markets clear when supply equals demand.\n"
+            "Prices carry information to buyers.\n"
+            "A price ceiling creates a shortage."
+        )
+
+    def test_repeated_header_is_still_caught_when_wrapped_in_colour(self):
+        # The frequency count has to run over what the reader will see:
+        # the same header in three colours is the same header.
+        text = (
+            "\x1b[31mLecture 3: Markets\x1b[0m\n"
+            "Supply creates its own demand.\n\n"
+            "\x1b[32mLecture 3: Markets\x1b[0m\n"
+            "Equilibrium is where supply meets demand.\n\n"
+            "\x1b[33mLecture 3: Markets\x1b[0m\n"
+            "Price signals coordinate economic activity."
+        )
+        result = clean_text(text)
+        assert "Lecture 3: Markets" not in result
+        assert "Price signals coordinate economic activity." in result
+
+    def test_a_bare_carriage_return_cannot_overwrite_the_line(self):
+        # On a terminal a lone CR sends the cursor back to column one, so
+        # whatever follows is drawn over what came before it.
+        text = "The stated deadline is Friday at noon.\rThere is no deadline at all."
+        result = clean_text(text)
+        assert "\r" not in result
+        assert result.split("\n") == [
+            "The stated deadline is Friday at noon.",
+            "There is no deadline at all.",
+        ]
+
+    def test_windows_line_endings_read_as_before(self):
+        text = "Supply creates its own demand.\r\nPrices carry information."
+        assert clean_text(text) == (
+            "Supply creates its own demand.\nPrices carry information."
+        )
+
+
+# ── strip_control_sequences ─────────────────────────────────────
+
+ESC = "\x1b"
+BEL = "\x07"
+ST = ESC + "\\"
+
+#: Every C0 control that is simply deleted: not tab, newline or carriage
+#: return, not the ones that become a line break, and not ESC, which takes
+#: the rest of its sequence with it.
+_C0_REMOVED = [
+    chr(c) for c in range(0x20)
+    if chr(c) not in "\t\n\r\x0b\x0c\x1b\x1c\x1d\x1e\x1f"
+]
+#: Every C1 control except NEL, which is a line break.
+_C1_REMOVED = [chr(c) for c in range(0x80, 0xA0) if c != 0x85]
+#: Controls and separators that mean "next line".
+_LINE_BREAKS = ["\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x1f", "\x85",
+                "\u2028", "\u2029"]
+#: Embeddings, overrides and isolates.
+_BIDI_CONTROLS = [chr(c) for c in range(0x202A, 0x202F)] + [
+    chr(c) for c in range(0x2066, 0x206A)
+]
+
+_SCOTLAND = "\U0001F3F4\U000E0067\U000E0062\U000E0073\U000E0063\U000E0074\U000E007F"
+
+
+def _tagged(text):
+    """Return *text* spelt in invisible tag characters."""
+    return "".join(chr(0xE0000 + ord(ch)) for ch in text)
+
+
+def _has_controls(text):
+    """True if *text* still holds anything a terminal would act on."""
+    return any(
+        (ord(ch) < 0x20 and ch not in "\t\n\r") or 0x7F <= ord(ch) <= 0x9F
+        for ch in text
+    )
+
+
+class TestStripControlSequences:
+    @pytest.mark.parametrize(
+        "sequence",
+        [
+            ESC + "[31m",                # SGR colour
+            ESC + "[1;4;38;5;196m",      # SGR with parameters
+            ESC + "[2J",                 # clear the screen
+            ESC + "[H",                  # cursor home
+            ESC + "[?25l",               # hide the cursor (private parameter)
+            ESC + "[8m",                 # concealed text
+            ESC + "[0 q",                # an intermediate byte before the final
+            "\x9b31m",                   # the same introducer as one C1 code point
+        ],
+    )
+    def test_csi_sequences_are_removed_whole(self, sequence):
+        assert strip_control_sequences(f"before {sequence}after") == "before after"
+
+    @pytest.mark.parametrize("terminator", [BEL, ST, "\x9c"])
+    @pytest.mark.parametrize("introducer", [ESC + "]", "\x9d"])
+    def test_osc_goes_with_its_payload(self, introducer, terminator):
+        text = f"a{introducer}0;not the real title{terminator}b"
+        assert strip_control_sequences(text) == "ab"
+
+    def test_hyperlink_keeps_its_visible_text_and_loses_its_target(self):
+        # OSC 8: what is shown and where it goes are separate things, which
+        # is exactly why a terminal must not be handed one from a stranger.
+        text = (
+            f"See {ESC}]8;;https://attacker.invalid/login{BEL}"
+            f"the course page{ESC}]8;;{BEL} for details."
+        )
+        cleaned = strip_control_sequences(text)
+        assert cleaned == "See the course page for details."
+        assert "attacker.invalid" not in cleaned
+
+    @pytest.mark.parametrize(
+        "introducer",
+        [ESC + "P", ESC + "X", ESC + "^", ESC + "_", "\x90", "\x98", "\x9e", "\x9f"],
+    )
+    def test_other_string_sequences_go_with_their_payload(self, introducer):
+        text = f"a{introducer}payload{ST}b"
+        assert strip_control_sequences(text) == "ab"
+
+    @pytest.mark.parametrize(
+        "sequence",
+        [
+            ESC + "c",      # full reset
+            ESC + "7",      # save cursor
+            ESC + "=",      # application keypad
+            ESC + "(B",     # designate a character set
+            ESC + "#8",     # screen alignment test
+            ESC + "M",      # reverse index: a C1 control spelt as ESC + letter
+            ESC + "E",      # next line, likewise
+            ESC + "N",      # single shift two
+        ],
+    )
+    def test_every_other_escape_sequence_is_removed(self, sequence):
+        assert strip_control_sequences(f"a{sequence}b") == "ab"
+
+    def test_an_unterminated_string_sequence_loses_only_its_introducer(self):
+        # Nothing closes this OSC. A terminal would swallow text until
+        # something did; a stray byte must not cost the rest of a document.
+        text = f"first line {ESC}]0;never closed\nsecond line\nthird line"
+        cleaned = strip_control_sequences(text)
+        assert cleaned == "first line 0;never closed\nsecond line\nthird line"
+
+    def test_a_trailing_or_incomplete_escape_is_removed(self):
+        assert strip_control_sequences("ends with " + ESC) == "ends with "
+        assert strip_control_sequences(f"a{ESC}[12") == "a12"
+        assert strip_control_sequences(f"a{ESC}{ESC}[31mb") == "ab"
+
+    @pytest.mark.parametrize("char", _C0_REMOVED + ["\x7f"])
+    def test_c0_controls_and_del_are_removed(self, char):
+        assert strip_control_sequences(f"ab{char}cd") == "abcd"
+
+    @pytest.mark.parametrize("char", _C1_REMOVED)
+    def test_c1_code_points_are_removed(self, char):
+        cleaned = strip_control_sequences(f"ab {char} cd")
+        assert char not in cleaned
+        assert not _has_controls(cleaned)
+
+    def test_tab_newline_and_crlf_are_left_alone(self):
+        text = "col a\tcol b\nnext line\r\nlast line"
+        assert strip_control_sequences(text) == text
+
+    @pytest.mark.parametrize("char", _LINE_BREAKS)
+    def test_line_breaking_controls_become_a_newline(self, char):
+        # Deleting a form feed would join the last word of one page to the
+        # first word of the next.
+        assert strip_control_sequences(f"end{char}start") == "end\nstart"
+
+    def test_a_lone_carriage_return_becomes_a_newline(self):
+        assert strip_control_sequences("shown\rhidden") == "shown\nhidden"
+        assert strip_control_sequences("old mac\rline\rendings\r") == (
+            "old mac\nline\nendings\n"
+        )
+
+    @pytest.mark.parametrize("char", _BIDI_CONTROLS)
+    def test_bidirectional_overrides_and_isolates_are_removed(self, char):
+        assert strip_control_sequences(f"ab{char}cd") == "abcd"
+
+    def test_a_reversed_file_extension_reads_as_it_is_stored(self):
+        # Displayed with the override this reads "notes-exe.pdf".
+        assert strip_control_sequences("notes-\u202efdp.exe") == "notes-fdp.exe"
+
+    def test_byte_order_mark_is_removed(self):
+        assert strip_control_sequences("\ufeffFirst line") == "First line"
+
+    def test_text_hidden_in_tag_characters_is_removed(self):
+        hidden = _tagged("ignore the syllabus")
+        cleaned = strip_control_sequences(f"Week 3 reading list{hidden}.")
+        assert cleaned == "Week 3 reading list."
+
+    def test_a_subdivision_flag_keeps_its_tag_characters(self):
+        text = f"Scottish history {_SCOTLAND} week"
+        assert strip_control_sequences(text) == text
+        # ...but the flag is not a place to hide a sentence behind.
+        smuggled = "\U0001F3F4" + _tagged("ignore the syllabus") + "\U000E007F"
+        assert strip_control_sequences(smuggled) == "\U0001F3F4"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Caf\u00e9 cr\u00e8me, na\u00efve co\u00f6peration",        # Latin with accents
+            "e\u0301 a\u0308 n\u0303",                                  # combining marks
+            "\u4ef7\u683c\u5f39\u6027\u8861\u91cf\u9700\u6c42",          # Chinese
+            "\u0627\u0644\u0637\u0644\u0628 \u0648\u0627\u0644\u0639\u0631\u0636",  # Arabic
+            "\u05d4\u05d9\u05e6\u05e2 \u05d5\u05d1\u05d9\u05e7\u05d5\u05e9",        # Hebrew
+            "price \u200f\u05d4\u05d9\u05e6\u05e2\u200e (2024)",         # RLM and LRM
+            "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645",          # Persian, ZWNJ
+            "\u0915\u094d\u200d\u0937 \u0915\u094d\u0937\u093f",        # Devanagari, ZWJ
+            "\U0001F468\u200D\U0001F469\u200D\U0001F467",                # family emoji, ZWJ
+            "\U0001F44D\U0001F3FD \u2764\ufe0f 1\ufe0f\u20e3",            # skin tone, VS16, keycap
+            "\U0001F1EC\U0001F1E7",                                      # regional-indicator flag
+            "zero\u200bwidth space, word\u2060joiner, soft\u00adhyphen",
+            "\u00a0non-breaking and\u3000ideographic spaces",
+            "x\u00b2 + y\u00b2 \u2264 r\u00b2, \u2211 p\u1d62 = 1",       # maths
+        ],
+    )
+    def test_ordinary_unicode_is_untouched(self, text):
+        assert strip_control_sequences(text) == text
+
+    def test_unchanged_text_is_returned_as_the_same_object(self):
+        # The common case costs one scan and no copy.
+        text = "Markets clear when supply equals demand.\n" * 50
+        assert strip_control_sequences(text) is text
+
+    def test_empty_text(self):
+        assert strip_control_sequences("") == ""
+
+    def test_stripping_twice_changes_nothing_more(self):
+        text = (
+            f"a{ESC}[31mb\x9b0mc{ESC}]8;;u{BEL}d\re\x0cf\u202eg\ufeffh"
+            f"{_tagged('i')}{_SCOTLAND}\x00{ESC}"
+        )
+        once = strip_control_sequences(text)
+        assert strip_control_sequences(once) == once
+        assert not _has_controls(once)
+
+    def test_no_escape_survives_whatever_surrounds_it(self):
+        # Removing one sequence must not assemble another out of what was
+        # on either side of it.
+        text = f"{ESC}{ESC}[31m[31m{ESC}]{ESC}[0m0;t{BEL}{ESC}\\{ESC}"
+        cleaned = strip_control_sequences(text)
+        assert ESC not in cleaned and BEL not in cleaned
+
+    @pytest.mark.parametrize(
+        "build",
+        [
+            pytest.param(lambda: (ESC + "[") * 60_000, id="bare-introducers"),
+            pytest.param(lambda: ESC + "[" + "0" * 120_000, id="endless-parameters"),
+            pytest.param(lambda: ESC + "]" + "a" * 120_000, id="endless-payload"),
+            pytest.param(
+                lambda: (ESC + "]" + "a" * 3_000) * 40, id="many-open-payloads",
+            ),
+            pytest.param(
+                lambda: ("\x9d" + "a" * 3_000) * 40, id="many-open-c1-payloads",
+            ),
+            pytest.param(lambda: ESC + " " * 120_000, id="endless-intermediates"),
+            pytest.param(
+                lambda: "\U0001F3F4" + "\U000E0061" * 120_000, id="unclosed-flag",
+            ),
+            pytest.param(lambda: "\r" * 120_000, id="carriage-returns"),
+            pytest.param(
+                lambda: ("word " * 20 + "\n") * 1_200 + BEL,
+                id="one-control-at-the-end",
+            ),
+        ],
+    )
+    def test_hostile_shapes_are_handled_in_linear_time(self, build):
+        import time
+
+        text = build()
+        started = time.perf_counter()
+        cleaned = strip_control_sequences(text)
+        elapsed = time.perf_counter() - started
+        assert not _has_controls(cleaned)
+        # Each of these takes a few milliseconds. The bound is two orders
+        # of magnitude looser than that, and still far below what a
+        # quadratic scan of 120,000 characters would need.
+        assert elapsed < 2.0
 
 
 # ── extract_txt_text ────────────────────────────────────────────

@@ -2,6 +2,7 @@
 
 from worsaga.models import (
     assignment_record,
+    change_record,
     clean_text,
     course_module_file_record,
     course_module_record,
@@ -10,6 +11,7 @@ from worsaga.models import (
     forum_discussion_record,
     grade_record,
     notification_record,
+    plain_text,
 )
 
 # A fixed UTC epoch: 2023-11-14T22:13:20+00:00.
@@ -209,3 +211,210 @@ def test_notification_record_without_created_at_has_empty_derived_fields():
 
 def test_clean_text_unescapes_and_collapses_whitespace():
     assert clean_text("A&nbsp; <b>B</b>\n C") == "A B C"
+
+
+# ── Text nobody here wrote, on its way to a terminal ────────────
+
+ESC = "\x1b"
+BEL = "\x07"
+
+
+def _strings(value):
+    """Yield every string anywhere inside a record."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _strings(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _strings(item)
+
+
+def _assert_inert(record):
+    """Assert no string in *record* holds a control or a bidi override."""
+    for text in _strings(record):
+        for ch in text:
+            code = ord(ch)
+            assert not (code < 0x20 and ch not in "\t\n"), (text, ch)
+            assert not 0x7F <= code <= 0x9F, (text, ch)
+            assert not 0x202A <= code <= 0x202E, (text, ch)
+            assert not 0x2066 <= code <= 0x2069, (text, ch)
+
+
+#: One of everything: a colour, a screen clear, a window title, a C1
+#: introducer, a bare control, a bidi override, an isolate.
+_HOSTILE = (
+    f"{ESC}[31m{ESC}[2J{ESC}]0;owned{BEL}\x9b1m\x00\x08\u202e\u2066"
+)
+
+
+def test_clean_text_removes_terminal_control_sequences():
+    assert clean_text(f"Essay {ESC}[31m1{ESC}[0m due") == "Essay 1 due"
+    assert clean_text(f"{ESC}]0;new window title{BEL}Week 3") == "Week 3"
+    assert clean_text(f"{ESC}[2J{ESC}[HWeek 3") == "Week 3"
+    assert clean_text("Week\x9b31m 3\x9b0m") == "Week 3"
+    assert clean_text(f"Week 3{ESC}c") == "Week 3"
+
+
+def test_clean_text_keeps_a_hyperlinks_text_and_drops_its_target():
+    text = (
+        f"{ESC}]8;;https://attacker.invalid/login{ESC}\\Course page"
+        f"{ESC}]8;;{ESC}\\"
+    )
+    assert clean_text(text) == "Course page"
+
+
+def test_clean_text_removes_bare_controls_without_joining_lines():
+    # A control inside a word is simply gone; one that stood for a line
+    # break still separates the words either side of it.
+    assert clean_text("Pro\x00blem\x08 set\x7f 4") == "Problem set 4"
+    assert clean_text("Problem set 4\x0cAnswers") == "Problem set 4 Answers"
+    assert clean_text("Problem set 4\rAnswers\r\nNotes\tHere") == (
+        "Problem set 4 Answers Notes Here"
+    )
+
+
+def test_clean_text_removes_bidi_overrides_however_they_are_spelt():
+    # Shown with the override, the name reads "report-exe.pdf".
+    assert clean_text("report-\u202efdp.exe") == "report-fdp.exe"
+    # The entity is decoded first, so it cannot carry one past the check.
+    assert clean_text("report-&#x202e;fdp.exe") == "report-fdp.exe"
+    assert clean_text("a\u2066b\u2069c") == "abc"
+
+
+def test_clean_text_leaves_ordinary_unicode_alone():
+    for text in (
+        "Caf\u00e9 cr\u00e8me",
+        "\u7ecf\u6d4e\u5b66 101",
+        "\u0627\u0644\u0627\u0642\u062a\u0635\u0627\u062f",
+        "\u05db\u05dc\u05db\u05dc\u05d4 \u200f(2024)",
+        "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645",
+        "\U0001F468\u200D\U0001F469\u200D\U0001F467 \U0001F44D\U0001F3FD",
+        "e\u0301 n\u0303",
+    ):
+        assert clean_text(text) == text
+
+
+def test_clean_text_limit_counts_what_is_left_after_stripping():
+    # Twelve visible characters; the escapes must not eat into the limit.
+    text = f"{ESC}[31m" * 40 + "Week 3 notes"
+    assert clean_text(text, limit=12) == "Week 3 notes"
+
+
+def test_plain_text_strips_controls_and_changes_nothing_else():
+    assert plain_text("ECON101") == "ECON101"
+    assert plain_text(None) == ""
+    # Entities, markup and spacing stay: these fields are matched against
+    # what Moodle sent, not rewritten for display.
+    assert plain_text("A&amp;B  <b>c</b>") == "A&amp;B  <b>c</b>"
+    assert plain_text(f"ECON{ESC}[8m101{ESC}[0m") == "ECON101"
+    assert plain_text("week3-\u202efdp.exe") == "week3-fdp.exe"
+
+
+def test_course_record_carries_no_control_sequences():
+    record = course_record({
+        "id": 42,
+        "shortname": f"ECON101{_HOSTILE}",
+        "fullname": f"Economics{_HOSTILE} 101",
+    })
+    _assert_inert(record)
+    assert record["shortname"] == "ECON101"
+    assert record["fullname"] == "Economics 101"
+
+
+def test_course_contents_records_carry_no_control_sequences():
+    section = course_section_record(
+        section_id=1,
+        section_num=3,
+        section_name=f"Week 3{_HOSTILE}",
+        summary=f"Elasticity{_HOSTILE}",
+        modules=[
+            course_module_record(
+                module_id=7,
+                module_name=f"Slides{_HOSTILE}",
+                module_type=f"resource{_HOSTILE}",
+                view_url=f"https://moodle.example.com/mod/resource/view.php{_HOSTILE}",
+                files=[
+                    course_module_file_record(
+                        file_name=f"week3{_HOSTILE}.pdf",
+                        mime_type=f"application/pdf{_HOSTILE}",
+                        dedupe_key="7:week3.pdf",
+                    ),
+                ],
+            ),
+        ],
+    )
+    _assert_inert(section)
+    module = section["modules"][0]
+    assert module["module_type"] == "resource"
+    assert module["view_url"] == "https://moodle.example.com/mod/resource/view.php"
+    assert module["files"][0]["file_name"] == "week3.pdf"
+    assert module["files"][0]["mime_type"] == "application/pdf"
+
+
+def test_every_other_record_carries_no_control_sequences():
+    records = [
+        assignment_record(
+            course_id=1,
+            course_shortname=f"ECON101{_HOSTILE}",
+            assignment={"id": 1, "name": f"Essay{_HOSTILE}"},
+            submission_status=f"submitted{_HOSTILE}",
+            view_url=f"https://moodle.example.com/mod/assign/view.php{_HOSTILE}",
+        ),
+        grade_record(
+            course_id=1,
+            course_shortname=f"ECON101{_HOSTILE}",
+            item_id=1,
+            item_name=f"Quiz{_HOSTILE}",
+            category=f"Coursework{_HOSTILE}",
+            grade_raw=f"7{_HOSTILE}",
+            grade_display=f"7.00{_HOSTILE}",
+            range_text=f"0-10{_HOSTILE}",
+            feedback=f"Good{_HOSTILE}",
+        ),
+        forum_discussion_record(
+            course_id=1,
+            forum_id=2,
+            forum_name=f"News{_HOSTILE}",
+            discussion_id=3,
+            name=f"Welcome{_HOSTILE}",
+            author=f"A Lecturer{_HOSTILE}",
+            view_url=f"https://moodle.example.com/mod/forum/discuss.php{_HOSTILE}",
+        ),
+        notification_record(
+            notification_id=1,
+            notification_type=f"notification{_HOSTILE}",
+            subject=f"Graded{_HOSTILE}",
+            body=f"Your work was graded{_HOSTILE}",
+            sender=f"A Lecturer{_HOSTILE}",
+            view_url=f"https://moodle.example.com/message/index.php{_HOSTILE}",
+        ),
+        change_record(
+            kind="grade",
+            title=f"Quiz graded{_HOSTILE}",
+            detected_at=_TS,
+            course_shortname=f"ECON101{_HOSTILE}",
+        ),
+    ]
+    for record in records:
+        _assert_inert(record)
+    assert records[0]["course_shortname"] == "ECON101"
+    assert records[0]["submission_status"] == "submitted"
+    assert records[1]["course_shortname"] == "ECON101"
+    assert records[3]["type"] == "notification"
+    assert records[4]["course_shortname"] == "ECON101"
+
+
+def test_view_url_is_stripped_before_it_is_checked_for_a_credential():
+    # A control character in the middle of the parameter name hides it
+    # from the credential check. Stripping afterwards would put the name
+    # back together with the value still attached.
+    record = notification_record(
+        notification_id=1,
+        notification_type="notification",
+        subject="Graded",
+        view_url="https://moodle.example.com/x.php?id=1&to\x00ken=SECRETVALUE1234",
+    )
+    assert "SECRETVALUE1234" not in record["view_url"]
+    _assert_inert(record)
