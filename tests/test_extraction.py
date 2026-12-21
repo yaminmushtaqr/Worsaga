@@ -868,6 +868,28 @@ class TestExtractFileText:
         assert result["pages"][0]["text"] == "Some study notes."
         assert _SECRET[1:] not in result["filename"]
 
+    @pytest.mark.parametrize(
+        ("name", "shown"),
+        [
+            # With nothing to strip it is still made fit to leave, which
+            # keeps a name already struck in place whole.
+            (f"notes-{_SECRET}.txt", "notes-***.txt"),
+            ("lexer_token=***.txt", "lexer_token=***.txt"),
+            ("x%3Fwstoken%3D***.txt", "x%3Fwstoken%3D***.txt"),
+            ("week3.pdf", "week3.pdf"),
+        ],
+        ids=["the secret", "struck", "struck behind escapes", "ordinary"],
+    )
+    def test_a_name_with_nothing_to_strip_is_echoed_fit_to_leave(
+        self, name, shown,
+    ):
+        from worsaga.redact import remember_secret
+
+        remember_secret(_SECRET)
+        result = extract_file_structured(b"Some study notes.", name)
+        assert result["filename"] == shown
+        assert result["file_type"] == name.rpartition(".")[2]
+
     def test_raw_text_has_no_control_sequences(self):
         # Boilerplate cleaning is off by default here. Stripping what a
         # terminal obeys is not part of it and cannot be switched off.

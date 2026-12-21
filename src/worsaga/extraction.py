@@ -712,25 +712,6 @@ def _pdf_structured_pages(data: bytes) -> tuple[list[dict], list[str]]:
     return pages, warnings
 
 
-def _shown_name(filename: object) -> str:
-    """Return a file name as the result may echo it.
-
-    A name with something to strip is redacted on both sides of the
-    stripping (:func:`worsaga.redact.fit_to_leave`), or an escape in it
-    could take the first character of a secret and leave the rest where
-    nothing recognises it. A name with nothing to strip is returned as
-    given: it is the name a listing gives the file, in which a credential
-    is already struck in place with the extension kept after it
-    (``lexer_token=***.txt``), and redacting that again would read the
-    marker and the extension as the parameter's value and drop both. It
-    is redacted where everything else is, on its way out.
-    """
-    name = str(filename)
-    if strip_control_sequences(name) is name:
-        return name
-    return fit_to_leave(name)
-
-
 def extract_file_structured(
     data: bytes,
     filename: str,
@@ -768,9 +749,13 @@ def extract_file_structured(
     # Which extractor reads the file is decided on the name as it was
     # given (routing_extension strips it for that purpose and nothing
     # else). The name is also echoed back and its extension quoted in a
-    # warning, and those are made fit to be shown separately.
+    # warning, and those are made fit to be shown separately: redacted
+    # on both sides of the stripping, or an escape in the name could take
+    # the first character of a secret and leave the rest where nothing
+    # recognises it. A name a listing struck in place, extension kept
+    # (``lexer_token=***.txt``), comes through that whole.
     ext = routing_extension(filename)
-    shown = _shown_name(filename)
+    shown = fit_to_leave(str(filename))
     shown_ext = ext if ext in _EXTRACTORS else routing_extension(shown)
     result: dict = {
         "filename": shown,
