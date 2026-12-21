@@ -83,3 +83,54 @@ def test_accepts_prefetched_courses_without_calling_client():
     courses = [{"id": 7, "shortname": "PSY110", "fullname": "Psychology"}]
     assert resolve_course_id(client, "PSY110", courses=courses) == 7
     client.get_courses.assert_not_called()
+
+
+# ── A code as it is shown ────────────────────────────────────────
+
+_OVERRIDE = "\u202e"
+_COLOUR = "\x1b[31m"
+
+
+def _named(*pairs):
+    return [{"id": cid, "shortname": name} for cid, name in pairs]
+
+
+@pytest.mark.parametrize("hidden", [_OVERRIDE, _COLOUR, "\x9b0m", "\ufeff"])
+def test_a_code_resolves_as_the_listing_shows_it(hidden):
+    # The listing strips the code; the comparison used the raw spelling,
+    # so what was on screen was reported as not found.
+    courses = _named((7, f"AB{hidden}123"), (8, "CC303"))
+    assert resolve_course_id(None, "AB123", courses=courses) == 7
+    assert resolve_course_id(None, "ab123", courses=courses) == 7
+    # A caller pasting back the raw spelling is understood too.
+    assert resolve_course_id(None, f"AB{hidden}123", courses=courses) == 7
+
+
+def test_two_courses_shown_under_one_code_are_ambiguous_with_their_ids():
+    # It used to select the second course, the one really called AB123.
+    courses = _named((7, f"AB{_OVERRIDE}123"), (9, "AB123"), (8, "CC303"))
+    with pytest.raises(CourseAmbiguousError) as exc_info:
+        resolve_course_id(None, "AB123", courses=courses)
+    assert sorted(c["id"] for c in exc_info.value.candidates) == [7, 9]
+    message = str(exc_info.value)
+    assert "(id 7)" in message and "(id 9)" in message
+    assert _OVERRIDE not in message
+    # The numeric id still selects either of them.
+    assert resolve_course_id(None, 7, courses=courses) == 7
+    assert resolve_course_id(None, "9", courses=courses) == 9
+
+
+def test_a_prefix_is_matched_against_the_shown_code():
+    courses = _named((7, f"ECON{_COLOUR}101_2526"), (8, "CC303"))
+    assert resolve_course_id(None, "ECON101", courses=courses) == 7
+
+
+def test_messages_name_codes_without_control_sequences():
+    courses = _named((7, f"ECON{_COLOUR}101_A"), (9, f"ECON101{_OVERRIDE}_B"))
+    with pytest.raises(CourseAmbiguousError) as exc_info:
+        resolve_course_id(None, "ECON101", courses=courses)
+    assert "\x1b" not in str(exc_info.value) and _OVERRIDE not in str(exc_info.value)
+    with pytest.raises(CourseResolutionError) as exc_info:
+        resolve_course_id(None, "ZZ999", courses=courses)
+    assert "\x1b" not in str(exc_info.value) and _OVERRIDE not in str(exc_info.value)
+    assert "ECON101_A" in str(exc_info.value)

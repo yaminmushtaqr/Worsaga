@@ -20,6 +20,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from worsaga.controls import strip_control_sequences
+
 
 class CourseResolutionError(ValueError):
     """Raised when a course identifier cannot be resolved to one course."""
@@ -44,10 +46,25 @@ class CourseAmbiguousError(CourseResolutionError):
         self.candidates = candidates
         if message is None:
             shortnames = ", ".join(
-                sorted(str(c.get("shortname", "?")) for c in candidates)
+                sorted(
+                    strip_control_sequences(str(c.get("shortname", "?")))
+                    for c in candidates
+                )
             )
             message = f"'{query}' is ambiguous - matches: {shortnames}"
         super().__init__(message)
+
+
+def _shown_code(course: dict[str, Any]) -> str:
+    """Return a course's short code as every listing shows it.
+
+    A listing strips control sequences and the characters that reorder or
+    hide text from a short code, so that is the spelling a person reads
+    and an agent is handed. Resolution has to compare the same spelling:
+    comparing what Moodle sent meant the code on screen was "not found",
+    or, worse, selected a different course that really had that name.
+    """
+    return strip_control_sequences(str(course.get("shortname", "")))
 
 
 def _prefix_base(shortname: str) -> str:
@@ -124,17 +141,33 @@ def resolve_course_id(
 
     if courses is None:
         courses = client.get_courses()
-    needle = text.lower()
+    needle = strip_control_sequences(text).strip().lower()
 
-    # 1. Exact short-code match (case-insensitive) always wins.
+    # 1. Exact short-code match (case-insensitive) always wins - unless
+    # more than one course is shown under that code, which only happens
+    # when two codes differ in nothing but characters nobody can see. No
+    # choice between them is right, so the caller is given both ids.
+    exact: dict[Any, dict[str, Any]] = {}
     for course in courses:
-        if str(course.get("shortname", "")).lower() == needle:
-            return course["id"]
+        if _shown_code(course).lower() == needle:
+            exact.setdefault(course["id"], course)
+    if len(exact) == 1:
+        return next(iter(exact))
+    if len(exact) > 1:
+        listed = ", ".join(
+            f"{_shown_code(course)} (id {course_id})"
+            for course_id, course in exact.items()
+        )
+        raise CourseAmbiguousError(
+            text, list(exact.values()),
+            f"'{text}' is the short code of more than one course: {listed}. "
+            "Use the numeric id.",
+        )
 
     # 2. Unambiguous prefix match against the short-code stem.
     prefix_matches: list[dict[str, Any]] = []
     for course in courses:
-        shortname = str(course.get("shortname", "")).lower()
+        shortname = _shown_code(course).lower()
         base = _prefix_base(shortname)
         if needle == base:
             prefix_matches.append(course)
@@ -157,7 +190,7 @@ def resolve_course_id(
     if len(prefix_matches) > 1:
         raise CourseAmbiguousError(text, prefix_matches)
 
-    available = ", ".join(sorted(str(c.get("shortname", "?")) for c in courses))
+    available = ", ".join(sorted(_shown_code(c) or "?" for c in courses))
     raise CourseResolutionError(
         f"no enrolled course matching '{text}'.\n"
         f"Available short-codes: {available}"
