@@ -1364,6 +1364,61 @@ class TestStoresThisBuildCannotRead:
         assert not default_index_path().exists()
         assert "whose data it holds could not be determined" in " ".join(out.split())
 
+    @pytest.mark.parametrize("store", ["cache", "index"])
+    def test_one_damaged_beyond_its_schema_is_damaged_too(self, store, capsys):
+        """Its tables are listed and its version read; its rows are not.
+
+        That is a damaged store of Worsaga's own, which --all-accounts
+        removes whole, and not one that could not be reached at all.
+        """
+        if store == "cache":
+            _fill_cache(SITE, MINE, 3)
+            path = default_cache_path()
+        else:
+            _fill_index(SITE, MINE, 2)
+            path = default_index_path()
+        _damage_data_pages(path)
+        before = path.read_bytes()
+
+        code, out, _ = _run(["purge", f"--{store}", "--yes"], capsys)
+
+        assert code == 1
+        assert path.read_bytes() == before
+        assert "--all-accounts removes the file whole" in " ".join(out.split())
+
+        code, out, _ = _run(
+            ["purge", f"--{store}", "--all-accounts", "--yes"], capsys,
+        )
+
+        assert code == 0
+        assert not path.exists()
+        assert "whose data it holds could not be determined" in " ".join(out.split())
+
+
+def _damage_data_pages(path):
+    """Overwrite the first page of every table and index Worsaga reads rows from.
+
+    The schema, the version marker and the full-text table's own
+    configuration (which describing its columns reads) stay readable; no
+    row is.
+    """
+    conn = sqlite3.connect(path)
+    try:
+        page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+        roots = [
+            root for (root,) in conn.execute(
+                "SELECT rootpage FROM sqlite_master WHERE rootpage > 1"
+                " AND tbl_name != 'meta' AND tbl_name NOT LIKE 'pages%'"
+            )
+        ]
+    finally:
+        conn.close()
+    assert roots
+    with open(path, "r+b") as handle:
+        for root in roots:
+            handle.seek((root - 1) * page_size)
+            handle.write(b"\xff" * page_size)
+
 
 class TestAStoreOverrideThatIsALink:
     """Overrides are resolved; the link is seen in the name that was given."""

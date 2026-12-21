@@ -1612,6 +1612,7 @@ def _count_read_only(
             f"the store at {path} could not be read: {reason}",
             reason=reason,
             needs_writable_open=_needs_writable_open(exc),
+            damaged=_is_damage(exc),
         ) from exc
 
 
