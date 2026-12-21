@@ -264,7 +264,10 @@ jobs:
       # scripts/mcp_smoke.py fails unless the module it imported sits in
       # the virtual environment's own site-packages, and PYTHONPATH is
       # cleared first for the same reason: a value pointing at src/ would
-      # answer every question from the checkout.
+      # answer every question from the checkout. It then starts the
+      # environment's own worsaga-mcp as a host would, over stdio, in demo
+      # mode with every store in a temporary folder, and fails unless it
+      # completes an initialize and a tool call.
       - name: Smoke-test wheel install
         shell: bash
         run: |

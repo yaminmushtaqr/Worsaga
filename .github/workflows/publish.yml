@@ -114,7 +114,9 @@ jobs:
       # The tests above run against the source tree. This runs the MCP
       # server out of the wheel, in a virtual environment that has nothing
       # else in it, because the dependency that can be right in the
-      # repository and wrong in the artifact is the mcp extra itself.
+      # repository and wrong in the artifact is the mcp extra itself. The
+      # script starts the environment's own worsaga-mcp over stdio, as a
+      # host does, and has it answer an initialize and a tool call.
       # PYTHONPATH is cleared for the same reason the script checks where
       # it imported from: a value pointing at src/ would test the checkout
       # from inside the smoke environment and pass.
