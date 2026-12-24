@@ -2044,6 +2044,29 @@ _SCANNER = (
 )
 
 
+@pytest.mark.parametrize("name", _ALL)
+def test_no_script_needs_a_newer_bash_than_macos_has(name):
+    """macOS ships bash 3.2, and these scripts are run there too.
+
+    Some in the macOS jobs, and the rest by this suite, which runs the
+    steps themselves on whatever system it is on. Changing case inside an
+    expansion, mapfile, associative arrays and the rest came with bash 4;
+    Linux and Windows have it, so such a line fails on a Mac alone.
+    """
+    newer = re.compile(
+        r"\$\{\w+(?:\[[^]]*\])?(?:\^\^?|,,?|@[A-Za-z])[^}]*\}"
+        r"|\b(?:mapfile|readarray|coproc)\b|\b(?:declare|local|typeset)\s+-\w*[Anlu]"
+        r"|\|&|&>>"
+    )
+    assert newer.search('commit="${commit,,}"') and newer.search("declare -A seen")
+    assert not newer.search('"${1//0/}" "${counted:-an unknown, or no} number"')
+
+    assert [
+        line for job in _jobs(name) for line in _commands(name, job)
+        if newer.search(line)
+    ] == []
+
+
 class TestTheSecretScan:
     NAME = "secret-scan.yml"
 
