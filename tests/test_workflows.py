@@ -2025,6 +2025,7 @@ _SCANNER = (
     '  case "$argument" in\n'
     "    --log-opts=*) options=${argument#--log-opts=} ;;\n"
     '    --report-template=*) cp "${argument#--report-template=}" "$SEEN/template" ;;\n'
+    '    --gitleaks-ignore-path=*) cp "${argument#--gitleaks-ignore-path=}" "$SEEN/known" ;;\n'
     "  esac\n"
     "done\n"
     'git log -p -U0 $options > "$SEEN/patches"\n'
@@ -2076,8 +2077,17 @@ class TestTheSecretScan:
             path for path, _, _, _ in _scalars(text) if path[:1] == ("on",)
         ] == []
 
-    def _scan(self, bash, tmp_path, repo, **event) -> subprocess.CompletedProcess:
-        """Run the scan step in *repo*; what the scanner saw is in ``seen``."""
+    def _scan(
+        self, bash, tmp_path, repo, listed=None, **event,
+    ) -> subprocess.CompletedProcess:
+        """Run the scan step in *repo*; what the scanner saw is in ``seen``.
+
+        *listed* takes the place of the findings the step has written down.
+        """
+        script = self._step("gitleaks git")[("run",)]
+        if listed is not None:
+            before, _, after = self._known(script)
+            script = before + "".join(f"{entry}\n" for entry in listed) + after
         seen = tmp_path / "seen"
         seen.mkdir()
         runner = tmp_path / "runner"
@@ -2091,9 +2101,15 @@ class TestTheSecretScan:
             **event,
         }
         return _run_step(
-            bash, self._step("gitleaks git")[("run",)], tmp_path, repo, env,
-            gitleaks=_SCANNER,
+            bash, script, tmp_path, repo, env, gitleaks=_SCANNER,
         )
+
+    @staticmethod
+    def _known(script: str) -> tuple[str, list[str], str]:
+        """The step's script around its list of known findings, and the list."""
+        found = re.search(r"(?s)\A(.*<<'KNOWN'\n)(.*?)(KNOWN\n.*)\Z", script)
+        assert found and script.count("KNOWN") == 2
+        return found[1], found[2].splitlines(), found[3]
 
     def _scanned(self, bash, tmp_path, repo, **event) -> tuple[set[str], list[str]]:
         result = self._scan(bash, tmp_path, repo, **event)
@@ -2369,7 +2385,9 @@ class TestTheSecretScan:
 
         assert [
             argument for argument in arguments
-            if not argument.startswith(("--log-opts=", "--report-template="))
+            if not argument.startswith((
+                "--log-opts=", "--report-template=", "--gitleaks-ignore-path=",
+            ))
         ] == [
             "git", "--redact", "--no-banner", "--no-color",
             "--ignore-gitleaks-allow",
@@ -2418,6 +2436,80 @@ class TestTheSecretScan:
         assert clean.returncode == 0, clean.stderr
         assert brought.returncode != 0
         assert name in brought.stderr
+
+    def test_each_known_finding_is_one_line_of_one_commit_in_the_tests(self):
+        """Nothing wider: no whole file, rule or commit is passed over.
+
+        The commit id is in upper case because the release audit reads a
+        long lower-case hex run in a tracked file as a leaked token.
+        """
+        _, listed, _ = self._known(self._step("gitleaks git")[("run",)])
+
+        assert len(listed) == len(set(listed)) == 18
+        for entry in listed:
+            assert re.fullmatch(
+                r"[0-9A-F]{40}:tests/test_\w+\.py:generic-api-key:[1-9]\d*", entry,
+            ), entry
+
+    @pytest.mark.parametrize(
+        ("event", "excused"),
+        [
+            pytest.param({"PUSH_BEFORE": "0" * 40}, {"on-main"}, id="new-tag-or-branch"),
+            pytest.param({}, set(), id="push-with-a-start"),
+            pytest.param(
+                {"EVENT_NAME": "pull_request"}, set(), id="pull-request",
+            ),
+        ],
+    )
+    def test_a_known_finding_is_passed_over_only_in_all_of_history_and_on_main(
+        self, bash, tmp_path, event, excused,
+    ):
+        """A change must not be able to excuse what it brings.
+
+        The list travels with the change, like the rest of the workflow.
+        So it counts for nothing where the scan has a start, and where it
+        has none an entry counts only for a commit main already has.
+        """
+        repo = tmp_path / "repo"
+        commits = _history(repo)
+        entries = {
+            "on-main": f"{commits['base'][0].upper()}:tests/test_a.py:generic-api-key:3",
+            "proposed": f"{commits['tip'][0].upper()}:tests/test_a.py:generic-api-key:3",
+            "nowhere": f"{'A' * 40}:tests/test_a.py:generic-api-key:3",
+        }
+        subprocess.run(
+            ["git", "update-ref", "refs/remotes/origin/main", commits["base"][0]],
+            cwd=repo, check=True, capture_output=True,
+        )
+
+        result = self._scan(
+            bash, tmp_path, repo, listed=entries.values(), **{
+                "EVENT_NAME": "push",
+                "PUSH_BEFORE": commits["base"][0], "PUSH_AFTER": commits["tip"][0],
+                "PR_BASE": commits["base"][0], "PR_HEAD": commits["tip"][0],
+                **event,
+            },
+        )
+
+        assert result.returncode == 0, result.stderr
+        # Handed over as the scanner writes a finding: in lower case.
+        assert (tmp_path / "seen" / "known").read_text().splitlines() == [
+            f"{commits['base'][0]}:tests/test_a.py:generic-api-key:3"
+            for name in entries if name in excused
+        ]
+
+    def test_with_no_main_to_ask_nothing_is_passed_over(self, bash, tmp_path):
+        repo = tmp_path / "repo"
+        commits = _history(repo)
+
+        result = self._scan(
+            bash, tmp_path, repo,
+            listed=[f"{commits['base'][0].upper()}:tests/test_a.py:generic-api-key:3"],
+            EVENT_NAME="push", PUSH_BEFORE="0" * 40, PUSH_AFTER=commits["tip"][0],
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert (tmp_path / "seen" / "known").read_text() == ""
 
     def test_every_commit_of_a_push_is_scanned(self, bash, tmp_path):
         commits = _history(tmp_path / "repo")

@@ -344,7 +344,9 @@ changes what a script or an MCP host sees.
   tags pushed at once, tags on commits from before the scan existed). It
   reads what merge commits add and files a `.gitattributes` in the change
   would hide, refuses scanner settings that arrive with the change, and
-  fails when it could not read every commit.
+  fails when it could not read every commit. Eighteen made-up tokens in
+  the history of the tests are listed one by one, and passed over only
+  where a new tag or branch makes it read all of history.
 - The release audit refuses an sdist or wheel holding anything beyond its
   members and fails wherever it could not read; the publishing workflow
   stores the digest manifest straight after the audit, runs its tests on
