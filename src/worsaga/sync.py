@@ -151,7 +151,7 @@ from worsaga.grademeta import (
 )
 from worsaga.grades import collect_grades
 from worsaga.materials import extract_materials, strip_file_urls
-from worsaga.models import change_record
+from worsaga.models import change_record, clean_text
 from worsaga.principal import canonical_origin, known_principal, scope_key
 from worsaga.synclock import SyncLock
 from worsaga.syncstate import (
@@ -472,6 +472,7 @@ class _Category:
         scope_fn: Callable[[dict[str, Any]], Any] | None = None,
         new_item_is_change: Callable[[dict[str, Any]], bool] = lambda payload: True,
         prepare_fn: Callable[..., dict[str, Any]] | None = None,
+        restate_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ):
         self.name = name
         self.fingerprint_fields = fingerprint_fields
@@ -491,6 +492,18 @@ class _Category:
         self.scope_fn = scope_fn
         self.new_item_is_change = new_item_is_change
         self.prepare_fn = prepare_fn
+        self.restate_fn = restate_fn
+
+    def restated(self, before: dict[str, Any] | None) -> dict[str, Any] | None:
+        """Return a stored payload spelt the way this version spells it.
+
+        For a field Worsaga has come to write differently while Moodle
+        says the same. Compared as it was stored, every such item would
+        be reported as updated on the first sync after upgrading.
+        """
+        if before is None or self.restate_fn is None:
+            return before
+        return self.restate_fn(before)
 
     def prepare(
         self, payload: dict[str, Any], *, store_feedback: bool,
@@ -581,6 +594,35 @@ class _Category:
         return {field: payload.get(field) for field in self.diff_fields}
 
 
+def _restate_file(payload: dict[str, Any]) -> dict[str, Any]:
+    """Return a stored file with its names as a course page shows them.
+
+    They used to be kept as Moodle sends them, with "&" as "&amp;".
+    """
+    return {
+        **payload,
+        **{
+            field: clean_text(payload[field])
+            for field in ("module_name", "section_name")
+            if isinstance(payload.get(field), str)
+        },
+    }
+
+
+def _file_title(payload: dict[str, Any]) -> str:
+    """Return what a change to a file is called.
+
+    Its name, except where Moodle made the name up: the text of a page or
+    a book chapter is a file called ``index.html``, whichever one it is,
+    and a link's is made from its address. Those go by their activity.
+    """
+    file_name = str(payload.get("file_name") or "")
+    module_name = str(payload.get("module_name") or "")
+    if file_name.lower() == "index.html" or payload.get("module_type") == "url":
+        return module_name or file_name
+    return file_name or module_name
+
+
 _CATEGORIES = {
     "deadlines": _Category(
         "deadlines",
@@ -599,7 +641,8 @@ _CATEGORIES = {
         new_kind="new_file",
         updated_kind="file_updated",
         key_fn=lambda m: f"{m.get('course_id')}:{m.get('dedupe_key')}",
-        title_fn=lambda m: str(m.get("file_name") or m.get("module_name") or ""),
+        title_fn=_file_title,
+        restate_fn=_restate_file,
         course_fn=lambda m: (m.get("course_id"), str(m.get("course_shortname", ""))),
     ),
     "grades": _Category(
@@ -1651,11 +1694,19 @@ def _run_sync_locked(
                         adopted_count += 1
                 elif old is not None and old["fingerprint"] != fingerprint:
                     state = spec.fingerprint_state(old["fingerprint"])
-                    if state == "current":
+                    before = spec.restated(_stored_record(old))
+                    if (
+                        before is not None and spec.restate_fn is not None
+                        and spec.fingerprint(before) == fingerprint
+                    ):
+                        # Moodle changed nothing: the row was written by
+                        # a Worsaga that spelt the same names differently.
+                        migrated_count += 1
+                    elif state == "current":
                         updated_count += 1
                         change = _build_change(
                             spec, spec.updated_kind, payload,
-                            before=_stored_record(old),
+                            before=before,
                             detected_at=started_at,
                         )
                     elif state == "legacy":
@@ -1673,11 +1724,11 @@ def _run_sync_locked(
                         # really did move is reported on this run as well.
                         # Migration and a real change are not alternatives.
                         migrated_count += 1
-                        if spec.migration_changed(_stored_record(old), payload):
+                        if spec.migration_changed(before, payload):
                             updated_count += 1
                             change = _build_change(
                                 spec, spec.updated_kind, payload,
-                                before=_stored_record(old),
+                                before=before,
                                 detected_at=started_at,
                             )
                     else:

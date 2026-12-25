@@ -16,7 +16,13 @@ import re
 from pathlib import PurePosixPath
 
 from worsaga.extraction import FILE_PRIORITY
-from worsaga.materials import listed_file_name
+from worsaga.materials import (
+    extract_week_number,
+    listed_file_name,
+    name_contains,
+    names_week,
+    shown_name,
+)
 from worsaga.redact import cut_to_leave
 
 
@@ -72,14 +78,14 @@ class WeekNotFoundError(ValueError):
 
 
 def section_names(sections: list[dict]) -> list[str]:
-    """Return the non-empty section names in course order.
+    """Return the non-empty section names, as shown, in course order.
 
     Used to build the ``available_sections`` recovery list shown when a
     week query matches nothing.
     """
     names: list[str] = []
     for section in sections:
-        name = str(section.get("name") or "").strip()
+        name = shown_name(section)
         if name:
             names.append(name)
     return names
@@ -96,12 +102,6 @@ READING_WEEK_KW = (
 )
 EXAM_KW = ("exam", "examination", "final exam", "assessment period")
 REVISION_KW = ("revision", "review week", "recap", "review session")
-
-# Keywords that suggest a section contains teaching materials
-_MATERIAL_SECTION_KW = (
-    "lecture", "seminar", "session", "topic", "week", "materials",
-    "readings", "recordings", "slides", "class", "content",
-)
 
 
 # ── Section type detection ───────────────────────────────────────
@@ -123,6 +123,26 @@ def classify_section(name: str) -> str:
 
 # ── Section scoring ──────────────────────────────────────────────
 
+_MONTHS = (
+    "january|february|march|april|may|june|july|august|september|october|"
+    "november|december|jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec"
+)
+
+#: A section numbered at the head of its name: "7. Topic", "7 - Topic". Not
+#: "10 October - 16 October", which is what Moodle calls the sections of a
+#: course laid out by dates.
+_LEADING_NUMBER_RE = re.compile(
+    rf"0*(\d{{1,2}})(?!\d)(?!(?:st|nd|rd|th)?\s+(?:{_MONTHS})\b)[.\s\-:)]+",
+    re.IGNORECASE,
+)
+
+
+def _leading_number(name: str) -> int | None:
+    """Return the number a section's name opens with, or None."""
+    found = _LEADING_NUMBER_RE.match(name.strip())
+    return int(found.group(1)) if found else None
+
+
 def score_section_match(name: str, week: int) -> tuple[int, str]:
     """Score how well a section name matches the target *week*.
 
@@ -130,32 +150,36 @@ def score_section_match(name: str, week: int) -> tuple[int, str]:
     ``score > 0`` means a match; higher is better.
     ``section_type`` is one of ``'normal'``, ``'reading'``, ``'exam'``,
     ``'revision'``, or ``'general'``.
+
+    The number has to be given *as* a week: after one of the words that
+    label a section, or at the head of the name. A number that is merely
+    in it (the year of an exam, the day of a deadline) names no week.
     """
     name_lower = name.lower().strip()
-
-    # Detect special week types
     stype = classify_section(name)
-    if stype != "normal":
-        if re.search(rf"\b{week}\b", name_lower):
-            return (50, stype)
-        return (0, stype)
 
     # Check numbered heading patterns: "Week 7", "Lecture 7:", etc.
+    score = 0
     priority_map = {
-        "week": 100, "lecture": 95, "seminar": 90,
+        "week": 100, "wk": 100, "lecture": 95, "seminar": 90,
         "session": 85, "class": 80, "topic": 75,
     }
     for keyword, base_score in priority_map.items():
-        pattern = re.compile(rf"\b{keyword}\s+{week}\b", re.IGNORECASE)
-        if pattern.search(name):
-            return (base_score, "normal")
+        if re.search(rf"\b{keyword}\s*0*{week}\b", name_lower):
+            score = base_score
+            break
+    else:
+        if names_week(name, week):
+            # One of the several weeks a section says it holds.
+            score = 72
+        else:
+            # Leading section number: "7. Topic Name" or "7 - Topic Name"
+            if _leading_number(name) == week:
+                score = 70
 
-    # Check leading section number: "7. Topic Name" or "7 - Topic Name"
-    num_match = re.match(r"^(\d+)[.\s\-:]+", name_lower)
-    if num_match and int(num_match.group(1)) == week:
-        return (70, "normal")
-
-    return (0, "general")
+    if stype != "normal":
+        return (50 if score else 0, stype)
+    return (score, "normal") if score else (0, "general")
 
 
 # ── Downloadable file discovery ──────────────────────────────────
@@ -226,20 +250,57 @@ def get_downloadable_files(
 
 # ── Best-section finder ─────────────────────────────────────────
 
+def _week_between(sections: list[dict], week: int) -> dict | None:
+    """Return the special week that stands where *week* would, if one does.
+
+    A reading week is often called just that. Between the sections for
+    week 5 and week 7 it is week 6, and the order of the course says so.
+    Nothing less does: with only one neighbour, or two unnumbered special
+    sections side by side, which week it is would be a guess.
+    """
+    numbers: list[int | None] = []
+    for section in sections:
+        name = shown_name(section)
+        number = extract_week_number(name)
+        numbers.append(_leading_number(name) if number is None else number)
+    found: list[dict] = []
+    before: int | None = None
+    for index, section in enumerate(sections):
+        if numbers[index] is not None:
+            before = numbers[index]
+            continue
+        after = next((n for n in numbers[index + 1:] if n is not None), None)
+        if (
+            before == week - 1 and after == week + 1
+            and classify_section(shown_name(section)) != "normal"
+        ):
+            found.append(section)
+    return found[0] if len(found) == 1 else None
+
+
 def find_best_section(
     sections: list[dict],
     week: int | str,
 ) -> tuple[dict | None, str, str]:
-    """Find the best Moodle section for the given *week*.
+    """Find the Moodle section for the given *week*.
 
-    Returns ``(section, section_type, section_name)``.
+    Returns ``(section, section_type, section_name)``, the name as the
+    course page shows it.
 
     ``section_type`` is one of ``'normal'``, ``'reading'``, ``'exam'``,
-    ``'revision'``, ``'fallback'``, or ``'general'`` (nothing found).
+    ``'revision'``, or ``'general'`` (nothing found).
 
     *week* may be an ``int``, a numeric string (``"3"``), or a name
     substring (``"revision"``).  Numeric values use scored matching;
     non-numeric strings fall back to case-insensitive substring search.
+
+    Only a section that says it is that week is returned, or a special
+    week that stands between its neighbours (:func:`_week_between`).
+    Another week's section used to be, or the one with the most files in
+    it, and its notes came back under the heading of a week the course
+    does not have. A section that matches and has no files is returned as
+    it is: an empty week is a valid answer, and another week's files are
+    not.
     """
     # Normalise: try to treat as int for the numeric path.
     week_int: int | None = None
@@ -251,103 +312,32 @@ def find_best_section(
         except (ValueError, TypeError):
             pass
 
-    # ── Non-numeric string path: substring match on section names ──
+    matches: list[tuple[int, dict]] = []
     if week_int is None:
-        needle = str(week).strip().lower()
-        matches: list[tuple[int, dict, str, str]] = []
+        needle = str(week).strip()
+        if needle:
+            matches = [(0, s) for s in sections if name_contains(s, needle)]
+    else:
         for section in sections:
-            name = section.get("name", "")
-            if needle in name.lower():
-                stype = classify_section(name)
-                modules = section.get("modules") or []
-                files = get_downloadable_files(modules) if modules else []
-                matches.append((len(files), section, stype, name))
-        if matches:
-            matches.sort(key=lambda x: -x[0])
-            _, section, stype, name = matches[0]
-            return (section, stype, name)
+            score, _ = score_section_match(shown_name(section), week_int)
+            if score > 0:
+                matches.append((score, section))
+        if not matches:
+            between = _week_between(sections, week_int)
+            if between is not None:
+                matches.append((0, between))
+    if not matches:
         return (None, "general", "")
 
-    # ── Numeric path: original scored matching ─────────────────────
-    scored: list[tuple[int, dict, str, str]] = []
-    special_sections: list[tuple[dict, str, str]] = []
-    material_candidates: list[tuple[int, dict, str]] = []
+    def _rank(match: tuple[int, dict]) -> tuple[bool, int, int]:
+        score, section = match
+        files = len(get_downloadable_files(section.get("modules") or []))
+        return (files > 0, score, files if week_int is None else 0)
 
-    for section in sections:
-        name = section.get("name", "")
-        name_lower = name.lower().strip()
-        modules = section.get("modules") or []
-        files = get_downloadable_files(modules) if modules else []
-
-        score, stype = score_section_match(name, week_int)
-        if score > 0:
-            scored.append((score, section, stype, name))
-        elif stype in ("reading", "exam", "revision"):
-            special_sections.append((section, stype, name))
-
-        if files:
-            heuristic = 0
-            if any(kw in name_lower for kw in _MATERIAL_SECTION_KW):
-                heuristic += 30
-
-            nums = [int(n) for n in re.findall(r"\b(\d{1,2})\b", name_lower)]
-            if nums:
-                heuristic += max(0, 20 - (min(abs(n - week_int) for n in nums) * 3))
-
-            sec_idx = section.get("section")
-            if isinstance(sec_idx, int):
-                heuristic += max(0, 15 - abs(sec_idx - week_int))
-
-            heuristic += min(len(files), MAX_FILES_PER_SECTION) * 4
-            material_candidates.append((heuristic, section, name))
-
-    scored.sort(key=lambda x: -x[0])
-
-    # Best direct matches that have files
-    for _, section, stype, name in scored:
-        if section.get("modules") and get_downloadable_files(section["modules"]):
-            return (section, stype, name)
-
-    # Best direct match is a special week — return even without files
-    if scored:
-        _, section, stype, name = scored[0]
-        if stype in ("reading", "exam", "revision"):
-            return (section, stype, name)
-
-    # Special week sections discovered outside strict week-number matching
-    if special_sections:
-        section, stype, name = special_sections[0]
-        return (section, stype, name)
-
-    # Adjacent week fallback
-    for adj_week in (week_int - 1, week_int + 1):
-        if adj_week < 1:
-            continue
-        for section in sections:
-            name = section.get("name", "")
-            adj_score, _ = score_section_match(name, adj_week)
-            if adj_score > 0 and section.get("modules"):
-                files = get_downloadable_files(section["modules"])
-                if files:
-                    return (section, "fallback", name)
-
-    # Last resort: most material-rich section
-    if material_candidates:
-        material_candidates.sort(key=lambda x: -x[0])
-        _, section, name = material_candidates[0]
-        return (section, "fallback", name)
-
-    # A section matched this week by name/number but has no downloadable
-    # files, and neither does any other section (a materials-free course).
-    # Return that matched-but-empty section rather than losing the match:
-    # an empty week is a valid state, and a genuine "no section matches"
-    # must stay the only case that yields ``None`` here so callers can
-    # treat it as an explicit failure.
-    if scored:
-        _, section, stype, name = scored[0]
-        return (section, stype, name)
-
-    return (None, "general", "")
+    # The first of the best, as the course orders them.
+    _, section = max(matches, key=_rank)
+    name = shown_name(section)
+    return (section, classify_section(name), name)
 
 
 # ── Module-level overview ────────────────────────────────────────

@@ -245,6 +245,24 @@ class TestConfigListsEveryLocation:
         assert names[0] == "autosync.json"
         assert [Path(name).suffix for name in names[1:]] == expected
 
+    def test_a_file_others_can_read_is_said_to_be(self, monkeypatch, capsys):
+        _fill_cache()
+        assert all(
+            "others_can_read" not in entry
+            for entry in _locations(capsys).values()
+        )
+        cache = str(default_cache_path())
+        monkeypatch.setattr(
+            purge.secureio, "others_can_read", lambda path: str(path) == cache,
+        )
+        shared = {
+            name for name, entry in _locations(capsys).items()
+            if entry.get("others_can_read")
+        }
+        assert shared == {"cache"}
+        _, out, _ = _run(["config"], capsys)
+        assert out.count("other accounts on this computer are allowed") == 1
+
     def test_human_output_shows_it_all(self, capsys):
         _fill_cache()
 

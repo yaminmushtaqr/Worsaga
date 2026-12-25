@@ -313,6 +313,11 @@ worsaga --json courses
 worsaga --json deadlines
 ```
 
+A command that reads and fails exits non-zero and prints
+`{"error": "...", "error_code": "..."}` in place of its answer, with a code
+such as `course_not_found`, `week_not_found`, `invalid_input`,
+`configuration`, `auth` or `network`.
+
 YAML output is optional. It needs the `yaml` extra, added the way this copy
 of Worsaga was installed, which `worsaga update` tells you. Installed with
 pip, run the command it gives with `"worsaga[mcp,yaml]"` in place of
@@ -587,9 +592,12 @@ directories, so a relative value would name two different places. A
 relative one is reported and ignored rather than guessed at.
 
 `extract` fetches the file into memory and returns structured per-page text
-(per-slide for PPTX) with light Markdown rendering — captions, learning
-objectives, and references are preserved by default (`--raw` skips that
-cleaning; terminal control sequences are removed from the text either way).
+(per-slide for PPTX) with light Markdown rendering. By default only lines
+that carry no content are left out — page numbers, bullets on their own,
+copyright lines, headers and footers repeated at the edge of most pages —
+and everything else, figures and tables included, is kept (`--raw` skips
+that cleaning; terminal control sequences are removed from the text either
+way).
 Pages dominated by images are flagged rather than silently empty. Nothing is
 written to disk.
 
@@ -634,6 +642,7 @@ changes.
 worsaga sync                     # sync and report changes
 worsaga changes --since 7d       # replay recorded changes (no network)
 worsaga changes --category grades
+worsaga changes --limit 0        # all of them, not the newest 500
 ```
 
 ### What gets collected
@@ -923,8 +932,9 @@ worsaga search-text tax --course ECON101 --limit 5
 ```
 
 `worsaga index` exits **1** when nothing could be indexed — the index
-refused the write, no account could be verified, or no course could be
-fetched, whether or not you named one — and 0 otherwise; a build that could
+refused the write, no account could be verified, no course has the `--week`
+you gave, or no course could be fetched, whether or not you named one — and
+0 otherwise; a build that could
 not read some courses prints its warnings and exits 0. With `--json` the
 same verdict is in the `outcome` field (`success`, `partial`, or `failed`,
 the last with a `failure_reason`).
@@ -1234,7 +1244,7 @@ platform-native data directory and `CONFIG` for the config directory:
 | Study packs | `DATA/downloads/` unless `--output` says otherwise | A week's extracted material as Markdown | Written only when you ask for one | `worsaga purge --downloads --yes`; one written with `--output` outside the downloads directory is yours to delete |
 | Auto-sync record | `DATA/autosync.json` | The scheduled command line and install metadata — never credentials | Only after `worsaga auto-sync install` | `worsaga auto-sync remove` |
 | Auto-sync registration | Task Scheduler (Windows), `~/Library/LaunchAgents/*.plist` (macOS), `~/.config/systemd/user/worsaga-autosync.{service,timer}` (Linux) | A command line that loads credentials the same way a manual run does | Only after `worsaga auto-sync install` | `worsaga auto-sync remove` |
-| First-use notice record | `DATA/notices.json` (`WORSAGA_STATE_DIR`) | Which sites have already seen the third-party-content notice | Written the first time a real site's forums, messages, or notifications are read | `worsaga purge --state --yes` |
+| First-use notice record | `DATA/notices.json` (`WORSAGA_STATE_DIR`) | Which sites have already seen the third-party-content notice, and which folders (as a digest) have been warned about because other accounts can read what is made in them | Written the first time a real site's forums, messages, or notifications are read, or such a folder is used | `worsaga purge --state --yes` |
 | Sync outcome and circuit state | `DATA/syncstate.json` | Per-site outcome, failure counts, failure class, circuit-breaker state | Written after each sync | `worsaga purge --state --yes` |
 | Rate-limit cooldown | `DATA/backpressure.json` | Per-origin backoff deadlines shared between processes | Written when a site asks for fewer requests | `worsaga purge --state --yes` |
 | Lock files | `DATA/cache.db.sync-*.lock`, `DATA/syncstate.lock`, `DATA/notices.lock` | Ownership tokens and liveness stamps; no course data | Held only while a sync or a state write runs | Removed with the store or records they guard |

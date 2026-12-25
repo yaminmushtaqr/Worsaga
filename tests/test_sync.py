@@ -1421,3 +1421,144 @@ class TestStoredRowsTheDiffCannotUse:
         result = run_sync(client, cache_path=cache_path)
         assert result["outcome"] == "success"
         assert result["categories"]["grades"]["synced"] is True
+
+
+class TestAFileActivitySavedAgain:
+    """A teacher who opens a file activity and saves it raises the number
+    in its files' links. Nothing about the files has changed."""
+
+    @staticmethod
+    def _link(client, revision, *, module="mod_resource", name="week1.pdf"):
+        record = client.contents[0]["modules"][0]["contents"][0]
+        record["fileurl"] = (
+            f"{SITE}/webservice/pluginfile.php/55/{module}/content/"
+            f"{revision}/{name}?forcedownload=1"
+        )
+        return record
+
+    @staticmethod
+    def _rows(cache_path):
+        conn = sqlite3.connect(cache_path)
+        try:
+            return conn.execute(
+                "SELECT item_key FROM items WHERE category = 'files'",
+            ).fetchall()
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        "module", ["mod_resource", "mod_folder", "mod_page", "mod_imscp"],
+    )
+    def test_is_not_a_new_file(self, cache_path, module):
+        client = _FakeClient()
+        self._link(client, 3, module=module)
+        run_sync(client, cache_path=cache_path)
+        self._link(client, 4, module=module)
+        assert run_sync(client, cache_path=cache_path)["changes"] == []
+
+    def test_a_file_replaced_is_updated_not_new(self, cache_path):
+        client = _FakeClient()
+        self._link(client, 3)
+        run_sync(client, cache_path=cache_path)
+        self._link(client, 4)["filesize"] = 999
+        changes = run_sync(client, cache_path=cache_path)["changes"]
+        assert [change["kind"] for change in changes] == ["file_updated"]
+
+    def test_rows_filed_with_the_number_are_the_same_files(
+        self, cache_path, monkeypatch,
+    ):
+        """What an upgrade finds: one row for each time it was saved."""
+        from worsaga import cache, materials
+
+        client = _FakeClient()
+        with monkeypatch.context() as before:
+            before.setattr(materials, "without_link_revision", lambda text: text)
+            before.setattr(cache, "without_link_revision", lambda text: text)
+            self._link(client, 3)
+            run_sync(client, cache_path=cache_path)
+            time.sleep(1.1)
+            self._link(client, 4)["filesize"] = 999
+            assert [
+                change["kind"]
+                for change in run_sync(client, cache_path=cache_path)["changes"]
+            ] == ["new_file"]
+        assert len(self._rows(cache_path)) == 2
+
+        self._link(client, 5)
+        after = run_sync(client, cache_path=cache_path)
+        # The newer of the two rows is the one the file is compared with.
+        assert after["changes"] == []
+        assert len(self._rows(cache_path)) == 1
+
+    def test_two_entries_of_a_database_stay_two_files(self):
+        from worsaga.cache import without_link_revision
+
+        links = [
+            f"{SITE}/pluginfile.php/55/mod_data/content/{entry}/photo.jpg"
+            for entry in (7, 8)
+        ]
+        assert [without_link_revision(link) for link in links] == links
+
+    @pytest.mark.parametrize("link", [
+        "https://moodle.example.com/webservice/pluginfile.php/55/mod_resource/content/{}/2/notes.pdf",
+        "https://moodle.example.com/pluginfile.php?file=%2F55%2Fmod_folder%2Fcontent%2F{}%2F2%2Fnotes.pdf",
+        "https://moodle.example.com/pluginfile.php?file=/55/mod_page/content/{}/2/notes.pdf",
+    ])
+    def test_only_the_revision_goes(self, link):
+        from worsaga.cache import without_link_revision
+
+        assert (
+            without_link_revision(link.format(3))
+            == without_link_revision(link.format(41))
+        )
+        # A folder in the file's own path, also a number, stays.
+        assert without_link_revision(link.format(3)) != without_link_revision(
+            link.replace("2/notes", "9/notes").replace("2%2Fnotes", "9%2Fnotes")
+            .format(3),
+        )
+
+
+class TestNamesSpeltDifferentlyByAnEarlierVersion:
+    def test_are_not_reported_as_updates(self, cache_path, monkeypatch):
+        """"Q&amp;A" is kept as "Q&A" now, and Moodle changed nothing."""
+        from worsaga import materials
+
+        client = _FakeClient()
+        client.contents[0]["name"] = "Week 1 &amp; 2"
+        client.contents[0]["modules"][0]["name"] = "Q&amp;A slides"
+        with monkeypatch.context() as before:
+            before.setattr(materials, "shown_name", lambda item: item.get("name"))
+            run_sync(client, cache_path=cache_path)
+        conn = sqlite3.connect(cache_path)
+        assert "Q&amp;A" in conn.execute(
+            "SELECT payload FROM items WHERE category = 'files'",
+        ).fetchone()[0]
+        conn.close()
+
+        after = run_sync(client, cache_path=cache_path)
+        assert after["changes"] == []
+        assert after["categories"]["files"]["migrated"] == 1
+        # And it is kept the new way from here on.
+        assert run_sync(
+            client, cache_path=cache_path,
+        )["categories"]["files"]["migrated"] == 0
+
+        client.contents[0]["modules"][0]["name"] = "Q&amp;A slides, week 2"
+        renamed = run_sync(client, cache_path=cache_path)["changes"]
+        assert [change["kind"] for change in renamed] == ["file_updated"]
+
+
+class TestWhatAFileChangeIsCalled:
+    def test_the_text_of_a_page_goes_by_the_page(self, cache_path):
+        client = _FakeClient()
+        run_sync(client, cache_path=cache_path)
+        client.contents[0]["modules"].append({
+            "id": 12, "name": "Reading guidance", "modname": "page",
+            "contents": [{
+                "type": "file", "filename": "index.html", "filepath": "/",
+                "fileurl": f"{SITE}/webservice/pluginfile.php/9/mod_page/content/index.html",
+                "filesize": 10, "mimetype": "text/html", "timemodified": RECENT,
+            }],
+        })
+        (change,) = run_sync(client, cache_path=cache_path)["changes"]
+        assert change["title"] == "Reading guidance"

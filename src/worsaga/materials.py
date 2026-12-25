@@ -17,7 +17,7 @@ import urllib.parse
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from worsaga.cache import sanitize_key
+from worsaga.cache import sanitize_key, without_link_revision
 from worsaga.client import DownloadError
 from worsaga.config import default_downloads_dir
 from worsaga.extraction import (
@@ -27,6 +27,7 @@ from worsaga.extraction import (
     routing_extension,
 )
 from worsaga.models import (
+    clean_text,
     course_module_file_record,
     course_module_record,
     course_section_record,
@@ -55,11 +56,19 @@ class MaterialSelectionError(ValueError):
     ----------
     candidates : list[dict]
         Matching material records (empty if nothing matched).
+    code : str
+        ``no_materials`` (there was nothing to choose from),
+        ``material_not_found`` (nothing by that name, or no such index)
+        or ``material_ambiguous`` (several, and no index given).
     """
 
-    def __init__(self, message: str, candidates: list[dict] | None = None):
+    def __init__(
+        self, message: str, candidates: list[dict] | None = None,
+        *, code: str = "material_not_found",
+    ):
         super().__init__(message)
         self.candidates = candidates or []
+        self.code = code
 
 
 class FileRecordError(ValueError):
@@ -86,6 +95,19 @@ _WEEK_PATTERNS = [
 ]
 
 
+#: A section that holds several weeks: "Weeks 3-5", "Week 3/4", "Weeks 3
+#: and 4". After the singular a spaced dash is not a range, because it is
+#: how a title is set off ("Week 3 - 4 theories of the firm").
+_WEEK_RANGE_RE = re.compile(
+    r"\bweeks\s*0*(\d{1,2})\s*(-|\u2013|to|&|and|/|,)\s*0*(\d{1,2})\b"
+    r"|\b(?:week|wk)\s*0*(\d{1,2})(-|\u2013|/|\s*&\s*|\s+and\s+)0*(\d{1,2})\b",
+    re.IGNORECASE,
+)
+
+#: What joins two weeks named one by one, rather than the ends of a range.
+_WEEK_LIST_JOINS = frozenset({"&", "and", "/", ","})
+
+
 def extract_week_number(section_name: str) -> int | None:
     """Extract a week/topic number from a section name, or None."""
     for pattern in _WEEK_PATTERNS:
@@ -93,6 +115,46 @@ def extract_week_number(section_name: str) -> int | None:
         if m:
             return int(m.group(1))
     return None
+
+
+def names_week(section_name: str, week: int) -> bool:
+    """Return True when *section_name* says it is about *week*.
+
+    The first number the name gives as a week, topic, session or lecture,
+    or any week of the several it says it holds.
+    """
+    if extract_week_number(section_name) == week:
+        return True
+    found = _WEEK_RANGE_RE.search(section_name)
+    if found is None:
+        return False
+    first, join, last = (found.group(i) or found.group(i + 3) for i in (1, 2, 3))
+    if join.strip().lower() in _WEEK_LIST_JOINS:
+        return week in (int(first), int(last))
+    return int(first) <= week <= int(last)
+
+
+def shown_name(item: dict) -> str:
+    """Return a section's or module's name as its course page shows it.
+
+    Moodle's web service sends names as HTML: "Supply & demand" arrives
+    as ``Supply &amp; demand``. Listed as sent, the name on the screen was
+    not the name in the course, and neither spelling found the other.
+    """
+    return clean_text(item.get("name"))
+
+
+def name_contains(item: dict, needle: str) -> bool:
+    """Whether a section's or module's name holds *needle*, in any case.
+
+    Asked of the name as it is shown, and of the name as Moodle sent it,
+    so a query copied from either is found.
+    """
+    needle = needle.lower()
+    return (
+        needle in shown_name(item).lower()
+        or needle in str(item.get("name") or "").lower()
+    )
 
 
 def match_section(section: dict, query: int | str) -> bool:
@@ -115,8 +177,6 @@ def match_section(section: dict, query: int | str) -> bool:
     order rather than teaching week, which can make ``week=1`` pull unrelated
     sections like "Using Generative AI" simply because they sit in slot 1.
     """
-    name = section.get("name", "")
-
     if isinstance(query, str):
         stripped = query.strip()
         if not stripped:
@@ -124,10 +184,9 @@ def match_section(section: dict, query: int | str) -> bool:
         try:
             query = int(stripped)
         except ValueError:
-            return stripped.lower() in name.lower()
+            return name_contains(section, stripped)
 
-    extracted = extract_week_number(name)
-    return extracted is not None and extracted == query
+    return names_week(shown_name(section), query)
 
 
 # ── Material record builder ──────────────────────────────────────
@@ -171,10 +230,10 @@ def _build_material(
     record = {
         "course_id": course_id,
         "section_id": section.get("id", 0),
-        "section_name": section.get("name", ""),
+        "section_name": shown_name(section),
         "section_num": section.get("section", 0),
         "module_id": module_id,
-        "module_name": module.get("name", ""),
+        "module_name": shown_name(module),
         "module_type": module.get("modname", ""),
         "file_name": file_name,
         "file_url": file_url,
@@ -353,8 +412,12 @@ def _url_key(raw: str) -> str:
 
 
 def _dedupe_location_key(file_info: dict) -> str:
-    """Return the file location component used for material dedupe."""
-    file_url = file_info.get("fileurl", "")
+    """Return the file location component used for material dedupe.
+
+    Where the file is, not which save of its activity the link came from
+    (:func:`worsaga.cache.without_link_revision`).
+    """
+    file_url = without_link_revision(str(file_info.get("fileurl") or ""))
     filepath = file_info.get("filepath", "")
     return "|".join(
         part for part in (str(filepath or ""), _token_free_url_key(file_url))
@@ -684,26 +747,24 @@ def search_course_content(
     Useful for agents that need to locate a topic without knowing the
     week number.
     """
-    needle = query.lower()
     results: list[dict] = []
     seen_ids: set[int] = set()
 
     for section in sections:
-        sec_name = section.get("name", "")
-        sec_hit = needle in sec_name.lower()
+        sec_name = shown_name(section)
+        sec_hit = name_contains(section, query)
 
         for module in section.get("modules", []):
             mod_id = module.get("id", 0)
-            mod_name = module.get("name", "")
 
-            if sec_hit or needle in mod_name.lower():
+            if sec_hit or name_contains(module, query):
                 if mod_id not in seen_ids:
                     seen_ids.add(mod_id)
                     results.append({
                         "section_name": sec_name,
                         "section_num": section.get("section", 0),
                         "module_id": mod_id,
-                        "module_name": mod_name,
+                        "module_name": shown_name(module),
                         "module_type": module.get("modname", ""),
                         "module_url": redact_url(module.get("url", "")),
                     })
@@ -939,7 +1000,9 @@ def select_material(
         holds the matching records so callers can present them.
     """
     if not materials:
-        raise MaterialSelectionError("No materials available.", [])
+        raise MaterialSelectionError(
+            "No materials available.", [], code="no_materials",
+        )
 
     candidates = materials
     if match:
@@ -976,6 +1039,7 @@ def select_material(
         f"{len(candidates)} materials match. Use --index to select one, "
         f"or --match to narrow results.",
         candidates,
+        code="material_ambiguous",
     )
 
 
@@ -1165,7 +1229,7 @@ def download_material(
             material.get("module_name", ""), fallback="download",
         )))
 
-    data = client.download_file(file_url)
+    data = _fetch_material(client, material)
     if data is None:
         # Defensive: the real client raises, but stand-ins may return None.
         raise DownloadError("empty", f"Download failed for '{file_name}'.")
@@ -1214,6 +1278,44 @@ def download_material(
     if material.get("view_url"):
         result["view_url"] = material["view_url"]
     return result
+
+
+def _is_link(material: dict) -> bool:
+    """Whether *material* is a link somebody added, not a file.
+
+    A "URL" activity is listed with the files because a link can lead to
+    one kept on the same Moodle, and then it downloads like any other.
+    """
+    return material.get("module_type") == "url"
+
+
+def _not_a_file(material: dict) -> DownloadError:
+    """Return the error for a link that does not lead to a file here.
+
+    It names the activity, which is what the course page shows. The entry
+    has a file name too, but Moodle makes that up from the link's name or
+    its address, and quoting it told nobody which item was meant.
+    """
+    name = fit_to_leave(_repeatable_file_name(
+        str(material.get("module_name") or ""), fallback="this item",
+    ))
+    page = material.get("view_url")
+    where = f" Open it from its page: {page}" if page else ""
+    return DownloadError(
+        "invalid_url",
+        f"'{name}' is a link to a web page or another site, not a file on "
+        f"this Moodle.{where}",
+    )
+
+
+def _fetch_material(client: "MoodleClient", material: dict) -> bytes | None:
+    """Download what *material* points to, saying so when it is no file."""
+    try:
+        return client.download_file(material["file_url"])
+    except DownloadError as exc:
+        if exc.code == "invalid_url" and _is_link(material):
+            raise _not_a_file(material) from None
+        raise
 
 
 def extraction_file_name(material: dict) -> str:
@@ -1295,12 +1397,14 @@ def extract_material_content(
 
     file_name = extraction_file_name(material)
     if routing_extension(file_name) not in SUPPORTED_EXTENSIONS:
+        if _is_link(material):
+            raise _not_a_file(material)
         # The extractor turns such a file away on its name alone, so it
         # is not fetched: the bytes, up to the download limit, would be
         # thrown away unread.
         data = b""
     else:
-        data = client.download_file(file_url)
+        data = _fetch_material(client, material)
     if data is None:
         # Defensive: the real client raises, but stand-ins may return None.
         raise DownloadError("empty", f"Download failed for '{file_name}'.")

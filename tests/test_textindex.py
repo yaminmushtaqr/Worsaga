@@ -372,7 +372,10 @@ class TestTextIndexStore:
         self, index_path,
     ):
         # The same course stored under two spellings of its code is still
-        # one course, and a code no course carries still finds nothing.
+        # one course. A code no course carries was not searched, and says
+        # so rather than finding nothing.
+        from worsaga.courses import CourseNotMatchedError
+
         with TextIndexStore(index_path) as store:
             self._put(store, scope=SCOPE, meta={"course_shortname": "CS210 LAB"})
             self._put(
@@ -384,10 +387,62 @@ class TestTextIndexStore:
             index_path=index_path, principal=USERID,
         )["hits"]
         assert {hit["file_name"] for hit in hits} == {"week3.pdf", "b.pdf"}
-        assert search_text_index(
+        with pytest.raises(CourseNotMatchedError, match="CS210 LAB"):
+            search_text_index(
+                SITE, "supply", course_shortname="AA101",
+                index_path=index_path, principal=USERID,
+            )
+
+    def test_a_course_is_found_by_the_code_other_commands_take(
+        self, index_path,
+    ):
+        from worsaga.courses import CourseAmbiguousError
+
+        with TextIndexStore(index_path) as store:
+            self._put(store, scope=SCOPE, meta={"course_shortname": "ECON101_2526"})
+            self._put(
+                store, scope=SCOPE, doc_key="2:doc",
+                meta={"course_id": 2, "course_shortname": "CS210_2526"},
+            )
+            self._put(
+                store, scope=SCOPE, doc_key="3:doc",
+                meta={"course_id": 3, "course_shortname": "CS210_2425"},
+            )
+        found = search_text_index(
+            SITE, "supply", course_shortname="econ101", index_path=index_path,
+            principal=USERID,
+        )
+        assert {hit["course_id"] for hit in found["hits"]} == {1}
+        assert found["course_indexed"] is True
+        with pytest.raises(CourseAmbiguousError, match="id 2.*id 3"):
+            search_text_index(
+                SITE, "supply", course_shortname="CS210",
+                index_path=index_path, principal=USERID,
+            )
+
+    def test_a_course_with_nothing_indexed_is_told_from_no_match(
+        self, index_path,
+    ):
+        with TextIndexStore(index_path) as store:
+            self._put(store, scope=SCOPE)
+
+        def _indexed(**asked):
+            return search_text_index(
+                SITE, "supply", index_path=index_path, principal=USERID, **asked,
+            )["course_indexed"]
+
+        assert _indexed(course_id=1) is True
+        assert _indexed(course_id=2) is False
+        assert _indexed() is None
+
+    def test_an_empty_index_answers_a_code_as_empty(self, index_path):
+        # Before the first build every code is unknown; what to say is
+        # that nothing is indexed.
+        found = search_text_index(
             SITE, "supply", course_shortname="AA101", index_path=index_path,
             principal=USERID,
-        )["hits"] == []
+        )
+        assert found["hits"] == [] and found["index"]["documents"] == 0
 
     def test_reindex_replaces_pages(self, index_path):
         with TextIndexStore(index_path) as store:
@@ -498,6 +553,75 @@ class TestBuildTextIndex:
             client.base_url, "opportunity cost", index_path=index_path,
         )
         assert found["hits"] == []  # week 1 content not indexed
+
+    def test_a_week_no_course_has_is_a_failed_build(self, index_path):
+        client = DemoMoodleClient()
+        result = build_text_index(
+            client, course="ECON101", week=99, index_path=index_path,
+        )
+        assert result["outcome"] == "failed"
+        assert result["failure_reason"] == "week_not_found"
+        assert any(
+            "no section matching week '99' in course ECON101" in warning
+            for warning in result["warnings"]
+        )
+        # Asked of every course, one that has the week is enough.
+        assert build_text_index(
+            client, week=3, index_path=index_path,
+        )["outcome"] == "success"
+
+    def test_a_new_reading_of_files_reads_them_again(
+        self, index_path, monkeypatch,
+    ):
+        from worsaga import textindex
+
+        client = _MutableClient()
+        build_text_index(client, index_path=index_path)
+        monkeypatch.setattr(textindex, "TEXT_VERSION", 10_000)
+        again = build_text_index(client, index_path=index_path)
+        assert again["files_indexed"] == 2
+        assert build_text_index(
+            client, index_path=index_path,
+        )["files_unchanged"] == 2
+
+    def test_a_file_activity_saved_again_is_the_same_file(
+        self, index_path, monkeypatch,
+    ):
+        """Its link's revision moved, and nothing else about the file."""
+        from worsaga import cache, materials
+
+        client = _MutableClient()
+        links = {"revision": 3}
+        contents = client.get_course_contents
+
+        def _contents(course_id):
+            sections = contents(course_id)
+            for module in sections[0]["modules"]:
+                for record in module["contents"]:
+                    record["fileurl"] = (
+                        f"{SITE}/webservice/pluginfile.php/55/mod_resource/"
+                        f"content/{links['revision']}/{record['filename']}"
+                    )
+            return sections
+
+        client.get_course_contents = _contents
+        # As an earlier Worsaga filed them, revision and all.
+        with monkeypatch.context() as before:
+            before.setattr(materials, "without_link_revision", lambda text: text)
+            before.setattr(cache, "without_link_revision", lambda text: text)
+            build_text_index(client, index_path=index_path)
+            links["revision"] = 4
+            build_text_index(client, index_path=index_path, week=1)
+        conn = sqlite3.connect(index_path)
+        assert conn.execute("SELECT COUNT(*) FROM documents").fetchone() == (4,)
+        conn.close()
+
+        links["revision"] = 5
+        build_text_index(client, index_path=index_path)
+        links["revision"] = 6
+        again = build_text_index(client, index_path=index_path)
+        assert (again["files_indexed"], again["files_unchanged"]) == (0, 2)
+        assert again["index"]["documents"] == 2
 
     def test_unknown_course_raises(self, index_path):
         with pytest.raises(ValueError):
@@ -2220,8 +2344,11 @@ class TestDocumentKeysAreSanitized:
         assert len(material_fingerprint(base)) == 64
         ordinary = {"dedupe_key": "k", "file_name": "a.pdf",
                     "file_size": 10, "time_modified": 100}
-        # Unchanged for every name that could be hashed before.
+        # The version of the reading is part of it, so that raising that
+        # is all it takes to have every file read again.
         import hashlib
+
+        from worsaga.extraction import TEXT_VERSION
         assert material_fingerprint(ordinary) == hashlib.sha256(
-            b"k|a.pdf|10|100",
+            f"k|a.pdf|10|100|text:{TEXT_VERSION}".encode(),
         ).hexdigest()

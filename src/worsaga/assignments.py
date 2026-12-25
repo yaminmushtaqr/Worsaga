@@ -121,14 +121,27 @@ def _submission_from_status(status_payload: dict[str, Any] | None) -> dict[str, 
     empty = {"submission": {}, "last_attempt": {}, "feedback": {}, "raw": {}}
     if not isinstance(status_payload, dict):
         return empty
-    last_attempt = status_payload.get("lastattempt") or {}
-    submission = last_attempt.get("submission") or status_payload.get("submission") or {}
+    last_attempt = status_payload.get("lastattempt")
+    if not isinstance(last_attempt, dict):
+        last_attempt = {}
+    # A group's work is one submission for all of its members, sent beside
+    # the member's own record, which stays "new" whoever handed the work
+    # in: read alone, that record called a submitted assignment missing.
+    # A member who has handed in their own part has done so, though, while
+    # the group waits for the others.
+    submission = last_attempt.get("submission") or status_payload.get("submission")
     if not isinstance(submission, dict):
         submission = {}
+    team = last_attempt.get("teamsubmission")
+    if (
+        isinstance(team, dict) and team
+        and str(submission.get("status") or "").lower() not in SUBMITTED_STATUSES
+    ):
+        submission = team
     feedback = status_payload.get("feedback") or {}
     return {
         "submission": submission,
-        "last_attempt": last_attempt if isinstance(last_attempt, dict) else {},
+        "last_attempt": last_attempt,
         "feedback": feedback if isinstance(feedback, dict) else {},
         "raw": status_payload,
     }

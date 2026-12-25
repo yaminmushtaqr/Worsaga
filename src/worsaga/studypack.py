@@ -342,7 +342,7 @@ def build_study_pack(
     for course in client.get_courses():
         if course.get("id") == course_id:
             course_shortname = str(course.get("shortname", ""))
-            course_fullname = str(course.get("fullname", ""))
+            course_fullname = clean_text(course.get("fullname"))
             break
 
     if sections is None:
@@ -428,10 +428,10 @@ def build_study_pack(
     # character.
     lines.append(
         f"# {markdown_literal(course_label)}: {markdown_literal(title_week)}"
-        f" - {markdown_literal(clean_text(section_name)) or 'Untitled'}"
+        f" - {markdown_literal(section_name) or 'Untitled'}"
     )
     lines.append("")
-    fullname_text = markdown_literal(clean_text(course_fullname))
+    fullname_text = markdown_literal(course_fullname)
     if fullname_text:
         lines.append(f'From the Moodle course "{fullname_text}".')
         lines.append("")

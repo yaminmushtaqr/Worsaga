@@ -149,6 +149,25 @@ class TestScoreSectionMatch:
         assert score == 50
         assert stype == "revision"
 
+    @pytest.mark.parametrize(
+        ("name", "week", "score"),
+        [
+            ("Week 03: Markets", 3, 100),
+            ("Week3", 3, 100),
+            ("wk 3", 3, 100),
+            ("Weeks 3-5: Trade", 4, 72),
+            ("Week 3/4", 4, 72),
+            # A date, a year or a paper's number is not a week.
+            ("10 October - 16 October", 10, 0),
+            ("6th Oct seminar", 6, 0),
+            ("2025 archive", 20, 0),
+            ("Past exam papers 2025/26", 26, 0),
+            ("Mock exam 2", 2, 0),
+        ],
+    )
+    def test_what_counts_as_the_week_s_number(self, name, week, score):
+        assert score_section_match(name, week)[0] == score
+
 
 # ── get_downloadable_files ──────────────────────────────────────
 
@@ -256,8 +275,8 @@ class TestFindBestSection:
         assert stype == "reading"
         assert "Reading" in name
 
-    def test_adjacent_week_fallback(self):
-        # Week 8 doesn't exist and there's no special week nearby
+    def test_a_missing_week_is_not_answered_with_its_neighbour(self):
+        # Week 8 does not exist. Week 7's files used to come back for it.
         sections = [
             _make_section("Week 7: Trade", 7, [
                 _make_module(70, "Slides", contents=[_make_file_content("w7.pdf")]),
@@ -266,9 +285,62 @@ class TestFindBestSection:
                 _make_module(90, "Slides", contents=[_make_file_content("w9.pdf")]),
             ]),
         ]
-        section, stype, name = find_best_section(sections, 8)
-        assert stype == "fallback"
-        assert section is not None
+        assert find_best_section(sections, 8) == (None, "general", "")
+
+    @pytest.mark.parametrize("week", [6, 26, 99, "99", 0, -1])
+    def test_a_missing_week_is_not_answered_with_the_fullest_section(self, week):
+        sections = [
+            *self._sections_with_files(),
+            _make_section("Past exam papers 2025/26", 5, [
+                _make_module(50, "Papers", contents=[
+                    _make_file_content(f"paper{n}.pdf") for n in range(6)
+                ]),
+            ]),
+            _make_section("Resit and Deferral Assessment Period", 6, []),
+        ]
+        assert find_best_section(sections, week) == (None, "general", "")
+
+    def test_an_empty_week_is_returned_empty(self):
+        # The section for the week is the answer even when another one has
+        # files: they are another week's files.
+        sections = [
+            *self._sections_with_files(),
+            _make_section("Week 5: Welfare", 5, []),
+        ]
+        section, stype, name = find_best_section(sections, 5)
+        assert (section["modules"], stype, name) == ([], "normal", "Week 5: Welfare")
+
+    @pytest.mark.parametrize(
+        ("names", "week", "expected"),
+        [
+            # A special week stands where the order of the course puts it.
+            (["Week 5", "Reading Week", "Week 7"], 6, "Reading Week"),
+            (["5. Trade", "Reading Week", "7. Growth"], 6, "Reading Week"),
+            (["Week 5", "Useful links", "Reading Week", "Week 7"], 6, "Reading Week"),
+            (["Week 9", "Revision week", "Week 11"], 10, "Revision week"),
+            # Not where nothing says so.
+            (["Week 5", "Reading Week", "Week 7"], 4, None),
+            (["Week 5", "Reading Week", "Week 6"], 6, "Week 6"),
+            (["Week 5", "Reading Week"], 6, None),
+            (["Reading Week", "Week 7"], 6, None),
+            (["Week 10", "Final Exam Period"], 11, None),
+            (["Week 5", "Reading Week", "Revision", "Week 7"], 6, None),
+            (["Week 5", "Useful links", "Week 7"], 6, None),
+        ],
+    )
+    def test_a_special_week_is_placed_by_its_neighbours(self, names, week, expected):
+        sections = [_make_section(name, n, []) for n, name in enumerate(names)]
+        section, _, name = find_best_section(sections, week)
+        assert (name or None) == expected
+        assert (section is None) == (expected is None)
+
+    def test_names_come_back_as_the_course_page_shows_them(self):
+        sections = [_make_section("Week 3: Supply &amp; demand", 3, [])]
+        for query in (3, "supply & demand", "Supply &amp; demand"):
+            assert find_best_section(sections, query)[2] == "Week 3: Supply & demand"
+
+    def test_a_blank_name_query_matches_nothing(self):
+        assert find_best_section(self._sections_with_files(), "  ")[0] is None
 
     def test_no_sections_returns_none(self):
         section, stype, name = find_best_section([], 1)
@@ -318,19 +390,18 @@ class TestFindBestSection:
         assert section is not None
         assert stype == "normal"
 
-    def test_revision_week(self):
-        sections = [
-            _make_section("Revision Week", 10, []),
-        ]
-        section, stype, _ = find_best_section(sections, 10)
-        assert stype == "revision"
-
-    def test_exam_week(self):
-        sections = [
-            _make_section("Final Exam Period", 11, []),
-        ]
-        section, stype, _ = find_best_section(sections, 11)
-        assert stype == "exam"
+    def test_a_numbered_special_week(self):
+        for name, stype in (
+            ("Revision Week 10", "revision"),
+            ("Week 10: Revision", "revision"),
+            ("Week 10 - Final exam", "exam"),
+            ("10. Reading week", "reading"),
+        ):
+            section, found, _ = find_best_section(
+                [_make_section(name, 1, [])], 10,
+            )
+            assert section is not None
+            assert found == stype
 
 
 # ── summarize_modules ───────────────────────────────────────────
@@ -1266,7 +1337,9 @@ class TestBuildWeeklySummary:
 
     def test_section_without_modules_falls_back(self):
         sections = [
+            _make_section("Week 2: Demand", 2, []),
             _make_section("Reading Week", 3, []),
+            _make_section("Week 4: Supply", 4, []),
         ]
         client = _StubClient(sections=sections)
         result = build_weekly_summary(client, 42, 3)

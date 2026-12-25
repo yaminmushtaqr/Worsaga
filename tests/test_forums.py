@@ -35,6 +35,16 @@ def test_normalize_forums_sorts_announcements_first():
     assert result[0]["is_announcement"] is True
 
 
+def test_moodles_own_announcements_forum_is_one_whatever_its_name():
+    records = normalize_forums({"forums": [
+        {"id": 1, "name": "Discussion", "type": "general"},
+        {"id": 2, "name": "Messages from the course team", "type": "news"},
+    ]}, course_id=1)
+    assert [(r["forum_id"], r["is_announcement"]) for r in records] == [
+        (2, True), (1, False),
+    ]
+
+
 def test_normalize_forums_accepts_raw_moodle_list_payload():
     result = normalize_forums(
         [{"id": 1, "course": 1, "name": "Announcements"}],

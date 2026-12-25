@@ -58,6 +58,31 @@ changes what a script or an MCP host sees.
   discussion whose compared text held one of those characters, or a written
   `&lt;` / `&gt;`, is reported once as updated on the first sync after
   upgrading although Moodle did not change it.
+- **The index is read again, once.** Text extraction kept far less of a
+  file than it should have (see Fixed), and an indexed file is otherwise
+  only fetched again when it changes, so the first `worsaga index` after
+  upgrading fetches and reads every file once more. It stops at the usual
+  file budget and goes on at the next run.
+- **A week is no longer guessed.** Asked for a week a course has no section
+  for, every command now says so (exit 1, `week_not_found`) and lists the
+  sections there are. `summary` and `study-pack` used to take a nearby or a
+  general section instead, and `contents` printed an empty table;
+  `section_type` is never `"fallback"` any more. `worsaga index --week` a
+  week no course has exits 1 as well (`failure_reason: "week_not_found"`).
+- **Errors in `--json` and `--yaml`.** A command that fails before it has
+  answered now prints `{"error", "error_code"}` on stdout, still exiting 1,
+  where a wrong `--since`, a refused gradebook or an unusable address
+  printed a line on stderr and no document. Without either flag nothing
+  changes. MCP `download_material` and `extract_material` give every
+  selection error a code: `week_not_found` (with `available_sections`, where
+  it was "No materials found"), `no_materials`, `material_not_found` or
+  `material_ambiguous`.
+- **Text sent to a file or another program on Windows is UTF-8.** It was in
+  the system's code page, in which Greek letters and most maths came out as
+  `?`. A console is written to as before, and `PYTHONIOENCODING` still
+  decides where it is set.
+- **Dates of another year show it** (`Oct 03 2025 16:00 UTC+01:00`), in
+  tables and in the `*_str` fields.
 - **Setup may now use the credential store.** If the `keyring` package is
   installed in Worsaga's environment (the new `secure` extra installs it),
   `worsaga setup` keeps the token there by default; `--save-to file` keeps
@@ -118,7 +143,8 @@ changes what a script or an MCP host sees.
   cannot be established.
 - A course argument is taken as a course id only when it is all digits
   (`123_45` is now a short code), and `search-text --course` asks for the
-  numeric id when a code matches more than one indexed course.
+  numeric id when a code matches more than one indexed course, and fails
+  (`course_not_found`) for one that matches none.
 - **Unattended syncs pause on a sync state file they cannot use.** While
   `syncstate.json` cannot be read or is not Worsaga's record, `watch`, a
   scheduled sync and MCP `sync_now` make no request and say how to fix it
@@ -205,6 +231,12 @@ changes what a script or an MCP host sees.
   study-pack and index tools leave such a file unfetched, with a warning
   when it is of a type they would otherwise read; `worsaga download`
   prints a caution line. Nothing in Worsaga opens a file it saved.
+- `worsaga changes --limit N` (500 unless given, `0` for all), and a line
+  saying so when there were more. `search_text` and `search-text --json`
+  return `course_indexed`, which is `false` when nothing of the course asked
+  about has been indexed.
+- `worsaga config` and `doctor` say when another account on the computer is
+  allowed to read one of the files Worsaga keeps (`others_can_read`).
 - The systemd timer adds up to five minutes of random delay per run.
 
 ### Changed
@@ -212,9 +244,9 @@ changes what a script or an MCP host sees.
 - **Files Worsaga creates on Windows are private from creation:** config,
   cache, index, state records and downloads get an access list naming only
   you, SYSTEM and Administrators, with a warning where that cannot be
-  applied, and a one-time warning when the cache or index sits in an
-  existing folder that would leave SQLite's journal readable by others
-  (purge gives it too before it removes rows there). A folder created by an
+  applied, and a warning, once for each folder, when the cache or index
+  sits in an existing one that would leave SQLite's journal readable by
+  others (purge gives it too before it removes rows there). A folder created by an
   older version keeps the permissions it already has.
 - **Which site gets the token.** A token in the credential store is only
   sent to the site its entry was made for: a config whose address has been
@@ -254,6 +286,46 @@ changes what a script or an MCP host sees.
 
 ### Fixed
 
+- **Extraction kept too little.** The light cleaning that `extract`, the
+  index and study packs use removed lines it took for noise: numbers on
+  their own, short words, table rows, and any line that a document repeated.
+  A results table lost its figures without a word. It now removes only what
+  carries no content (page numbers, bullets on their own, rules, copyright
+  and closing lines, and headers or footers repeated at the edge of most
+  pages); the stricter rules are used only to choose a summary's bullets.
+  From Word files, with `--raw` as well, tabs are kept, so that figures in
+  neighbouring columns no longer run together, as are line breaks, the
+  non-breaking hyphen that is often a minus sign, and equations, which were
+  left out entirely; text in a text box is read once.
+- **Weeks.** "Week 1" no longer matches a section about something else, a
+  section named by its dates ("10 October - 16 October") is not week 10, and
+  "Weeks 3-5" is found for each of its weeks.
+- **Unchanged files reported as new.** When a teacher opens a file activity
+  and saves it, Moodle changes a number in its files' links. That made each
+  of them a new file: announced by `sync`, and fetched and indexed again
+  beside the old copy. The number is no longer part of what a file is known
+  by, records and documents already stored are moved over at the next sync
+  or build, and a file that really is replaced is now reported as updated.
+- **Names** of sections, activities and courses are shown as the course page
+  shows them: "Q&A", not "Q&amp;A", also for `--week` and search terms.
+- **Links are not files.** `download` and `extract` of an activity that is a
+  link to another site say so and give its page, instead of an address error
+  or an unsupported-type message.
+- **Answers that said nothing was there.** `grades` with nothing marked yet
+  says how many items there are, and always how many gradebooks Moodle would
+  not show; `search-text --course` takes the short codes every other command
+  takes, and tells a course that is not in the index from a search without a
+  match; `assignments --status` refuses a status that does not exist; a
+  first `sync` no longer also reports no changes since the last one; and
+  `digest` says how many of the assignments it counts are still to be handed
+  in.
+- **Group assignments** another member handed in are `submitted`, not
+  `missing`.
+- An announcements forum is recognised by its type, whatever it is called.
+- A change to a page or a book is named after it, not `index.html`.
+- `courses` prints short codes in full; a cut one named no course.
+- `--days` refuses a negative number, and an option such as `--url` given
+  after the command is answered with where it goes.
 - **Stores.** A store that cannot be read is refused and left untouched
   instead of being initialised over; one interrupted mid-write recovers on
   the next run; a store whose folder is a file is reported as unreadable on

@@ -58,9 +58,12 @@ from worsaga.banner import print_banner, should_show_banner
 from worsaga.assignments import get_assignments as get_assignments_data
 from worsaga.calendar import get_calendar_events as get_calendar_events_data
 from worsaga.client import (
+    AssignmentNotFoundError,
     CourseNotFoundError,
+    ForumNotFoundError,
     MoodleClient,
     MoodleRateLimitedError,
+    MoodleRequestError,
     is_service_disabled_error,
 )
 from worsaga.courses import (
@@ -70,7 +73,7 @@ from worsaga.courses import (
     resolve_course_id as _resolve_course_id,
     shown_course_code,
 )
-from worsaga.models import as_int, plain_text
+from worsaga.models import as_int, clean_text
 from worsaga import credstore, secureio
 from worsaga.config import (
     DEFAULT_CONFIG_PATH,
@@ -119,9 +122,9 @@ from worsaga.materials import (
     listed_raw_contents,
     listed_raw_courses,
     material_display_name,
-    match_section,
     search_course_content,
     sections_matching_week,
+    shown_name,
     select_material,
     strip_file_urls,
 )
@@ -169,6 +172,7 @@ from worsaga.sections import (
     week_not_found_message,
 )
 from worsaga.synclock import SKIPPED_UNAVAILABLE
+from worsaga.syncstate import classify_failure
 from worsaga.watch import (
     DEFAULT_WATCH_INTERVAL,
     MIN_WATCH_INTERVAL,
@@ -339,7 +343,7 @@ def _build_parser() -> argparse.ArgumentParser:
     dl = sub.add_parser("deadlines", parents=[_shared], help="Show upcoming deadlines")
     dl.add_argument(
         "--days",
-        type=int,
+        type=_non_negative_int,
         default=14,
         help="Look-ahead window in days (default: 14)",
     )
@@ -516,7 +520,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     ag.add_argument(
         "--days",
-        type=int,
+        type=_non_negative_int,
         default=14,
         help="Look-ahead window for --due-soon (default: 14)",
     )
@@ -595,7 +599,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     cal.add_argument(
         "--days",
-        type=int,
+        type=_non_negative_int,
         default=30,
         help="Look-ahead window in days (default: 30)",
     )
@@ -769,7 +773,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     sy.add_argument(
         "--days",
-        type=int,
+        type=_non_negative_int,
         default=SYNC_LOOKAHEAD_DAYS,
         help=f"Deadline look-ahead window in days (default: {SYNC_LOOKAHEAD_DAYS})",
     )
@@ -825,6 +829,10 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         choices=list(SYNC_CATEGORIES),
         help="Only show changes from one category",
+    )
+    ch.add_argument(
+        "--limit", type=_non_negative_int, default=500,
+        help="Most changes to show, newest first (default: 500; 0 for all)",
     )
     ch.add_argument(
         "--include-unenrolled", action="store_true",
@@ -885,7 +893,7 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     wt.add_argument(
-        "--days", type=int, default=SYNC_LOOKAHEAD_DAYS,
+        "--days", type=_non_negative_int, default=SYNC_LOOKAHEAD_DAYS,
         help=f"Deadline look-ahead window in days (default: {SYNC_LOOKAHEAD_DAYS})",
     )
     wt.add_argument(
@@ -1251,14 +1259,19 @@ def _client(args: argparse.Namespace) -> MoodleClient:
     """
     if _demo_mode(args):
         return DemoMoodleClient()
-    return MoodleClient(
-        MoodleConfig.load(
+    try:
+        config = MoodleConfig.load(
             url=args.url,
             token=args.token,
             userid=args.userid,
             creds_path=getattr(args, "creds_path", None),
         )
-    )
+    except ValueError as exc:
+        # The address, the token or the file they are in, rather than
+        # anything typed after the command (:func:`_failure_code`).
+        exc.failure_code = "configuration"
+        raise
+    return MoodleClient(config)
 
 
 def _emit_data(args: argparse.Namespace, payload) -> bool:
@@ -1285,6 +1298,8 @@ def _emit_data(args: argparse.Namespace, payload) -> bool:
         json_mode=getattr(args, "json", False),
         yaml_mode=getattr(args, "yaml", False),
     )
+    # One document per answer: a failure after this is said on stderr.
+    args.answered = True
     as_rendered = getattr(sys.stdout, "structured_output", None)
     with as_rendered() if callable(as_rendered) else contextlib.nullcontext():
         print(rendered)
@@ -1357,6 +1372,50 @@ def _progress_reporter(args: argparse.Namespace):
     return _report
 
 
+def _failure_code(exc: Exception) -> str:
+    """Return the ``error_code`` for an error that ends a command.
+
+    The code a site's or a download's failure has at the MCP server where
+    it has one there. What only a command line can get wrong is
+    ``invalid_input``, a configuration that cannot be used
+    ``configuration``, a refusal or a fault Moodle reports
+    ``moodle_error``, a local file that cannot be read or written
+    ``local_file``, and anything else ``failed``.
+    """
+    named = getattr(exc, "failure_code", None)
+    if isinstance(named, str):
+        return named
+    if isinstance(exc, DownloadError):
+        return exc.code
+    if isinstance(exc, AssignmentNotFoundError):
+        return "assignment_not_found"
+    if isinstance(exc, ForumNotFoundError):
+        return "forum_not_found"
+    if isinstance(exc, ValueError):
+        return "invalid_input"
+    if isinstance(exc, OSError) and not isinstance(
+        exc, (urllib.error.URLError, TimeoutError, ConnectionError),
+    ):
+        return "local_file"
+    known = classify_failure(exc)
+    if known != "other":
+        return known
+    return "moodle_error" if isinstance(exc, MoodleRequestError) else "failed"
+
+
+def _fail(args: argparse.Namespace, message: str, exc: Exception) -> None:
+    """End the command with *message*, as JSON or YAML where that was asked.
+
+    On stderr as one line otherwise, and also once the command has printed
+    its answer: a second document after it would make neither readable.
+    """
+    if wants_structured(args) and not getattr(args, "answered", False):
+        _emit_data(args, {"error": message, "error_code": _failure_code(exc)})
+    else:
+        print(f"Error: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
 def _fail_course_error(args: argparse.Namespace, payload: dict) -> None:
     """Emit a course-resolution/not-found failure and exit 1.
 
@@ -1398,6 +1457,13 @@ def _fail_week_not_found(
             for name in available_sections:
                 print(f"  - {name}", file=sys.stderr)
     sys.exit(1)
+
+
+def _now_ts() -> int:
+    """Return the time, in one place a test can move."""
+    import time as _time
+
+    return int(_time.time())
 
 
 def _since_to_days(value: str | None, *, default_days: int) -> int:
@@ -2060,6 +2126,11 @@ def _upgrade_advice(
     return advice
 
 
+#: How wide a table's date column is: a date of another year, which is the
+#: longest :func:`timestamp_to_display` writes.
+DATE_WIDTH = len("Dec 31 2025 23:59 UTC+01:00")
+
+
 def _display_timestamp(value) -> str:
     """Return a compact timestamp for human CLI tables."""
     try:
@@ -2136,7 +2207,7 @@ def _normalize_courses(courses: list[dict]) -> list[dict]:
         {
             "id": c["id"],
             "shortname": shown_course_code(c.get("shortname", "")),
-            "fullname": c.get("fullname", ""),
+            "fullname": clean_text(c.get("fullname")),
         }
         for c in courses
     ]
@@ -2154,13 +2225,13 @@ def _normalize_contents(sections: list[dict]) -> list[dict]:
         for m in s.get("modules", []):
             modules.append({
                 "id": m.get("id"),
-                "name": m.get("name", ""),
+                "name": shown_name(m),
                 "type": m.get("modname", ""),
                 "url": listed_link(m.get("url", "")),
             })
         result.append({
             "section": s.get("section"),
-            "name": s.get("name", ""),
+            "name": shown_name(s),
             "modules": modules,
         })
     return result
@@ -2181,17 +2252,14 @@ def cmd_courses(args: argparse.Namespace) -> None:
     if not courses:
         print("No enrolled courses found.")
         return
-    print(f"{'ID':>8}  {'Short code':<20}  {'Full name'}")
-    print(f"{'-' * 8}  {'-' * 20}  {'-' * 40}")
-    for c in courses:
-        # Space padding + the shared "..." truncation marker: the old dotted
-        # leader (":.<20") made an uncut short code look exactly like a
-        # truncated one now that "..." elsewhere really means "cut".
-        print(
-            f"{c['id']:>8}  "
-            f"{truncate_cell(shown_course_code(c.get('shortname', '')), 20):<20}  "
-            f"{c.get('fullname', '')}"
-        )
+    # The one table whose codes are there to be typed back, so they are
+    # never cut: a code cut to fit named no course.
+    codes = [shown_course_code(c.get("shortname", "")) for c in courses]
+    width = max(20, *(len(code) for code in codes))
+    print(f"{'ID':>8}  {'Short code':<{width}}  {'Full name'}")
+    print(f"{'-' * 8}  {'-' * width}  {'-' * 40}")
+    for c, code in zip(courses, codes, strict=True):
+        print(f"{c['id']:>8}  {code:<{width}}  {clean_text(c.get('fullname'))}")
 
 
 def cmd_deadlines(args: argparse.Namespace) -> None:
@@ -2202,11 +2270,11 @@ def cmd_deadlines(args: argparse.Namespace) -> None:
     if not deadlines:
         print(f"No deadlines in the next {args.days} days.")
         return
-    print(f"{'Due':<22}  {'Days':>4}  {'Type':<12}  {'Course':<15}  {'Name'}")
-    print(f"{'-' * 22}  {'-' * 4}  {'-' * 12}  {'-' * 15}  {'-' * 30}")
+    print(f"{'Due':<{DATE_WIDTH}}  {'Days':>4}  {'Type':<12}  {'Course':<15}  {'Name'}")
+    print(f"{'-' * DATE_WIDTH}  {'-' * 4}  {'-' * 12}  {'-' * 15}  {'-' * 30}")
     for d in deadlines:
         print(
-            f"{d['due_str']:<22}  {d['days_left']:>4}  {d['type']:<12}  "
+            f"{d['due_str']:<{DATE_WIDTH}}  {d['days_left']:>4}  {d['type']:<12}  "
             f"{d['course']:<15}  {d['name']}"
         )
 
@@ -2224,12 +2292,13 @@ def cmd_grades(args: argparse.Namespace) -> None:
         print(f"Grade items: {summary['total_items']}")
         for status, count in summary["status_counts"].items():
             print(f"  {status}: {count}")
+        _note_refused_gradebooks(summary.get("warnings"))
         return
 
     grade_result = collect_grades_data(
         client, course_id=course_id, on_progress=_progress_reporter(args),
     )
-    grades = grade_result["grades"]
+    grades = listed = grade_result["grades"]
     if getattr(args, "missing", False):
         grades = [
             grade for grade in grades
@@ -2244,7 +2313,21 @@ def cmd_grades(args: argparse.Namespace) -> None:
     if _emit_data(args, grades):
         return
     if not grades:
-        print("No grade items found.")
+        # "None found" was said of a gradebook full of items nobody has
+        # marked yet, and of courses that would not show theirs.
+        if not listed:
+            print("No grade items found.")
+        elif getattr(args, "missing", False):
+            print(
+                f"No missing or unreleased grades among {len(listed)} "
+                "grade item(s)."
+            )
+        else:
+            print(
+                f"No grades yet: {len(listed)} grade item(s) are listed "
+                "without one. Add --all to see them."
+            )
+        _note_refused_gradebooks(grade_result.get("warnings"))
         return
 
     print(
@@ -2268,12 +2351,25 @@ def cmd_grades(args: argparse.Namespace) -> None:
             f"{percent_text:>8}  {weight_text:>8}  "
             f"{grade['status']:<10}  {feedback}"
         )
-    if grade_result.get("warnings"):
+    _note_refused_gradebooks(grade_result.get("warnings"))
+
+
+def _note_refused_gradebooks(warnings: list | None) -> None:
+    """Say how many courses' grades are not in what was just printed."""
+    if warnings:
         print(
-            f"Skipped {len(grade_result['warnings'])} course gradebook(s) "
+            f"Skipped {len(warnings)} course gradebook(s) "
             "that Moodle would not allow this account to view.",
             file=sys.stderr,
         )
+
+
+#: What ``assignments --status`` takes: the statuses Worsaga derives, and
+#: Moodle's own for a submission.
+_ASSIGNMENT_STATUSES = frozenset({
+    "graded", "submitted", "missing", "not_submitted", "unknown",
+    "new", "draft", "reopened",
+})
 
 
 def cmd_assignments(args: argparse.Namespace) -> None:
@@ -2295,6 +2391,17 @@ def cmd_assignments(args: argparse.Namespace) -> None:
 
     if getattr(args, "status", None):
         wanted = args.status.strip().lower()
+        known = _ASSIGNMENT_STATUSES | {
+            str(assignment.get("submission_status") or "").lower()
+            for assignment in assignments
+        }
+        if wanted not in known:
+            # Answered with an empty list, a misspelt status read as
+            # nothing outstanding.
+            raise ValueError(
+                f"no assignment status is called '{wanted}': use one of "
+                f"{', '.join(sorted(known - {''}))}."
+            )
         assignments = [
             assignment for assignment in assignments
             if str(assignment.get("status", "")).lower() == wanted
@@ -2308,11 +2415,11 @@ def cmd_assignments(args: argparse.Namespace) -> None:
         return
 
     print(
-        f"{'Due':<22}  {'Days':>4}  {'Course':<15}  "
+        f"{'Due':<{DATE_WIDTH}}  {'Days':>4}  {'Course':<15}  "
         f"{'Status':<13}  {'Submitted':<9}  {'Name'}"
     )
     print(
-        f"{'-' * 22}  {'-' * 4}  {'-' * 15}  "
+        f"{'-' * DATE_WIDTH}  {'-' * 4}  {'-' * 15}  "
         f"{'-' * 13}  {'-' * 9}  {'-' * 30}"
     )
     for assignment in assignments:
@@ -2321,7 +2428,7 @@ def cmd_assignments(args: argparse.Namespace) -> None:
         submitted = assignment.get("submitted")
         submitted_text = "" if submitted is None else str(submitted).lower()
         print(
-            f"{assignment.get('due_str', ''):<22}  "
+            f"{assignment.get('due_str', ''):<{DATE_WIDTH}}  "
             f"{days_text:>4}  "
             f"{truncate_cell(assignment['course_shortname'], 15):<15}  "
             f"{assignment['status']:<13}  "
@@ -2389,8 +2496,8 @@ def cmd_forum(args: argparse.Namespace) -> None:
     if not discussions:
         print("No forum discussions found.")
         return
-    print(f"{'Modified':<22}  {'Forum':<25}  {'Unread':>6}  {'Discussion'}")
-    print(f"{'-' * 22}  {'-' * 25}  {'-' * 6}  {'-' * 30}")
+    print(f"{'Modified':<{DATE_WIDTH}}  {'Forum':<25}  {'Unread':>6}  {'Discussion'}")
+    print(f"{'-' * DATE_WIDTH}  {'-' * 25}  {'-' * 6}  {'-' * 30}")
     for discussion in discussions:
         unread = discussion.get("unread_count")
         unread_text = "" if unread is None else str(unread)
@@ -2398,7 +2505,7 @@ def cmd_forum(args: argparse.Namespace) -> None:
             discussion.get("modified_at") or discussion.get("created_at")
         )
         print(
-            f"{modified:<22}  "
+            f"{modified:<{DATE_WIDTH}}  "
             f"{truncate_cell(discussion['forum_name'], 25):<25}  "
             f"{unread_text:>6}  {discussion['name']}"
         )
@@ -2420,8 +2527,8 @@ def cmd_updates(args: argparse.Namespace) -> None:
     if not updates:
         print(f"No updates in the last {since_days} day(s).")
         return
-    print(f"{'Course':<15}  {'Forum':<25}  {'Updated':<22}  {'Discussion'}")
-    print(f"{'-' * 15}  {'-' * 25}  {'-' * 22}  {'-' * 30}")
+    print(f"{'Course':<15}  {'Forum':<25}  {'Updated':<{DATE_WIDTH}}  {'Discussion'}")
+    print(f"{'-' * 15}  {'-' * 25}  {'-' * DATE_WIDTH}  {'-' * 30}")
     for update in updates:
         updated = _display_timestamp(
             update.get("modified_at") or update.get("created_at")
@@ -2429,7 +2536,7 @@ def cmd_updates(args: argparse.Namespace) -> None:
         print(
             f"{truncate_cell(update.get('course_shortname', ''), 15):<15}  "
             f"{truncate_cell(update['forum_name'], 25):<25}  "
-            f"{updated:<22}  "
+            f"{updated:<{DATE_WIDTH}}  "
             f"{update['name']}"
         )
 
@@ -2446,14 +2553,14 @@ def cmd_notifications(args: argparse.Namespace) -> None:
     if not notifications:
         print("No notifications found.")
         return
-    print(f"{'Created':<22}  {'Read':<5}  {'Sender':<20}  {'Subject'}")
-    print(f"{'-' * 22}  {'-' * 5}  {'-' * 20}  {'-' * 30}")
+    print(f"{'Created':<{DATE_WIDTH}}  {'Read':<5}  {'Sender':<20}  {'Subject'}")
+    print(f"{'-' * DATE_WIDTH}  {'-' * 5}  {'-' * 20}  {'-' * 30}")
     for notification in notifications:
         read = notification.get("read")
         read_text = "" if read is None else str(read).lower()
         created = _display_timestamp(notification.get("created_at"))
         print(
-            f"{created:<22}  "
+            f"{created:<{DATE_WIDTH}}  "
             f"{read_text:<5}  {truncate_cell(notification['sender'], 20):<20}  "
             f"{notification['subject']}"
         )
@@ -2469,14 +2576,14 @@ def cmd_inbox(args: argparse.Namespace) -> None:
     if not messages:
         print("No messages found.")
         return
-    print(f"{'Created':<22}  {'Read':<5}  {'Sender':<20}  {'Subject'}")
-    print(f"{'-' * 22}  {'-' * 5}  {'-' * 20}  {'-' * 30}")
+    print(f"{'Created':<{DATE_WIDTH}}  {'Read':<5}  {'Sender':<20}  {'Subject'}")
+    print(f"{'-' * DATE_WIDTH}  {'-' * 5}  {'-' * 20}  {'-' * 30}")
     for message in messages:
         read = message.get("read")
         read_text = "" if read is None else str(read).lower()
         created = _display_timestamp(message.get("created_at"))
         print(
-            f"{created:<22}  "
+            f"{created:<{DATE_WIDTH}}  "
             f"{read_text:<5}  {truncate_cell(message['sender'], 20):<20}  "
             f"{message['subject']}"
         )
@@ -2495,8 +2602,19 @@ def cmd_digest(args: argparse.Namespace) -> None:
     if _emit_data(args, digest):
         return
     print(f"Digest: last {since_days} day(s)")
+    now = _now_ts()
     for key in ("deadlines", "assignments", "updates", "notifications", "messages"):
-        print(f"{key}: {len(digest.get(key, []))}")
+        items = digest.get(key, [])
+        note = ""
+        if key == "assignments" and items:
+            # Every one of the enrolled courses', whenever it was due.
+            open_ones = sum(
+                1 for item in items
+                if not item.get("submitted") and not item.get("graded")
+                and (item.get("due_at") or now) >= now
+            )
+            note = f" ({open_ones} still to hand in)"
+        print(f"{key}: {len(items)}{note}")
     if digest.get("warnings"):
         print("Warnings:")
         for warning in digest["warnings"]:
@@ -2520,12 +2638,12 @@ def cmd_calendar(args: argparse.Namespace) -> None:
         else:
             print(f"No calendar events in the next {args.days} days.")
         return
-    print(f"{'Start':<22}  {'Type':<12}  {'Course':<8}  {'Name'}")
-    print(f"{'-' * 22}  {'-' * 12}  {'-' * 8}  {'-' * 30}")
+    print(f"{'Start':<{DATE_WIDTH}}  {'Type':<12}  {'Course':<8}  {'Name'}")
+    print(f"{'-' * DATE_WIDTH}  {'-' * 12}  {'-' * 8}  {'-' * 30}")
     for event in events:
         course = "" if event.get("course_id") is None else str(event["course_id"])
         print(
-            f"{event['start_str']:<22}  {truncate_cell(event['event_type'], 12):<12}  "
+            f"{event['start_str']:<{DATE_WIDTH}}  {truncate_cell(event['event_type'], 12):<12}  "
             f"{course:<8}  {event['name']}"
         )
 
@@ -2537,7 +2655,14 @@ def cmd_contents(args: argparse.Namespace) -> None:
 
     # Filter by week if requested
     if args.week is not None:
-        contents = [s for s in contents if match_section(s, args.week)]
+        available = section_names(contents)
+        contents = sections_matching_week(contents, args.week)
+        if not contents:
+            _fail_week_not_found(
+                args,
+                week_not_found_message(args.week, course_id),
+                available,
+            )
 
     payload = (
         listed_raw_contents(contents) if getattr(args, "raw", False)
@@ -2546,20 +2671,17 @@ def cmd_contents(args: argparse.Namespace) -> None:
     if _emit_data(args, payload):
         return
     if not contents:
-        label = f" for week '{args.week}'" if args.week is not None else ""
-        print(f"No sections found{label}.")
+        print("No sections found.")
         return
     for section in contents:
-        name = section.get("name", "Untitled section")
-        print(f"\n## {name}")
+        print(f"\n## {shown_name(section) or 'Untitled section'}")
         modules = section.get("modules", [])
         if not modules:
             print("   (empty)")
             continue
         for mod in modules:
-            mod_name = mod.get("name", "?")
             mod_type = mod.get("modname", "?")
-            print(f"   [{mod_type}] {mod_name}")
+            print(f"   [{mod_type}] {shown_name(mod) or '?'}")
 
 
 def cmd_materials(args: argparse.Namespace) -> None:
@@ -2660,7 +2782,9 @@ def _select_week_material(
         # could not do their job, so this stays an exit-1 failure.
         msg = f"No materials found for week {args.week}."
         if wants_structured(args):
-            _emit_data(args, {"error": msg, "candidates": []})
+            _emit_data(args, {
+                "error": msg, "error_code": "no_materials", "candidates": [],
+            })
         else:
             print(msg, file=sys.stderr)
         sys.exit(1)
@@ -2678,6 +2802,7 @@ def _select_week_material(
         if wants_structured(args):
             _emit_data(args, {
                 "error": str(exc),
+                "error_code": exc.code,
                 "candidates": candidates,
             })
         else:
@@ -2945,6 +3070,8 @@ def _fail_index(result: dict) -> None:
             "nothing was indexed - the Moodle account behind this run "
             "could not be verified."
         )
+    elif reason == "week_not_found":
+        headline = "nothing was indexed - no such week was found."
     else:
         headline = (
             "the index build failed - no course's contents could be "
@@ -3049,6 +3176,11 @@ def cmd_search_text(args: argparse.Namespace) -> None:
                 "Nothing indexed for this site yet. "
                 "Run 'worsaga index' first."
             )
+        elif result["course_indexed"] is False:
+            print(
+                f"Nothing of course {args.course.strip()} is in the search "
+                f"index. 'worsaga index {args.course.strip()}' adds it."
+            )
         else:
             print(f"No matches for '{args.query}'.")
         _note_unenrolled(result.get("unenrolled_courses"), result.get("hits_hidden"))
@@ -3148,12 +3280,12 @@ def cmd_study_pack(args: argparse.Namespace) -> None:
 
 
 def _print_change_table(changes: list[dict]) -> None:
-    print(f"{'Detected':<22}  {'Kind':<26}  {'Course':<12}  {'Title'}")
-    print(f"{'-' * 22}  {'-' * 26}  {'-' * 12}  {'-' * 30}")
+    print(f"{'Detected':<{DATE_WIDTH}}  {'Kind':<26}  {'Course':<12}  {'Title'}")
+    print(f"{'-' * DATE_WIDTH}  {'-' * 26}  {'-' * 12}  {'-' * 30}")
     for change in changes:
         detected = _display_timestamp(change.get("detected_at"))
         print(
-            f"{detected:<22}  "
+            f"{detected:<{DATE_WIDTH}}  "
             f"{truncate_cell(change.get('kind', ''), 26):<26}  "
             f"{truncate_cell(change.get('course_shortname', ''), 12):<12}  "
             f"{change.get('title', '')}"
@@ -3307,12 +3439,14 @@ def cmd_sync(args: argparse.Namespace) -> None:
         print(f"  {name:<10}  {stats['items']:>4} items{note_text}")
 
     changes = result["changes"]
-    if any(s["baseline"] for s in result["categories"].values() if s["synced"]):
+    compared = [s["baseline"] for s in result["categories"].values() if s["synced"]]
+    if any(compared):
         print("\nBaseline established - changes will be reported from the next sync.")
     if changes:
         print(f"\nChanges detected: {len(changes)}")
         _print_change_table(changes)
-    else:
+    elif not all(compared):
+        # Not of a first sync: there is no last one to have changed since.
         print("\nNo changes since the last sync.")
     _print_sync_housekeeping(result)
     for warning in result["warnings"]:
@@ -3415,8 +3549,11 @@ def cmd_changes(args: argparse.Namespace) -> None:
         since_ts = int(_time.time()) - 7 * 86400
     include = bool(getattr(args, "include_unenrolled", False))
     principal = known_principal(client)
+    # One more than will be shown, to know whether there are more.
+    limit = args.limit or sys.maxsize - 1
     changes = get_recent_changes(
         client.base_url,
+        limit=limit + 1,
         since_ts=since_ts,
         category=args.category,
         # Only an identity this process already verified; asking for one
@@ -3425,6 +3562,14 @@ def cmd_changes(args: argparse.Namespace) -> None:
         principal=principal,
         include_unenrolled=include,
     )
+    if len(changes) > limit:
+        changes = changes[:limit]
+        print(
+            f"Showing the newest {limit}; older changes in this window were "
+            "left out. Add --limit 0 to see all of them, or narrow --since "
+            "or --category.",
+            file=sys.stderr,
+        )
     if _emit_data(args, changes):
         return
     left: list = []
@@ -3967,6 +4112,16 @@ def _print_locations(locations: list[dict]) -> None:
         )
         print(f"      {size}; {override}; removed by: {location['remove_with']}")
         print(f"      holds: {location['holds']}")
+        if location.get("others_can_read"):
+            print(
+                "      warning: other accounts on this computer are allowed "
+                "to read it"
+                + (
+                    ". Running 'worsaga setup' again writes it afresh, for "
+                    "you only"
+                    if location["name"] == "config" else ""
+                )
+            )
         if location.get("note"):
             print(f"      note: {location['note']}")
         if location.get("error"):
@@ -5308,10 +5463,22 @@ def _reconfigure_streams() -> None:
     where printing extracted course text — or any non-ASCII character —
     raises UnicodeEncodeError and kills the command. Substituting a
     replacement character is always preferable to crashing mid-output.
+
+    Output that goes to a file or another program on Windows is UTF-8,
+    which can hold every character: in the legacy code page the maths of
+    a lecture came out as question marks, and no reader could tell. A
+    console keeps its own encoding, and so does a process told which one
+    to use (PYTHONIOENCODING).
     """
     for stream in (sys.stdout, sys.stderr):
         try:
-            stream.reconfigure(errors="replace")
+            if (
+                sys.platform == "win32" and not stream.isatty()
+                and not os.environ.get("PYTHONIOENCODING")
+            ):
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            else:
+                stream.reconfigure(errors="replace")
         except (AttributeError, ValueError, OSError):
             # Non-TextIOWrapper streams (test harnesses, exotic hosts)
             # simply keep their existing behaviour.
@@ -5903,7 +6070,20 @@ def main(argv: list[str] | None = None) -> None:
 
 def _main(argv: list[str] | None = None) -> None:
     parser = _build_parser()
-    args = parser.parse_args(argv)
+    args, unknown = parser.parse_known_args(argv)
+    if unknown:
+        # As parse_args says it, and what to do about the likeliest cause.
+        early = [
+            flag for flag in ("--url", "--token-stdin", "--userid", "--creds-path")
+            if any(str(given).split("=", 1)[0] == flag for given in unknown)
+        ]
+        parser.error(
+            f"unrecognized arguments: {' '.join(unknown)}" + (
+                f"\n{' and '.join(early)} must come before the command: "
+                f"worsaga {early[0]} ... {args.command or '<command>'}"
+                if early else ""
+            )
+        )
 
     if getattr(args, "json", False) and getattr(args, "yaml", False):
         parser.error("--json and --yaml cannot be used together")
@@ -5973,7 +6153,7 @@ def _main(argv: list[str] | None = None) -> None:
                 {
                     "id": as_int(c.get("id"), 0),
                     "shortname": shown_course_code(c.get("shortname")),
-                    "fullname": plain_text(c.get("fullname")),
+                    "fullname": clean_text(c.get("fullname")),
                 }
                 for c in e.candidates
             ],
@@ -5983,32 +6163,20 @@ def _main(argv: list[str] | None = None) -> None:
     except CourseNotFoundError as e:
         _fail_course_error(args, {"error": str(e), "error_code": "course_not_found"})
     except ValueError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+        _fail(args, str(e), e)
     except KeyboardInterrupt:
         sys.exit(130)
-    except MoodleRateLimitedError:
+    except MoodleRateLimitedError as e:
         # Ahead of the generic RuntimeError branch: this is not a bug and
         # not a broken configuration, so it gets its own plain sentence
         # and no suggestion to check anything.
-        print(
-            "Error: the site is rate-limiting requests; try again later.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
+        _fail(args, "the site is rate-limiting requests; try again later.", e)
     except urllib.error.HTTPError as e:
-        print(f"Error: HTTP {e.code}: {e.reason}", file=sys.stderr)
-        sys.exit(1)
+        _fail(args, f"HTTP {e.code}: {e.reason}", e)
     except urllib.error.URLError as e:
-        reason = getattr(e, "reason", e)
-        print(f"Error: network request failed: {reason}", file=sys.stderr)
-        sys.exit(1)
-    except RuntimeError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
-    except OSError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+        _fail(args, f"network request failed: {getattr(e, 'reason', e)}", e)
+    except (RuntimeError, OSError) as e:
+        _fail(args, str(e), e)
 
 
 if __name__ == "__main__":

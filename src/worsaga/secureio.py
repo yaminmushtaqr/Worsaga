@@ -88,6 +88,7 @@ should never be able to read it out of its own environment.
 from __future__ import annotations
 
 import functools
+import hashlib
 import os
 import re
 import secrets
@@ -793,8 +794,18 @@ def _folder_shares_new_files(folder: Path) -> bool:
     return False
 
 
+#: What a notice about this computer, not about a site, is recorded under.
+_THIS_COMPUTER = "this-computer"
+
+
 def _warn_if_folder_shares(database: Path) -> None:
     """Say once if SQLite's journal beside *database* will not be private.
+
+    Once for each folder, on whichever command meets it first: this is
+    asked every time a store is opened, and said every time it was on
+    every line of a session. It is recorded with the other notices that
+    are given once (:mod:`worsaga.notices`), and 'worsaga doctor' goes on
+    saying which files other accounts can read.
 
     SQLite creates the journal itself, with no access list of its own, so
     it gets what the folder passes on: in a folder Worsaga did not create
@@ -810,6 +821,15 @@ def _warn_if_folder_shares(database: Path) -> None:
             return
     except Exception:  # noqa: BLE001 - a question, never a failure
         return
+    from worsaga.notices import notice_shown, record_notice
+
+    folder = os.path.normcase(os.path.abspath(database.parent))
+    about = "shared_folder_" + hashlib.sha256(
+        folder.encode("utf-8", "surrogatepass"),
+    ).hexdigest()[:16]
+    if notice_shown(_THIS_COMPUTER, about) or sys.stderr is None:
+        return
+    record_notice(_THIS_COMPUTER, about)
     _warn_unprotected(
         database,
         "SQLite creates the journal it keeps beside a database there itself, "
@@ -1226,6 +1246,48 @@ def private_to_this_account(path: str | Path) -> bool | None:
         return False
 
 
+def others_can_read(path: str | Path) -> bool | None:
+    """Whether an account besides this one is allowed to read *path*.
+
+    The administrators and the system are not counted: nothing here keeps
+    a file from them. None where it cannot be told, so that nobody is
+    warned about, or reassured by, an answer nothing was read for.
+    """
+    target = Path(path)
+    if not _ON_WINDOWS:
+        try:
+            shut = not target.parent.stat().st_mode & 0o011
+            return not shut and bool(target.stat().st_mode & 0o044)
+        except OSError:
+            return None
+    try:
+        text = _dacl_text(target)
+        parsed = _dacl_entries(text) if text and text.startswith("D:") else None
+        if parsed is None:
+            return None
+        allowed = {
+            *_ALWAYS_ALLOWED_SIDS, *_PASSED_ON_TO_THE_CREATOR, _account_sid(),
+        }
+        return any(
+            kind == "A" and _grants_reading(rights)
+            # An inherit-only entry is for what a folder will hold.
+            and "IO" not in [flags[at:at + 2] for at in range(0, len(flags), 2)]
+            and _numeric_sid(account) not in allowed
+            for kind, flags, rights, account in parsed[1]
+        )
+    except Exception:  # noqa: BLE001 - a question, never a failure
+        return None
+
+
+def _grants_reading(rights: str) -> bool:
+    """Whether an access entry's *rights* include reading a file's data."""
+    try:
+        return bool(int(rights, 16) & (0x1 | _GENERIC_READ | 0x10000000))
+    except ValueError:
+        named = {rights[at:at + 2] for at in range(0, len(rights), 2)}
+        return bool(named & {"FA", "FR", "GA", "GR", "CC"})
+
+
 __all__ = [
     "PRIVATE_DIR_MODE",
     "PRIVATE_FILE_MODE",
@@ -1236,6 +1298,7 @@ __all__ = [
     "ensure_private_file",
     "open_new_private_file",
     "open_private_temp",
+    "others_can_read",
     "prepare_private_destination",
     "private_to_this_account",
     "write_private_file",

@@ -273,7 +273,7 @@ class TestStructuredDocuments:
         names = [course["fullname"] for course in json.loads(capsys.readouterr().out)]
         assert names[:2] == [
             f'x?token={REDACTED}" end',
-            f"a?token={REDACTED}\nrest of the name",
+            f"a?token={REDACTED} rest of the name",
         ]
 
     @pytest.mark.parametrize(
@@ -312,7 +312,7 @@ class TestStructuredDocuments:
         ]
         assert names[:2] == [
             f'x?token={REDACTED}" end',
-            f"a?token={REDACTED}\nrest of the name",
+            f"a?token={REDACTED} rest of the name",
         ]
 
 

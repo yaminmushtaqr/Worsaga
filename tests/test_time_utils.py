@@ -1,6 +1,6 @@
 """Tests for shared time helpers."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -18,13 +18,31 @@ def test_timestamp_to_iso_uses_utc():
 
 
 def test_timestamp_to_display_with_utc_tz_is_compact():
-    assert timestamp_to_display(1700000000, tz=timezone.utc) == "Nov 14 22:13 UTC"
+    assert timestamp_to_display(
+        1700000000, tz=timezone.utc, now=1700000000 + 86400,
+    ) == "Nov 14 22:13 UTC"
+
+
+def test_timestamp_to_display_gives_the_year_of_another_year():
+    # Nov 14 2023, seen a year later and seen from just before New Year.
+    assert timestamp_to_display(
+        1700000000, tz=timezone.utc, now=1700000000 + 366 * 86400,
+    ) == "Nov 14 2023 22:13 UTC"
+    new_year = 1704067200
+    assert timestamp_to_display(
+        new_year, tz=timezone.utc, now=new_year - 60,
+    ) == "Jan 01 2024 00:00 UTC"
+    # "This year" is the reader's: the same moment, an hour to the east.
+    east = timezone(timedelta(hours=1))
+    assert timestamp_to_display(
+        new_year, tz=east, now=new_year - 60,
+    ) == "Jan 01 01:00 UTC+01:00"
 
 
 def test_timestamp_to_display_uses_local_zone_with_offset_label():
     import re
 
-    result = timestamp_to_display(1700000000)
+    result = timestamp_to_display(1700000000, now=1700000000)
     # Local-zone rendering: always labelled UTC or UTC±HH:MM.
     assert re.fullmatch(r"[A-Z][a-z]{2} \d{2} \d{2}:\d{2} UTC([+-]\d{2}:\d{2})?", result)
 

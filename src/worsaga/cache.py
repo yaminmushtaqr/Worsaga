@@ -1077,6 +1077,39 @@ def _key_text(text: str) -> str:
     return cleaned
 
 
+#: The number Moodle puts in the link of a file it serves for one of these
+#: activities: a count of how often the activity was saved, not part of
+#: where the file is. Only these four. In another activity's link the same
+#: place holds the id of an entry, and two entries are two files.
+_LINK_REVISION_RE = re.compile(
+    r"(pluginfile\.php(?:\?file=)?(/|%2F)\d+\2mod_(?:resource|folder|page|imscp)"
+    r"\2content\2)\d+(?=\2)",
+    re.IGNORECASE,
+)
+
+
+def without_link_revision(text: str) -> str:
+    """Return a file's link, or a key built from one, without its revision.
+
+    A teacher who opens a file activity and saves it again raises the
+    number, and every link in it changes with nothing else about the file.
+    Kept in the key, it made the file a new one: announced as added,
+    fetched and indexed again, and a file that really was replaced was
+    announced as new instead of updated.
+    """
+    return _LINK_REVISION_RE.sub(r"\g<1>-", text)
+
+
+def current_file_key(key: Any) -> str:
+    """Return the key a stored file is filed under by this version.
+
+    For the passes that move rows an earlier Worsaga wrote. A key built
+    now has no revision in it (:mod:`worsaga.materials`), so this is
+    :func:`sanitize_key` for every one of those.
+    """
+    return sanitize_key(without_link_revision(sanitize_key(key)))
+
+
 def sanitize_key(key: Any) -> str:
     """Return a row key safe to persist and to hand back.
 
@@ -2916,9 +2949,12 @@ class CacheStore:
 
     @_mutates
     def scrub_keys(self, scope: str) -> int:
-        """Re-key the rows under *scope* whose key carries a credential.
+        """Move the rows under *scope* to the key they are written by now.
 
-        Returns how many keys were rewritten. Writing a key now passes it
+        Returns how many keys were rewritten. Two things an earlier
+        Worsaga left in a key are taken out: a credential, and the
+        revision number in a file's link (:func:`without_link_revision`).
+        Writing a key now passes it
         through :func:`sanitize_key`, but a row an earlier Worsaga stored
         is still under whatever its key held, and the next sync — which
         looks the item up by its sanitized key — would not find it: the
@@ -2929,20 +2965,28 @@ class CacheStore:
 
         Every key is read and nearly none is touched: a key that holds
         nothing is byte-identical after sanitizing and is skipped, which
-        is every key in an ordinary cache. Two stored keys can no longer
-        land on one clean key — each carries its own digest — so the only
-        collision left is a row already written under the clean key, by a
-        sync that ran before this did. That row is the newer one and
-        wins, as in :meth:`_move_scope`.
+        is every key in an ordinary cache. Where a row already sits under
+        the clean key, written by a sync that ran before this did, that
+        row is the newer one and wins, as in :meth:`_move_scope`. Two
+        stored keys can land on one clean key as well: a file saved again
+        left a row for each revision. The one seen last is moved first,
+        and wins.
         """
-        rows = self._conn.execute(
+        rows = dict.fromkeys(self._conn.execute(
             "SELECT category, item_key FROM items WHERE site = ?"
-            " UNION SELECT category, item_key FROM changes WHERE site = ?",
-            (scope, scope),
-        ).fetchall()
+            " ORDER BY last_seen_at DESC, updated_at DESC, rowid DESC",
+            (scope,),
+        ).fetchall())
+        rows.update(dict.fromkeys(self._conn.execute(
+            "SELECT DISTINCT category, item_key FROM changes WHERE site = ?",
+            (scope,),
+        ).fetchall()))
         rewritten = 0
         for category, stored in rows:
-            clean = sanitize_key(stored)
+            clean = (
+                current_file_key(stored) if category == "files"
+                else sanitize_key(stored)
+            )
             if clean == stored:
                 continue
             where = " WHERE site = ? AND category = ? AND item_key = ?"

@@ -3170,6 +3170,7 @@ class TestCp1252ConsoleSafety:
     Windows consoles and pipes frequently use cp1252, which cannot
     encode box-drawing or many content characters. main() reconfigures
     the streams with errors="replace", and table separators are ASCII.
+    What goes to a file or a program there is UTF-8, which has them all.
     """
 
     def _cp1252_stdout(self, monkeypatch):
@@ -3207,6 +3208,8 @@ class TestCp1252ConsoleSafety:
     def test_unencodable_content_is_replaced_not_fatal(self, monkeypatch):
         """Characters outside cp1252 degrade to '?' instead of crashing."""
         buf, wrapper = self._cp1252_stdout(monkeypatch)
+        # As on a console, or for a process told which encoding to use.
+        monkeypatch.setenv("PYTHONIOENCODING", "cp1252")
         client = MagicMock()
         client.get_courses.return_value = [
             {"id": 1, "shortname": "MATH101", "fullname": "Analysis – ε–δ proofs"},
@@ -3219,6 +3222,20 @@ class TestCp1252ConsoleSafety:
         assert "MATH101" in out
         assert "Analysis" in out  # row still printed
         assert "?" in out  # Greek letters replaced, not fatal
+
+    def test_piped_output_on_windows_keeps_every_character(self, monkeypatch):
+        buf, wrapper = self._cp1252_stdout(monkeypatch)
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.delenv("PYTHONIOENCODING", raising=False)
+        client = MagicMock()
+        client.get_courses.return_value = [
+            {"id": 1, "shortname": "MATH101", "fullname": "\u03b5\u2013\u03b4 proofs"},
+        ]
+        with patch("worsaga.cli._client", return_value=client):
+            main(["courses"])
+
+        wrapper.flush()
+        assert "\u03b5\u2013\u03b4 proofs" in buf.getvalue().decode("utf-8")
 
 
 class TestStructuredCourseErrors:
@@ -3266,8 +3283,8 @@ class TestStructuredCourseErrors:
 
 
 class TestCoursesTableTruncation:
-    """The courses table pads with spaces and marks real cuts with '...'
-    (the old dotted leader made uncut short codes look truncated)."""
+    """The courses table pads with spaces and never cuts a short code:
+    this is where a code is copied from, and a cut one names no course."""
 
     def test_short_code_padded_with_spaces_not_dots(self, capsys):
         client = MagicMock()
@@ -3280,14 +3297,18 @@ class TestCoursesTableTruncation:
         assert "ECON101      " in out
         assert "ECON101....." not in out
 
-    def test_overlong_short_code_gets_ellipsis(self, capsys):
+    def test_an_overlong_short_code_is_whole(self, capsys):
         client = MagicMock()
         client.get_courses.return_value = [
             {"id": 1, "shortname": "VERYLONGSHORTCODE_EXCEEDING", "fullname": "X"},
+            {"id": 2, "shortname": "AA101", "fullname": "Y"},
         ]
         with patch("worsaga.cli._client", return_value=client):
             main(["courses"])
-        assert "VERYLONGSHORTCODE..." in capsys.readouterr().out
+        lines = capsys.readouterr().out.splitlines()
+        assert "VERYLONGSHORTCODE_EXCEEDING  X" in lines[2]
+        # The names still line up under one another.
+        assert lines[2].rindex("X") == lines[3].rindex("Y")
 
 
 class TestProgressLabelHygiene:

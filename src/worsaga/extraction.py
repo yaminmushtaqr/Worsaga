@@ -16,6 +16,7 @@ from __future__ import annotations
 import html as _html_mod
 import io
 import re
+import unicodedata
 import zipfile
 from pathlib import PurePosixPath
 from xml.etree import ElementTree as ET
@@ -30,6 +31,12 @@ from worsaga.redact import cut_to_leave, fit_to_leave
 
 MAX_TEXT_PER_FILE = 120_000  # max chars returned per file
 MAX_PDF_PAGES = 150  # pages beyond this are not extracted
+
+#: Which reading of a file this is. Raised when the same bytes come to give
+#: different text in a way worth fetching an indexed file again for. 2: the
+#: cleaning stopped removing figures, short words, table rows and repeated
+#: lines, and Word's tabs, minus signs and equations are read.
+TEXT_VERSION = 2
 
 # Supported extensions in download priority order (lower = preferred).
 # Legacy binary formats (.ppt, .doc) have no extractor and are therefore
@@ -94,22 +101,94 @@ def strip_html(text: str) -> str:
 
 # ── Boilerplate detection ────────────────────────────────────────
 
+#: A line that is nothing but a rule or a row of dots. Three asterisks are
+#: not one: in a regression table they are a significance level.
+_DECORATION_RE = re.compile(r"[=\-_~#]{3,}|[.\-_=*~#\s]{4,}")
+
+#: A bullet glyph a PDF put on a line of its own, its text on the next. A
+#: dash is not among them: alone in a table's column it says nil.
+_LONE_BULLETS = frozenset("\u2022\u25e6\u25aa\u2023\uf0b7\uf0a7\uf0d8")
+
+#: A line that says only which page this is. ``P0`` is a price and ``p``
+#: alone is a variable, so the abbreviation needs its full stop.
+_PAGE_MARKER_RE = re.compile(
+    r"(?:page|slide|p\.)\s*\d+(?:\s*(?:of|/)\s*\d+)?", re.IGNORECASE,
+)
+
+#: Notices and template prompts, matched as whole lines. A sentence that
+#: merely uses one of the words ("Copyright protects expression", "the duty
+#: to keep confidential information") is what a course is about.
+_NOTICE_RE = re.compile(
+    r"\u00a9.*"
+    r"|copyright\s*(?:\u00a9|\(c\)|(?:19|20)\d{2}\b).*"
+    r"|.*\u00a9\s*(?:19|20)\d{2}(?:\s*[-\u2013]\s*\d{2,4})?\.?"
+    r"|.*\ball rights reserved\.?"
+    r"|(?:strictly\s+)?(?:private\s+(?:and|&)\s+)?confidential\.?"
+    r"|(?:confidential[\s:,.\-\u2013]*)?(?:please\s+)?"
+    r"do not (?:copy or )?(?:re)?distribute\.?"
+    r"|click to (?:edit|add)\b.{0,60}"
+    r"|insert title(?: here)?"
+    r"|\[?placeholder(?: text)?\]?",
+    re.IGNORECASE,
+)
+
+#: The last slide of a deck.
+_CLOSING_RE = re.compile(
+    r"any\s+questions?\??|questions?\?|thank\s+you!?|thanks!?|the\s+end|"
+    r"q\s*&\s*a|end\s+of\s+(?:lecture|session|slides?)|"
+    r"see\s+you\s+next\s+week!?",
+    re.IGNORECASE,
+)
+
+
+def _says_nothing(line: str) -> bool:
+    """Whether a stripped, non-empty *line* carries no content at all."""
+    if line in _LONE_BULLETS or _DECORATION_RE.fullmatch(line):
+        return True
+    if (
+        _PAGE_MARKER_RE.fullmatch(line)
+        or _NOTICE_RE.fullmatch(line)
+        or _CLOSING_RE.fullmatch(line)
+    ):
+        return True
+    # A run of punctuation long enough to be a mangled glyph run. Shorter
+    # ones, and any line with a mathematical symbol beyond ASCII in it, may
+    # be an operator a PDF put on a line of its own.
+    return len(line) > 8 and not any(
+        c.isalnum() or (ord(c) > 127 and unicodedata.category(c) == "Sm")
+        for c in line
+    )
+
+
 def is_boilerplate(line: str, *, aggressive: bool = False) -> bool:
-    """Return True if *line* is likely boilerplate or noise.
+    """Return True if *line* is boilerplate.
 
-    By default only genuine noise is flagged: page numbers, copyright
-    lines, decorative rules, URLs, garbled artifacts, and similar.
-    Educational context — figure/table captions, source and attribution
-    lines, reading-list headers, bibliography entries, learning
-    objectives, agenda/outline headings — is preserved.
+    By default only a line that says nothing is flagged: a page marker, a
+    copyright or confidentiality notice, a decorative rule, a template
+    prompt, the "Any questions?" of a last slide, a run of punctuation.
+    Everything else is kept, because it is somebody's course content and
+    a reader cannot tell that it is missing. In particular a line of
+    figures is kept, and so is a short word, a table row, a year and a
+    formula: the default used to drop all of those as noise, which left a
+    cash-flow table with its row labels and without its figures.
 
-    With ``aggressive=True``, those educational-context lines are also
-    flagged. The summary-bullet pipeline uses this tier, where such
-    lines make poor bullets; extraction output for reading keeps the
-    light default.
+    With ``aggressive=True`` anything that would make a poor summary
+    bullet is flagged as well: figures, short words, table rows, links,
+    title-slide lines, headings, captions, sources and references. Only
+    the summary-bullet pipeline uses this tier. What it returns is a
+    selection, never a document's text.
     """
     line = line.strip()
-    if not line or len(line) < 3:
+    if not line or _says_nothing(line):
+        return True
+    if not aggressive:
+        return False
+    return _is_poor_bullet(line)
+
+
+def _is_poor_bullet(line: str) -> bool:
+    """Whether a stripped *line* is one a summary should not pick."""
+    if len(line) < 3:
         return True
     if line.isdigit():
         return True
@@ -221,13 +300,6 @@ def is_boilerplate(line: str, *, aggressive: bool = False) -> bool:
         if alpha_count / len(line) < 0.35:
             return True
 
-    if not aggressive:
-        return False
-
-    # ── Aggressive tier: educational context, stripped only on
-    # request (summary-bullet pipeline). Kept by default so captions,
-    # sources, objectives, and references survive extraction.
-
     # Slide structural elements (headings that are not content)
     if re.match(
         r"^(outline|agenda|overview|contents|today['\u2019]?s?\s+plan|"
@@ -299,17 +371,24 @@ def clean_text(
     aggressive: bool = False,
     line_frequencies: dict[str, int] | None = None,
 ) -> str:
-    """Remove boilerplate lines, repeated headers, and normalize whitespace.
+    """Remove boilerplate lines and normalize whitespace.
 
-    The default keeps educational content — figure/table captions,
-    source lines, learning objectives, agenda/outline slides, and
-    references. Pass ``aggressive=True`` to also strip those (used by
-    the summary-bullet pipeline).
+    The default removes only lines that say nothing
+    (:func:`is_boilerplate`) and keeps every line of content, however
+    often it appears. Pass ``aggressive=True`` for the summary-bullet
+    pipeline's selection, which also strips figures, headings, captions
+    and references, and every line that repeats.
+
+    Repetition is no evidence on its own. The same figure stands twice in
+    many tables, and so does the same row label; both copies used to be
+    removed. A running header is told from content by where it sits on the
+    page, which one string of text does not show, so it is removed where
+    pages are known: :func:`extract_file_structured`.
 
     ``line_frequencies`` supplies precomputed lowercase-line counts for
-    repeated-header detection. Per-page callers (structured extraction)
-    pass document-wide counts here — a header repeated on every slide
-    would otherwise appear only once per cleaning call and survive.
+    the aggressive tier's repeated-line rule. Per-page callers pass
+    document-wide counts here — a header repeated on every slide would
+    otherwise appear only once per cleaning call and survive.
 
     Terminal control sequences and the invisible characters that reorder
     or hide text are removed first (:func:`strip_control_sequences`), so
@@ -317,35 +396,144 @@ def clean_text(
     credentials redacted on both sides of that, for the reason
     :func:`worsaga.redact.fit_to_leave` gives.
     """
-    lines = fit_to_leave(text).split("\n")
+    lines = [line.strip() for line in fit_to_leave(text).split("\n")]
 
-    # Pass 1: count line frequencies to detect repeated headers.
-    # Lines appearing 3+ times are almost certainly per-slide headers.
-    if line_frequencies is not None:
-        freq = line_frequencies
-    else:
-        freq = {}
-        for line in lines:
-            key = line.strip().lower()
-            if key:
-                freq[key] = freq.get(key, 0) + 1
+    freq: dict[str, int] = {}
+    if aggressive:
+        if line_frequencies is not None:
+            freq = line_frequencies
+        else:
+            for line in lines:
+                if line:
+                    freq[line.lower()] = freq.get(line.lower(), 0) + 1
 
     cleaned: list[str] = []
     for line in lines:
-        stripped = line.strip()
-        if not stripped:
+        if not line:
             if cleaned and cleaned[-1] != "":
                 cleaned.append("")
             continue
-        if is_boilerplate(stripped, aggressive=aggressive):
+        if is_boilerplate(line, aggressive=aggressive):
             continue
         # Suppress repeated lines: 3+ for any length, 2+ for short
         # lines (< 40 chars) that are almost always slide headers/footers.
-        line_freq = freq.get(stripped.lower(), 0)
-        if line_freq >= 3 or (line_freq >= 2 and len(stripped) < 40):
+        seen = freq.get(line.lower(), 0)
+        if seen >= 3 or (seen >= 2 and len(line) < 40):
             continue
-        cleaned.append(stripped)
+        cleaned.append(line)
     return "\n".join(cleaned).strip()
+
+
+#: How many pages have to agree before a line is taken for a running one.
+_RUNNING_MIN_PAGES = 3
+
+#: How many lines deep a page's running header or footer may be.
+_RUNNING_MAX_DEPTH = 4
+
+#: A page number standing alone at the foot of a page: "7", "7 / 40".
+_PAGE_NUMBER_RE = re.compile(r"(\d{1,4})(?:\s*(?:/|of)\s*(\d{1,4}))?")
+
+
+def _page_number(line: str, index: int) -> tuple[int, str] | None:
+    """Return what *line* agrees with other pages on if it is a page number.
+
+    That is how far it runs ahead of the page's position, and the total it
+    gives, if any. A year is not read as one: a timeline has a page for
+    2019 and the next for 2020.
+    """
+    match = _PAGE_NUMBER_RE.fullmatch(line)
+    if match is None or 1900 <= int(match.group(1)) < 2100:
+        return None
+    return int(match.group(1)) - index, match.group(2) or ""
+
+
+def _without_running_lines(pages: list[str]) -> list[str]:
+    """Return *pages* without their running headers, footers, page numbers.
+
+    A line is a running one when more than half of the pages that have any
+    text, and at least three, have it in the same place: first or last,
+    once the running lines further out are gone. It is kept on the first
+    page that has it, so a deck's title is still in its text and a line
+    this rule misjudges is still there to read. A line with fewer than
+    four letters in it is never one, so a year, a figure or a unit at the
+    head of every page stays on every page.
+
+    A page number is recognised by counting up with the pages, and taken
+    out only at the foot. At the head of a page the same thing can be the
+    number of a question, so there it stays and only the lines below it
+    are looked at.
+    """
+    split = [
+        [line.strip() for line in page.split("\n") if line.strip()]
+        for page in pages
+    ]
+    with_text = sum(1 for lines in split if lines)
+    needed = max(_RUNNING_MIN_PAGES, with_text // 2 + 1)
+    if with_text < needed:
+        return pages
+    bounds = [[0, len(lines)] for lines in split]
+    kept: list[set[int]] = [set() for _ in split]
+    for at_foot in (False, True):
+        seen: set[str] = set()
+        for _ in range(_RUNNING_MAX_DEPTH):
+            words: dict[str, list[int]] = {}
+            numbers: dict[tuple[int, str], list[int]] = {}
+            for index, (lines, edge) in enumerate(zip(split, bounds)):
+                # What the line-by-line cleaning takes out anyway must not
+                # stand in front of the running line behind it.
+                while edge[0] < edge[1] and _says_nothing(
+                    lines[edge[1] - 1 if at_foot else edge[0]]
+                ):
+                    edge[1 if at_foot else 0] += -1 if at_foot else 1
+                first, last = edge
+                if first >= last:
+                    continue
+                line = lines[last - 1 if at_foot else first]
+                number = _page_number(line, index)
+                if number is not None:
+                    numbers.setdefault(number, []).append(index)
+                elif sum(c.isalpha() for c in line) >= 4:
+                    words.setdefault(line.lower(), []).append(index)
+            running = [
+                (key, on) for key, on in words.items() if len(on) >= needed
+            ]
+            counted = [on for on in numbers.values() if len(on) >= needed]
+            if not running and not counted:
+                break
+            for key, on in running:
+                for index in on:
+                    first, last = bounds[index]
+                    place = last - 1 if at_foot else first
+                    if key not in seen:
+                        seen.add(key)
+                        kept[index].add(place)
+                    bounds[index][1 if at_foot else 0] += -1 if at_foot else 1
+            for on in counted:
+                for index in on:
+                    if at_foot:
+                        bounds[index][1] -= 1
+                    else:
+                        place = bounds[index][0]
+                        kept[index].add(place)
+                        bounds[index][0] += 1
+
+    result: list[str] = []
+    for page, lines, (first, last), stays in zip(pages, split, bounds, kept):
+        if (first, last) == (0, len(lines)):
+            result.append(page)
+            continue
+        # Cut from the page as it stands, so blank lines between
+        # paragraphs survive in what is left.
+        body: list[str] = []
+        place = -1
+        for raw_line in page.split("\n"):
+            if raw_line.strip():
+                place += 1
+                if not first <= place < last and place not in stays:
+                    continue
+            body.append(raw_line)
+        result.append("\n".join(body))
+    return result
 
 
 # ── Per-format extractors ────────────────────────────────────────
@@ -379,6 +567,145 @@ _DML_NS = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 _WML_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _REL_ATTR_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 _PKG_REL_NS = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+
+
+_MATH_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
+_COMPAT_NS = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+
+_PARAGRAPHS = frozenset({f"{_WML_NS}p", f"{_DML_NS}p"})
+_TEXT_RUNS = frozenset({f"{_WML_NS}t", f"{_DML_NS}t", f"{_MATH_NS}t"})
+_LINE_BREAKS = frozenset({f"{_WML_NS}br", f"{_WML_NS}cr", f"{_DML_NS}br"})
+
+#: Parts of a paragraph that are not its text: formatting (where a Word
+#: ``tab`` is a tab *stop*), text a tracked change moved away, and the
+#: second copy of a text box or equation kept for older readers.
+_NOT_TEXT = frozenset({
+    f"{_WML_NS}pPr", f"{_WML_NS}rPr", f"{_DML_NS}pPr", f"{_DML_NS}rPr",
+    f"{_WML_NS}moveFrom", f"{_COMPAT_NS}Fallback",
+})
+
+#: How deep a paragraph's markup is followed before the rest of it is read
+#: as plain runs. Real documents nest a couple of dozen elements.
+_MAX_INLINE_DEPTH = 80
+
+
+def _office_paragraphs(root: ET.Element) -> list[str]:
+    """Return the text of each non-empty paragraph under *root*, in order.
+
+    A paragraph inside another one (a text box) is a paragraph of its own
+    and not part of the one it is anchored in.
+    """
+    found: list[str] = []
+    waiting = [root]
+    while waiting:
+        element = waiting.pop()
+        if element.tag in _NOT_TEXT:
+            continue
+        if element.tag in _PARAGRAPHS:
+            text = "".join(_inline(child) for child in element).strip()
+            if text:
+                found.append(text)
+        waiting.extend(reversed(element))
+    return found
+
+
+def _inline(element: ET.Element, depth: int = 0) -> str:
+    """Return the text one element of a paragraph puts on the page.
+
+    A tab, a line break and a non-breaking hyphen are elements of their
+    own in Word, not characters of a run. Reading only the runs joined the
+    columns of a tabbed table into one number and took the minus sign off
+    a figure.
+    """
+    tag = element.tag
+    if tag in _TEXT_RUNS:
+        return element.text or ""
+    if tag in _LINE_BREAKS:
+        return "\n"
+    if tag == f"{_WML_NS}tab":
+        return "\t"
+    if tag == f"{_WML_NS}noBreakHyphen":
+        return "-"
+    if tag in _NOT_TEXT or tag in _PARAGRAPHS:
+        return ""
+    if depth >= _MAX_INLINE_DEPTH:
+        return " ".join(
+            run.text for run in element.iter()
+            if run.tag in _TEXT_RUNS and run.text
+        )
+    if str(tag).startswith(_MATH_NS):
+        return _equation(element, depth + 1)
+    return "".join(_inline(child, depth + 1) for child in element)
+
+
+def _equation(element: ET.Element, depth: int) -> str:
+    """Return one Office Math element written on a line.
+
+    Only the shapes whose meaning is in the layout are spelled out. Run
+    together, the numerator and denominator of 100/1.05 read "1001.05".
+    """
+    def part(name: str) -> str:
+        found = element.find(f"{_MATH_NS}{name}")
+        return "" if found is None else _inline(found, depth).strip()
+
+    def grouped(text: str) -> str:
+        plain = text.replace(".", "").replace(",", "")
+        return text if not text or plain.isalnum() else f"({text})"
+
+    def character(name: str, default: str) -> str:
+        found = element.find(f"{_MATH_NS}{shape}Pr/{_MATH_NS}{name}")
+        if found is None:
+            return default
+        return found.get(f"{_MATH_NS}val") or ""
+
+    def scripts() -> str:
+        lower, upper = part("sub"), part("sup")
+        return (
+            (f"_{grouped(lower)}" if lower else "")
+            + (f"^{grouped(upper)}" if upper else "")
+        )
+
+    shape = element.tag[len(_MATH_NS):]
+    if shape.endswith("Pr"):
+        return ""
+    if shape == "f":
+        return f"{grouped(part('num'))}/{grouped(part('den'))}"
+    if shape in ("sSub", "sSup", "sSubSup"):
+        return f"{grouped(part('e'))}{scripts()}"
+    if shape == "sPre":
+        return f"{scripts()}{grouped(part('e'))}"
+    if shape == "rad":
+        return f"{part('deg')}\u221a({part('e')})"
+    if shape == "nary":
+        return f"{character('chr', chr(0x222B))}{scripts()} {part('e')}"
+    if shape in ("limLow", "limUpp"):
+        mark = "_" if shape == "limLow" else "^"
+        return f"{part('e')}{mark}{grouped(part('lim'))}"
+    if shape == "func":
+        return f"{part('fName')} {part('e')}"
+    if shape in ("acc", "bar"):
+        default = chr(0x0302 if shape == "acc" else 0x0305)
+        return f"{part('e')}{character('chr', default)}"
+    if shape == "d":
+        inside = character("sepChr", "|").join(
+            _inline(child, depth).strip()
+            for child in element.findall(f"{_MATH_NS}e")
+        )
+        return f"{character('begChr', '(')}{inside}{character('endChr', ')')}"
+    if shape == "m":
+        return "; ".join(
+            ", ".join(
+                _inline(cell, depth).strip()
+                for cell in row.findall(f"{_MATH_NS}e")
+            )
+            for row in element.findall(f"{_MATH_NS}mr")
+        )
+    if shape == "eqArr":
+        return "\n".join(
+            _inline(child, depth).strip()
+            for child in element.findall(f"{_MATH_NS}e")
+        )
+    return "".join(_inline(child, depth) for child in element)
 
 
 def _pptx_slide_sort_key(name: str) -> tuple[int, str]:
@@ -478,12 +805,7 @@ def _pptx_structured(data: bytes) -> tuple[list[dict], list[str]]:
                     "warnings": ["Slide could not be parsed."],
                 })
                 continue
-            paragraphs: list[str] = []
-            for p_elem in root.iter(f"{_DML_NS}p"):
-                runs = [t.text for t in p_elem.iter(f"{_DML_NS}t") if t.text]
-                line = "".join(runs).strip()
-                if line:
-                    paragraphs.append(line)
+            paragraphs = _office_paragraphs(root)
             image_count = sum(1 for _ in root.iter(f"{_PML_NS}pic"))
             pages.append({
                 "text": "\n".join(paragraphs),
@@ -525,13 +847,7 @@ def _docx_structured(data: bytes) -> tuple[list[dict], list[str]]:
             root = ET.fromstring(xml_bytes)
         except ET.ParseError:
             return [], ["DOCX could not be parsed."]
-        lines: list[str] = []
-        for p_elem in root.iter(f"{_WML_NS}p"):
-            runs = [t.text for t in p_elem.iter(f"{_WML_NS}t") if t.text]
-            line = "".join(runs).strip()
-            if line:
-                lines.append(line)
-    text = "\n".join(lines)
+        text = "\n".join(_office_paragraphs(root))
     if not text:
         return [], []
     return [{"text": text, "image_count": 0, "warnings": []}], []
@@ -598,10 +914,10 @@ def extract_file_text(
         Truncate output to this many characters.
     clean : bool
         If True, run :func:`clean_text` to strip boilerplate. The
-        default cleaning is light and preserves educational content.
+        default cleaning removes only lines that say nothing.
     aggressive : bool
-        With ``clean=True``, also strip captions, source lines,
-        structural headings, and references (summary-pipeline tier).
+        With ``clean=True``, also strip figures, short lines, captions,
+        headings, references and repeats (summary-pipeline tier).
 
     Returns empty string for unsupported formats or extraction failure.
     """
@@ -654,13 +970,16 @@ def _page_markdown(text: str) -> str:
         if (
             not seen_content
             and len(line) <= 80
+            and any(c.isalpha() for c in line)
             and not line.endswith((".", ":", ";", ","))
         ):
             out.append(f"## {line}")
             seen_content = True
             continue
         seen_content = True
-        bullet = re.match(r"^[•◦▪‣·*]\s*(.+)$", line)
+        # Not an asterisk: "*p < 0.05" is the note under a table, and
+        # "* point" is a Markdown list item as it stands.
+        bullet = re.match(r"^[•◦▪‣·]\s*(.+)$", line)
         if bullet is None:
             bullet = re.match(r"^[\-–]\s+(.+)$", line)
         if bullet:
@@ -798,17 +1117,25 @@ def extract_file_structured(
     for raw in raw_pages:
         raw["text"] = fit_to_leave(raw["text"])
 
-    # Repeated headers/footers recur across pages, so frequency counting
-    # must span the whole document — per-page counts would never reach
-    # the repetition threshold.
+    # Repeated headers/footers recur across pages, so what repeats has to
+    # be judged over the whole document. The default takes a line out only
+    # where every page has it at its head or foot; the aggressive tier
+    # takes out whatever repeats, wherever it stands.
     line_frequencies: dict[str, int] | None = None
     if clean and len(raw_pages) > 1:
-        line_frequencies = {}
-        for raw in raw_pages:
-            for raw_line in raw["text"].split("\n"):
-                key = raw_line.strip().lower()
-                if key:
-                    line_frequencies[key] = line_frequencies.get(key, 0) + 1
+        if aggressive:
+            line_frequencies = {}
+            for raw in raw_pages:
+                for raw_line in raw["text"].split("\n"):
+                    key = raw_line.strip().lower()
+                    if key:
+                        line_frequencies[key] = line_frequencies.get(key, 0) + 1
+        else:
+            for raw, text in zip(
+                raw_pages,
+                _without_running_lines([raw["text"] for raw in raw_pages]),
+            ):
+                raw["text"] = text
 
     budget = max_chars if max_chars and max_chars > 0 else None
     truncated = False

@@ -438,8 +438,34 @@ class TestDownloadMaterialErrorShapes:
             result = mcp_server.download_material(42, "99")
 
         assert isinstance(result, dict)
-        assert "No materials found for week '99'." in result["error"]
+        assert result["error_code"] == "week_not_found"
+        assert result["available_sections"] == []
+
+    def test_a_week_with_no_files_is_not_a_missing_week(self):
+        client = _FakeClient(contents=[
+            {"id": 1, "section": 1, "name": "Week 1", "modules": []},
+        ])
+        with patch.object(mcp_server, "_get_client", return_value=client):
+            result = mcp_server.download_material(42, "1")
+            missing = mcp_server.download_material(42, "2")
+
+        assert "No materials found for week '1'." in result["error"]
+        assert result["error_code"] == "no_materials"
         assert result["candidates"] == []
+        assert missing["error_code"] == "week_not_found"
+        assert missing["available_sections"] == ["Week 1"]
+
+    def test_each_way_of_not_choosing_a_file_has_its_code(self):
+        client = _FakeClient(contents=_section_with_materials("notes_a", "notes_b"))
+        with patch.object(mcp_server, "_get_client", return_value=client):
+            codes = [
+                mcp_server.download_material(42, "1", **chosen)["error_code"]
+                for chosen in ({}, {"match": "nothing"}, {"index": 9})
+            ]
+        assert codes == [
+            "material_ambiguous", "material_not_found", "material_not_found",
+        ]
+        assert set(codes) <= set(mcp_server.ERROR_CODES)
 
     def test_ambiguous_match_returns_candidate_list(self):
         sections = _section_with_materials("notes_a", "notes_b")
@@ -586,8 +612,8 @@ class TestExtractMaterialTool:
             result = mcp_server.extract_material(42, "99")
 
         assert isinstance(result, dict)
-        assert "No materials found for week '99'." in result["error"]
-        assert result["candidates"] == []
+        assert result["error_code"] == "week_not_found"
+        assert result["available_sections"] == []
 
     def test_ambiguous_match_returns_candidate_list(self):
         sections = _section_with_materials("notes_a", "notes_b")

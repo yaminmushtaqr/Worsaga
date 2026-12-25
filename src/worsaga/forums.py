@@ -51,7 +51,11 @@ def normalize_forums(
             "type": str(forum.get("type") or ""),
             "intro": clean_text(forum.get("intro"), limit=180),
             "discussion_count": as_int(forum.get("numdiscussions")),
-            "is_announcement": is_announcement_forum(name),
+            # Moodle's own mark for it, whatever the course calls it.
+            "is_announcement": (
+                str(forum.get("type") or "").strip().lower() == "news"
+                or is_announcement_forum(name)
+            ),
         })
     records.sort(key=lambda r: (not r["is_announcement"], r["name"].lower(), r["forum_id"]))
     return records

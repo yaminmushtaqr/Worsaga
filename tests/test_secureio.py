@@ -956,6 +956,24 @@ class TestSQLitesOwnFiles:
         assert private_to_this_account(database) is True
         assert self._journal_is_private(database) is False
 
+        # Nor by the next command, which is another process.
+        secureio._reported_access_problems.clear()
+        ensure_private_file(shared / "cache.db")
+        assert capsys.readouterr().err == ""
+        # Another folder is another warning.
+        ensure_private_file(_make_permissive(tmp_path / "other") / "cache.db")
+        assert "'" + str(tmp_path / "other") + "'" in capsys.readouterr().err
+
+    def test_who_can_read_a_file_is_told(self, tmp_path):
+        shared = _make_permissive(tmp_path / "shared")
+        loose = shared / "config.json"
+        loose.write_text("{}", encoding="utf-8")
+        assert secureio.others_can_read(loose) is True
+        assert secureio.others_can_read(
+            ensure_private_file(shared / "cache.db"),
+        ) is False
+        assert secureio.others_can_read(shared / "missing") is None
+
     def test_a_folder_that_passes_on_nothing_more_is_not_said(
         self, tmp_path, capsys,
     ):
@@ -1052,3 +1070,22 @@ class TestTheWarningIsOncePerFolder:
         path.write_text("x")
 
         assert private_to_this_account(path) is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+class TestWhoCanReadAFileOnPosix:
+    def test_goes_by_the_file_and_the_folder_it_is_in(self, tmp_path):
+        folder = tmp_path / "folder"
+        folder.mkdir()
+        file = folder / "config.json"
+        file.write_text("{}", encoding="utf-8")
+        folder.chmod(0o755)
+        file.chmod(0o644)
+        assert secureio.others_can_read(file) is True
+        file.chmod(0o600)
+        assert secureio.others_can_read(file) is False
+        # Open to all, in a folder nobody else can enter.
+        file.chmod(0o644)
+        folder.chmod(0o700)
+        assert secureio.others_can_read(file) is False
+        assert secureio.others_can_read(folder / "missing") is None
