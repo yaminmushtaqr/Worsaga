@@ -44,6 +44,7 @@ from worsaga.secureio import (
     open_new_private_file,
     open_private_temp,
 )
+from worsaga.weeks import names_week, week_between
 
 if TYPE_CHECKING:
     from worsaga.client import MoodleClient
@@ -86,54 +87,6 @@ def _named(value: object) -> bool:
 
 # ── Week / section matching ──────────────────────────────────────
 
-_WEEK_PATTERNS = [
-    re.compile(r"\bweek\s*0*(\d+)\b", re.IGNORECASE),
-    re.compile(r"\bwk\s*0*(\d+)\b", re.IGNORECASE),
-    re.compile(r"\btopic\s*0*(\d+)\b", re.IGNORECASE),
-    re.compile(r"\bsession\s*0*(\d+)\b", re.IGNORECASE),
-    re.compile(r"\blecture\s*0*(\d+)\b", re.IGNORECASE),
-]
-
-
-#: A section that holds several weeks: "Weeks 3-5", "Week 3/4", "Weeks 3
-#: and 4". After the singular a spaced dash is not a range, because it is
-#: how a title is set off ("Week 3 - 4 theories of the firm").
-_WEEK_RANGE_RE = re.compile(
-    r"\bweeks\s*0*(\d{1,2})\s*(-|\u2013|to|&|and|/|,)\s*0*(\d{1,2})\b"
-    r"|\b(?:week|wk)\s*0*(\d{1,2})(-|\u2013|/|\s*&\s*|\s+and\s+)0*(\d{1,2})\b",
-    re.IGNORECASE,
-)
-
-#: What joins two weeks named one by one, rather than the ends of a range.
-_WEEK_LIST_JOINS = frozenset({"&", "and", "/", ","})
-
-
-def extract_week_number(section_name: str) -> int | None:
-    """Extract a week/topic number from a section name, or None."""
-    for pattern in _WEEK_PATTERNS:
-        m = pattern.search(section_name)
-        if m:
-            return int(m.group(1))
-    return None
-
-
-def names_week(section_name: str, week: int) -> bool:
-    """Return True when *section_name* says it is about *week*.
-
-    The first number the name gives as a week, topic, session or lecture,
-    or any week of the several it says it holds.
-    """
-    if extract_week_number(section_name) == week:
-        return True
-    found = _WEEK_RANGE_RE.search(section_name)
-    if found is None:
-        return False
-    first, join, last = (found.group(i) or found.group(i + 3) for i in (1, 2, 3))
-    if join.strip().lower() in _WEEK_LIST_JOINS:
-        return week in (int(first), int(last))
-    return int(first) <= week <= int(last)
-
-
 def shown_name(item: dict) -> str:
     """Return a section's or module's name as its course page shows it.
 
@@ -157,6 +110,14 @@ def name_contains(item: dict, needle: str) -> bool:
     )
 
 
+def week_number(query: int | str) -> int | None:
+    """Return the number a week query asks for, or None if it is a name."""
+    try:
+        return int(str(query).strip())
+    except ValueError:
+        return None
+
+
 def match_section(section: dict, query: int | str) -> bool:
     """Test whether *section* matches a week-like query.
 
@@ -165,8 +126,8 @@ def match_section(section: dict, query: int | str) -> bool:
     section : dict
         A Moodle section dict (from ``core_course_get_contents``).
     query : int | str
-        * ``int`` or numeric ``str`` — matches a week/topic number extracted
-          from the section name.
+        * ``int`` or numeric ``str`` — matches a week the section's name
+          gives (:func:`worsaga.weeks.section_weeks`).
         * non-numeric ``str`` — case-insensitive substring match on the
           section name.
 
@@ -177,16 +138,11 @@ def match_section(section: dict, query: int | str) -> bool:
     order rather than teaching week, which can make ``week=1`` pull unrelated
     sections like "Using Generative AI" simply because they sit in slot 1.
     """
-    if isinstance(query, str):
-        stripped = query.strip()
-        if not stripped:
-            return False
-        try:
-            query = int(stripped)
-        except ValueError:
-            return name_contains(section, stripped)
-
-    return names_week(shown_name(section), query)
+    number = week_number(query)
+    if number is not None:
+        return names_week(shown_name(section), number)
+    needle = str(query).strip()
+    return bool(needle) and name_contains(section, needle)
 
 
 # ── Material record builder ──────────────────────────────────────
@@ -415,14 +371,17 @@ def _dedupe_location_key(file_info: dict) -> str:
     """Return the file location component used for material dedupe.
 
     Where the file is, not which save of its activity the link came from
-    (:func:`worsaga.cache.without_link_revision`).
+    (:func:`worsaga.cache.without_link_revision`). Asked of the link, for
+    the digest a key may take of it, and again of the finished key: that
+    is what a stored key is measured against, and one the two disagreed
+    on would be moved, missed and reported as new on every sync.
     """
     file_url = without_link_revision(str(file_info.get("fileurl") or ""))
     filepath = file_info.get("filepath", "")
-    return "|".join(
+    return without_link_revision("|".join(
         part for part in (str(filepath or ""), _token_free_url_key(file_url))
         if part
-    )
+    ))
 
 
 def _hides_a_credential(text: str) -> bool:
@@ -716,8 +675,16 @@ def sections_matching_week(sections: list[dict], week: int | str) -> list[dict]:
     empty result means the query matched no section at all, which callers
     treat as an explicit week-not-found failure — distinct from a matched
     section that merely has no downloadable files (a valid empty state).
+
+    Where no name gives the week, a reading or revision week standing in
+    its place in the course does (:func:`worsaga.weeks.week_between`).
     """
-    return [s for s in sections if match_section(s, week)]
+    matching = [s for s in sections if match_section(s, week)]
+    number = week_number(week)
+    if matching or number is None:
+        return matching
+    place = week_between([shown_name(s) for s in sections], number)
+    return [] if place is None else [sections[place]]
 
 
 def get_section_materials(
@@ -1397,7 +1364,10 @@ def extract_material_content(
 
     file_name = extraction_file_name(material)
     if routing_extension(file_name) not in SUPPORTED_EXTENSIONS:
-        if _is_link(material):
+        # A link to a file kept on this Moodle is one, of a kind that is
+        # not read: `download` fetches it.
+        on_site = getattr(client, "is_site_file", None)
+        if _is_link(material) and not (on_site and on_site(file_url) is True):
             raise _not_a_file(material)
         # The extractor turns such a file away on its name alone, so it
         # is not fetched: the bytes, up to the download limit, would be

@@ -3354,8 +3354,9 @@ def search_text(
     relevance ``score`` (higher is better). The ``index`` stats in the
     result distinguish "no match" from "nothing indexed yet", and
     ``course_indexed`` is ``false`` when nothing of the course asked
-    about is in the index. In either of those cases run ``build_search_index()`` if you have it; if you do
-    not, say that the index is empty and that the user can build it with
+    about is in the index. In either of those cases run
+    ``build_search_index()`` if you have it; if you do not, say that the
+    index is empty and that the user can build it with
     ``worsaga index`` or by enabling the ``index`` capability.
 
     A search adds nothing to the index, but opening it can write to

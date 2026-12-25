@@ -7,7 +7,7 @@ import time
 from typing import Any
 
 from worsaga.client import MoodleClient
-from worsaga.materials import match_section
+from worsaga.materials import sections_matching_week
 from worsaga.models import as_int, clean_text
 from worsaga.redact import redact_url
 from worsaga.time_utils import timestamp_to_display, timestamp_to_iso
@@ -109,9 +109,8 @@ def _week_terms_from_sections(
     if not sections:
         return terms
 
-    for section in sections:
-        if not isinstance(section, dict) or not match_section(section, week):
-            continue
+    listed = [section for section in sections if isinstance(section, dict)]
+    for section in sections_matching_week(listed, week):
         name = clean_text(section.get("name"))
         _add_term(terms, name)
         _add_term(terms, _section_title_tail(name, week))

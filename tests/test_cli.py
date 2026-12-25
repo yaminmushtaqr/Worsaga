@@ -3183,6 +3183,7 @@ class TestCp1252ConsoleSafety:
 
     def test_demo_materials_table_survives_cp1252(self, monkeypatch, capsys):
         buf, wrapper = self._cp1252_stdout(monkeypatch)
+        monkeypatch.setenv("PYTHONIOENCODING", "cp1252")
 
         main(["--demo", "materials", "ECON101", "--week", "3"])
 
@@ -3197,6 +3198,7 @@ class TestCp1252ConsoleSafety:
 
     def test_demo_courses_table_survives_cp1252(self, monkeypatch):
         buf, wrapper = self._cp1252_stdout(monkeypatch)
+        monkeypatch.setenv("PYTHONIOENCODING", "cp1252")
 
         main(["--demo", "courses"])
 

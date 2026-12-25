@@ -1129,34 +1129,29 @@ class TextIndexStore:
     def _scrub_keys_locked(self, scope: str) -> int:
         """:meth:`scrub_keys` for a caller already inside a transaction."""
         moved = 0
-        rows = self._conn.execute(
+        taken: set[str] = set()
+        stale: list[tuple[int]] = []
+        renamed: list[tuple[str, int]] = []
+        # The newest of the copies that belong under one key stays, as in
+        # :meth:`worsaga.cache.CacheStore.scrub_keys`.
+        for doc_id, stored in self._conn.execute(
             "SELECT id, doc_key FROM documents WHERE site = ?"
-            # Newest first: the copies of two revisions of one file move
-            # to one key, and the first there stays.
             " ORDER BY indexed_at DESC, id DESC",
             (scope,),
-        ).fetchall()
-        for doc_id, stored in rows:
+        ).fetchall():
             clean = current_file_key(stored)
-            if clean == stored:
+            moved += clean != stored
+            if clean in taken:
+                stale.append((doc_id,))
                 continue
-            taken = self._conn.execute(
-                "SELECT 1 FROM documents WHERE site = ? AND doc_key = ?",
-                (scope, clean),
-            ).fetchone()
-            if taken is not None:
-                self._conn.execute(
-                    "DELETE FROM pages WHERE doc_id = ?", (doc_id,),
-                )
-                self._conn.execute(
-                    "DELETE FROM documents WHERE id = ?", (doc_id,),
-                )
-            else:
-                self._conn.execute(
-                    "UPDATE documents SET doc_key = ? WHERE id = ?",
-                    (clean, doc_id),
-                )
-            moved += 1
+            taken.add(clean)
+            if clean != stored:
+                renamed.append((clean, doc_id))
+        self._conn.executemany("DELETE FROM pages WHERE doc_id = ?", stale)
+        self._conn.executemany("DELETE FROM documents WHERE id = ?", stale)
+        self._conn.executemany(
+            "UPDATE documents SET doc_key = ? WHERE id = ?", renamed,
+        )
         return moved
 
     # ── Account binding ───────────────────────────────────────────
@@ -2063,13 +2058,15 @@ def build_text_index(
         if failure_reason is None and covered and week is not None and not week_found:
             # Every course that could be read was looked at, and none has
             # such a section. "Indexed", with counts of zero, read as a
-            # week with nothing in it.
-            named = covered[0] if len(covered) == 1 else None
+            # week with nothing in it. It is said of the week, and is why
+            # the build failed, only when no course went unread.
+            named = covered[0] if len(courses) == 1 else None
             warnings.append(week_not_found_message(
                 week, (named["course_shortname"] or named["course_id"])
                 if named else "",
             ))
-            failure_reason = "week_not_found"
+            if not courses_failed:
+                failure_reason = "week_not_found"
         if failure_reason is not None:
             outcome = "failed"
         else:
@@ -2518,7 +2515,9 @@ def search_text_index(
     The ``index`` stats let callers distinguish "no match" from "nothing
     indexed yet" and prompt for a ``worsaga index`` run, and
     ``course_indexed`` does the same for the course asked about (``None``
-    when none was). *course_shortname* is read as every other command
+    when none was), and ``course`` is that course as it is indexed, since
+    a code cut short can name one the caller did not mean.
+    *course_shortname* is read as every other command
     reads a course code; one that names no indexed course raises
     :class:`worsaga.courses.CourseNotMatchedError`, unless nothing at all
     is indexed.
@@ -2555,7 +2554,12 @@ def search_text_index(
         #: was held back: all of them when no course was named.
         left = hidden
         indexed = store.indexed_courses(scope)
-        if course_shortname and course_id is None:
+        named = course_shortname is not None and course_id is None
+        if named:
+            if not shown_course_code(course_shortname):
+                # Nothing but spaces, which is also how a course without a
+                # code is stored. Refused as every other command does.
+                resolve_course_id(None, course_shortname, courses=[])
             # Read by the rules every other command reads a course by, but
             # against the courses indexed here, so that this stays a
             # search that contacts nobody. Only courses this search would
@@ -2593,8 +2597,11 @@ def search_text_index(
             left = tuple(cid for cid in hidden if cid == course_id)
         #: Whether the index holds anything of the course asked about, so
         #: that "no match" and "never indexed" are two answers.
-        course_indexed = None if course_id is None else any(
-            course["id"] == course_id for course in indexed
+        searched = next(
+            (course for course in indexed if course["id"] == course_id), None,
+        )
+        course_indexed = (
+            searched is not None if named or course_id is not None else None
         )
         if scope is None and len(store.scopes_for(site)) > 1:
             logger.warning(
@@ -2624,6 +2631,7 @@ def search_text_index(
         "hits": hits,
         "hits_hidden": hits_hidden,
         "course_indexed": course_indexed,
+        "course": searched,
         "unenrolled_courses": [
             {"course_id": cid, "course_shortname": mark["shortname"],
              "since": mark["since"]}

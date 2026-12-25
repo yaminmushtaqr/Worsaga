@@ -2,10 +2,12 @@
 
 import io
 import zipfile
+from xml.etree import ElementTree as ET
 
 import pytest
 
 from worsaga.extraction import (
+    _office_paragraphs,
     clean_text,
     extract_docx_text,
     extract_file_structured,
@@ -54,7 +56,6 @@ EMPTY_LINES = [
     "##$%^& @#$%^& *&^%",
     "Page 3",
     "slide 12",
-    "p. 5",
     "Page 3 of 40",
     "© 2024 Example University",
     "Example University © 2024",
@@ -67,6 +68,9 @@ EMPTY_LINES = [
     "Confidential - do not distribute",
     "Click to edit",
     "Click to edit Master title style",
+    "Click to edit Master text styles",
+    "Click to add title",
+    "Click icon to add picture",
     "Insert title here",
     "Questions?",
     "Any questions?",
@@ -156,8 +160,28 @@ class TestIsBoilerplate:
         assert is_boilerplate(line, aggressive=True) is True
 
     def test_significance_stars_are_not_a_rule(self):
-        for stars in ("*", "**", "***"):
+        for stars in ("*", "**", "***", "****"):
             assert is_boilerplate(stars) is False
+        assert is_boilerplate("*" * 12) is True
+
+    @pytest.mark.parametrize("line", [
+        # Where to find something, in a column of its own.
+        "p. 45", "p. 5",
+        # Sentences that end or begin like a notice.
+        "Creative Commons vs all rights reserved",
+        "Click to add a calculated field, then type the formula",
+        # Answers and ratings
+        "\u2713 \u2713 \u2713 \u2713 \u2713", "\u25cf \u25cf \u25cf \u25cb \u25cb",
+        "+ - + - + -", "+\t\u2212\t+\t\u2212\t+",
+        # The cells of a row that say nil, and those of significance levels
+        "-\t-\t-", "-\t-\t-\t-\t-\t-", "*\t**\t***",
+        # A paragraph, which Word gives as one line
+        "Under the 1952 convention, contracts commonly ended with all "
+        "rights reserved.",
+        "The history of the notice. " * 8 + "It then read \u00a9 1952",
+    ])
+    def test_a_line_that_only_looks_empty_is_kept(self, line):
+        assert is_boilerplate(line) is False
 
     @pytest.mark.parametrize(
         "line",
@@ -765,6 +789,7 @@ def _make_docx(paragraphs: list[str]) -> bytes:
     return buf.getvalue()
 
 
+_A = "http://schemas.openxmlformats.org/drawingml/2006/main"
 _W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 _M = "http://schemas.openxmlformats.org/officeDocument/2006/math"
 _MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
@@ -790,6 +815,18 @@ def _equation_text(markup: str) -> str:
 
 def _run(text: str) -> str:
     return f"<m:r><m:rPr/><m:t>{text}</m:t></m:r>"
+
+
+def _frac(top: str, bottom: str) -> str:
+    return (
+        f"<m:f><m:num>{_run(top)}</m:num><m:den>{_run(bottom)}</m:den></m:f>"
+    )
+
+
+def _power(base: str, power: str) -> str:
+    return (
+        f"<m:sSup><m:e>{_run(base)}</m:e><m:sup>{_run(power)}</m:sup></m:sSup>"
+    )
 
 
 class TestWordKeepsWhatIsOnThePage:
@@ -887,6 +924,124 @@ class TestWordKeepsWhatIsOnThePage:
     )
     def test_an_equation_is_written_out_on_a_line(self, markup, expected):
         assert _equation_text(markup) == expected
+
+    @pytest.mark.parametrize(
+        ("markup", "expected"),
+        [
+            # Side by side these made one number, or another formula.
+            (_run("y=2") + _frac("1", "3"), "y=2 1/3"),
+            (_power("1.05", "2") + _run("100"), "1.05^2 100"),
+            (_run("100") + _power("1.05", "2"), "100 1.05^2"),
+            (_frac("1", "2") + _frac("3", "4"), "1/2 3/4"),
+            (_frac("1", "2") + _run("x"), "1/2 x"),
+            (_frac("1", "2x"), "1/(2x)"),
+            (_frac("1", "1+r") + _run("(a+b)"), "1/(1+r) (a+b)"),
+            (_power("e", "rt"), "e^(rt)"),
+            (_power("e", "r") + _run("t"), "e^r t"),
+            (_power("10", "-6"), "10^-6"),
+            (_run("r-") + _frac("1", "2") + _power("\u03c3", "2"), "r-1/2 \u03c3^2"),
+            (_power("(1+r)", "2"), "(1+r)^2"),
+            (_power("(a)(b)", "2"), "((a)(b))^2"),
+            (_run("a+") + _frac("b", "c") + _run("+d"), "a+b/c+d"),
+            (
+                "<m:f><m:num>" + _frac("1", "2") + _run("x") + "</m:num><m:den>"
+                + _run("y") + "</m:den></m:f>",
+                "(1/2 x)/y",
+            ),
+        ],
+    )
+    def test_an_equation_s_parts_do_not_run_into_each_other(
+        self, markup, expected,
+    ):
+        assert _equation_text(markup) == expected
+
+    def test_an_equation_does_not_run_into_the_words_beside_it(self):
+        body = (
+            "<w:p><w:r><w:t>Rate: 3</w:t></w:r><m:oMath>" + _frac("1", "2")
+            + "</m:oMath><w:r><w:t>% a year</w:t></w:r></w:p>"
+        )
+        assert extract_docx_text(_docx_from(body)) == "Rate: 3 1/2% a year"
+
+    def test_what_a_tracked_change_deleted_is_not_read(self):
+        # Its minus sign was, in front of the figure that replaced it.
+        body = (
+            "<w:p><w:r><w:t>Growth was </w:t></w:r><w:del><w:r>"
+            "<w:noBreakHyphen/><w:delText>3%</w:delText><w:tab/></w:r></w:del>"
+            "<w:ins><w:r><w:t>5%</w:t></w:r></w:ins></w:p>"
+        )
+        assert extract_docx_text(_docx_from(body)) == "Growth was 5%"
+
+    @pytest.mark.parametrize(("parts", "expected"), [
+        (["10", "^6", " units"], "10^6 units"),
+        (["10", "^-", "^6"], "10^-6"),
+        (["1.05", "^3", "100"], "1.05^3 100"),
+        (["e", "^rt"], "e^(rt)"),
+        (["(1+r)", "^2"], "(1+r)^2"),
+        (["the 1", "^st", " of May"], "the 1st of May"),
+        (["the n", "^th", " term"], "the nth term"),
+        (["grew.", "^1", " Then"], "grew.1 Then"),
+        (["CO", "_2"], "CO2"),
+    ])
+    def test_a_superscript_is_told_from_the_figure_it_stands_on(
+        self, parts, expected,
+    ):
+        kinds = {"^": ("superscript", "30000"), "_": ("subscript", "-25000")}
+        word = slide = ""
+        for part in parts:
+            align, baseline = kinds.get(part[0], ("", ""))
+            text = part[1:] if align else part
+            word += (
+                f"<w:r><w:rPr><w:vertAlign w:val='{align or 'baseline'}'/></w:rPr>"
+                f"<w:t>{text}</w:t></w:r>"
+            )
+            slide += (
+                f"<a:r><a:rPr baseline='{baseline or 0}'/><a:t>{text}</a:t></a:r>"
+            )
+        assert extract_docx_text(_docx_from(f"<w:p>{word}</w:p>")) == expected
+        root = ET.fromstring(f"<a:p xmlns:a='{_A}'>{slide}</a:p>")
+        assert _office_paragraphs(root) == [expected]
+
+    @pytest.mark.parametrize(("font", "code", "shown"), [
+        ("Symbol", "F0B3", "\u2265"), ("Symbol", "F062", "\u03b2"),
+        ("Symbol", "F061", "\u03b1"), ("Symbol", "F07E", "\u223c"),
+        ("Symbol", "F0B9", "\u2260"), ("Symbol", "F0BB", "\u2248"),
+        ("Symbol", "F0CE", "\u2208"), ("Symbol", "F0DE", "\u21d2"),
+        ("Symbol", "F0E5", "\u2211"), ("Symbol", "F0F2", "\u222b"),
+        ("Symbol", "F0D6", "\u221a"), ("Symbol", "0053", "\u03a3"),
+        ("Wingdings", "F0E0", "\u2192"), ("Wingdings", "F0FC", "\u2713"),
+        ("Times New Roman", "2264", "\u2264"),
+        # Shown as missing, not left out.
+        ("Webdings", "F061", "\ufffd"), ("Symbol", "F0FF", "\ufffd"),
+    ])
+    def test_an_inserted_symbol_is_read(self, font, code, shown):
+        body = (
+            "<w:p><w:r><w:t xml:space='preserve'>p </w:t>"
+            f"<w:sym w:font='{font}' w:char='{code}'/><w:t> 0.05</w:t></w:r></w:p>"
+        )
+        assert extract_docx_text(_docx_from(body)) == f"p {shown} 0.05"
+
+    def test_a_tab_to_the_margin_is_a_tab(self):
+        body = "<w:p><w:r><w:t>A</w:t><w:ptab/><w:t>12</w:t></w:r></w:p>"
+        assert extract_docx_text(_docx_from(body)) == "A\t12"
+
+    def test_a_deeply_wrapped_text_box_is_read_once(self):
+        box = "<w:p><w:r><w:t>Box</w:t></w:r></w:p>"
+        body = (
+            "<w:p>" + "<w:smartTag>" * 80 + "<mc:AlternateContent><mc:Choice>"
+            + box + "</mc:Choice><mc:Fallback>" + box
+            + "</mc:Fallback></mc:AlternateContent>" + "</w:smartTag>" * 80
+            + "</w:p>"
+        )
+        assert extract_docx_text(_docx_from(body)) == "Box"
+
+    def test_a_bracket_element_that_names_no_character_is_the_usual_one(self):
+        assert _equation_text(
+            "<m:d><m:dPr><m:begChr/></m:dPr><m:e>" + _run("x") + "</m:e></m:d>",
+        ) == "(x)"
+
+    def test_nothing_the_reader_marks_a_paragraph_with_is_left_in_it(self):
+        body = "<w:p><w:r><w:t>a\ufdd0b\ufdd3c\ufdd4</w:t></w:r></w:p>"
+        assert extract_docx_text(_docx_from(body)) == "abc"
 
     def test_markup_nested_beyond_reason_is_still_read(self):
         depth = 3000
@@ -1450,9 +1605,35 @@ class TestRunningLines:
         ]
         assert _cleaned_deck(slides) == ["\n".join(slide) for slide in slides]
 
+    @pytest.mark.parametrize("prefix", ["", "Answer: ", "The correct answer is "])
+    def test_an_answer_at_the_foot_of_every_page_stays(self, prefix):
+        slides = [
+            [f"Statement {letter}", f"{prefix}{answer}"]
+            for letter, answer in zip(
+                "abcde", ("True", "False", "True", "True", "True"),
+            )
+        ]
+        assert _cleaned_deck(slides) == ["\n".join(slide) for slide in slides]
+
+    def test_an_abbreviated_page_number_goes_from_the_foot(self):
+        slides = [[f"Point {letter}", f"p. {n}"] for n, letter in enumerate("abc", 7)]
+        assert _cleaned_deck(slides) == ["Point a", "Point b", "Point c"]
+
     def test_a_unit_or_a_year_at_the_head_of_every_page_stays(self):
         slides = [["2024", "$m", f"Division {n}", "15"] for n in "ABC"]
         assert _cleaned_deck(slides) == ["\n".join(slide) for slide in slides]
+
+    @pytest.mark.parametrize("feet", [
+        ("01/2025", "02/2025", "03/2025"), ("1848", "1849", "1850"),
+        ("4/3", "5/3", "6/3"),
+    ])
+    def test_a_date_or_a_fraction_at_the_foot_is_not_a_page_number(self, feet):
+        slides = [[f"Point {at}", foot] for at, foot in zip("abc", feet)]
+        assert _cleaned_deck(slides) == ["\n".join(slide) for slide in slides]
+
+    def test_a_page_number_in_capitals_goes(self):
+        slides = [[f"Point {at}", f"{n} OF 3"] for n, at in enumerate("abc", 1)]
+        assert _cleaned_deck(slides) == ["Point a", "Point b", "Point c"]
 
     def test_the_years_of_a_timeline_are_not_page_numbers(self):
         slides = [[f"Event {n}", str(2018 + n)] for n in range(4)]

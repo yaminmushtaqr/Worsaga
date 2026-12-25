@@ -414,6 +414,7 @@ class TestTextIndexStore:
         )
         assert {hit["course_id"] for hit in found["hits"]} == {1}
         assert found["course_indexed"] is True
+        assert found["course"] == {"id": 1, "shortname": "ECON101_2526"}
         with pytest.raises(CourseAmbiguousError, match="id 2.*id 3"):
             search_text_index(
                 SITE, "supply", course_shortname="CS210",
@@ -443,6 +444,21 @@ class TestTextIndexStore:
             principal=USERID,
         )
         assert found["hits"] == [] and found["index"]["documents"] == 0
+        assert found["course_indexed"] is False
+
+    def test_a_blank_code_is_refused_and_not_read_as_a_course_without_one(
+        self, index_path,
+    ):
+        from worsaga.courses import CourseResolutionError
+
+        with TextIndexStore(index_path) as store:
+            self._put(store, scope=SCOPE, meta={"course_shortname": ""})
+        for blank in ("", "   "):
+            with pytest.raises(CourseResolutionError, match="blank"):
+                search_text_index(
+                    SITE, "supply", course_shortname=blank,
+                    index_path=index_path, principal=USERID,
+                )
 
     def test_reindex_replaces_pages(self, index_path):
         with TextIndexStore(index_path) as store:
@@ -584,6 +600,28 @@ class TestBuildTextIndex:
             client, index_path=index_path,
         )["files_unchanged"] == 2
 
+    def test_a_week_is_not_called_missing_while_a_course_went_unread(
+        self, index_path,
+    ):
+        client = _MutableClient()
+        contents = client.get_course_contents
+        client.get_courses = lambda: [
+            {"id": n, "shortname": f"T10{n}", "fullname": "Testing"}
+            for n in (1, 2)
+        ]
+
+        def _one_fails(course_id):
+            if course_id == 2:
+                raise OSError("network down")
+            return contents(course_id)
+
+        client.get_course_contents = _one_fails
+        result = build_text_index(client, index_path=index_path, week=9)
+        assert result["outcome"] == "partial"
+        assert "failure_reason" not in result
+        [said] = [w for w in result["warnings"] if "no section matching" in w]
+        assert "in course" not in said
+
     def test_a_file_activity_saved_again_is_the_same_file(
         self, index_path, monkeypatch,
     ):
@@ -622,6 +660,71 @@ class TestBuildTextIndex:
         again = build_text_index(client, index_path=index_path)
         assert (again["files_indexed"], again["files_unchanged"]) == (0, 2)
         assert again["index"]["documents"] == 2
+
+    def test_the_copy_indexed_last_stays_whichever_key_it_is_under(
+        self, index_path,
+    ):
+        key = "1:55:{}/pluginfile.php/9/mod_resource/content/{}/a.pdf".format
+        with TextIndexStore(index_path) as store:
+            for revision, text, now in (
+                (1, "oldest", 1), ("-", "older", 2), (2, "newest", 3),
+            ):
+                store.upsert_document(
+                    SCOPE, key(SITE, revision), text, {"course_id": 1},
+                    [(1, f"{text} words")], now=now,
+                )
+            assert store.scrub_keys(SCOPE) == 2
+            assert [len(store.search(SCOPE, text)) for text in (
+                "oldest", "older", "newest",
+            )] == [0, 0, 1]
+            assert store._conn.execute(
+                "SELECT doc_key FROM documents",
+            ).fetchall() == [(key(SITE, "-"),)]
+
+    def test_a_file_named_like_a_token_outlives_the_upgrade(
+        self, index_path, monkeypatch,
+    ):
+        """Its key carries a digest, which was taken over the revision too.
+
+        The row moved to a key no listing has, the file was fetched as a
+        new one, and with the download failing the only copy was removed.
+        """
+        from worsaga import cache, materials
+        from worsaga.client import DownloadError
+
+        client = _MutableClient()
+        name = "0123456789abcdef" * 2 + ".txt"
+        client.files = {name: b"The duality theorem."}
+        client.module_ids = {name: 100}
+        contents = client.get_course_contents
+
+        def _contents(course_id):
+            sections = contents(course_id)
+            for module in sections[0]["modules"]:
+                for record in module["contents"]:
+                    record["fileurl"] = (
+                        f"{SITE}/webservice/pluginfile.php/55/mod_resource/"
+                        f"content/3/{record['filename']}"
+                    )
+            return sections
+
+        client.get_course_contents = _contents
+        with monkeypatch.context() as before:
+            before.setattr(materials, "without_link_revision", lambda text: text)
+            before.setattr(cache, "without_link_revision", lambda text: text)
+            # The key as built, before keys were cleaned.
+            before.setattr(materials, "sanitize_key", str)
+            before.setattr("worsaga.textindex.sanitize_key", str)
+            built = build_text_index(client, index_path=index_path)
+        assert built["files_indexed"] == 1
+
+        def _refuse(fileurl):
+            raise DownloadError("network", "no answer")
+
+        client.download_file = _refuse
+        result = build_text_index(client, index_path=index_path)
+        assert (result["files_removed"], result["index"]["documents"]) == (0, 1)
+        assert search_text_index(SITE, "duality", index_path=index_path)["hits"]
 
     def test_unknown_course_raises(self, index_path):
         with pytest.raises(ValueError):
@@ -909,6 +1012,16 @@ class TestCliSurface:
               "--course", "CS210"])
         payload = json.loads(capsys.readouterr().out)
         assert payload["hits"] == []
+
+    def test_a_code_cut_short_says_which_course_was_searched(
+        self, env_index, capsys,
+    ):
+        main(["--demo", "index", "-q"])
+        capsys.readouterr()
+        main(["--demo", "search-text", "elasticity", "--course", "ECON1"])
+        assert capsys.readouterr().out.startswith("Course: ECON101 (for 'ECON1')\n")
+        main(["--demo", "search-text", "elasticity", "--course", "econ101"])
+        assert "Course:" not in capsys.readouterr().out
 
     def test_search_text_before_index(self, env_index, capsys):
         main(["--demo", "search-text", "anything"])

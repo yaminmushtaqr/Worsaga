@@ -579,7 +579,7 @@ class TestFingerprintMigration:
         """Categories that never changed shape must not migrate anything."""
         from worsaga.sync import _CATEGORIES
 
-        for name in ("deadlines", "files", "forums"):
+        for name in ("deadlines", "forums"):
             spec = _CATEGORIES[name]
             assert spec.fingerprint_state("anything at all") == "current"
 

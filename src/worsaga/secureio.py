@@ -821,21 +821,18 @@ def _warn_if_folder_shares(database: Path) -> None:
             return
     except Exception:  # noqa: BLE001 - a question, never a failure
         return
-    from worsaga.notices import notice_shown, record_notice
+    from worsaga.notices import give_once
 
     folder = os.path.normcase(os.path.abspath(database.parent))
     about = "shared_folder_" + hashlib.sha256(
         folder.encode("utf-8", "surrogatepass"),
     ).hexdigest()[:16]
-    if notice_shown(_THIS_COMPUTER, about) or sys.stderr is None:
-        return
-    record_notice(_THIS_COMPUTER, about)
-    _warn_unprotected(
+    give_once(_THIS_COMPUTER, about, lambda _stream: _warn_unprotected(
         database,
         "SQLite creates the journal it keeps beside a database there itself, "
         "with only what the folder passes on, which lets other accounts in",
         directory=False,
-    )
+    ))
 
 
 def _report_access_problem(path: Path, problem: str, *, directory: bool) -> None:
@@ -1256,9 +1253,12 @@ def others_can_read(path: str | Path) -> bool | None:
     target = Path(path)
     if not _ON_WINDOWS:
         try:
-            shut = not target.parent.stat().st_mode & 0o011
-            return not shut and bool(target.stat().st_mode & 0o044)
-        except OSError:
+            whole = target.resolve(strict=True)
+            return _open_to_others(
+                whole.stat().st_mode,
+                [folder.stat().st_mode for folder in whole.parents],
+            )
+        except (OSError, RuntimeError):
             return None
     try:
         text = _dacl_text(target)
@@ -1279,13 +1279,32 @@ def others_can_read(path: str | Path) -> bool | None:
         return None
 
 
+def _open_to_others(mode: int, folders: list[int]) -> bool:
+    """Whether a file's *mode* and those of the *folders* above let others in.
+
+    A file anybody may read is still private in a home folder nobody else
+    can enter. Somebody in a file's group may be a stranger to a folder
+    above it, so for the group either way in counts.
+    """
+    return any(
+        mode & read and all(folder & enter for folder in folders)
+        for read, enter in ((0o004, 0o001), (0o040, 0o011))
+    )
+
+
 def _grants_reading(rights: str) -> bool:
-    """Whether an access entry's *rights* include reading a file's data."""
-    try:
-        return bool(int(rights, 16) & (0x1 | _GENERIC_READ | 0x10000000))
-    except ValueError:
-        named = {rights[at:at + 2] for at in range(0, len(rights), 2)}
-        return bool(named & {"FA", "FR", "GA", "GR", "CC"})
+    """Whether an access entry's *rights* include reading a file's data.
+
+    Written as a number, "0x1200a9", or as two-letter names run together.
+    "FA", full access, is one of the names and not the number 0xFA.
+    """
+    if rights[:2].lower() == "0x":
+        try:
+            return bool(int(rights, 16) & (0x1 | _GENERIC_READ | 0x10000000))
+        except ValueError:
+            return False
+    named = {rights[at:at + 2] for at in range(0, len(rights), 2)}
+    return bool(named & {"FA", "FR", "GA", "GR", "CC"})
 
 
 __all__ = [

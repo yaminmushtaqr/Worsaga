@@ -2398,15 +2398,15 @@ def cmd_assignments(args: argparse.Namespace) -> None:
     if getattr(args, "status", None):
         wanted = args.status.strip().lower()
         known = _ASSIGNMENT_STATUSES | {
-            str(assignment.get("submission_status") or "").lower()
-            for assignment in assignments
+            str(assignment["submission_status"]).lower()
+            for assignment in assignments if assignment.get("submission_status")
         }
         if wanted not in known:
             # Answered with an empty list, a misspelt status read as
             # nothing outstanding.
             raise ValueError(
                 f"no assignment status is called '{wanted}': use one of "
-                f"{', '.join(sorted(known - {''}))}."
+                f"{', '.join(sorted(known))}."
             )
         assignments = [
             assignment for assignment in assignments
@@ -3062,7 +3062,7 @@ def _fail_index(result: dict) -> None:
     in such a result is zero, exactly as it is for a build that found
     nothing new, so "Indexed <site>" and exit 0 told a person and a
     scheduler alike that a build which never happened had gone fine. The
-    headline says which of the three it was, because each sends the
+    headline says which kind of failure it was, because each sends the
     reader somewhere different; the detail is in the warnings below it.
     """
     reason = result.get("failure_reason")
@@ -3176,6 +3176,15 @@ def cmd_search_text(args: argparse.Namespace) -> None:
         return
 
     hits = result["hits"]
+    read_as = shown_course_code((result.get("course") or {}).get("shortname", ""))
+    if course_shortname and read_as and (
+        read_as.casefold() != shown_course_code(course_shortname).casefold()
+    ):
+        # Only indexed courses are known here, so a code cut short can
+        # name another course than the one it is the code of.
+        print(
+            f"Course: {read_as} (for '{shown_course_code(course_shortname)}')\n"
+        )
     if not hits:
         if result["index"]["documents"] == 0:
             print(
@@ -3739,6 +3748,8 @@ def cmd_watch(args: argparse.Namespace) -> None:
             as_rendered = getattr(sys.stdout, "structured_output", None)
             with as_rendered() if callable(as_rendered) else contextlib.nullcontext():
                 print(rendered, flush=True)
+            # The stream has begun: a failure after this is not a line of it.
+            args.answered = True
             return
         stamp = _display_timestamp(result.get("synced_at"))
 

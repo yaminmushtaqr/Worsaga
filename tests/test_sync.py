@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import shutil
 import sqlite3
 import time
 from pathlib import Path
@@ -1394,7 +1395,7 @@ class TestStoredRowsTheDiffCannotUse:
             conn.execute(
                 "UPDATE items SET payload = ?, fingerprint = ?"
                 " WHERE category = 'files' AND item_key = ?",
-                (payload, "0" * 64, self.FILE_KEY),
+                (payload, "v2:" + "0" * 64, self.FILE_KEY),
             )
         finally:
             conn.close()
@@ -1503,6 +1504,7 @@ class TestAFileActivitySavedAgain:
         "https://moodle.example.com/webservice/pluginfile.php/55/mod_resource/content/{}/2/notes.pdf",
         "https://moodle.example.com/pluginfile.php?file=%2F55%2Fmod_folder%2Fcontent%2F{}%2F2%2Fnotes.pdf",
         "https://moodle.example.com/pluginfile.php?file=/55/mod_page/content/{}/2/notes.pdf",
+        "https://moodle.example.com/pluginfile.php?forcedownload=1&file=%2F55%2Fmod_folder%2Fcontent%2F{}%2F2%2Fnotes.pdf",
     ])
     def test_only_the_revision_goes(self, link):
         from worsaga.cache import without_link_revision
@@ -1518,16 +1520,60 @@ class TestAFileActivitySavedAgain:
         )
 
 
+    @pytest.mark.parametrize("query", [
+        "token=abc123456789&file=", "forcedownload=1&file=",
+        "file=", "token=abc123456789&forcedownload=1&file=",
+    ])
+    def test_a_link_that_names_its_file_in_the_query(self, cache_path, query):
+        """The key as built and the key a stored one is moved to are one."""
+        client = _FakeClient()
+        record = client.contents[0]["modules"][0]["contents"][0]
+        for revision in (3, 3, 4):
+            record["fileurl"] = (
+                f"{SITE}/webservice/pluginfile.php?{query}%2F55%2F"
+                f"mod_resource%2Fcontent%2F{revision}%2Fweek1.pdf"
+            )
+            assert run_sync(client, cache_path=cache_path)["changes"] == []
+        assert len(self._rows(cache_path)) == 1
+
+
 class TestNamesSpeltDifferentlyByAnEarlierVersion:
+    @pytest.mark.parametrize(("sent", "then"), [
+        ("Intro to &lt;html&gt; tags", "Intro to tags"),
+        ("HTML &amp;amp; entities", "HTML &amp; entities"),
+    ])
+    def test_a_name_this_version_stored_is_compared_as_it_is(
+        self, cache_path, sent, then,
+    ):
+        """Decoded a second time it became the new name, and nothing was said."""
+        client = _FakeClient()
+        module = client.contents[0]["modules"][0]
+        module["name"] = sent
+        run_sync(client, cache_path=cache_path)
+        module["name"] = then
+        [change] = run_sync(client, cache_path=cache_path)["changes"]
+        assert change["kind"] == "file_updated"
+        assert change["before"]["module_name"] != change["after"]["module_name"]
+
+    def test_what_an_update_says_the_name_was(self, cache_path):
+        client = _FakeClient()
+        module = client.contents[0]["modules"][0]
+        module["name"] = "x &lt; y and z &gt; 0"
+        run_sync(client, cache_path=cache_path)
+        module["contents"][0]["filesize"] = 999
+        [change] = run_sync(client, cache_path=cache_path)["changes"]
+        assert change["before"]["module_name"] == "x < y and z > 0"
+
     def test_are_not_reported_as_updates(self, cache_path, monkeypatch):
         """"Q&amp;A" is kept as "Q&A" now, and Moodle changed nothing."""
-        from worsaga import materials
+        from worsaga import materials, sync
 
         client = _FakeClient()
         client.contents[0]["name"] = "Week 1 &amp; 2"
         client.contents[0]["modules"][0]["name"] = "Q&amp;A slides"
         with monkeypatch.context() as before:
             before.setattr(materials, "shown_name", lambda item: item.get("name"))
+            before.setattr(sync._CATEGORIES["files"], "fingerprint_version", 1)
             run_sync(client, cache_path=cache_path)
         conn = sqlite3.connect(cache_path)
         assert "Q&amp;A" in conn.execute(
@@ -1546,6 +1592,30 @@ class TestNamesSpeltDifferentlyByAnEarlierVersion:
         client.contents[0]["modules"][0]["name"] = "Q&amp;A slides, week 2"
         renamed = run_sync(client, cache_path=cache_path)["changes"]
         assert [change["kind"] for change in renamed] == ["file_updated"]
+
+
+    def test_a_file_replaced_before_the_upgrade_is_still_reported(
+        self, cache_path, monkeypatch,
+    ):
+        from worsaga import materials, sync
+
+        client = _FakeClient()
+        module = client.contents[0]["modules"][0]
+        module["name"] = "Q&amp;A slides"
+        # Kept without what looks like a credential in it, which is not a
+        # difference from the name Moodle sends.
+        module["contents"][0]["filename"] = "lexer_token=int.pdf"
+        with monkeypatch.context() as before:
+            before.setattr(materials, "shown_name", lambda item: item.get("name"))
+            before.setattr(sync._CATEGORIES["files"], "fingerprint_version", 1)
+            run_sync(client, cache_path=cache_path)
+            before.setattr(sync._CATEGORIES["files"], "fingerprint_version", 2)
+            copy = shutil.copy(cache_path, f"{cache_path}.copy")
+        assert run_sync(client, cache_path=copy)["changes"] == []
+        module["contents"][0]["filesize"] = 999
+        [change] = run_sync(client, cache_path=cache_path)["changes"]
+        assert change["kind"] == "file_updated"
+        assert change["before"]["module_name"] == "Q&A slides"
 
 
 class TestWhatAFileChangeIsCalled:

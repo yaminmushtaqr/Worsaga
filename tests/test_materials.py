@@ -19,7 +19,6 @@ from worsaga.materials import (
     download_material,
     extract_material_content,
     extract_materials,
-    extract_week_number,
     get_section_materials,
     listed_raw_contents,
     match_section,
@@ -139,40 +138,6 @@ SAMPLE_SECTIONS = [
 ]
 
 COURSE_ID = 42
-
-
-# ── extract_week_number ──────────────────────────────────────────
-
-
-class TestExtractWeekNumber:
-    @pytest.mark.parametrize(
-        "name, expected",
-        [
-            ("Week 1: Introduction", 1),
-            ("Week 01 - Lecture notes", 1),
-            ("week 12", 12),
-            ("Wk 3", 3),
-            ("wk3", 3),
-            ("Topic 5: Markets", 5),
-            ("Session 7", 7),
-            ("Lecture 4 slides", 4),
-            ("Week 10: Revision", 10),
-        ],
-    )
-    def test_extracts_number(self, name, expected):
-        assert extract_week_number(name) == expected
-
-    @pytest.mark.parametrize(
-        "name",
-        [
-            "General",
-            "Course Information",
-            "",
-            "Assessment Overview",
-        ],
-    )
-    def test_returns_none_for_no_match(self, name):
-        assert extract_week_number(name) is None
 
 
 # ── match_section ────────────────────────────────────────────────

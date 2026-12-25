@@ -499,7 +499,10 @@ class _Category:
 
         For a field Worsaga has come to write differently while Moodle
         says the same. Compared as it was stored, every such item would
-        be reported as updated on the first sync after upgrading.
+        be reported as updated on the first sync after upgrading. Only
+        for a row an earlier version wrote (``legacy``): decoding a name
+        twice makes another name of it, and a rename to that name would
+        go unreported.
         """
         if before is None or self.restate_fn is None:
             return before
@@ -583,10 +586,15 @@ class _Category:
         """
         if not self.migration_fields or before is None:
             return False
-        return any(
-            before.get(field) != after.get(field)
-            for field in self.migration_fields
-        )
+
+        # Both as they are stored: a name with something like a credential
+        # in it is kept without it, and differs from itself as sent.
+        def kept(payload: dict[str, Any]) -> Any:
+            return sanitize_payload(
+                {field: payload.get(field) for field in self.migration_fields},
+            )
+
+        return kept(before) != kept(after)
 
     def diff_view(self, payload: dict[str, Any] | None) -> dict[str, Any] | None:
         if payload is None:
@@ -623,6 +631,8 @@ def _file_title(payload: dict[str, Any]) -> str:
     return file_name or module_name
 
 
+_FILE_FIELDS = ("file_name", "module_name", "file_size", "time_modified")
+
 _CATEGORIES = {
     "deadlines": _Category(
         "deadlines",
@@ -636,7 +646,11 @@ _CATEGORIES = {
     ),
     "files": _Category(
         "files",
-        fingerprint_fields=("file_name", "module_name", "file_size", "time_modified"),
+        fingerprint_fields=_FILE_FIELDS,
+        # 2: the names decoded, as a course page shows them. Every field
+        # still means what it did, so all of them are compared.
+        fingerprint_version=2,
+        migration_fields=_FILE_FIELDS,
         extra_diff_fields=("section_name",),
         new_kind="new_file",
         updated_kind="file_updated",
@@ -1694,15 +1708,10 @@ def _run_sync_locked(
                         adopted_count += 1
                 elif old is not None and old["fingerprint"] != fingerprint:
                     state = spec.fingerprint_state(old["fingerprint"])
-                    before = spec.restated(_stored_record(old))
-                    if (
-                        before is not None and spec.restate_fn is not None
-                        and spec.fingerprint(before) == fingerprint
-                    ):
-                        # Moodle changed nothing: the row was written by
-                        # a Worsaga that spelt the same names differently.
-                        migrated_count += 1
-                    elif state == "current":
+                    before = _stored_record(old)
+                    if state == "legacy":
+                        before = spec.restated(before)
+                    if state == "current":
                         updated_count += 1
                         change = _build_change(
                             spec, spec.updated_kind, payload,

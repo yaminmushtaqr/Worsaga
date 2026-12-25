@@ -90,6 +90,16 @@ class TestAStatusThatIsNotOne:
         assert code == 1 and out == ""
         assert "'bogus'" in err and "not_submitted" in err
 
+    def test_a_blank_one_is_an_error_too(self, capsys):
+        # Also where Moodle gave an assignment no status.
+        with patch("worsaga.cli.get_assignments_data", return_value=[
+            {"id": 1, "name": "Essay", "submission_status": None},
+        ]):
+            code, out, err = _run(
+                ["--demo", "assignments", "--status", "  "], capsys,
+            )
+        assert code == 1 and out == "" and "no assignment status" in err
+
     def test_one_no_assignment_has_is_an_empty_answer(self, capsys):
         code, out, _ = _run(
             ["--demo", "assignments", "--status", "reopened"], capsys,
@@ -138,6 +148,7 @@ class TestErrorsInJson:
         assert "may not view these grades" in answer["error"]
 
     def test_yaml_is_asked_for_the_same_way(self, capsys):
+        pytest.importorskip("yaml")
         code, out, _ = _run(
             ["--demo", "--yaml", "changes", "--since", "soon"], capsys,
         )

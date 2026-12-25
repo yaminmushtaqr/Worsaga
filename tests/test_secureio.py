@@ -974,6 +974,26 @@ class TestSQLitesOwnFiles:
         ) is False
         assert secureio.others_can_read(shared / "missing") is None
 
+    def test_said_to_nobody_it_is_still_owed(self, tmp_path, monkeypatch, capsys):
+        from worsaga import notices
+
+        monkeypatch.setattr(secureio, "_folder_shares_new_files", lambda folder: True)
+        monkeypatch.setattr(secureio, "_no_permissions_here", lambda path: None)
+        with monkeypatch.context() as nobody:
+            nobody.setattr("sys.stderr", notices.DISCARDED_STREAM)
+            secureio._warn_if_folder_shares(tmp_path / "cache.db")
+        # Nor is it recorded over what another process is writing.
+        with monkeypatch.context() as contended:
+            contended.setattr(notices.SyncLock, "acquire", lambda self: False)
+            secureio._warn_if_folder_shares(tmp_path / "cache.db")
+        assert "lets other accounts in" in " ".join(capsys.readouterr().err.split())
+        secureio._reported_access_problems.clear()
+        secureio._warn_if_folder_shares(tmp_path / "cache.db")
+        assert "lets other accounts in" in " ".join(capsys.readouterr().err.split())
+        secureio._reported_access_problems.clear()
+        secureio._warn_if_folder_shares(tmp_path / "cache.db")
+        assert capsys.readouterr().err == ""
+
     def test_a_folder_that_passes_on_nothing_more_is_not_said(
         self, tmp_path, capsys,
     ):
@@ -1072,20 +1092,58 @@ class TestTheWarningIsOncePerFolder:
         assert private_to_this_account(path) is None
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+class TestTheRightsOfAnAccessEntry:
+    @pytest.mark.parametrize(("rights", "reads"), [
+        # The two-letter names that are also numbers in base 16.
+        ("FA", True), ("CC", True), ("DC", False), ("CCDCLC", True),
+        ("FR", True), ("GA", True), ("GR", True), ("FW", False), ("FX", False),
+        ("0x1200a9", True), ("0x1f01ff", True), ("0x100116", False),
+        ("0x80000000", True), ("0x10000000", True), ("0x", False),
+    ])
+    def test_reading_is_among_them(self, rights, reads):
+        assert secureio._grants_reading(rights) is reads
+
+    def test_full_control_for_everybody_is_told(self, monkeypatch):
+        monkeypatch.setattr(secureio, "_ON_WINDOWS", True)
+        monkeypatch.setattr(secureio, "_account_sid", lambda: "S-1-5-21-1-2-3-4")
+        monkeypatch.setattr(
+            secureio, "_dacl_text",
+            lambda path: "D:(A;ID;FA;;;S-1-5-21-1-2-3-4)(A;ID;FA;;;S-1-5-32-545)",
+        )
+        assert secureio.others_can_read("x") is True
+
+
 class TestWhoCanReadAFileOnPosix:
-    def test_goes_by_the_file_and_the_folder_it_is_in(self, tmp_path):
+    @pytest.mark.parametrize(("mode", "folders", "expected"), [
+        (0o644, [0o755, 0o755], True),
+        (0o600, [0o755, 0o755], False),
+        (0o640, [0o750, 0o755], True),
+        (0o604, [0o750, 0o755], False),
+        # Open to all, below a folder nobody else can enter.
+        (0o644, [0o700, 0o755], False),
+        (0o644, [0o755, 0o700, 0o755], False),
+    ])
+    def test_goes_by_the_file_and_every_folder_above_it(
+        self, mode, folders, expected,
+    ):
+        assert secureio._open_to_others(mode, folders) is expected
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+    def test_reads_them_from_the_disk(self, tmp_path, monkeypatch):
         folder = tmp_path / "folder"
         folder.mkdir()
         file = folder / "config.json"
         file.write_text("{}", encoding="utf-8")
-        folder.chmod(0o755)
-        file.chmod(0o644)
+        folder.chmod(0o750)
+        file.chmod(0o640)
+        seen = []
+        monkeypatch.setattr(
+            secureio, "_open_to_others",
+            lambda mode, folders: seen.append((mode, folders)) or True,
+        )
         assert secureio.others_can_read(file) is True
-        file.chmod(0o600)
-        assert secureio.others_can_read(file) is False
-        # Open to all, in a folder nobody else can enter.
-        file.chmod(0o644)
-        folder.chmod(0o700)
-        assert secureio.others_can_read(file) is False
+        [(mode, folders)] = seen
+        assert mode & 0o777 == 0o640
+        assert folders[0] & 0o777 == 0o750
+        assert len(folders) == len(file.resolve().parents)
         assert secureio.others_can_read(folder / "missing") is None

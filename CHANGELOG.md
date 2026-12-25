@@ -295,11 +295,17 @@ changes what a script or an MCP host sees.
   pages); the stricter rules are used only to choose a summary's bullets.
   From Word files, with `--raw` as well, tabs are kept, so that figures in
   neighbouring columns no longer run together, as are line breaks, the
-  non-breaking hyphen that is often a minus sign, and equations, which were
-  left out entirely; text in a text box is read once.
-- **Weeks.** "Week 1" no longer matches a section about something else, a
-  section named by its dates ("10 October - 16 October") is not week 10, and
-  "Weeks 3-5" is found for each of its weeks.
+  non-breaking hyphen that is often a minus sign, characters inserted from
+  the Symbol font, and equations, which were left out entirely; a superscript
+  is written with a `^` (10^6, not 106), in PowerPoint files too. What a
+  tracked change deleted is left out, and text in a text box is read once.
+- **Weeks.** Every command reads a section's name by the same rules now, so
+  one that `summary` finds is found by `contents`, `materials`, `download`
+  and `index` as well. "Week 1" no longer matches a section about something
+  else, "Week 3: Topic 2" is not week 2, and a section named by its dates
+  ("10 October - 16 October") is not week 10. "Weeks 3-5" and "Weeks 3, 4
+  and 5" are found for each of their weeks, as are "Week two", "Week II",
+  "W2", "Unit 2" and the like.
 - **Unchanged files reported as new.** When a teacher opens a file activity
   and saves it, Moodle changes a number in its files' links. That made each
   of them a new file: announced by `sync`, and fetched and indexed again
@@ -307,15 +313,16 @@ changes what a script or an MCP host sees.
   by, records and documents already stored are moved over at the next sync
   or build, and a file that really is replaced is now reported as updated.
 - **Names** of sections, activities and courses are shown as the course page
-  shows them: "Q&A", not "Q&amp;A", also for `--week` and search terms.
+  shows them: "Q&A", not "Q&amp;A", in summaries and study packs as well,
+  and for `--week` and search terms.
 - **Links are not files.** `download` and `extract` of an activity that is a
   link to another site say so and give its page, instead of an address error
   or an unsupported-type message.
 - **Answers that said nothing was there.** `grades` with nothing marked yet
   says how many items there are, and always how many gradebooks Moodle would
   not show; `search-text --course` takes the short codes every other command
-  takes, and tells a course that is not in the index from a search without a
-  match; `assignments --status` refuses a status that does not exist; a
+  takes, says which course a shortened one was read as, and tells a course
+  that is not in the index from a search without a match; `assignments --status` refuses a status that does not exist; a
   first `sync` no longer also reports no changes since the last one; and
   `digest` says how many of the assignments it counts are still to be handed
   in.

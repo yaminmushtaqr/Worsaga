@@ -155,8 +155,8 @@ class TestScoreSectionMatch:
             ("Week 03: Markets", 3, 100),
             ("Week3", 3, 100),
             ("wk 3", 3, 100),
-            ("Weeks 3-5: Trade", 4, 72),
-            ("Week 3/4", 4, 72),
+            ("Weeks 3-5: Trade", 4, 98),
+            ("Week 3/4", 4, 98),
             # A date, a year or a paper's number is not a week.
             ("10 October - 16 October", 10, 0),
             ("6th Oct seminar", 6, 0),
@@ -306,6 +306,9 @@ class TestFindBestSection:
         sections = [
             *self._sections_with_files(),
             _make_section("Week 5: Welfare", 5, []),
+            _make_section("Topic 5: Growth", 6, [
+                _make_module(60, "Slides", contents=[_make_file_content("t5.pdf")]),
+            ]),
         ]
         section, stype, name = find_best_section(sections, 5)
         assert (section["modules"], stype, name) == ([], "normal", "Week 5: Welfare")

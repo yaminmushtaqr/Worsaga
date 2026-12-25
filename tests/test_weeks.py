@@ -1,0 +1,128 @@
+"""What a section's name gives as its week."""
+
+import time
+
+import pytest
+
+from worsaga.materials import match_section, sections_matching_week
+from worsaga.sections import find_best_section
+from worsaga.weeks import classify_section, section_weeks
+
+
+def _weeks(name):
+    given = section_weeks(name)
+    return None if given is None else set(given.numbers)
+
+
+def _files(name, *files):
+    return {
+        "name": name,
+        "modules": [{
+            "id": 1, "modname": "resource", "name": "Notes",
+            "contents": [
+                {"type": "file", "filename": file, "filesize": 1,
+                 "fileurl": f"https://moodle.example.com/{file}"}
+                for file in files
+            ],
+        }] if files else [],
+    }
+
+
+class TestSectionWeeks:
+    @pytest.mark.parametrize("name", [
+        "Week 2: Supply", "week2", "Wk 2", "Week 02", "Week Two", "Week II",
+        "Week #2", "Week no. 2", "Week-2", "Week: 2", "W2", "W2 - Supply",
+        "Lecture 2", "Seminar 2", "Session 2", "Class 2", "Topic 2",
+        "Unit 2", "Module 2: Trade", "Chapter 2", "Part 2", "Part II",
+        "2", "2. Supply", "2 - Supply", "2 Supply", "02 supply", "2) Supply",
+        "Module 1 - Lecture 2", "Lecture 2 (Topic 5)", "Week 2 - 4 theories",
+        "Week 2: 5 forces", "Week 2: recap of Week 1", "Week 2, 4 theories",
+        "Week 2 (6 October)", "2 - March on Rome", "2. August Comte",
+        "Class 2 - 4 essays", "Reading Week 2", "Reading Week (2)",
+        "Reading Week - 2", "Reading Period 2",
+    ])
+    def test_one_week(self, name):
+        assert _weeks(name) == {2}
+
+    @pytest.mark.parametrize("name", [
+        "Weeks 3-5", "Weeks 3 to 5", "Weeks 3 through 5", "Weeks 3\u20145",
+        "Weeks 3 \u2013 5", "Week 3 to 5", "Week 3-5", "Weeks 3, 4 and 5",
+        "Weeks 3, 4, and 5", "Weeks 3/4/5", "Week 3, 4 and 5",
+        "Week 3, 4, 5: Trade", "Week 3 - Week 5", "Weeks three to five",
+        "Wks 3-5", "Topics 3-5", "Lectures 3 - 5", "Classes 3 - 5",
+        "Topic 9: Weeks 3-5",
+    ])
+    def test_several_weeks(self, name):
+        assert _weeks(name) == {3, 4, 5}
+
+    def test_two_that_are_not_a_range(self):
+        for name in ("Week 3 / 5", "Week 3 & Week 5", "Week 3 and Week 5", "Weeks 3 & 5", "Week 3/5", "Weeks 3, 5"):
+            assert _weeks(name) == {3, 5}
+
+    @pytest.mark.parametrize("name", [
+        "", "General", "Week commencing 10 October", "W/c 10 October",
+        "This week: 3 articles to read", "Weekly 3 quizzes", "Class of 2025",
+        "Topic one-way ANOVA", "Part V-shaped recoveries", "Week 2025",
+        # Dates
+        "10 October - 16 October", "10-16 October", "10 to 16 October",
+        "10.10.2025 - 16.10.2025", "10/10/2025", "10-Oct", "6th Oct seminar",
+        "10 octobre - 16 octobre", "4 mars - 10 mars", "10. Oktober",
+        "10 - 16 October", "10:00 Tutorial", "10. - 16. Oktober", "10 de octubre - 16 de octubre",
+        # Counts, years, and the numbers of other things
+        "2 x 1500 word essays", "5 things to know before you start",
+        "Past exam papers 2025/26", "Mock exam 2", "Introduction, part 2",
+    ])
+    def test_no_week(self, name):
+        assert section_weeks(name) is None
+
+    @pytest.mark.parametrize("name", [
+        "Weeks 1" + ", 2" * 20_000, "Week 1" + ", 2" * 20_000,
+        "week " * 20_000, "Week" + " " * 50_000 + "x", "1" * 50_000,
+    ], ids=["plural list", "singular list", "labels", "spaces", "digits"])
+    def test_a_name_of_any_length_is_read_at_once(self, name):
+        started = time.perf_counter()
+        section_weeks(name)
+        assert time.perf_counter() - started < 1
+
+    def test_an_example_is_not_an_exam(self):
+        assert classify_section("Worked examples") == "normal"
+        assert classify_section("Exams") == "exam"
+
+
+class TestTheSectionForAWeek:
+    @pytest.mark.parametrize(("names", "week", "expected"), [
+        # The week in a name rules out what else is numbered in it.
+        (["Week 1: Topic 1", "Week 3: Topic 2", "Week 4: Topic 3"], 2, None),
+        (["Week 3 - Lecture 2", "Topic 2 (Week 4)"], 2, None),
+        (["Topic 2: Weeks 3-4", "Topic 3: Weeks 5-6"], 3, "Topic 2: Weeks 3-4"),
+        (["Weeks 3-4: Topic 2", "Weeks 5-6: Topic 3"], 3, "Weeks 3-4: Topic 2"),
+        # And its own section comes before one that takes it in.
+        (["Revision for the exam: weeks 1-10", "Week 7"], 7, "Week 7"),
+        (["Revision for the exam: weeks 1-10", "Lecture 7"], 7, "Lecture 7"),
+        (["Topic 5: Growth", "Week 5"], 5, "Week 5"),
+        # A place in the course is a guess at anything but these.
+        (["Week 5", "Worked examples", "Week 7"], 6, None),
+        (["Week 5", "Exam information", "Week 7"], 6, None),
+        (["Weeks 4-5", "Reading Week", "Weeks 7-8"], 6, "Reading Week"),
+        (["Seminar 5", "Reading Week", "Seminar 7"], 6, "Reading Week"),
+        (["Week-1: Introduction"], -1, None),
+    ])
+    @pytest.mark.parametrize("with_files", [True, False])
+    def test_which_one_is_found(self, names, week, expected, with_files):
+        # Files in every other section, or in none, change nothing.
+        sections = [
+            _files(name, *(["a.pdf"] if with_files and name != expected else []))
+            for name in names
+        ]
+        assert (find_best_section(sections, week)[2] or None) == expected
+        listed = [s["name"] for s in sections_matching_week(sections, week)]
+        assert (expected in listed) if expected else listed == []
+
+    def test_of_two_for_the_same_week_the_one_with_files(self):
+        sections = [_files("Week 5"), _files("Week 5: seminar", "a.pdf")]
+        assert find_best_section(sections, 5)[2] == "Week 5: seminar"
+
+    def test_every_command_finds_what_a_summary_finds(self):
+        for name in ("Seminar 2", "2. Supply", "Unit 2", "Week 1 and Week 2"):
+            assert find_best_section([_files(name)], 2)[2] == name
+            assert match_section(_files(name), 2)

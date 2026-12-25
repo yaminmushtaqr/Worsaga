@@ -1082,8 +1082,8 @@ def _key_text(text: str) -> str:
 #: where the file is. Only these four. In another activity's link the same
 #: place holds the id of an entry, and two entries are two files.
 _LINK_REVISION_RE = re.compile(
-    r"(pluginfile\.php(?:\?file=)?(/|%2F)\d+\2mod_(?:resource|folder|page|imscp)"
-    r"\2content\2)\d+(?=\2)",
+    r"(pluginfile\.php(?:\?(?:[^&|]*&)*?file=)?(/|%2F)\d+\2"
+    r"mod_(?:resource|folder|page|imscp)\2content\2)\d+(?=\2)",
     re.IGNORECASE,
 )
 
@@ -1105,9 +1105,12 @@ def current_file_key(key: Any) -> str:
 
     For the passes that move rows an earlier Worsaga wrote. A key built
     now has no revision in it (:mod:`worsaga.materials`), so this is
-    :func:`sanitize_key` for every one of those.
+    :func:`sanitize_key` for every one of those. The revision goes first,
+    as it does there: the digest in a key that had to be cleaned is taken
+    over what is left, and taken over the revision too it named a file no
+    listing has.
     """
-    return sanitize_key(without_link_revision(sanitize_key(key)))
+    return sanitize_key(without_link_revision(str(key)))
 
 
 def sanitize_key(key: Any) -> str:
@@ -2965,44 +2968,59 @@ class CacheStore:
 
         Every key is read and nearly none is touched: a key that holds
         nothing is byte-identical after sanitizing and is skipped, which
-        is every key in an ordinary cache. Where a row already sits under
-        the clean key, written by a sync that ran before this did, that
-        row is the newer one and wins, as in :meth:`_move_scope`. Two
-        stored keys can land on one clean key as well: a file saved again
-        left a row for each revision. The one seen last is moved first,
-        and wins.
+        is every key in an ordinary cache. Several rows can belong under
+        one key: a file saved again left a row for each revision, and an
+        older installation that syncs in between adds its own. The one
+        seen last is the one that stays, whichever key it is under.
         """
-        rows = dict.fromkeys(self._conn.execute(
-            "SELECT category, item_key FROM items WHERE site = ?"
-            " ORDER BY last_seen_at DESC, updated_at DESC, rowid DESC",
-            (scope,),
-        ).fetchall())
-        rows.update(dict.fromkeys(self._conn.execute(
-            "SELECT DISTINCT category, item_key FROM changes WHERE site = ?",
-            (scope,),
-        ).fetchall()))
-        rewritten = 0
-        for category, stored in rows:
-            clean = (
+        def current(category: str, stored: str) -> str:
+            return (
                 current_file_key(stored) if category == "files"
                 else sanitize_key(stored)
             )
-            if clean == stored:
+
+        moved: set[tuple[str, str]] = set()
+        taken: set[tuple[str, str]] = set()
+        stale: list[tuple[str, str, str]] = []
+        renamed: list[tuple[str, str, str, str]] = []
+        for category, stored in self._conn.execute(
+            "SELECT category, item_key FROM items WHERE site = ?"
+            " ORDER BY last_seen_at DESC, updated_at DESC, rowid DESC",
+            (scope,),
+        ).fetchall():
+            clean = current(category, stored)
+            if clean != stored:
+                moved.add((category, stored))
+            if (category, clean) in taken:
+                stale.append((scope, category, stored))
                 continue
-            where = " WHERE site = ? AND category = ? AND item_key = ?"
-            self._conn.execute(
-                "UPDATE OR IGNORE items SET item_key = ?" + where,
-                (clean, scope, category, stored),
-            )
-            self._conn.execute(
-                "DELETE FROM items" + where, (scope, category, stored),
-            )
-            self._conn.execute(
-                "UPDATE changes SET item_key = ?" + where,
-                (clean, scope, category, stored),
-            )
-            rewritten += 1
-        return rewritten
+            taken.add((category, clean))
+            if clean != stored:
+                renamed.append((clean, scope, category, stored))
+        where = " WHERE site = ? AND category = ? AND item_key = ?"
+        self._conn.executemany("DELETE FROM items" + where, stale)
+        self._conn.executemany("UPDATE items SET item_key = ?" + where, renamed)
+
+        # By row, in one pass: this table has no index on the key, and
+        # looking each one up in it took seconds on a full cache.
+        rows = self._conn.execute(
+            "SELECT rowid, category, item_key FROM changes WHERE site = ?",
+            (scope,),
+        ).fetchall()
+        keys = {
+            pair: current(*pair)
+            for pair in {(category, stored) for _, category, stored in rows}
+        }
+        moved.update(pair for pair, clean in keys.items() if clean != pair[1])
+        self._conn.executemany(
+            "UPDATE changes SET item_key = ? WHERE rowid = ?",
+            [
+                (keys[category, stored], rowid)
+                for rowid, category, stored in rows
+                if keys[category, stored] != stored
+            ],
+        )
+        return len(moved)
 
     # ── Account binding ───────────────────────────────────────────
 
