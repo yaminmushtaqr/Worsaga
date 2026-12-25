@@ -1409,9 +1409,15 @@ def _fail(args: argparse.Namespace, message: str, exc: Exception) -> None:
     On stderr as one line otherwise, and also once the command has printed
     its answer: a second document after it would make neither readable.
     """
+    told = False
     if wants_structured(args) and not getattr(args, "answered", False):
-        _emit_data(args, {"error": message, "error_code": _failure_code(exc)})
-    else:
+        # Not where the failure is that there is nothing to write YAML
+        # with, which the same attempt would only meet again.
+        with contextlib.suppress(RuntimeError):
+            told = _emit_data(
+                args, {"error": message, "error_code": _failure_code(exc)},
+            )
+    if not told:
         print(f"Error: {message}", file=sys.stderr)
     sys.exit(1)
 

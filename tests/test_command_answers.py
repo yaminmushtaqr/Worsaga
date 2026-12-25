@@ -7,6 +7,7 @@ reading ``--json`` has to be told as much as a person is.
 
 import json
 import re
+import sys
 import time
 from unittest.mock import MagicMock, patch
 
@@ -142,6 +143,14 @@ class TestErrorsInJson:
         )
         assert code == 1
         assert "error_code: invalid_input" in out
+
+    def test_yaml_without_the_package_for_it_says_how_to_get_it(
+        self, capsys, monkeypatch,
+    ):
+        monkeypatch.setitem(sys.modules, "yaml", None)
+        code, out, err = _run(["--demo", "--yaml", "courses"], capsys)
+        assert code == 1 and out == ""
+        assert err.count("Error:") == 1 and "yaml" in err.lower()
 
     def test_in_words_it_stays_one_line_on_stderr(self, capsys):
         code, out, err = _run(["--demo", "changes", "--since", "soon"], capsys)
