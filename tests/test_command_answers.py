@@ -95,10 +95,12 @@ class TestAStatusThatIsNotOne:
         with patch("worsaga.cli.get_assignments_data", return_value=[
             {"id": 1, "name": "Essay", "submission_status": None},
         ]):
-            code, out, err = _run(
-                ["--demo", "assignments", "--status", "  "], capsys,
-            )
-        assert code == 1 and out == "" and "no assignment status" in err
+            for blank in ("", "  "):
+                code, out, err = _run(
+                    ["--demo", "assignments", "--status", blank], capsys,
+                )
+                assert code == 1 and out == ""
+                assert "no assignment status" in err
 
     def test_one_no_assignment_has_is_an_empty_answer(self, capsys):
         code, out, _ = _run(
@@ -162,6 +164,14 @@ class TestErrorsInJson:
         code, out, err = _run(["--demo", "--yaml", "courses"], capsys)
         assert code == 1 and out == ""
         assert err.count("Error:") == 1 and "yaml" in err.lower()
+        for argv, said in (
+            (["grades", "NOSUCH"], "NOSUCH"),
+            (["search-text", "x", "--course", " "], "blank"),
+        ):
+            code, out, err = _run(["--demo", "--yaml", *argv], capsys)
+            assert code == 1 and out == ""
+            assert err.count("Error:") == 1 and said in err
+            assert "Traceback" not in err
 
     def test_in_words_it_stays_one_line_on_stderr(self, capsys):
         code, out, err = _run(["--demo", "changes", "--since", "soon"], capsys)

@@ -1409,16 +1409,23 @@ def _fail(args: argparse.Namespace, message: str, exc: Exception) -> None:
     On stderr as one line otherwise, and also once the command has printed
     its answer: a second document after it would make neither readable.
     """
+    _end_failed(args, {"error": message, "error_code": _failure_code(exc)})
+
+
+def _end_failed(args: argparse.Namespace, payload: dict) -> None:
+    """Say *payload*'s error the way *args* asked for, and exit 1."""
     told = False
     if wants_structured(args) and not getattr(args, "answered", False):
-        # Not where the failure is that there is nothing to write YAML
-        # with, which the same attempt would only meet again.
+        # Without the package for YAML there is no document to write, and
+        # the error is still said.
         with contextlib.suppress(RuntimeError):
-            told = _emit_data(
-                args, {"error": message, "error_code": _failure_code(exc)},
-            )
+            told = _emit_data(args, payload)
     if not told:
-        print(f"Error: {message}", file=sys.stderr)
+        print(f"Error: {payload['error']}", file=sys.stderr)
+        if payload.get("available_sections"):
+            print("\nAvailable sections:", file=sys.stderr)
+            for name in payload["available_sections"]:
+                print(f"  - {name}", file=sys.stderr)
     sys.exit(1)
 
 
@@ -1431,11 +1438,7 @@ def _fail_course_error(args: argparse.Namespace, payload: dict) -> None:
     ``candidates`` where applicable) goes to stdout, so machine callers get
     parseable output instead of an empty stream.
     """
-    if wants_structured(args):
-        _emit_data(args, payload)
-    else:
-        print(f"Error: {payload['error']}", file=sys.stderr)
-    sys.exit(1)
+    _end_failed(args, payload)
 
 
 def _fail_week_not_found(
@@ -1450,19 +1453,11 @@ def _fail_week_not_found(
     structured mode it emits an agent-branchable error dict; in human
     mode an ``Error:`` line plus the available section names.
     """
-    if wants_structured(args):
-        _emit_data(args, {
-            "error": message,
-            "error_code": "week_not_found",
-            "available_sections": available_sections,
-        })
-    else:
-        print(f"Error: {message}", file=sys.stderr)
-        if available_sections:
-            print("\nAvailable sections:", file=sys.stderr)
-            for name in available_sections:
-                print(f"  - {name}", file=sys.stderr)
-    sys.exit(1)
+    _end_failed(args, {
+        "error": message,
+        "error_code": "week_not_found",
+        "available_sections": available_sections,
+    })
 
 
 def _now_ts() -> int:
@@ -2395,7 +2390,7 @@ def cmd_assignments(args: argparse.Namespace) -> None:
             and 0 <= assignment["days_left"] <= args.days
         ]
 
-    if getattr(args, "status", None):
+    if getattr(args, "status", None) is not None:
         wanted = args.status.strip().lower()
         known = _ASSIGNMENT_STATUSES | {
             str(assignment["submission_status"]).lower()

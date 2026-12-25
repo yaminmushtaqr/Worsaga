@@ -520,7 +520,7 @@ class _Category:
         """Return the stored fingerprint, tagged when the shape has moved on.
 
         Version 1 is the original bare hex digest, kept exactly as it was
-        so the three categories that never changed shape do not all look
+        so the categories that never changed shape do not all look
         modified. A category that *has* changed which fields it
         fingerprints carries a ``v<n>:`` prefix, which is what lets
         :meth:`fingerprint_state` recognise a row written by an older

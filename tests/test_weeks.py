@@ -40,6 +40,10 @@ class TestSectionWeeks:
         "Week 2 (6 October)", "2 - March on Rome", "2. August Comte",
         "Class 2 - 4 essays", "Reading Week 2", "Reading Week (2)",
         "Reading Week - 2", "Reading Period 2",
+        "Week-2 supply and demand", "Week: 2 overview",
+        "Lecture - 2 introduction", "Part II of the course", "W 2",
+        "Week 2, 10:00 Tutorial", "Seminar 2, 14:00", "Week 2 - 10 October",
+        "Week 2 October 14", "Weeks 2 - 14 October", "W.I.P.: Week 2",
     ])
     def test_one_week(self, name):
         assert _weeks(name) == {2}
@@ -51,6 +55,10 @@ class TestSectionWeeks:
         "Week 3, 4, 5: Trade", "Week 3 - Week 5", "Weeks three to five",
         "Wks 3-5", "Topics 3-5", "Lectures 3 - 5", "Classes 3 - 5",
         "Topic 9: Weeks 3-5",
+        # What follows a range or a list is no part of it.
+        "Weeks 3-5 - 14 October", "Weeks 3-5 - 14 to 27 October",
+        "Weeks 3-5 - 7 forces", "Weeks 3, 4 and 5 - 10 October",
+        "Weeks: 3 to 5", "Weeks 3 and 4-5",
     ])
     def test_several_weeks(self, name):
         assert _weeks(name) == {3, 4, 5}
@@ -62,12 +70,18 @@ class TestSectionWeeks:
     @pytest.mark.parametrize("name", [
         "", "General", "Week commencing 10 October", "W/c 10 October",
         "This week: 3 articles to read", "Weekly 3 quizzes", "Class of 2025",
+        "Topics: two views of trade", "Reading Week (6 articles)",
+        "This week I will cover markets", "Before class I recommend a text",
+        "WIX tutorial", "WII controller", "W.I.P.", "W. V. Quine", "W-2 forms",
         "Topic one-way ANOVA", "Part V-shaped recoveries", "Week 2025",
         # Dates
         "10 October - 16 October", "10-16 October", "10 to 16 October",
         "10.10.2025 - 16.10.2025", "10/10/2025", "10-Oct", "6th Oct seminar",
         "10 octobre - 16 octobre", "4 mars - 10 mars", "10. Oktober",
-        "10 - 16 October", "10:00 Tutorial", "10. - 16. Oktober", "10 de octubre - 16 de octubre",
+        "10 - 16 October", "10 \u2014 16 October", "10.10 - 16.10",
+        "03.11 - 09.11", "10:00 Tutorial", "Lecture 10:00",
+        "Week 14-20 October", "Week 14 to 20 October", "Seminar 14/10/2025",
+ "10. - 16. Oktober", "10 de octubre - 16 de octubre",
         # Counts, years, and the numbers of other things
         "2 x 1500 word essays", "5 things to know before you start",
         "Past exam papers 2025/26", "Mock exam 2", "Introduction, part 2",
@@ -100,6 +114,9 @@ class TestTheSectionForAWeek:
         (["Revision for the exam: weeks 1-10", "Week 7"], 7, "Week 7"),
         (["Revision for the exam: weeks 1-10", "Lecture 7"], 7, "Lecture 7"),
         (["Topic 5: Growth", "Week 5"], 5, "Week 5"),
+        (["Term 1 (Weeks 1-10)", "Lecture 7: Markets"], 7, "Lecture 7: Markets"),
+        (["Course overview: Weeks 1-10", "Week 7"], 7, "Week 7"),
+        (["Term 1 (Weeks 1-10)", "Course information"], 7, "Term 1 (Weeks 1-10)"),
         # A place in the course is a guess at anything but these.
         (["Week 5", "Worked examples", "Week 7"], 6, None),
         (["Week 5", "Exam information", "Week 7"], 6, None),

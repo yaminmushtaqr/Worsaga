@@ -1112,10 +1112,10 @@ class TextIndexStore:
         download had failed, that was the only copy.
 
         The build calls this before it looks anything up. A moved
-        document keeps its id, so its pages stay its own. Where a
-        document already sits under the clean key it is the newer one and
-        wins, and the older goes with its pages, as in the keying
-        migration. One transaction: a key is never half-moved.
+        document keeps its id, so its pages stay its own. Of several that
+        belong under one key the one indexed last stays, whichever key it
+        is under, and the others go with their pages. One transaction: a
+        key is never half-moved.
         """
         self._conn.execute("BEGIN IMMEDIATE")
         try:

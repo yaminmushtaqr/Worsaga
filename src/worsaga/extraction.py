@@ -769,7 +769,9 @@ def _symbol(element: ET.Element) -> str:
         code = int(element.get(f"{_WML_NS}char") or "", 16)
     except ValueError:
         return ""
-    if 0xF000 <= code <= 0xF0FF or font in ("symbol", "wingdings"):
+    if 0xF000 <= code <= 0xF0FF or (
+        code <= 0xFF and font in ("symbol", "wingdings")
+    ):
         shown = {"symbol": _SYMBOL_FONT, "wingdings": _WINGDINGS}.get(font, {})
         return shown.get(code & 0xFF, "\ufffd")
     if not 0x20 <= code <= 0x10FFFF or 0xD800 <= code <= 0xDFFF:

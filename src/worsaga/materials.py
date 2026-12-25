@@ -180,7 +180,7 @@ def _build_material(
         mime_type = ""
         time_modified = module.get("added", 0)
         dedupe_key = _listed_key(
-            f"{module_id}::{_token_free_url_key(file_url)}"
+            f"{module_id}::{_dedupe_location_key({'fileurl': file_url})}"
         )
 
     record = {

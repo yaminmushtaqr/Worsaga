@@ -1537,6 +1537,18 @@ class TestAFileActivitySavedAgain:
         assert len(self._rows(cache_path)) == 1
 
 
+    def test_a_link_activity_without_a_file_list(self, cache_path):
+        client = _FakeClient()
+        for revision in (3, 3, 4):
+            client.contents[0]["modules"][0] = {
+                "id": 42, "modname": "url", "name": "Handout",
+                "url": f"{SITE}/pluginfile.php/55/mod_resource/content/"
+                       f"{revision}/handout.pdf",
+            }
+            assert run_sync(client, cache_path=cache_path)["changes"] == []
+        assert len(self._rows(cache_path)) == 1
+
+
 class TestNamesSpeltDifferentlyByAnEarlierVersion:
     @pytest.mark.parametrize(("sent", "then"), [
         ("Intro to &lt;html&gt; tags", "Intro to tags"),
@@ -1558,11 +1570,11 @@ class TestNamesSpeltDifferentlyByAnEarlierVersion:
     def test_what_an_update_says_the_name_was(self, cache_path):
         client = _FakeClient()
         module = client.contents[0]["modules"][0]
-        module["name"] = "x &lt; y and z &gt; 0"
+        module["name"] = "Intro to &lt;html&gt; tags"
         run_sync(client, cache_path=cache_path)
         module["contents"][0]["filesize"] = 999
         [change] = run_sync(client, cache_path=cache_path)["changes"]
-        assert change["before"]["module_name"] == "x < y and z > 0"
+        assert change["before"]["module_name"] == "Intro to <html> tags"
 
     def test_are_not_reported_as_updates(self, cache_path, monkeypatch):
         """"Q&amp;A" is kept as "Q&A" now, and Moodle changed nothing."""

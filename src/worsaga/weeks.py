@@ -66,12 +66,16 @@ _SPELLED = {
     **{numeral.lower(): n for n, numeral in enumerate(_ROMAN, 1)},
 }
 
+_DIGITS = r"0*\d{1,2}(?!\w)"
+
 #: A number after a label: "3", "03", "three", "III". Numerals only in
 #: capitals, and neither those nor words as the start of a longer word.
+#: "This week I will cover" is not week one.
 _NUMBER = (
-    r"(?:0*\d{1,2}(?!\w)"
+    rf"(?:{_DIGITS}"
     rf"|(?:{'|'.join(_WORDS)})(?!\w|-(?-i:[a-z]))"
-    rf"|(?-i:{'|'.join(sorted(_ROMAN, key=len, reverse=True))})"
+    r"|(?!I\s+(?!of\b)(?-i:[a-z]))"
+    rf"(?-i:{'|'.join(sorted(_ROMAN, key=len, reverse=True))})"
     r"(?!\w|-(?-i:[a-z])))"
 )
 
@@ -81,20 +85,30 @@ _GAP = r"\s*(?:#|no\b\.?|number\b|[:.(\-\u2013\u2014])?\s*"
 #: What joins the numbers of a list or the ends of a range. After "Weeks"
 #: anything does. After the singular a spaced dash does not, because it is
 #: how a title is set off ("Week 3 - 4 theories of the firm"), and a comma
-#: only where the list is plainly one ("Week 3, 4 and 5").
+#: only where the list is plainly one ("Week 3, 4 and 5"). Nor does it once
+#: a list or range has begun: "Weeks 1-2 - 14 forces".
 _ANY_JOIN = (
     r"(?:\s*(?:[-\u2013\u2014/&+]|,(?:\s*(?:and\b|&))?)\s*"
     r"|\s+(?:to|through|until|till|and)\s+)"
 )
 _TIGHT_JOIN = r"(?:[-\u2013]|\s*[/&+]\s*|\s+(?:to|through|until|till|and)\s+)"
+_LIST_JOIN = (
+    r"(?:[-\u2013\u2014]|\s*[/&+]\s*|\s*,(?:\s*(?:and\b|&))?\s*"
+    r"|\s+(?:to|through|until|till|and)\s+)"
+)
 
 _RANGE_JOIN_RE = re.compile(
     r"[-\u2013\u2014]|to|through|until|till", re.IGNORECASE,
 )
 
-#: A gap that is only punctuation, and lower-case words after the number:
-#: "This week: 3 articles" counts articles.
-_COUNT_RE = re.compile(r"\s*[:.(\-\u2013\u2014]\s*")
+#: A gap that sets the number off from the label, which "Week-2" does not.
+_SET_OFF_RE = re.compile(
+    r"\s*[:.(]\s*|\s+[-\u2013\u2014]\s*|[-\u2013\u2014]\s+",
+)
+
+#: Lower-case words running on from a number. Not those that join it to
+#: another one.
+_RUNS_ON_RE = re.compile(r"\s+(?!(?:to|through|until|till|and)\b)[a-z]")
 
 
 class _Label(NamedTuple):
@@ -103,15 +117,19 @@ class _Label(NamedTuple):
     start: re.Pattern[str]
     onward: re.Pattern[str]
     onward_plural: re.Pattern[str]
+    onward_list: re.Pattern[str]
 
 
-def _label(words: str, score: int, *, at_head: bool = False) -> _Label:
+def _label(
+    words: str, score: int, *,
+    at_head: bool = False, gap: str = _GAP, first: str = _NUMBER,
+) -> _Label:
     start = r"^\W*" if at_head else r"\b"
     return _Label(
         score,
         frozenset(re.sub(r"\(\?:es\)\?|s\?", "", words).split("|")),
         re.compile(
-            rf"{start}(?P<label>{words})(?P<gap>{_GAP})(?P<number>{_NUMBER})",
+            rf"{start}(?P<label>{words})(?P<gap>{gap})(?P<number>{first})",
             re.IGNORECASE,
         ),
         # The label may be said again: "Week 2 and Week 3".
@@ -121,15 +139,16 @@ def _label(words: str, score: int, *, at_head: bool = False) -> _Label:
                 rf"|(?P<join2>{_ANY_JOIN})(?:{words}){_GAP}(?P<number2>{_NUMBER})",
                 re.IGNORECASE,
             )
-            for join in (_TIGHT_JOIN, _ANY_JOIN)
+            for join in (_TIGHT_JOIN, _ANY_JOIN, _LIST_JOIN)
         ),
     )
 
 
-#: "Week 3", and "W3" where it opens the name.
+#: "Week 3", and "W3" where it opens the name: with nothing between, and
+#: in digits, or a W-2 form and W. V. Quine are weeks as well.
 _WEEK_LABELS = (
     _label(r"weeks?|wks?|reading period", 100),
-    _label(r"w", 100, at_head=True),
+    _label(r"w", 100, at_head=True, gap=r"\s?", first=_DIGITS),
 )
 
 #: The other things a course numbers its sections by.
@@ -167,16 +186,34 @@ _ORDINAL = r"(?:st|nd|rd|th|er)"
 
 #: A name that opens with a date, which is what Moodle calls the sections
 #: of a course laid out by dates: "10 October - 16 October", "10-16 Oct",
-#: "10-Oct", "10.10.2025", or with a time, "10:00". After a full stop the month has to be the end
-#: of it: "10. Oktober" is a date and "3. August Comte" is a topic.
+#: "10-Oct", "10.10.2025", "10.10 - 16.10", or with a time, "10:00". After
+#: a full stop the month has to be the end of it: "10. Oktober" is a date
+#: and "3. August Comte" is a topic.
 _DATE_RE = re.compile(
-    r"\d{1,2}:\d{2}\b|"
-    r"\d{1,2}(?P<by>[./\-])\d{1,2}(?P=by)\d{2,4}\b"
+    r"\d{1,2}:\d{2}\b"
+    r"|\d{1,2}(?P<by>[./\-])\d{1,2}(?P=by)\d{2,4}\b"
+    r"|\d{1,2}\.\d{1,2}\.?\s*[-\u2013\u2014]\s*"
+    r"(?:0\d|1[3-9]|[23]\d)\.\d{1,2}\b"
     rf"|\d{{1,2}}{_ORDINAL}?(?:\s+(?:de\s+)?|[\-/])(?:{_MONTHS}|(?-i:mars))\b"
-    rf"|\d{{1,2}}(?:{_ORDINAL}|\.)?\s*(?:[-\u2013]|to\b|au\b|bis\b|al?\b)\s*"
+    rf"|\d{{1,2}}(?:{_ORDINAL}|\.)?\s*(?:[-\u2013\u2014]|to\b|au\b|bis\b|al?\b)\s*"
     rf"\d{{1,2}}(?:{_ORDINAL}|\.)?\s*(?:de\s+)?(?:{_MONTHS}|(?-i:mars))\b"
     rf"|\d{{1,2}}\.\s*(?:{_MONTHS})\b(?=\.?\s*(?:$|\d|[-\u2013]|bis\b))",
     re.IGNORECASE,
+)
+
+#: What is a time or a date even right after a label: "Lecture 10:00",
+#: "Seminar 14/10/2025", "Week 14-20 October". Not "Week 2 - 10 October",
+#: which gives both.
+_DATE_AFTER_LABEL_RE = re.compile(
+    r"\d{1,2}:\d{2}\b"
+    r"|\d{1,2}(?P<by>[./\-])\d{1,2}(?P=by)\d{2,4}\b"
+    rf"|\d{{1,2}}(?:[-\u2013\u2014]|\s+to\s+)\d{{1,2}}{_ORDINAL}?\s+(?:{_MONTHS})\b",
+    re.IGNORECASE,
+)
+
+#: A day and its month, which ends a list of weeks: "Weeks 3 - 14 October".
+_DAY_OF_MONTH_RE = re.compile(
+    rf"\d{{1,2}}{_ORDINAL}?\s+(?:{_MONTHS})\b", re.IGNORECASE,
 )
 
 #: A section numbered at the head of its name: "7. Topic", "7 - Topic", "7
@@ -201,7 +238,7 @@ class SectionWeeks(NamedTuple):
 
 #: Three or more after the singular, set out as a list.
 _LIST_GOES_ON_RE = re.compile(
-    rf"(?:\s*,\s*{_NUMBER})+(?:\s*,?\s*(?:and\b|&)\s*{_NUMBER}|\s*(?=$|[:)|]))",
+    rf"(?:\s*,\s*{_NUMBER})+(?:\s*,?\s*(?:and\b|&)\s*{_NUMBER}|\s*(?=$|:(?!\d)|[)|]))",
     re.IGNORECASE,
 )
 
@@ -223,13 +260,47 @@ def _numbers_after(name: str, label: _Label, found: re.Match[str]) -> list[int]:
     ):
         onward = label.onward_plural
     more = onward.match(name, found.end())
+    if onward is label.onward_plural:
+        onward = label.onward_list
+    ranged = False
     while more is not None:
-        number = _value(more["number"] or more["number2"])
-        if _RANGE_JOIN_RE.fullmatch((more["join"] or more["join2"]).strip()):
+        which = "number" if more["number"] else "number2"
+        between = _RANGE_JOIN_RE.fullmatch(
+            (more["join"] or more["join2"]).strip(),
+        ) is not None
+        at = more.start(which)
+        if (
+            (ranged and between)
+            or _DATE_AFTER_LABEL_RE.match(name, at)
+            or _DAY_OF_MONTH_RE.match(name, at)
+        ):
+            # The end of a range opens no other, and a date is no part of it.
+            break
+        number = _value(more[which])
+        if between:
             numbers.extend(range(numbers[-1] + 1, number))
         numbers.append(number)
+        ranged = between
         more = onward.match(name, more.end())
     return numbers
+
+
+def _counts_or_dates(name: str, label: _Label, found: re.Match[str]) -> bool:
+    """Whether the number after a label is not that label's own.
+
+    "This week: 3 articles" and "Topics: two views" count something, while
+    "Week: 2 overview" opens a name with its week.
+    """
+    if _DATE_AFTER_LABEL_RE.match(name, found.start("number")):
+        return True
+    return (
+        _SET_OFF_RE.fullmatch(found["gap"]) is not None
+        and _RUNS_ON_RE.match(name, found.end()) is not None
+        and (
+            found["label"].lower() not in label.singular
+            or bool(name[:found.start("label")].strip())
+        )
+    )
 
 
 def _first_labelled(
@@ -239,9 +310,7 @@ def _first_labelled(
     best: tuple[_Label, re.Match[str]] | None = None
     for label in labels:
         for found in label.start.finditer(name):
-            if _COUNT_RE.fullmatch(found["gap"]) and re.match(
-                r"\s+[a-z]", name[found.end():],
-            ):
+            if _counts_or_dates(name, label, found):
                 continue
             if best is None or found.start("label") < best[1].start("label"):
                 best = (label, found)
@@ -301,16 +370,20 @@ def score_section_match(name: str, week: int) -> tuple[int, str]:
 def closeness(name: str, week: int) -> int:
     """Rank a matching name against the others a course has for *week*.
 
-    2 for a section that is that week's own, 1 for one numbered as
-    something else, 0 for a special one that merely takes the week in
-    ("Revision for the exam: weeks 1-10").
+    3 for a section that is that week's own, 2 for one numbered as
+    something else, 1 for one that takes the week in among others ("Course
+    readings: weeks 1-10"), 0 for a special one that does ("Revision for
+    the exam: weeks 1-10").
     """
     weeks = section_weeks(name)
     if weeks is None or week not in weeks.numbers:
         return 0
     normal = classify_section(name) == "normal"
-    if weeks.weekly and (normal or len(weeks.numbers) == 1):
-        return 2
+    if len(weeks.numbers) == 1:
+        if weeks.weekly:
+            return 3
+        if normal:
+            return 2
     return 1 if normal else 0
 
 

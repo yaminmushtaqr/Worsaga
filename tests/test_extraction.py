@@ -1010,6 +1010,9 @@ class TestWordKeepsWhatIsOnThePage:
         ("Symbol", "F0D6", "\u221a"), ("Symbol", "0053", "\u03a3"),
         ("Wingdings", "F0E0", "\u2192"), ("Wingdings", "F0FC", "\u2713"),
         ("Times New Roman", "2264", "\u2264"),
+        # A character given as itself, whatever the font
+        ("Symbol", "2264", "\u2264"), ("Symbol", "03B1", "\u03b1"),
+        ("Wingdings", "2713", "\u2713"),
         # Shown as missing, not left out.
         ("Webdings", "F061", "\ufffd"), ("Symbol", "F0FF", "\ufffd"),
     ])
@@ -1613,6 +1616,10 @@ class TestRunningLines:
                 "abcde", ("True", "False", "True", "True", "True"),
             )
         ]
+        assert _cleaned_deck(slides) == ["\n".join(slide) for slide in slides]
+
+    def test_a_short_line_the_same_on_every_page_stays(self):
+        slides = [[f"Question {letter}", "Not given"] for letter in "abcd"]
         assert _cleaned_deck(slides) == ["\n".join(slide) for slide in slides]
 
     def test_an_abbreviated_page_number_goes_from_the_foot(self):
