@@ -2,7 +2,7 @@
 
 All notable changes to Worsaga are documented in this file.
 
-## 0.9.0 (unreleased)
+## 0.9.0 (2026-12-25)
 
 A security and data-handling release. It adds a way to see and delete what
 Worsaga keeps (`worsaga purge`, `worsaga logout`), optional storage of the

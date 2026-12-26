@@ -5,9 +5,9 @@ local scratch files must stay out of the repository.
 
 ## Current baseline
 
-Version `0.8.2` — see `CHANGELOG.md` for the politeness, privacy-default,
-and documentation hardening added in 0.8.2 on top of the feature set
-below.
+Version `0.9.0` — see `CHANGELOG.md` for the security and data-handling
+work of 0.9.0, and for the politeness, privacy-default and documentation
+hardening of 0.8.2, on top of the feature set below.
 
 Version `0.8.0` established:
 
@@ -51,9 +51,7 @@ Version `0.8.0` established:
   previews of every scheduler change and evidence-based state checks.
 - Tokens and authenticated URLs stay out of the index and the exports.
 
-## Next: 0.9.0 (on the main branch, not yet released)
-
-Security and data handling; see the 0.9.0 entry in `CHANGELOG.md`.
+## New in 0.9.0: security and data handling
 
 - `worsaga purge` lists everything Worsaga keeps on the machine and deletes
   only what it is told to; `worsaga logout` removes the stored token.
@@ -68,6 +66,8 @@ Security and data handling; see the 0.9.0 entry in `CHANGELOG.md`.
   people's writing kept on the machine.
 - An MCP capability rule applied to every tool, and course files that act
   when opened refused to an agent unless the user allows them.
+- Text extraction that keeps a document's figures, rows and equations,
+  and one reading of a section's name as a teaching week for every command.
 
 ## Later: optional AI workflows
 
