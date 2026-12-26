@@ -270,6 +270,8 @@ def as_installed(smoke, expected, tmp_path, monkeypatch):
     scripts.mkdir()
     launcher = scripts / ("worsaga-mcp.exe" if os.name == "nt" else "worsaga-mcp")
     launcher.write_text("")
+    command = scripts / ("worsaga.exe" if os.name == "nt" else "worsaga")
+    command.write_text("")
     real_path, real_paths = smoke.sysconfig.get_path, smoke.sysconfig.get_paths
     monkeypatch.setattr(
         smoke.sysconfig, "get_path",
@@ -293,7 +295,47 @@ def as_installed(smoke, expected, tmp_path, monkeypatch):
             smoke.fail(f"{' '.join(command)} did not serve over stdio")
 
     monkeypatch.setattr(smoke, "check_over_stdio", _recorded)
-    return {"stores": stores, "launcher": launcher, "calls": calls, "check": _recorded}
+    answers = []
+    monkeypatch.setattr(
+        smoke, "check_json_answers",
+        lambda command, root: answers.append((command, root)),
+    )
+    return {
+        "stores": stores, "launcher": launcher, "calls": calls,
+        "check": _recorded, "command": command, "answers": answers,
+    }
+
+
+@pytest.fixture
+def from_the_tree(smoke, monkeypatch):
+    """The command line of this checkout, as a program of its own."""
+    def _command(before=""):
+        return [
+            sys.executable, "-c",
+            f"import sys; sys.path.insert(0, {str(SRC)!r}); {before}\n"
+            "from worsaga.cli import main; main()",
+        ]
+
+    return _command
+
+
+def test_answers_that_are_json_pass(smoke, from_the_tree, tmp_path, capsys):
+    pytest.importorskip("pymupdf")
+    smoke.check_json_answers(from_the_tree(), tmp_path)
+    assert "are JSON" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("before", "said"), [
+    ("print('warning: something')", "did not print JSON"),
+    ("sys.exit(3)", "did not print JSON (exit 3)"),
+    ("sys.modules['pymupdf'] = sys.modules['fitz'] = None", "read nothing"),
+])
+def test_an_answer_with_anything_else_in_it_fails(
+    smoke, from_the_tree, tmp_path, capsys, before, said,
+):
+    with pytest.raises(SystemExit):
+        smoke.check_json_answers(from_the_tree(before), tmp_path)
+    assert said in capsys.readouterr().err
 
 
 def test_the_smoke_puts_the_installed_launcher_through_the_stdio_check(
@@ -308,6 +350,9 @@ def test_the_smoke_puts_the_installed_launcher_through_the_stdio_check(
     assert call["version"] == expected["version"]
     assert call["tools"] == expected["tools"]
     assert json.loads(json.dumps(call["courses"])) == expected["courses"]
+    assert as_installed["answers"] == [
+        ([str(as_installed["command"])], as_installed["stores"]),
+    ]
     assert "MCP smoke passed." in capsys.readouterr().out
 
 

@@ -1,12 +1,18 @@
 """Tests for text extraction and boilerplate filtering."""
 
 import io
+import os
 import re
+import subprocess
+import sys
 import zipfile
+from pathlib import Path
+from types import SimpleNamespace
 from xml.etree import ElementTree as ET
 
 import pytest
 
+from worsaga import extraction
 from worsaga.extraction import (
     _office_paragraphs,
     _without_running_lines,
@@ -14,6 +20,7 @@ from worsaga.extraction import (
     extract_docx_text,
     extract_file_structured,
     extract_file_text,
+    extract_pdf_text,
     extract_pptx_text,
     extract_txt_text,
     is_boilerplate,
@@ -1175,9 +1182,54 @@ class TestExtractDocx:
 # ── extract_file_text (router) ──────────────────────────────────
 
 
+class TestPdfReadingPrintsNothing:
+    def test_whatever_the_file_is_like(self):
+        """What the library prints goes where a command's answer goes.
+
+        In a program of its own: it writes to the stdout there was when it
+        was imported, which is not the one a test here would look at.
+        """
+        pytest.importorskip("pymupdf")
+        code = """if True:
+            from worsaga.extraction import (
+                _pymupdf, extract_file_structured, extract_pdf_text,
+            )
+            document = _pymupdf().open()
+            document.new_page().insert_text((72, 72), "Rent 1,250")
+            good = document.tobytes()
+            assert "1,250" in extract_pdf_text(good)
+            for data in (
+                good, good[: len(good) // 2], b"%PDF-1.7 no more",
+                good.replace(b"endobj", b"endxxx"),
+            ):
+                extract_pdf_text(data)
+                extract_file_structured(data, "notes.pdf", clean=True)
+        """
+        done = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True,
+            env={**os.environ, "PYTHONPATH": str(Path(extraction.__file__).parents[1])},
+            timeout=120, check=False,
+        )
+        assert (done.returncode, done.stdout, done.stderr) == (0, "", "")
+
+    def test_a_version_with_only_the_old_name_is_found(self, monkeypatch):
+        shown = []
+        old = SimpleNamespace(TOOLS=SimpleNamespace(
+            mupdf_display_errors=shown.append, mupdf_display_warnings=shown.append,
+        ))
+        monkeypatch.setitem(sys.modules, "pymupdf", None)
+        monkeypatch.setitem(sys.modules, "fitz", old)
+        assert extraction._pymupdf() is old
+        assert shown == [False, False]
+        monkeypatch.setitem(sys.modules, "fitz", None)
+        assert extract_pdf_text(b"%PDF") == ""
+        [warning] = extract_file_structured(b"%PDF", "notes.pdf")["warnings"]
+        assert "PyMuPDF is not installed" in warning
+
+
 class TestPdfPageCap:
     def test_pdf_extraction_stops_at_max_pages(self):
-        pytest.importorskip("fitz")
+        pytest.importorskip("pymupdf")
         from worsaga.demo import _render_pdf
         from worsaga.extraction import MAX_PDF_PAGES, extract_pdf_text
 
@@ -1461,7 +1513,7 @@ class TestExtractFileStructured:
         assert "Ordinary paragraph text continues here." in md
 
     def test_pdf_pages_and_density(self):
-        pytest.importorskip("fitz")
+        pytest.importorskip("pymupdf")
         from worsaga.demo import _render_pdf
 
         long_line = "Substantive lecture content about market equilibrium. "
@@ -1477,7 +1529,7 @@ class TestExtractFileStructured:
         assert result["pages"][0]["image_count"] == 0
 
     def test_pdf_page_cap_warns(self):
-        pytest.importorskip("fitz")
+        pytest.importorskip("pymupdf")
         from worsaga.demo import _render_pdf
         from worsaga.extraction import MAX_PDF_PAGES
 
@@ -1488,7 +1540,7 @@ class TestExtractFileStructured:
                    for w in result["warnings"])
 
     def test_invalid_pdf_warns(self):
-        pytest.importorskip("fitz")
+        pytest.importorskip("pymupdf")
         result = extract_file_structured(b"not a pdf", "bad.pdf")
         assert result["pages"] == []
         assert any("could not be parsed" in w for w in result["warnings"])

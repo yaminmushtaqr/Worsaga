@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Demo-profile smoke test for an *installed* Worsaga wheel's MCP server.
+"""Demo-profile smoke test for an *installed* Worsaga wheel.
 
 Run it with the interpreter of a clean virtual environment that has the
 built wheel installed with its ``mcp`` extra::
@@ -8,7 +8,7 @@ built wheel installed with its ``mcp`` extra::
     smoke-env/bin/python -m pip install "dist/worsaga-0.0.0-py3-none-any.whl[mcp]"
     smoke-env/bin/python scripts/mcp_smoke.py
 
-The test suite imports the source tree, so it cannot answer the three
+The test suite imports the source tree, so it cannot answer the four
 questions this asks of the artifact that is about to be published:
 
 1. Does the installed wheel import the MCP server at all, and is the
@@ -36,6 +36,11 @@ questions this asks of the artifact that is about to be published:
    with the same demo data the imported module gives. Importing the module
    exercises none of what a host meets first: the entry point, ``main()``,
    the transport, and whether anything but protocol reaches stdout.
+4. Is what the ``worsaga`` command prints for ``--json`` JSON and nothing
+   else, for commands that open a PDF? The library that reads one prints
+   to stdout as well, and which version of it is installed is decided on
+   the day of the installation: a newer one than the tests had once put a
+   line in front of every such answer.
 
 Demo mode answers from the built-in fake dataset, so none of this needs
 credentials or the network. It is forced on rather than defaulted, and
@@ -53,6 +58,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import sysconfig
 import tempfile
@@ -109,8 +115,8 @@ def isolate(root: Path, environ: MutableMapping[str, str] = os.environ) -> None:
     environ.pop("WORSAGA_MCP_CAPABILITIES", None)
 
 
-def installed_server() -> Path:
-    """The ``worsaga-mcp`` command the installer wrote into this environment.
+def installed_server(name: str = "worsaga-mcp") -> Path:
+    """The command *name* the installer wrote into this environment.
 
     Looked for in this environment's own scripts directory and nowhere
     else. On PATH, or in the working directory where Windows also looks,
@@ -118,14 +124,50 @@ def installed_server() -> Path:
     installation would be the one answering.
     """
     scripts = Path(sysconfig.get_path("scripts"))
-    launcher = scripts / ("worsaga-mcp.exe" if os.name == "nt" else "worsaga-mcp")
+    launcher = scripts / (f"{name}.exe" if os.name == "nt" else name)
     if not launcher.is_file():
         fail(
             f"{launcher.name} is not in this environment's scripts "
             f"directory ({scripts}); the package's entry point for the "
-            "MCP server was not installed"
+            f"{'MCP server' if name == 'worsaga-mcp' else 'command line'} "
+            "was not installed"
         )
     return launcher
+
+
+def check_json_answers(
+    command: list[str], root: Path, *, timeout: float = SERVE_TIMEOUT,
+) -> None:
+    """Run *command* for answers read out of PDFs, and parse them.
+
+    As a program of its own, with its stdout a pipe: that is how a script
+    or an agent meets it, and in one process with other code what a
+    library prints on import is printed long before.
+    """
+    environment = {
+        name: value for name, value in os.environ.items() if name != "PYTHONPATH"
+    }
+    for asked in (
+        ["extract", "ECON101", "--week", "3", "--index", "0"],
+        ["summary", "ECON101", "--week", "3"],
+    ):
+        done = subprocess.run(
+            [*command, "--demo", "--json", *asked],
+            env={**environment, **server_environment(root)}, cwd=str(root),
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout,
+            check=False,
+        )
+        printed = done.stdout.decode("utf-8", "replace")
+        try:
+            answer = json.loads(printed)
+        except ValueError:
+            fail(
+                f"'{' '.join(asked)}' with --json did not print JSON "
+                f"(exit {done.returncode}): {printed[:200]!r}"
+            )
+        if done.returncode or not (answer.get("pages") or answer.get("bullets")):
+            fail(f"'{' '.join(asked)}' read nothing (exit {done.returncode})")
+    print("command line: --json answers read out of PDFs are JSON")
 
 
 def check_over_stdio(
@@ -345,6 +387,7 @@ def smoke(stores: Path) -> int:
         tools=expected,
         courses=courses,
     )
+    check_json_answers([str(installed_server("worsaga"))], stores)
     print("MCP smoke passed.")
     return 0
 

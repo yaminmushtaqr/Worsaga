@@ -19,6 +19,7 @@ import re
 import unicodedata
 import zipfile
 from pathlib import PurePosixPath
+from types import ModuleType
 from xml.etree import ElementTree as ET
 
 # Re-exported: this is where the stripper lived first, and callers import
@@ -599,17 +600,36 @@ def _without_running_lines(pages: list[str]) -> list[str]:
 
 # ── Per-format extractors ────────────────────────────────────────
 
+def _pymupdf() -> ModuleType:
+    """Return PyMuPDF, told to print nothing. ImportError without it.
+
+    It prints to stdout, where a command's answer goes, and the MCP
+    protocol: a line for each fault in a damaged file, and in newer
+    versions one for being imported by its old name, ``fitz``. Either in
+    front of a JSON document leaves something that is not JSON. What is
+    wrong with a file is said by the readers' own warnings.
+    """
+    try:
+        import pymupdf  # type: ignore[import-untyped]
+    except ImportError:
+        # The only name it had before 1.24.3.
+        import fitz as pymupdf  # type: ignore[import-untyped,no-redef]
+    pymupdf.TOOLS.mupdf_display_errors(False)
+    pymupdf.TOOLS.mupdf_display_warnings(False)
+    return pymupdf
+
+
 def extract_pdf_text(data: bytes) -> str:
-    """Extract text from PDF bytes using PyMuPDF (fitz).
+    """Extract text from PDF bytes using PyMuPDF.
 
     Returns empty string if PyMuPDF is not installed or extraction fails.
     """
     try:
-        import fitz  # type: ignore[import-untyped]
+        pymupdf = _pymupdf()
     except ImportError:
         return ""
     try:
-        doc = fitz.open(stream=data, filetype="pdf")
+        doc = pymupdf.open(stream=data, filetype="pdf")
         pages: list[str] = []
         for page_index, page in enumerate(doc):
             if page_index >= MAX_PDF_PAGES:
@@ -1285,11 +1305,11 @@ def _pdf_structured_pages(data: bytes) -> tuple[list[dict], list[str]]:
     with ``text``, ``image_count``, and ``warnings`` keys.
     """
     try:
-        import fitz  # type: ignore[import-untyped]
+        pymupdf = _pymupdf()
     except ImportError:
         return [], ["PDF extraction unavailable: PyMuPDF is not installed."]
     try:
-        doc = fitz.open(stream=data, filetype="pdf")
+        doc = pymupdf.open(stream=data, filetype="pdf")
     except Exception:
         return [], ["PDF could not be parsed."]
     warnings: list[str] = []
