@@ -207,7 +207,8 @@ def _is_a_gradebook(payload: Any) -> bool:
     """
     users = payload.get("usergrades") if isinstance(payload, dict) else None
     return isinstance(users, list) and all(
-        isinstance(user, dict) and isinstance(user.get("gradeitems", []), list)
+        isinstance(user, dict) and isinstance(user.get("gradeitems"), list)
+        and all(isinstance(item, dict) for item in user["gradeitems"])
         for user in users
     )
 

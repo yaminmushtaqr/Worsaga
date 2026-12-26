@@ -735,10 +735,17 @@ def _is_deleted_cell(element: ET.Element) -> bool:
     return False
 
 
-#: What opens with a figure, a sign or a currency in front of it or not.
-_FIGURE_RE = re.compile(
-    r"[^\w\s]{0,3}\s?[\d\u00bc-\u00be\u2150-\u215f\u2189]",
-)
+def _opens_with_a_figure(text: str) -> bool:
+    """Whether *text* opens with a figure, behind a sign or currency or not.
+
+    A fraction is one, set as one character or with small digits.
+    """
+    for char in text[:5]:
+        if char.isnumeric():
+            return True
+        if char.isalnum():
+            return False
+    return False
 
 
 def _trimmed(text: str) -> str:
@@ -757,7 +764,7 @@ def _trimmed(text: str) -> str:
     behind = text[at + len(bare):].partition("\n")[0].count("\t")
     if (
         "\t" in bare or front + behind > 1
-        or _FIGURE_RE.match(bare)
+        or _opens_with_a_figure(bare)
         or not any(char.isalpha() for char in bare)
     ):
         return "\t" * front + bare + "\t" * behind

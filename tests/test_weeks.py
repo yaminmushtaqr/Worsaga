@@ -41,6 +41,9 @@ class TestSectionWeeks:
         "2 supply", "2 introduction to trade", "2 demand and supply",
         "WEEK TWO", "2.1 - 2.4 Basics", "2 markets", "2 economics",
         "2 classes and objects", "2 files and directories",
+        "2 Reading", "2 Reading for Meaning",
+        "Week 2 - 4, 5 and 6 October", "Week 2 - 4 and 5-Oct",
+        "Week 2 - 4 to 6 October",
         "2 Point Estimation", "2 tests of hypotheses",
         "2 analysis of trade", "Week \u0662", "Week \uff12", "\u0662. Supply", "2 - March on Rome", "2. August Comte",
         "Class 2 - 4 essays", "Reading Week 2", "Reading Week (2)",
@@ -67,6 +70,8 @@ class TestSectionWeeks:
         "Weeks 3-5 - 14 October", "Weeks 3-5 - 14 to 27 October",
         "Weeks 3-5 - 7 forces", "Weeks 3, 4 and 5 - 10 October",
         "Weeks: 3 to 5", "Weeks 3 and 4-5",
+        "Week 3 - 5, 10 October", "Week 3 - 5 - Lab sessions",
+        "Week 3-5, 7 to 9 pm", "Week 3 - 5, 7pm",
     ])
     def test_several_weeks(self, name):
         assert _weeks(name) == {3, 4, 5}
@@ -84,6 +89,7 @@ class TestSectionWeeks:
     @pytest.mark.parametrize("first", ["Week 3 - 5", "Week 3-5", "Weeks 3 to 5"])
     def test_two_ranges(self, first, second):
         assert _weeks(f"{first}, {second}") == {3, 4, 5, 7, 8, 9}
+        assert _weeks(f"{first}, {second} - Lab sessions") == {3, 4, 5, 7, 8, 9}
 
     def test_two_that_are_not_a_range(self):
         for name in ("Week 3 / 5", "Week 3 & Week 5", "Week 3 and Week 5", "Weeks 3 & 5", "Week 3/5", "Weeks 3, 5"):
@@ -108,6 +114,9 @@ class TestSectionWeeks:
         "3 resources for the final exam", "1 question per week",
         "3 Assignments Due", "1 question to answer", "1 step at a time",
         "1 part only", "3 readings", "3 Things You Should Know",
+        "3 projects due", "3 worksheets available", "3 assignments are due",
+        "3 Assignments Overdue", "3 Hours Remaining", "1 point per question",
+        "Lecture 3 pm",
         "10 minute quiz", "3 hour exam", "3 readings before the class", "10:00 Tutorial", "Lecture 10:00",
         "Week 14-20 October", "Week 14 to 20 October", "Seminar 14/10/2025",
  "10. - 16. Oktober", "10 de octubre - 16 de octubre",

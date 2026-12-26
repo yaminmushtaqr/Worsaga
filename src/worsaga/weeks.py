@@ -100,6 +100,14 @@ _NUMBER = (
 #: What may stand between a label and its number.
 _GAP = r"\s*(?:#|no\b\.?|number\b|[:.(\-\u2013\u2014])?\s*"
 
+#: One day or several, and the month: "5-Oct", "4 to 6 October", "4, 5 and 6
+#: October". Not "5, 10 October", which may be a week and a day.
+_DAYS_OF_A_MONTH = (
+    rf"\d{{1,2}}{_ORDINAL}?(?:(?:\s*,\s*\d{{1,2}}{_ORDINAL}?)*\s*(?:and\b|&)"
+    rf"\s*\d{{1,2}}{_ORDINAL}?|\s*(?:[-\u2013\u2014]|to\b)\s*\d{{1,2}}{_ORDINAL}?)?"
+    rf"(?:\s+|[\-/])(?:{_MONTHS})\b"
+)
+
 #: What joins the numbers of a list or the ends of a range. After "Weeks"
 #: anything does. After the singular a spaced dash does not, because it is
 #: how a title is set off ("Week 3 - 4 theories of the firm"), and a comma
@@ -107,8 +115,9 @@ _GAP = r"\s*(?:#|no\b\.?|number\b|[:.(\-\u2013\u2014])?\s*"
 #: a list or range has begun: "Weeks 1-2 - 14 forces". It does where nothing
 #: but the end of the list follows: "Week 3 - 5: Trade".
 _SPACED_RANGE = (
-    rf"\s+[-\u2013\u2014]\s+(?={_DIGITS}\s*(?:$|:(?!\d)|[,;()\[\]|]"
-    rf"|(?:and\b|&)\s*{_DIGITS}(?!{_ORDINAL}?\s+(?:{_MONTHS})\b)))"
+    rf"\s+[-\u2013\u2014]\s+(?!{_DAYS_OF_A_MONTH})"
+    rf"(?={_DIGITS}\s*(?:$|:(?!\d)|[,;()\[\]|]|(?:and\b|&)\s*{_DIGITS}"
+    r"|[-\u2013\u2014]\s+(?!\d)))"
 )
 _ANY_JOIN = (
     r"(?:\s*(?:[-\u2013\u2014/&+]|,(?:\s*(?:and\b|&))?)\s*"
@@ -234,7 +243,8 @@ _DATE_AFTER_LABEL_RE = re.compile(
     rf"\d{{1,2}}:(?!(?:0?[1-9]|[12]\d|3[01]){_ORDINAL}?\s+(?:{_MONTHS})\b"
     rf"(?!\s+\d{{1,2}}{_ORDINAL}?\b))\d{{2}}\b"
     r"|\d{1,2}(?P<by>[./\-])\d{1,2}(?P=by)\d{2,4}\b"
-    rf"|\d{{1,2}}(?:[-\u2013\u2014]|\s+to\s+)\d{{1,2}}{_ORDINAL}?\s+(?:{_MONTHS})\b",
+    rf"|\d{{1,2}}(?:[-\u2013\u2014]|\s+to\s+)\d{{1,2}}{_ORDINAL}?\s+(?:{_MONTHS})\b"
+    r"|\d{1,2}(?:\s*(?:[-\u2013\u2014]|to\b)\s*\d{1,2})?\s*[ap]\.?m\b",
     re.IGNORECASE,
 )
 
@@ -243,18 +253,45 @@ _DAY_OF_MONTH_RE = re.compile(
     rf"\d{{1,2}}{_ORDINAL}?\s+(?:{_MONTHS})\b", re.IGNORECASE,
 )
 
-#: What a number at the head of a name counts, rather than numbers. The
-#: things a course is made of can be its subject too ("3 classes and
-#: objects"), so for those what follows has to say it.
-_COUNTED = (
-    r"(?:(?:x|of|or|to|more|per|percent|points|pages|words"
-    r"|(?:minute|hour|day|week|month|mark|credit)s?)\b"
-    r"|(?i:(?:thing|way|tip|step|reason|question|essay|paper|article|reading"
-    r"|chapter|video|exercise|problem|quiz|quizze|test|task|part|assignment"
-    r"|resource|file|link|slide|note|session|seminar|lecture|class|classe)s?"
-    r"(?=\s*$|\s+(?:to|due|per|for|before|after|left|remaining|available|this"
-    r"|every|each|at|only|you|we|that)\b)))"
+#: What a number at the head of a name counts, rather than numbers: with
+#: what follows it saying so ("projects due"), a measure, or a thing a
+#: course is made of. Those can be its subject too ("3 classes and
+#: objects", "3 Reading for Meaning"), so the words after them count.
+_COUNT_SAID_RE = re.compile(
+    r"[^\W\d_]+\s+(?:(?:is|are)\s+)?(?:(?:over)?due|remaining|available|left|per)\b",
+    re.IGNORECASE,
 )
+_MEASURE_RE = re.compile(
+    r"(?:x|of|or|to|more|per|percent|points|pages|words"
+    r"|(?:minute|hour|day|week|month|mark|credit)s?)\b",
+)
+_COUNTED_RE = re.compile(
+    r"(?P<one>thing|way|tip|step|reason|question|essay|paper|article|reading"
+    r"|chapter|video|exercise|problem|quiz|test|task|part|assignment|resource"
+    r"|file|link|slide|note|session|seminar|lecture|class)"
+    r"(?P<many>z?es|s)?\b\s*(?P<next>[^\W\d_]*)",
+    re.IGNORECASE,
+)
+_AFTER_A_COUNT = frozenset({"to", "you", "we", "that"})
+_AFTER_A_COUNT_IN_LOWER_CASE = _AFTER_A_COUNT | {
+    "for", "before", "after", "this", "every", "each", "at", "only",
+}
+
+
+def _is_a_count(number: int, rest: str) -> bool:
+    """Whether *number* counts what *rest* of the name says after it."""
+    if _COUNT_SAID_RE.match(rest) or _MEASURE_RE.match(rest):
+        return True
+    counted = _COUNTED_RE.match(rest)
+    if counted is None or not (counted["many"] or number == 1):
+        return False
+    following = counted["next"].lower()
+    if rest[0].isupper():
+        return following in _AFTER_A_COUNT
+    if not following:
+        return bool(counted["many"]) and counted.end() == len(rest)
+    return following in _AFTER_A_COUNT_IN_LOWER_CASE
+
 
 #: A section numbered at the head of its name: "7. Topic", "7 - Topic", "7
 #: Topic", or "7" and nothing else. With only a space, what follows must
@@ -262,7 +299,7 @@ _COUNTED = (
 #: quiz". "2 markets" is a topic.
 _LEADING_NUMBER_RE = re.compile(
     r"0*(\d{1,2})(?!\d)(?:\s*[.\-\u2013\u2014:)]|(?<=0\d)\s"
-    rf"|\s+(?![\d\s]|{_COUNTED})|\s*$)"
+    r"|\s+(?P<rest>[^\d\s].*)|\s*$)"
 )
 
 
@@ -418,9 +455,10 @@ def section_weeks(name: str) -> SectionWeeks | None:
     leading = _LEADING_NUMBER_RE.match(name)
     if leading is None or _DATE_RE.match(name) or _is_a_span_of_days(name):
         return None
-    return SectionWeeks(
-        frozenset({int(leading.group(1))}), _LEADING_SCORE, False,
-    )
+    number = int(leading.group(1))
+    if leading["rest"] and _is_a_count(number, leading["rest"]):
+        return None
+    return SectionWeeks(frozenset({number}), _LEADING_SCORE, False)
 
 
 def names_week(section_name: str, week: int) -> bool:

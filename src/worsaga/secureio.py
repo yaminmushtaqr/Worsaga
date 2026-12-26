@@ -1288,21 +1288,21 @@ def _own_group() -> int | None:
 
         account = pwd.getpwuid(os.getuid())
         group = grp.getgrgid(account.pw_gid)
+        if group.gr_name != account.pw_name or (
+            set(group.gr_mem) - {account.pw_name}
+        ):
+            return None
+        # Somebody else can have it as their first group, which its own
+        # list of members does not say. Where the accounts cannot be
+        # listed, not even this one, nobody can say it has the group to
+        # itself.
+        first = {
+            other.pw_uid for other in pwd.getpwall()
+            if other.pw_gid == account.pw_gid
+        }
     except (ImportError, KeyError, OSError):
         return None
-    # Somebody else can have it as their first group, which its own list
-    # of members does not say. Where the accounts cannot be listed, not
-    # even this one, nobody can say it has the group to itself.
-    first = {
-        other.pw_uid for other in pwd.getpwall()
-        if other.pw_gid == account.pw_gid
-    }
-    alone = (
-        group.gr_name == account.pw_name
-        and not set(group.gr_mem) - {account.pw_name}
-        and first == {account.pw_uid}
-    )
-    return account.pw_gid if alone else None
+    return account.pw_gid if first == {account.pw_uid} else None
 
 
 def _open_to_others(

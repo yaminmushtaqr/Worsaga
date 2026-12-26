@@ -1148,14 +1148,22 @@ class TestWhoCanReadAFileOnPosix:
         (("alice", []), [("alice", 1000, 1000), ("bob", 1001, 1000)], False),
         # The accounts cannot be listed.
         (("alice", []), [], False),
+        (("alice", []), None, False),
+        # And need not be, for a group that is plainly shared.
+        (("staff", []), None, False),
     ])
     def test_whose_group_it_is(self, monkeypatch, group, accounts, alone):
         def _account(name, uid, gid):
             return SimpleNamespace(pw_name=name, pw_uid=uid, pw_gid=gid)
 
+        def _everybody():
+            if accounts is None:
+                raise OSError("no listing")
+            return [_account(*account) for account in accounts]
+
         monkeypatch.setitem(sys.modules, "pwd", SimpleNamespace(
             getpwuid=lambda uid: _account("alice", 1000, 1000),
-            getpwall=lambda: [_account(*account) for account in accounts],
+            getpwall=_everybody,
         ))
         monkeypatch.setitem(sys.modules, "grp", SimpleNamespace(
             getgrgid=lambda gid: SimpleNamespace(gr_name=group[0], gr_mem=group[1]),
