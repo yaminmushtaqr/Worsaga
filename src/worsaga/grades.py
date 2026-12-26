@@ -5,7 +5,13 @@ from __future__ import annotations
 from collections import Counter
 from typing import Any
 
-from worsaga.client import CourseNotFoundError, MoodleClient, MoodleWriteAttemptError
+from worsaga.client import (
+    CourseNotFoundError,
+    MoodleClient,
+    MoodleRequestError,
+    MoodleResponseError,
+    MoodleWriteAttemptError,
+)
 from worsaga.concurrency import ProgressCallback, run_parallel
 from worsaga.models import as_bool, as_float, as_int, clean_text, grade_record
 from worsaga.syncstate import classify_failure
@@ -228,6 +234,13 @@ def collect_grades(
                 # :func:`worsaga.sync.collect_snapshots`) never has to
                 # string-match a localised error.
                 "failure_class": classify_failure(exc),
+                # Whether Moodle itself said no, rather than nothing usable
+                # having come back.
+                "refused": (
+                    isinstance(exc, MoodleRequestError)
+                    and not isinstance(exc, MoodleResponseError)
+                    and classify_failure(exc) == "other"
+                ),
             }}
         return {"records": normalize_grade_items(
             payload if isinstance(payload, dict) else {},
@@ -276,4 +289,5 @@ def get_grade_summary(
         "status_counts": dict(sorted(counts.items())),
         "course_totals": totals,
         "warnings": result["warnings"],
+        "courses": result["courses"],
     }

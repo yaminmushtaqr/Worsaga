@@ -11,6 +11,7 @@ All operations are read-only — no Moodle writes.
 from __future__ import annotations
 
 import hashlib
+import html
 import os
 import re
 import urllib.parse
@@ -18,7 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from worsaga.cache import (
-    LINK_CREDENTIAL_NAMES,
+    names_a_credential,
     sanitize_key,
     without_link_revision,
 )
@@ -37,8 +38,6 @@ from worsaga.models import (
     course_section_record,
 )
 from worsaga.redact import (
-    MAX_SERVER_TEXT_CHARS,
-    decoded_readings,
     fit_to_leave,
     redact_server_text,
     redact_url,
@@ -48,7 +47,7 @@ from worsaga.secureio import (
     open_new_private_file,
     open_private_temp,
 )
-from worsaga.weeks import closeness, names_week, week_between
+from worsaga.weeks import names_week, section_weeks, week_between
 
 if TYPE_CHECKING:
     from worsaga.client import MoodleClient
@@ -232,31 +231,6 @@ class _Material(dict):
     __slots__ = ("site_names",)
 
 
-def _names_a_credential(name: str) -> bool:
-    """Whether a parameter called *name* is one of Moodle's credentials.
-
-    One of :data:`worsaga.cache.LINK_CREDENTIAL_NAMES` exactly, in any case. Not "any name
-    ending in ``token``", which this once was: ``pageToken`` and
-    ``nextToken`` are how a paginated link says which page it is, so two
-    different links lost what told them apart, got one key, and the
-    second was dropped from the listing. Every other parameter is part
-    of the link. If its value is a credential all the same, that is
-    struck where the key is printed and where it is stored, like any
-    other text.
-
-    The name is read at every depth of percent-encoding, because
-    ``%74oken`` is the same parameter to whoever receives it. One still
-    changing when the reader stops, or too long to be read at all, is
-    counted as a credential: nothing can be said for it.
-    """
-    if len(name) > MAX_SERVER_TEXT_CHARS:
-        return True
-    readings, settled = decoded_readings(name, plus=True)
-    return not settled or any(
-        reading.strip().lower() in LINK_CREDENTIAL_NAMES for reading in readings
-    )
-
-
 def _holds_a_named_credential(text: str) -> bool:
     """Whether any ``name=value`` piece of *text* is named as a credential.
 
@@ -268,7 +242,7 @@ def _holds_a_named_credential(text: str) -> bool:
     name read here would be ``/callback?name``.
     """
     return any(
-        _names_a_credential(piece.partition("=")[0])
+        names_a_credential(piece.partition("=")[0])
         for piece in re.split(r"[&;?]", text)
         if "=" in piece
     )
@@ -289,7 +263,7 @@ def _token_free_url_key(url: str) -> str:
     """Return a stable URL-derived key that carries no credential parameter.
 
     Normally the path and what is left of the query once every parameter
-    :func:`_names_a_credential` recognises has been dropped. An ordinary
+    :func:`names_a_credential` recognises has been dropped. An ordinary
     link keeps exactly the key it has always had.
 
     A URL with neither — a link to a bare site root, which is an ordinary
@@ -333,7 +307,7 @@ def _url_key(raw: str) -> str:
     """:func:`_token_free_url_key`, for a URL the parser accepts."""
     parsed = urllib.parse.urlparse(raw)
     pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
-    wanted = [(key, value) for key, value in pairs if not _names_a_credential(key)]
+    wanted = [(key, value) for key, value in pairs if not names_a_credential(key)]
     key = urllib.parse.urlunparse(
         ("", "", parsed.path, "", urllib.parse.urlencode(wanted), ""),
     )
@@ -676,7 +650,7 @@ def sections_matching_week(sections: list[dict], week: int | str) -> list[dict]:
     section that merely has no downloadable files (a valid empty state).
 
     Where no name gives the week, or only names that take it in among
-    others do ("Revision for the exam: weeks 1-10"), a reading or revision
+    other weeks do ("Revision for the exam: weeks 1-10"), a reading or revision
     week standing in its place in the course is one of them
     (:func:`worsaga.weeks.week_between`).
     """
@@ -684,7 +658,7 @@ def sections_matching_week(sections: list[dict], week: int | str) -> list[dict]:
     places = [at for at, s in enumerate(sections) if match_section(s, week)]
     if number is not None:
         names = [shown_name(s) for s in sections]
-        if all(closeness(names[at], number) < 2 for at in places):
+        if all(len(section_weeks(names[at]).numbers) > 1 for at in places):
             between = week_between(names, number)
             if between is not None:
                 places = sorted({*places, between})
@@ -978,14 +952,12 @@ def select_material(
     candidates = materials
     if match:
         needle = match.lower()
-        # As a page shows an activity's name, and as Moodle sends it, as
-        # :func:`name_contains` takes a section's.
-        shown = clean_text(match).lower() or needle
         candidates = [
             m for m in candidates
             if needle in m.get("file_name", "").lower()
+            # As a page shows an activity's name, and as Moodle sends it.
             or needle in m.get("module_name", "").lower()
-            or shown in m.get("module_name", "").lower()
+            or needle in html.escape(m.get("module_name", ""), quote=False).lower()
             or any(needle in name.lower() for name in _withheld_names(m))
         ]
 

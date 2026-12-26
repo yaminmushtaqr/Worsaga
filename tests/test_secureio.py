@@ -1114,20 +1114,29 @@ class TestTheRightsOfAnAccessEntry:
 
 
 class TestWhoCanReadAFileOnPosix:
-    @pytest.mark.parametrize(("mode", "folders", "expected"), [
-        (0o644, [0o755, 0o755], True),
-        (0o600, [0o755, 0o755], False),
-        (0o640, [0o750, 0o755], True),
-        # Let in by the folder's group, a stranger to the file's.
-        (0o604, [0o750, 0o755], True),
+    MINE, STAFF = 1000, 50
+
+    @pytest.mark.parametrize(("file", "folders", "expected"), [
+        ((MINE, 0o644), [(MINE, 0o755), (0, 0o755)], True),
+        ((MINE, 0o600), [(MINE, 0o755), (0, 0o755)], False),
+        ((STAFF, 0o640), [(STAFF, 0o750), (0, 0o755)], True),
+        ((STAFF, 0o640), [(STAFF, 0o705), (0, 0o755)], False),
+        # One group: in it the file is shut, outside it the folder is.
+        ((STAFF, 0o604), [(STAFF, 0o750), (0, 0o755)], False),
+        # Two: let in by the folder's, a stranger to the file's.
+        ((MINE, 0o604), [(STAFF, 0o750), (0, 0o755)], True),
         # Open to all, below a folder nobody else can enter.
-        (0o644, [0o700, 0o755], False),
-        (0o644, [0o755, 0o700, 0o755], False),
+        ((MINE, 0o644), [(MINE, 0o700), (0, 0o755)], False),
+        ((MINE, 0o644), [(MINE, 0o755), (MINE, 0o700), (0, 0o755)], False),
+        # A home folder for a group with nobody else in it.
+        ((MINE, 0o644), [(MINE, 0o750), (0, 0o755)], False),
+        ((MINE, 0o640), [(0, 0o755)], False),
     ])
     def test_goes_by_the_file_and_every_folder_above_it(
-        self, mode, folders, expected,
+        self, file, folders, expected,
     ):
-        assert secureio._open_to_others(mode, folders) is expected
+        steps = [(*file, 0o4), *((*folder, 0o1) for folder in folders)]
+        assert secureio._open_to_others(steps, alone_in=self.MINE) is expected
 
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
     def test_reads_them_from_the_disk(self, tmp_path, monkeypatch):
@@ -1140,11 +1149,12 @@ class TestWhoCanReadAFileOnPosix:
         seen = []
         monkeypatch.setattr(
             secureio, "_open_to_others",
-            lambda mode, folders: seen.append((mode, folders)) or True,
+            lambda steps, alone_in: seen.append(steps) or True,
         )
         assert secureio.others_can_read(file) is True
-        [(mode, folders)] = seen
-        assert mode & 0o777 == 0o640
-        assert folders[0] & 0o777 == 0o750
-        assert len(folders) == len(file.resolve().parents)
+        [steps] = seen
+        assert [(m & 0o777, needed) for _, m, needed in steps[:2]] == [
+            (0o640, 0o4), (0o750, 0o1),
+        ]
+        assert len(steps) == len(file.resolve().parents) + 1
         assert secureio.others_can_read(folder / "missing") is None

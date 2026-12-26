@@ -470,9 +470,10 @@ def _page_number(
     That is how far it runs ahead of the page's position, and the total it
     gives, if any. Neither is a year, or anything as large as one: a
     timeline has a page for 1848 and the next for 1849, and one of months
-    counts "01/2025", "02/2025". Nor is a number past its total a page,
-    which leaves 4/3, 5/3 and 6/3 to be fractions, and a small total has to
-    be the number of *pages*, which leaves 1/4, 2/4 and 3/4 on three.
+    counts "01/2025", "02/2025". With a stroke it may be a fraction, and
+    three answers can be 1/10, 2/10 and 3/10. So the total has to be the
+    number the last of the *pages* comes to, or the count be well under
+    way at the first, as in a part of a longer deck: "15 / 40".
     """
     match = _PAGE_NUMBER_RE.fullmatch(line)
     if match is None:
@@ -480,9 +481,10 @@ def _page_number(
     number, total = int(match.group(1)), int(match.group(2) or 0)
     if not 0 < number < 1000 or total >= 1000 or 0 < total < number:
         return None
-    if "/" in line and total < 10 and total != pages:
+    ahead = number - index
+    if "/" in line and total != ahead + pages - 1 and ahead < 10:
         return None
-    return number - index, match.group(2) or ""
+    return ahead, match.group(2) or ""
 
 
 def _without_running_lines(pages: list[str]) -> list[str]:
@@ -502,12 +504,13 @@ def _without_running_lines(pages: list[str]) -> list[str]:
 
     A page number is recognised by counting up with the pages, and taken
     out only at the foot, and only one: figures above it that count up as
-    well are the page's own. At the head of a page the same thing can be the
+    well are the page's own, also above a "Page 3". At the head of a page the same thing can be the
     number of a question, so there it stays and only the lines below it
     are looked at.
     """
     split = [
-        [line.strip() for line in page.split("\n") if line.strip()]
+        # With the tabs of a row: a figure in a column is no page number.
+        [_trimmed(line) for line in page.split("\n") if line.strip()]
         for page in pages
     ]
     with_text = sum(1 for lines in split if lines)
@@ -519,6 +522,7 @@ def _without_running_lines(pages: list[str]) -> list[str]:
     for at_foot in (False, True):
         seen: set[str] = set()
         numbered = False
+        marked: set[int] = set()
         for _ in range(_RUNNING_MAX_DEPTH):
             words: dict[str, list[int]] = {}
             numbers: dict[tuple[int, str], list[int]] = {}
@@ -526,8 +530,10 @@ def _without_running_lines(pages: list[str]) -> list[str]:
                 # What the line-by-line cleaning takes out anyway must not
                 # stand in front of the running line behind it.
                 while edge[0] < edge[1] and _says_nothing(
-                    lines[edge[1] - 1 if at_foot else edge[0]]
+                    outer := lines[edge[1] - 1 if at_foot else edge[0]]
                 ):
+                    if _PAGE_MARKER_RE.fullmatch(outer):
+                        marked.add(index)
                     edge[1 if at_foot else 0] += -1 if at_foot else 1
                 first, last = edge
                 if first >= last:
@@ -535,7 +541,7 @@ def _without_running_lines(pages: list[str]) -> list[str]:
                 line = lines[last - 1 if at_foot else first]
                 number = _page_number(line, index, len(pages))
                 if number is not None:
-                    if not numbered:
+                    if not numbered and index not in marked:
                         numbers.setdefault(number, []).append(index)
                 elif (
                     " " in line and "\t" not in line
@@ -732,17 +738,23 @@ def _is_deleted_cell(element: ET.Element) -> bool:
 def _trimmed(text: str) -> str:
     """Return *text* without the space around it, save for empty columns.
 
-    A tab in front of a row set out with tabs, or of a figure, is a column
+    A tab beside a row set out with tabs, or beside a figure, is a column
     with nothing in it. Without it the figure stood under the heading of
-    another one. In front of words a tab is an indent.
+    another one. In front of words a tab is an indent, unless there is one
+    behind them as well.
     """
     bare = text.strip()
     if "\t" not in text or not bare:
         return bare
-    if "\t" not in bare and any(char.isalpha() for char in bare):
-        return bare
-    front = text[:len(text) - len(text.lstrip())]
-    return "\t" * front.rpartition("\n")[2].count("\t") + bare
+    at = text.index(bare)
+    front = text[:at].rpartition("\n")[2].count("\t")
+    behind = text[at + len(bare):].partition("\n")[0].count("\t")
+    if (
+        "\t" in bare or (front and behind)
+        or not any(char.isalpha() for char in bare)
+    ):
+        return "\t" * front + bare + "\t" * behind
+    return bare
 
 
 def _inline(element: ET.Element, depth: int = 0) -> str:
@@ -923,7 +935,7 @@ def _equation(element: ET.Element, depth: int) -> str:
     if shape in ("sSub", "sSup", "sSubSup"):
         # (2x)^2 is not 2x^2. A word with an index is one name: NPV_t.
         base = part("e")
-        name = shape != "sSup" and base.translate(_NO_MARKS).isalpha()
+        name = bool(part("sub")) and base.translate(_NO_MARKS).isalpha()
         return marked(f"{_grouped(base, loose=name)}{scripts()}")
     if shape == "sPre":
         return marked(scripts()) + marked(_grouped(part("e"), loose=True))
@@ -1217,14 +1229,19 @@ def _page_markdown(text: str) -> str:
 
     The first short heading-like line becomes an ``##`` heading and
     bullet-marker lines become Markdown list items. Everything else
-    passes through unchanged — no structure is invented.
+    passes through unchanged — no structure is invented, and a row set out
+    with tabs keeps them, the ones around it included.
     """
     out: list[str] = []
     seen_content = False
     for raw_line in text.split("\n"):
-        line = raw_line.strip()
+        line = _trimmed(raw_line)
         if not line:
             out.append("")
+            continue
+        if "\t" in line:
+            seen_content = True
+            out.append(line)
             continue
         if (
             not seen_content
@@ -1245,7 +1262,7 @@ def _page_markdown(text: str) -> str:
             out.append(f"- {bullet.group(1)}")
         else:
             out.append(line)
-    return "\n".join(out).strip()
+    return "\n".join(out).strip("\n")
 
 
 def _pdf_structured_pages(data: bytes) -> tuple[list[dict], list[str]]:

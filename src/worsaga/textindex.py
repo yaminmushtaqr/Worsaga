@@ -791,7 +791,8 @@ class TextIndexStore:
             # last stays, which after a partial build is the one already
             # in the scope; the other goes with its pages.
             for (doc_id,) in self._conn.execute(
-                "SELECT CASE WHEN legacy.indexed_at > kept.indexed_at"
+                "SELECT CASE WHEN (legacy.indexed_at, legacy.id)"
+                " > (kept.indexed_at, kept.id)"
                 " THEN kept.id ELSE legacy.id END FROM documents legacy"
                 " JOIN documents kept ON kept.site = ?"
                 " AND kept.doc_key = legacy.doc_key"
@@ -2611,12 +2612,14 @@ def search_text_index(
             left = tuple(cid for cid in hidden if cid == course_id)
         #: Whether the index holds anything of the course asked about, so
         #: that "no match" and "never indexed" are two answers.
-        # Under the code it was asked for by, where it has had several.
+        # Under the code it was asked for by, where it has had several:
+        # that very one, or else one it is the start of.
         searched = max(
             (course for course in indexed if course["id"] == course_id),
-            key=lambda course: bool(named) and (
-                _listed_code(course["shortname"]) == _listed_code(course_shortname)
-            ),
+            key=lambda course: (
+                len(_exactly_named(course_shortname, [course]))
+                + len(_courses_named(course_shortname, [course]))
+            ) if named else 0,
             default=None,
         )
         course_indexed = (

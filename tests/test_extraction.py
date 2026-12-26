@@ -951,6 +951,11 @@ class TestWordKeepsWhatIsOnThePage:
             (_power("2x", "2"), "(2x)^2"),
             (_run("2") + _power("x", "2"), "2 x^2"),
             (_power("ab", "2"), "(ab)^2"),
+            (
+                "<m:sSubSup><m:e>" + _run("ab") + "</m:e><m:sub/><m:sup>"
+                + _run("2") + "</m:sup></m:sSubSup>",
+                "(ab)^2",
+            ),
             (_root("3", "x"), "root(3, x)"),
             (_run("3") + _root("", "x"), "3\u221a(x)"),
             (
@@ -1070,9 +1075,20 @@ class TestWordKeepsWhatIsOnThePage:
         [page] = extract_file_structured(
             _docx_from(body), "notes.docx", clean=clean,
         )["pages"]
-        assert page["text"] == (
-            "\t2024\t2025\nRent\t7\t8\n\t\t5\nAn indented paragraph."
+        text = "\t2024\t2025\nRent\t7\t8\n\t\t5\nAn indented paragraph."
+        assert page["text"] == page["markdown"] == text
+
+    @pytest.mark.parametrize("clean", [False, True])
+    @pytest.mark.parametrize("cell", ["5", "5 kg", "n/a"])
+    def test_a_figure_between_two_tabs_keeps_both(self, cell, clean):
+        body = (
+            "<w:p><w:r><w:t>A</w:t><w:tab/><w:t>B</w:t><w:tab/><w:t>C</w:t></w:r></w:p>"
+            f"<w:p><w:r><w:tab/><w:t>{cell}</w:t><w:tab/></w:r></w:p>"
         )
+        [page] = extract_file_structured(
+            _docx_from(body), "notes.docx", clean=clean,
+        )["pages"]
+        assert page["text"] == page["markdown"] == f"A\tB\tC\n\t{cell}\t"
 
     def test_a_tab_to_the_margin_is_a_tab(self):
         body = "<w:p><w:r><w:t>A</w:t><w:ptab/><w:t>12</w:t></w:r></w:p>"
@@ -1669,13 +1685,23 @@ class TestRunningLines:
         ]
         assert _cleaned_deck(slides) == ["\n".join(slide) for slide in slides]
 
-    @pytest.mark.parametrize("foot", [[], ["1", "2", "3"]])
-    def test_answers_that_count_up_with_the_pages_stay(self, foot):
-        slides = [[f"Q{letter}", f"{n}/4"] for n, letter in enumerate("abc", 1)]
+    @pytest.mark.parametrize("foot", ["", "{}", "Page {}", "{}/3", "{} of 3"])
+    @pytest.mark.parametrize("answer", ["{}/4", "{}/10", "{}/100", "{}"])
+    def test_answers_that_count_up_with_the_pages_stay(self, foot, answer):
+        if not foot and answer == "{}":
+            pytest.skip("nothing tells these from page numbers")
+        slides = [
+            [f"Q{letter}", answer.format(n)] for n, letter in enumerate("abc", 1)
+        ]
         numbered = [
-            slide + foot[at:at + 1] for at, slide in enumerate(slides)
+            slide + ([foot.format(n)] if foot else [])
+            for n, slide in enumerate(slides, 1)
         ]
         assert _cleaned_deck(numbered) == ["\n".join(slide) for slide in slides]
+
+    def test_a_figure_in_a_column_is_not_a_page_number(self):
+        pages = [f"Division {n}\n\t{at}\t" for at, n in enumerate("ABC", 1)]
+        assert _without_running_lines(pages) == pages
 
     def test_the_same_answer_on_every_page_stays(self):
         slides = [

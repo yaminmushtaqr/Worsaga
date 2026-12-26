@@ -2037,7 +2037,7 @@ class TestDeferredKeyingNeverClobbers:
         # page is course text no search reaches and no purge can find.
         assert self._orphan_pages(path) == 0
 
-    @pytest.mark.parametrize("newer", ["first", "second"])
+    @pytest.mark.parametrize("newer", ["first", "second", "in one second"])
     def test_of_two_spellings_the_copy_indexed_last_is_kept(self, tmp_path, newer):
         """Whichever of them is merged first, and whatever the revision."""
         import sqlite3
@@ -2056,7 +2056,7 @@ class TestDeferredKeyingNeverClobbers:
             conn.execute(
                 "UPDATE documents SET doc_key = ?, indexed_at = ? WHERE id = ?",
                 (f"101:5:/pluginfile.php/9/mod_resource/content/{at}/a.pdf",
-                 20 if latest else 10, doc_id),
+                 20 if latest or newer == "in one second" else 10, doc_id),
             )
             conn.execute(
                 "UPDATE pages SET text = ? WHERE doc_id = ?",

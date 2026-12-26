@@ -16,7 +16,11 @@ import pytest
 
 from worsaga.cache import CacheStore
 from worsaga.cli import main
-from worsaga.client import MoodleRequestError
+from worsaga.client import (
+    SERVICE_DISABLED_MESSAGE,
+    MoodleRequestError,
+    MoodleResponseError,
+)
 from worsaga.demo import DEMO_BASE_URL, DEMO_USERID
 from worsaga.principal import scope_key
 
@@ -57,6 +61,17 @@ def _gradebook(*items, refused=()):
 
 
 BLANK = {"id": 8, "itemname": "Problem Set 2", "gradeformatted": ""}
+
+
+def test_a_course_left_under_the_same_code_is_pointed_to_by_its_id(capsys):
+    from worsaga.cli import _note_unenrolled
+
+    left = [{"course_id": 202, "course_shortname": "BB202"}]
+    _note_unenrolled(left, 1, searched={"id": 203, "shortname": "BB202"})
+    assert "--include-unenrolled --course 202" in capsys.readouterr().err
+    _note_unenrolled(left, 1, searched=None)
+    said = capsys.readouterr().err
+    assert "(BB202)" in said and "--course" not in said
 
 
 class TestGradesWithNoneToShow:
@@ -104,6 +119,30 @@ class TestGradesWithNoneToShow:
         assert json.loads(out)["error_code"] == "network"
         code, out, err = _run(["grades"], capsys, client)
         assert code == 1 and out == "" and "timed out" in err
+        code, out, _ = _run(["--json", "grades", "--summary"], capsys, client)
+        assert code == 1 and json.loads(out)["error_code"] == "network"
+
+    @pytest.mark.parametrize(("failure", "error_code", "said"), [
+        (MoodleResponseError("the reply was not JSON"), "moodle_error",
+         "no gradebook could be read"),
+        (MoodleRequestError("Moodle API error: hidden", errorcode="nopermissions"),
+         "moodle_error", "does not allow this account"),
+        (MoodleRequestError(SERVICE_DISABLED_MESSAGE, errorcode="servicenotavailable"),
+         "service_disabled", None),
+    ])
+    def test_what_kept_every_gradebook_back_is_said(
+        self, capsys, failure, error_code, said,
+    ):
+        client = _gradebook(BLANK)
+        client.get_user_grade_items.side_effect = failure
+        for command in (["grades"], ["grades", "--summary"]):
+            code, out, _ = _run(["--json", *command], capsys, client)
+            answer = json.loads(out)
+            assert (code, answer["error_code"]) == (1, error_code)
+            if said:
+                assert said in answer["error"]
+            else:
+                assert answer["error"] == SERVICE_DISABLED_MESSAGE
 
     def test_the_summary_says_what_it_leaves_out(self, capsys):
         _, out, err = _run(
@@ -335,10 +374,12 @@ def test_the_digest_says_how_many_assignments_are_open(capsys):
     }
     with patch("worsaga.cli.get_digest_data", return_value=digest):
         _, out, _ = _run(["--demo", "digest"], capsys)
-    assert "assignments: 4 (1 still to hand in, 1 could not be checked)" in out
+    assert (
+        "assignments: 4 (1 still to hand in, 1 overdue, 1 could not be checked)"
+    ) in out
 
 
-def test_late_work_still_taken_is_still_to_hand_in(capsys):
+def test_only_the_cut_off_closes_an_assignment(capsys):
     now = int(time.time())
     day = 86400
     digest = {
@@ -346,9 +387,13 @@ def test_late_work_still_taken_is_still_to_hand_in(capsys):
         "assignments": [
             {"due_at": now - day, "cutoff_at": now + day, "submitted": False},
             {"due_at": now - 3 * day, "cutoff_at": now - day, "submitted": False},
+            {"due_at": now - day, "cutoff_at": None, "submitted": False},
             {"due_at": None, "submitted": False},
+            {"due_at": now - 3 * day, "cutoff_at": now - day, "submitted": None},
         ],
     }
     with patch("worsaga.cli.get_digest_data", return_value=digest):
         _, out, _ = _run(["--demo", "digest"], capsys)
-    assert "assignments: 3 (2 still to hand in)" in out
+    assert (
+        "assignments: 5 (1 still to hand in, 2 overdue, 1 could not be checked)"
+    ) in out

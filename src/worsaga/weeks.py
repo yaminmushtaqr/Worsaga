@@ -16,6 +16,7 @@ under the heading of a week they are not for.
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import NamedTuple
 
 # Keywords for detecting special week types
@@ -91,7 +92,7 @@ _GAP = r"\s*(?:#|no\b\.?|number\b|[:.(\-\u2013\u2014])?\s*"
 #: a list or range has begun: "Weeks 1-2 - 14 forces". It does where nothing
 #: but the end of the list follows: "Week 3 - 5: Trade".
 _SPACED_RANGE = (
-    rf"\s+[-\u2013\u2014]\s+(?={_DIGITS}\s*(?:$|:(?!\d)|[,)|]))"
+    rf"\s+[-\u2013\u2014]\s+(?={_DIGITS}\s*(?:$|:(?!\d)|[,;()\[\]|]))"
 )
 _ANY_JOIN = (
     r"(?:\s*(?:[-\u2013\u2014/&+]|,(?:\s*(?:and\b|&))?)\s*"
@@ -105,6 +106,12 @@ _LIST_JOIN = (
     rf"(?:{_SPACED_RANGE}|[-\u2013\u2014]"
     r"|\s*[/&+]\s*|\s*,(?:\s*(?:and\b|&))?\s*"
     r"|\s+(?:to|through|until|till|and)\s+)"
+)
+
+#: And after such a range: "Week 3 - 5, 7 - 9", not "Week 3 - 5, 4 essays".
+_AFTER_RANGE_JOIN = (
+    rf"(?:{_SPACED_RANGE}|[-\u2013\u2014]|\s*,\s*(?={_DIGITS}\s*"
+    r"(?:$|[,;:()\[\]|&\-\u2013\u2014]|and\b)))"
 )
 
 _RANGE_JOIN_RE = re.compile(
@@ -128,6 +135,7 @@ class _Label(NamedTuple):
     onward: re.Pattern[str]
     onward_plural: re.Pattern[str]
     onward_list: re.Pattern[str]
+    onward_range: re.Pattern[str]
 
 
 def _label(
@@ -149,7 +157,7 @@ def _label(
                 rf"|(?P<join2>{_ANY_JOIN})(?:{words}){_GAP}(?P<number2>{_NUMBER})",
                 re.IGNORECASE,
             )
-            for join in (_TIGHT_JOIN, _ANY_JOIN, _LIST_JOIN)
+            for join in (_TIGHT_JOIN, _ANY_JOIN, _LIST_JOIN, _AFTER_RANGE_JOIN)
         ),
     )
 
@@ -219,7 +227,9 @@ _TWO_DAYS_RE = re.compile(
 #: "Seminar 14/10/2025", "Week 14-20 October". Not "Week 2 - 10 October",
 #: which gives both.
 _DATE_AFTER_LABEL_RE = re.compile(
-    rf"\d{{1,2}}:\d{{2}}\b(?!{_ORDINAL}?\s+(?:{_MONTHS})\b)"
+    # "10:00", and not "Week 3:10 October - 16 October".
+    rf"\d{{1,2}}:(?!(?:0?[1-9]|[12]\d|3[01]){_ORDINAL}?\s+(?:{_MONTHS})\b"
+    r"(?!\s+\d{1,2}\b))\d{2}\b"
     r"|\d{1,2}(?P<by>[./\-])\d{1,2}(?P=by)\d{2,4}\b"
     rf"|\d{{1,2}}(?:[-\u2013\u2014]|\s+to\s+)\d{{1,2}}{_ORDINAL}?\s+(?:{_MONTHS})\b",
     re.IGNORECASE,
@@ -233,11 +243,14 @@ _DAY_OF_MONTH_RE = re.compile(
 #: A section numbered at the head of its name: "7. Topic", "7 - Topic", "7
 #: Topic", or "7" and nothing else. With only a space, what follows must
 #: not be what it counts: "5 things to know before you start", "10 minute
-#: quiz".
+#: quiz". "2 markets" is a topic.
 _LEADING_NUMBER_RE = re.compile(
     r"0*(\d{1,2})(?!\d)(?:\s*[.\-\u2013\u2014:)]|(?<=0\d)\s"
-    r"|\s+(?![\d\s]|[a-z]+s\b|(?:x|of|or|to|more|per|percent|minute|hour|day"
-    r"|week|month|page|word|mark|point|credit|part|step|question)\b)|\s*$)"
+    r"|\s+(?![\d\s]|(?:x|of|or|to|more|per|percent"
+    r"|(?:minute|hour|day|week|month|page|word|mark|point|credit)s?"
+    r"|things|ways|tips|steps|reasons|questions|essays|papers|articles"
+    r"|readings|chapters|videos|exercises|problems|quizzes|tests|tasks|parts"
+    r")\b)|\s*$)"
 )
 
 
@@ -301,6 +314,8 @@ def _numbers_after(name: str, label: _Label, found: re.Match[str]) -> list[int]:
         if between:
             numbers.extend(range(numbers[-1] + 1, number))
         numbers.append(number)
+        if between and onward is label.onward and " " in more.group():
+            onward = label.onward_range
         ranged = between
         more = onward.match(name, more.end())
     return numbers
@@ -342,17 +357,25 @@ def _first_labelled(
 def _is_a_span_of_days(name: str) -> bool:
     """Whether *name* opens with two days that follow each other.
 
-    Later in the same month, or earlier in the next one.
+    Later in the same month, or earlier in the next one. Any later day
+    where a part is written "09" or is past 12, which no part of a topic
+    is.
     """
     found = _TWO_DAYS_RE.match(name)
     if found is None:
         return False
     day, month, last_day, last_month = map(int, found.groups())
-    if not (1 <= day <= 31 and 1 <= last_day <= 31 and 1 <= month <= 12):
+    if not all(1 <= value <= 31 for value in (day, last_day)) or not all(
+        1 <= value <= 12 for value in (month, last_month)
+    ):
         return False
     if last_month == month:
         return last_day > day
-    return last_month == month % 12 + 1 and last_day < day
+    if last_month == month % 12 + 1 and last_day < day:
+        return True
+    return max(day, last_day) > 12 or any(
+        part.startswith("0") for part in found.groups()
+    )
 
 
 def section_weeks(name: str) -> SectionWeeks | None:
@@ -364,6 +387,12 @@ def section_weeks(name: str) -> SectionWeeks | None:
     the name, unless it is a date or a count.
     """
     name = " ".join(name[:_MAX_NAME_CHARS].translate(_LOOKALIKES).split())
+    if not name.isascii():
+        # The digits of other scripts, and full-width ones.
+        name = "".join(
+            str(unicodedata.decimal(char)) if char.isdecimal() else char
+            for char in name
+        )
     for labels in (_WEEK_LABELS, _OTHER_LABELS, _PART_LABELS):
         given = _first_labelled(name, labels)
         if given is not None:

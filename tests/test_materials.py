@@ -156,8 +156,17 @@ class TestAnActivityNamedAsMoodleSendsIt:
                 }],
             }],
         }], 1)
-        for asked in ("Q&A", "q&amp;a", "notes"):
+        for asked in ("Q&A", "q&amp;a", "amp;", "notes"):
             assert select_material([material], match=asked) is material
+
+    def test_what_is_asked_for_is_not_taken_for_markup(self):
+        from worsaga.materials import select_material
+
+        named = [
+            {"file_name": "a.pdf", "module_name": "List of exercises"},
+            {"file_name": "b.pdf", "module_name": "List<T>"},
+        ]
+        assert select_material(named, match="List<T>", index=0) is named[1]
 
 
 class TestMatchSection:
@@ -616,17 +625,17 @@ class TestTokenFreeUrlKey:
 
     def test_a_parameter_name_too_long_to_read_is_not_decoded(self, monkeypatch):
         """It is counted as a credential unread, like the rest of the bound."""
-        from worsaga import materials
+        from worsaga import cache
         from worsaga.redact import MAX_SERVER_TEXT_CHARS
 
         lengths = []
-        real = materials.decoded_readings
+        real = cache.decoded_readings
 
         def _watched(text, **options):
             lengths.append(len(text))
             return real(text, **options)
 
-        monkeypatch.setattr(materials, "decoded_readings", _watched)
+        monkeypatch.setattr(cache, "decoded_readings", _watched)
         name = "%25" * (MAX_SERVER_TEXT_CHARS + 1)
         key = _token_free_url_key(f"https://moodle.example.com/x?{name}=1&v=2")
         assert key == "/x?v=2"

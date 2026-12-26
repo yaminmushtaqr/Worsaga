@@ -1254,10 +1254,11 @@ def others_can_read(path: str | Path) -> bool | None:
     if not _ON_WINDOWS:
         try:
             whole = target.resolve(strict=True)
-            return _open_to_others(
-                whole.stat().st_mode,
-                [folder.stat().st_mode for folder in whole.parents],
-            )
+            steps = [(whole.stat(), 0o4)]
+            steps += [(folder.stat(), 0o1) for folder in whole.parents]
+            return _open_to_others([
+                (found.st_gid, found.st_mode, needed) for found, needed in steps
+            ], alone_in=_own_group())
         except (OSError, RuntimeError):
             return None
     try:
@@ -1279,15 +1280,45 @@ def others_can_read(path: str | Path) -> bool | None:
         return None
 
 
-def _open_to_others(mode: int, folders: list[int]) -> bool:
-    """Whether a file's *mode* and those of the *folders* above let others in.
+def _own_group() -> int | None:
+    """The group made for this account alone, as many Linux systems do."""
+    try:
+        import grp
+        import pwd
 
-    A file anybody may read is still private in a home folder nobody else
-    can enter. Somebody can be let in by a folder's group and be a
-    stranger to the file's, or the other way round, so either way through
-    counts at every step.
+        account = pwd.getpwuid(os.getuid())
+        group = grp.getgrgid(account.pw_gid)
+    except (ImportError, KeyError, OSError):
+        return None
+    alone = group.gr_name == account.pw_name and not (
+        set(group.gr_mem) - {account.pw_name}
+    )
+    return account.pw_gid if alone else None
+
+
+def _open_to_others(
+    steps: list[tuple[int, int, int]], *, alone_in: int | None = None,
+) -> bool:
+    """Whether somebody else can take every one of *steps* to a file.
+
+    A step is the group and the mode of the file or of a folder above it,
+    and the permission it takes: to read the one, to enter the others. An
+    account goes by a group's permissions where it is in the group and by
+    everybody's where it is not, and which groups the other accounts are
+    in is not known. So for each group both are tried, for all the steps
+    that belong to it at once. *alone_in* is a group with nobody else in
+    it.
     """
-    return bool(mode & 0o044) and all(folder & 0o011 for folder in folders)
+    def passes(group: int, shift: int) -> bool:
+        return all(
+            mode >> shift & needed for owner, mode, needed in steps
+            if owner == group
+        )
+
+    return all(
+        passes(group, 0) or (group != alone_in and passes(group, 3))
+        for group in {group for group, _mode, _needed in steps}
+    )
 
 
 def _grants_reading(rights: str) -> bool:

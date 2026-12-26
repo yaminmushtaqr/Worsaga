@@ -326,14 +326,14 @@ changes what a script or an MCP host sees.
   or an unsupported-type message.
 - **Answers that said nothing was there.** `grades` with nothing marked yet
   says how many items there are, and always how many gradebooks Moodle would
-  not show or could not be reached, and fails when none could be;
+  not show or could not be reached; when that is all of them it fails.
   `search-text --course` takes the short codes every other command takes,
   says which course a shortened one was read as, and tells a course that is
-  not in the index from a search without a match; `assignments --status`
-  refuses a status that does not exist; a first `sync` no longer also
-  reports no changes since the last one; and `digest` says how many of the assignments it counts are still to be handed
-  in, late ones that are still taken included, and how many it could not
-  check.
+  not in the index from a search without a match. `assignments --status`
+  refuses a status that does not exist, and a first `sync` no longer also
+  reports no changes since the last one. `digest` says how many of the
+  assignments it counts are still to be handed in, how many are overdue
+  and still taken, and how many it could not check.
 - **Group assignments** another member handed in are `submitted`, not
   `missing`.
 - An announcements forum is recognised by its type, whatever it is called.

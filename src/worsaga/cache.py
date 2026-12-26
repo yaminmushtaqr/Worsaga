@@ -125,7 +125,12 @@ from worsaga.principal import (
     scope_principal,
     scopes_for_origin,
 )
-from worsaga.redact import REDACTED, decoded_readings, redact_text
+from worsaga.redact import (
+    MAX_SERVER_TEXT_CHARS,
+    REDACTED,
+    decoded_readings,
+    redact_text,
+)
 from worsaga.secureio import (
     SecureWriteError,
     _refuse_unsafe_destination,
@@ -1102,21 +1107,56 @@ def without_link_revision(text: str) -> str:
 
 #: The parameters whose value is a Moodle credential: the two its file
 #: links take, and the two its own pages put in links.
-LINK_CREDENTIAL_NAMES = frozenset({"token", "wstoken", "access_token", "sesskey"})
+_LINK_CREDENTIAL_NAMES = frozenset({"token", "wstoken", "access_token", "sesskey"})
+
+#: Where the link starts in a file's key, which is made of ids, a name, the
+#: folder and the link: at one of the two scripts Moodle serves files by,
+#: or behind the empty name of an entry that is only a link.
+_LINK_IN_KEY_RE = re.compile(r"(?:pluginfile|draftfile)\.php(?=[/?])|(?<=\d::)")
+
+
+def names_a_credential(name: str) -> bool:
+    """Whether a parameter called *name* is one of Moodle's credentials.
+
+    One of :data:`_LINK_CREDENTIAL_NAMES` exactly, in any case. Not "any name
+    ending in ``token``", which this once was: ``pageToken`` and
+    ``nextToken`` are how a paginated link says which page it is, so two
+    different links lost what told them apart, got one key, and the
+    second was dropped from the listing. Every other parameter is part
+    of the link. If its value is a credential all the same, that is
+    struck where the key is printed and where it is stored, like any
+    other text.
+
+    The name is read at every depth of percent-encoding, because
+    ``%74oken`` is the same parameter to whoever receives it. One still
+    changing when the reader stops, or too long to be read at all, is
+    counted as a credential: nothing can be said for it.
+    """
+    if len(name) > MAX_SERVER_TEXT_CHARS:
+        return True
+    readings, settled = decoded_readings(name, plus=True)
+    return not settled or any(
+        reading.strip().lower() in _LINK_CREDENTIAL_NAMES for reading in readings
+    )
 
 
 def _without_link_credentials(key: str) -> str:
     """Return a file's key without the credential parameters of its link.
 
-    0.8.2 left out two of the four names a key is built without now.
+    Left out by the same rule as when a key is built
+    (:mod:`worsaga.materials`). 0.8.2 knew two of the four names, and only
+    spelt out.
     """
-    at = key.rfind("pluginfile.php")
+    starts = [found.start() for found in _LINK_IN_KEY_RE.finditer(key)]
+    if not starts:
+        return key
+    at = starts[-1]
     path, asked, query = key[at:].partition("?")
-    if at < 0 or not asked:
+    if not asked:
         return key
     kept = [
         part for part in query.split("&")
-        if part.partition("=")[0].strip().lower() not in LINK_CREDENTIAL_NAMES
+        if not names_a_credential(part.partition("=")[0])
     ]
     return key[:at] + path + ("?" + "&".join(kept) if kept else "")
 

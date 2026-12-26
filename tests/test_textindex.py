@@ -607,9 +607,9 @@ class TestBuildTextIndex:
                     SCOPE, f"1:{number}", "fp",
                     {"course_id": 1, "course_shortname": code}, [(1, "supply")],
                 )
-        for code in ("AAA", "ZZZ"):
+        for asked, code in (("AAA", "AAA"), ("ZZZ", "ZZZ"), ("ZZ", "ZZZ")):
             assert search_text_index(
-                SITE, "supply", course_shortname=code, index_path=index_path,
+                SITE, "supply", course_shortname=asked, index_path=index_path,
                 principal=USERID,
             )["course"] == {"id": 1, "shortname": code}
 
@@ -620,23 +620,32 @@ class TestBuildTextIndex:
         assert result["outcome"] == "failed"
         assert result["failure_reason"] == "week_not_found"
 
-    @pytest.mark.parametrize("extra", ["sesskey", "access_token", "token"])
+    @pytest.mark.parametrize("script", [
+        "/pluginfile.php/55/mod_resource/content/3/a.txt",
+        "/draftfile.php/9/user/draft/3/a.txt",
+    ])
+    @pytest.mark.parametrize(("extra", "kept"), [
+        ("sesskey", "sesskey"), ("access_token", "access_token"),
+        ("SessKey", "SessKey"), ("sesskey%20", "sesskey+"),
+        ("%2573esskey", "%2573esskey"),
+    ])
     def test_a_link_with_a_credential_in_it_outlives_the_upgrade(
-        self, index_path, extra,
+        self, index_path, extra, kept, script,
     ):
-        """0.8.2 left "sesskey" in a key, which no listing builds now."""
+        """0.8.2 left "sesskey" in a key, which no listing builds now.
+
+        *kept* is how it spelt the parameter in the key it stored.
+        """
         from worsaga.client import DownloadError
 
         client = _MutableClient()
         client.files = {"a.txt": b"The duality theorem."}
         client.module_ids = {"a.txt": 100}
         contents = client.get_course_contents
-        link = "/pluginfile.php/55/mod_resource/content/3/a.txt"
-
         def _contents(course_id):
             sections = contents(course_id)
             sections[0]["modules"][0]["contents"][0]["fileurl"] = (
-                f"{SITE}{link}?{extra}=example&forcedownload=1"
+                f"{SITE}{script}?{extra}=example&forcedownload=1"
             )
             return sections
 
@@ -645,7 +654,7 @@ class TestBuildTextIndex:
         build_text_index(client, index_path=index_path)
         conn = sqlite3.connect(index_path, isolation_level=None)
         conn.execute("UPDATE documents SET doc_key = ?, fingerprint = 'old'", (
-            f"1:100:a.txt:/|{link}?{extra}=example&forcedownload=1",
+            f"1:100:a.txt:/|{script}?{kept}=example&forcedownload=1",
         ))
         conn.close()
 

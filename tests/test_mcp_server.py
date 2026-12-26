@@ -461,6 +461,15 @@ class TestDownloadMaterialErrorShapes:
                     + result["sections_omitted"] == 520
                 )
 
+    def test_a_missing_week_is_quoted_back_in_part(self):
+        client = _FakeClient(contents=[
+            {"id": 1, "section": 1, "name": "Week 1", "modules": []},
+        ])
+        with patch.object(mcp_server, "_get_client", return_value=client):
+            result = mcp_server.extract_material(42, "missing " * 18_000)
+        assert result["error_code"] == "week_not_found"
+        assert mcp_server._size_as_sent(result) < 1_000
+
     def test_a_week_with_no_files_is_not_a_missing_week(self):
         client = _FakeClient(contents=[
             {"id": 1, "section": 1, "name": "Week 1", "modules": []},

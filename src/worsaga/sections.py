@@ -36,7 +36,9 @@ def week_not_found_message(week: int | str, course_label: str | int = "") -> str
     so it stays safe on legacy console encodings.
     """
     location = f" in course {course_label}" if course_label != "" else ""
-    return f"no section matching week '{week}'{location}"
+    # Whatever was asked for comes back in the answer, so not all of it.
+    asked = cut_to_leave(str(week), 200, marker="...")
+    return f"no section matching week '{asked}'{location}"
 
 
 class WeekNotFoundError(ValueError):

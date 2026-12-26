@@ -2288,6 +2288,7 @@ def cmd_grades(args: argparse.Namespace) -> None:
         summary = build_grade_summary(
             client, course_id=course_id, on_progress=_progress_reporter(args),
         )
+        _fail_without_gradebooks(args, summary)
         if _emit_data(args, summary):
             return
         print(f"Grade items: {summary['total_items']}")
@@ -2311,15 +2312,8 @@ def cmd_grades(args: argparse.Namespace) -> None:
             if grade.get("status") != "unknown"
         ]
 
+    _fail_without_gradebooks(args, grade_result)
     warnings = grade_result.get("warnings") or []
-    unread = [w for w in warnings if w.get("failure_class") in _UNREAD]
-    if unread and len(warnings) == grade_result.get("courses"):
-        # Not one gradebook came back, and not for want of permission: an
-        # empty answer would say there are no grades.
-        _end_failed(args, {
-            "error": f"no gradebook could be read: {unread[0].get('message', '')}",
-            "error_code": unread[0]["failure_class"],
-        })
     if _emit_data(args, grades):
         _note_missing_gradebooks(warnings)
         return
@@ -2365,13 +2359,34 @@ def cmd_grades(args: argparse.Namespace) -> None:
     _note_missing_gradebooks(warnings)
 
 
-#: The failures that say nothing about whether the account may look.
-_UNREAD = frozenset({"network", "rate_limited", "auth", "service_disabled"})
+def _fail_without_gradebooks(args: argparse.Namespace, result: dict) -> None:
+    """End the command where not one course's gradebook came back.
+
+    An empty answer would say that there are no grades.
+    """
+    warnings = result.get("warnings") or []
+    if not warnings or len(warnings) != result.get("courses"):
+        return
+    # Of several reasons, one that trying again may cure.
+    first = min(warnings, key=lambda w: bool(w.get("refused")))
+    message = str(first.get("message") or "")
+    reason = first.get("failure_class")
+    if reason != "service_disabled":
+        # That one is a message of its own, and nothing is added to it.
+        message = (
+            "Moodle does not allow this account to view its gradebook in any "
+            f"course: {message}" if first.get("refused")
+            else f"no gradebook could be read: {message}"
+        )
+    _end_failed(args, {
+        "error": message,
+        "error_code": "moodle_error" if reason == "other" else reason,
+    })
 
 
 def _note_missing_gradebooks(warnings: list) -> None:
     """Say how many courses' grades are not in what was just printed."""
-    unread = [w for w in warnings if w.get("failure_class") in _UNREAD]
+    unread = [w for w in warnings if not w.get("refused")]
     if len(warnings) > len(unread):
         print(
             f"Skipped {len(warnings) - len(unread)} course gradebook(s) "
@@ -2629,20 +2644,24 @@ def cmd_digest(args: argparse.Namespace) -> None:
         items = digest.get(key, [])
         note = ""
         if key == "assignments" and items:
-            # Every one of the enrolled courses', whenever it was due. Late
-            # is still open until the date nothing is taken after.
-            ends = [
-                max(item.get("due_at") or 0, item.get("cutoff_at") or 0)
-                for item in items
+            # Every one of the enrolled courses', whenever it was due. A
+            # due date only makes work late; the cut-off closes it, and
+            # many assignments have none.
+            missing = [
+                item for item in items
+                if item.get("submitted") is False and not item.get("graded")
+                and (item.get("cutoff_at") or now) >= now
             ]
-            states = [
-                item.get("submitted") for item, end in zip(items, ends)
-                if not item.get("graded") and (not end or end >= now)
-            ]
-            to_do, unknown = states.count(False), states.count(None)
-            note = f" ({to_do} still to hand in" + (
-                f", {unknown} could not be checked)" if unknown else ")"
+            late = sum(
+                0 < (item.get("due_at") or 0) < now for item in missing
             )
+            unknown = sum(
+                item.get("submitted") is None and not item.get("graded")
+                for item in items
+            )
+            note = f" ({len(missing) - late} still to hand in" + (
+                f", {late} overdue" if late else ""
+            ) + (f", {unknown} could not be checked" if unknown else "") + ")"
         print(f"{key}: {len(items)}{note}")
     if digest.get("warnings"):
         print("Warnings:")
@@ -3221,7 +3240,10 @@ def cmd_search_text(args: argparse.Namespace) -> None:
             )
         else:
             print(f"No matches for '{args.query}'.")
-        _note_unenrolled(result.get("unenrolled_courses"), result.get("hits_hidden"))
+        _note_unenrolled(
+            result.get("unenrolled_courses"), result.get("hits_hidden"),
+            searched=result.get("course"),
+        )
         return
 
     print(f"{len(hits)} match(es) for '{args.query}':\n")
@@ -3237,17 +3259,37 @@ def cmd_search_text(args: argparse.Namespace) -> None:
         print(location)
         snippet = " ".join(str(hit.get("snippet", "")).split())
         print(f"  {snippet}\n")
-    _note_unenrolled(result.get("unenrolled_courses"), result.get("hits_hidden"))
+    _note_unenrolled(
+        result.get("unenrolled_courses"), result.get("hits_hidden"),
+        searched=result.get("course"),
+    )
 
 
-def _note_unenrolled(courses: list | None, hidden: int | None) -> None:
+def _note_unenrolled(
+    courses: list | None, hidden: int | None, *, searched: dict | None = None,
+) -> None:
     """Say that matches or changes from courses the user has left were held back.
 
     Only when something was: a course that has vanished from a listing
     is worth a sentence, a course that would not have been in it anyway
-    is not.
+    is not. *searched* is the course a code was read as: one left under the
+    same code has to be asked for by its id, because with both shown the
+    code names two.
     """
     if not courses or not hidden:
+        return
+    same = [
+        course.get("course_id") for course in courses
+        if searched and course.get("course_id") != searched.get("id")
+        and course.get("course_shortname") == searched.get("shortname")
+    ]
+    if same:
+        print(
+            f"{hidden} more from a course you are no longer enrolled in under "
+            "the same code not shown; add --include-unenrolled --course "
+            f"{same[0]} to see them.",
+            file=sys.stderr,
+        )
         return
     names = ", ".join(
         str(course.get("course_shortname") or course.get("course_id"))

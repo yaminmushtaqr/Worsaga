@@ -39,7 +39,8 @@ class TestSectionWeeks:
         "Week 2: 5 forces", "Week 2: recap of Week 1", "Week 2, 4 theories",
         "Week 2 (6 October)", "Week 2:10 October - 16 October",
         "2 supply", "2 introduction to trade", "2 demand and supply",
-        "WEEK TWO", "1.1 - 1.4 Basics".replace("1.", "2."), "2 - March on Rome", "2. August Comte",
+        "WEEK TWO", "2.1 - 2.4 Basics", "2 markets", "2 economics",
+        "2 analysis of trade", "Week \u0662", "Week \uff12", "\u0662. Supply", "2 - March on Rome", "2. August Comte",
         "Class 2 - 4 essays", "Reading Week 2", "Reading Week (2)",
         "Reading Week - 2", "Reading Period 2",
         "Week-2 supply and demand", "Week: 2 overview",
@@ -57,7 +58,8 @@ class TestSectionWeeks:
         "Week 3, 4, 5: Trade", "Week 3 - Week 5", "Weeks three to five",
         "Wks 3-5", "Topics 3-5", "Lectures 3 - 5", "Classes 3 - 5",
         "Topic 9: Weeks 3-5",
-        "Week 3 - 5", "Week 3 \u2013 5: Trade", "Week 3 - 5 (Trade)"[:10],
+        "Week 3 - 5", "Week 3 \u2013 5: Trade", "Week 3 - 5 (Trade)",
+        "[Week 3 - 5]", "Week 3 - 5 | Trade", "Week 3 - 5, 4 essays",
         "Weeks 3 - 4, 5", "Weeks 3, 4 - 5",
         # What follows a range or a list is no part of it.
         "Weeks 3-5 - 14 October", "Weeks 3-5 - 14 to 27 October",
@@ -84,7 +86,9 @@ class TestSectionWeeks:
         "10 octobre - 16 octobre", "4 mars - 10 mars", "10. Oktober",
         "10 - 16 October", "10 \u2014 16 October", "10.10 - 16.10",
         "03.11 - 09.11", "1.10 \u2013 7.10", "10.10 - 12.10", "28.10 - 3.11",
-        "10 minute quiz", "3 hour exam", "10:00 Tutorial", "Lecture 10:00",
+        "01.09 - 30.11", "01.10 - 15.11", "1.9 - 30.11",
+        "Lecture 10:00 October 5", "Lecture 10:15 October 5",
+        "10 minute quiz", "3 hour exam", "3 readings before the class", "10:00 Tutorial", "Lecture 10:00",
         "Week 14-20 October", "Week 14 to 20 October", "Seminar 14/10/2025",
  "10. - 16. Oktober", "10 de octubre - 16 de octubre",
         # Counts, years, and the numbers of other things
@@ -113,7 +117,8 @@ class TestSectionWeeks:
         assert _weeks(name) in ({5}, {6})
 
     def test_every_week_of_two_ranges(self):
-        assert _weeks("Weeks 1 - 3, 5 - 7") == {1, 2, 3, 5, 6, 7}
+        for label in ("Weeks", "Week"):
+            assert _weeks(f"{label} 1 - 3, 5 - 7") == {1, 2, 3, 5, 6, 7}
 
     def test_an_example_is_not_an_exam(self):
         assert classify_section("Worked examples") == "normal"
@@ -140,6 +145,8 @@ class TestTheSectionForAWeek:
         (["Weeks 4-5", "Reading Week", "Weeks 7-8"], 6, "Reading Week"),
         (["Week 5", "Reading Week", "Week 7", "Revision for the exam: Weeks 1-10"],
          6, "Reading Week"),
+        (["Week 5", "Reading Week", "Week 7", "Lecture 6: Revision"], 6,
+         "Lecture 6: Revision"),
         (["Term 1 (Weeks 1-10)", "Week 5", "Reading Week", "Week 7"], 6,
          "Reading Week"),
         (["Seminar 5", "Reading Week", "Seminar 7"], 6, "Reading Week"),
