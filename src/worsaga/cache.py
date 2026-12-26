@@ -1112,7 +1112,9 @@ _LINK_CREDENTIAL_NAMES = frozenset({"token", "wstoken", "access_token", "sesskey
 #: Where the link starts in a file's key, which is made of ids, a name, the
 #: folder and the link: at one of the two scripts Moodle serves files by,
 #: or behind the empty name of an entry that is only a link.
-_LINK_IN_KEY_RE = re.compile(r"(?:pluginfile|draftfile)\.php(?=[/?])|(?<=\d::)")
+_LINK_IN_KEY_RE = re.compile(
+    r"(?:pluginfile|draftfile)\.php(?=[/?])|(?<=\d::)", re.IGNORECASE,
+)
 
 
 def names_a_credential(name: str) -> bool:

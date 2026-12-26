@@ -3218,6 +3218,10 @@ def cmd_search_text(args: argparse.Namespace) -> None:
         return
 
     hits = result["hits"]
+    hidden_in = result.get("hits_hidden_courses") or []
+    if len(hidden_in) == 1 and (result.get("course") or {}).get("id") in hidden_in:
+        # The code is that course's alone.
+        hidden_in = []
     read_as = shown_course_code((result.get("course") or {}).get("shortname", ""))
     if course_shortname and read_as and (
         read_as.casefold() != shown_course_code(course_shortname).casefold()
@@ -3242,7 +3246,7 @@ def cmd_search_text(args: argparse.Namespace) -> None:
             print(f"No matches for '{args.query}'.")
         _note_unenrolled(
             result.get("unenrolled_courses"), result.get("hits_hidden"),
-            searched=result.get("course"),
+            by_id=hidden_in,
         )
         return
 
@@ -3261,33 +3265,27 @@ def cmd_search_text(args: argparse.Namespace) -> None:
         print(f"  {snippet}\n")
     _note_unenrolled(
         result.get("unenrolled_courses"), result.get("hits_hidden"),
-        searched=result.get("course"),
+        by_id=hidden_in,
     )
 
 
 def _note_unenrolled(
-    courses: list | None, hidden: int | None, *, searched: dict | None = None,
+    courses: list | None, hidden: int | None, *, by_id: list | None = None,
 ) -> None:
     """Say that matches or changes from courses the user has left were held back.
 
     Only when something was: a course that has vanished from a listing
     is worth a sentence, a course that would not have been in it anyway
-    is not. *searched* is the course a code was read as: one left under the
-    same code has to be asked for by its id, because with both shown the
-    code names two.
+    is not. *by_id* are the courses that have to be asked for by their id,
+    because with them shown the code that was given names several.
     """
     if not courses or not hidden:
         return
-    same = [
-        course.get("course_id") for course in courses
-        if searched and course.get("course_id") != searched.get("id")
-        and course.get("course_shortname") == searched.get("shortname")
-    ]
-    if same:
+    if by_id:
         print(
             f"{hidden} more from a course you are no longer enrolled in under "
-            "the same code not shown; add --include-unenrolled --course "
-            f"{same[0]} to see them.",
+            "the same code not shown; use --include-unenrolled --course "
+            f"{' or '.join(map(str, by_id))} to see them.",
             file=sys.stderr,
         )
         return

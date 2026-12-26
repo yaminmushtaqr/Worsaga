@@ -17,6 +17,7 @@ from pathlib import PurePosixPath
 from worsaga.extraction import FILE_PRIORITY
 from worsaga.materials import (
     listed_file_name,
+    quoted_query,
     sections_matching_week,
     shown_name,
     week_number,
@@ -36,9 +37,7 @@ def week_not_found_message(week: int | str, course_label: str | int = "") -> str
     so it stays safe on legacy console encodings.
     """
     location = f" in course {course_label}" if course_label != "" else ""
-    # Whatever was asked for comes back in the answer, so not all of it.
-    asked = cut_to_leave(str(week), 200, marker="...")
-    return f"no section matching week '{asked}'{location}"
+    return f"no section matching week '{quoted_query(week)}'{location}"
 
 
 class WeekNotFoundError(ValueError):

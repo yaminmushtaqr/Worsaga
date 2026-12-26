@@ -59,7 +59,7 @@ class TestSectionWeeks:
         "Wks 3-5", "Topics 3-5", "Lectures 3 - 5", "Classes 3 - 5",
         "Topic 9: Weeks 3-5",
         "Week 3 - 5", "Week 3 \u2013 5: Trade", "Week 3 - 5 (Trade)",
-        "[Week 3 - 5]", "Week 3 - 5 | Trade", "Week 3 - 5, 4 essays",
+        "[Week 3 - 5]", "Week 3 - 5 | Trade", "Week 3 - 5, 8 essays",
         "Weeks 3 - 4, 5", "Weeks 3, 4 - 5",
         # What follows a range or a list is no part of it.
         "Weeks 3-5 - 14 October", "Weeks 3-5 - 14 to 27 October",
@@ -68,6 +68,14 @@ class TestSectionWeeks:
     ])
     def test_several_weeks(self, name):
         assert _weeks(name) == {3, 4, 5}
+
+    @pytest.mark.parametrize("name", [
+        "Week 3 to 5 and 7", "Week 3 to 5 & 7", "Week 3 - Week 5 and 7",
+        "Week 3-5, 7", "Weeks 3 - 5 and 7", "Week 3 - 5, 7", "Week 3 - 5 and 7",
+    ])
+    def test_a_range_and_one_more(self, name):
+        assert _weeks(name) == {3, 4, 5, 7}
+        assert _weeks("Week 3 - 5, 7 and 9") == {3, 4, 5, 7, 9}
 
     def test_two_that_are_not_a_range(self):
         for name in ("Week 3 / 5", "Week 3 & Week 5", "Week 3 and Week 5", "Weeks 3 & 5", "Week 3/5", "Weeks 3, 5"):
@@ -88,6 +96,8 @@ class TestSectionWeeks:
         "03.11 - 09.11", "1.10 \u2013 7.10", "10.10 - 12.10", "28.10 - 3.11",
         "01.09 - 30.11", "01.10 - 15.11", "1.9 - 30.11",
         "Lecture 10:00 October 5", "Lecture 10:15 October 5",
+        "Lecture 10:15 October 5th", "3 assignments due",
+        "3 resources for the final exam", "1 question per week",
         "10 minute quiz", "3 hour exam", "3 readings before the class", "10:00 Tutorial", "Lecture 10:00",
         "Week 14-20 October", "Week 14 to 20 October", "Seminar 14/10/2025",
  "10. - 16. Oktober", "10 de octubre - 16 de octubre",

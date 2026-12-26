@@ -1,6 +1,7 @@
 """Tests for text extraction and boilerplate filtering."""
 
 import io
+import re
 import zipfile
 from xml.etree import ElementTree as ET
 
@@ -956,6 +957,11 @@ class TestWordKeepsWhatIsOnThePage:
                 + _run("2") + "</m:sup></m:sSubSup>",
                 "(ab)^2",
             ),
+            (
+                "<m:sSubSup><m:e>" + _run("ab") + "</m:e><m:sub>" + _run("i")
+                + "</m:sub><m:sup>" + _run("2") + "</m:sup></m:sSubSup>",
+                "(ab)_i^2",
+            ),
             (_root("3", "x"), "root(3, x)"),
             (_run("3") + _root("", "x"), "3\u221a(x)"),
             (
@@ -1079,16 +1085,23 @@ class TestWordKeepsWhatIsOnThePage:
         assert page["text"] == page["markdown"] == text
 
     @pytest.mark.parametrize("clean", [False, True])
-    @pytest.mark.parametrize("cell", ["5", "5 kg", "n/a"])
-    def test_a_figure_between_two_tabs_keeps_both(self, cell, clean):
+    @pytest.mark.parametrize("cell", [
+        "\t5\t", "\t5 kg\t", "\tn/a\t", "\t\t5 kg", "5 kg\t\t", "\t-5 kg",
+        "\t\u20ac5 a head", "\t\tnone",
+    ])
+    def test_a_figure_keeps_the_empty_columns_beside_it(self, cell, clean):
+        row = "".join(
+            "<w:tab/>" if part == "\t" else f"<w:t>{part}</w:t>"
+            for part in re.split("(\t)", cell) if part
+        )
         body = (
             "<w:p><w:r><w:t>A</w:t><w:tab/><w:t>B</w:t><w:tab/><w:t>C</w:t></w:r></w:p>"
-            f"<w:p><w:r><w:tab/><w:t>{cell}</w:t><w:tab/></w:r></w:p>"
+            f"<w:p><w:r>{row}</w:r></w:p>"
         )
         [page] = extract_file_structured(
             _docx_from(body), "notes.docx", clean=clean,
         )["pages"]
-        assert page["text"] == page["markdown"] == f"A\tB\tC\n\t{cell}\t"
+        assert page["text"] == page["markdown"] == f"A\tB\tC\n{cell}"
 
     def test_a_tab_to_the_margin_is_a_tab(self):
         body = "<w:p><w:r><w:t>A</w:t><w:ptab/><w:t>12</w:t></w:r></w:p>"
@@ -1108,6 +1121,19 @@ class TestWordKeepsWhatIsOnThePage:
         assert _equation_text(
             "<m:d><m:dPr><m:begChr/></m:dPr><m:e>" + _run("x") + "</m:e></m:d>",
         ) == "(x)"
+
+    def test_nested_indices_are_read_once_each(self, monkeypatch):
+        from worsaga import extraction
+
+        calls = []
+        real = extraction._inline
+        monkeypatch.setattr(
+            extraction, "_inline",
+            lambda element, depth=0: (calls.append(1), real(element, depth))[1],
+        )
+        nested = "<m:sSub><m:e>" + _run("x") + "</m:e><m:sub>"
+        _equation_text(nested * 12 + _run("i") + "</m:sub></m:sSub>" * 12)
+        assert len(calls) < 200
 
     def test_nothing_the_reader_marks_a_paragraph_with_is_left_in_it(self):
         body = "<w:p><w:r><w:t>a\ufdd0b\ufdd3c\ufdd4</w:t></w:r></w:p>"

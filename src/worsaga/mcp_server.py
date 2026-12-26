@@ -202,6 +202,7 @@ from worsaga.materials import (
     download_material as _download_material,
     extract_material_content as _extract_material_content,
     extraction_file_name,
+    quoted_query,
     get_section_materials,
     listed_file_name,
     material_display_name,
@@ -2421,7 +2422,7 @@ def _select_week_material(
 
     if not materials:
         return {
-            "error": f"No materials found for week '{week}'.",
+            "error": f"No materials found for week '{quoted_query(week)}'.",
             "error_code": "no_materials",
             "candidates": [],
         }

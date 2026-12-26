@@ -467,8 +467,11 @@ class TestDownloadMaterialErrorShapes:
         ])
         with patch.object(mcp_server, "_get_client", return_value=client):
             result = mcp_server.extract_material(42, "missing " * 18_000)
+            empty = mcp_server.extract_material(42, " " * 140_000 + "Week 1")
         assert result["error_code"] == "week_not_found"
-        assert mcp_server._size_as_sent(result) < 1_000
+        assert empty["error_code"] == "no_materials"
+        for answer in (result, empty):
+            assert mcp_server._size_as_sent(answer) < 1_000
 
     def test_a_week_with_no_files_is_not_a_missing_week(self):
         client = _FakeClient(contents=[

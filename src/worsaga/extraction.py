@@ -735,13 +735,17 @@ def _is_deleted_cell(element: ET.Element) -> bool:
     return False
 
 
+#: What opens with a figure, a sign or a currency in front of it or not.
+_FIGURE_RE = re.compile(r"[^\w\s]{0,3}\s?\d")
+
+
 def _trimmed(text: str) -> str:
     """Return *text* without the space around it, save for empty columns.
 
-    A tab beside a row set out with tabs, or beside a figure, is a column
-    with nothing in it. Without it the figure stood under the heading of
-    another one. In front of words a tab is an indent, unless there is one
-    behind them as well.
+    A tab beside a row set out with tabs, or beside a figure ("5", "5 kg",
+    "$5"), is a column with nothing in it. Without it the figure stood
+    under the heading of another one. One tab in front of words is an
+    indent; more than one, or one behind them as well, is not.
     """
     bare = text.strip()
     if "\t" not in text or not bare:
@@ -750,7 +754,8 @@ def _trimmed(text: str) -> str:
     front = text[:at].rpartition("\n")[2].count("\t")
     behind = text[at + len(bare):].partition("\n")[0].count("\t")
     if (
-        "\t" in bare or (front and behind)
+        "\t" in bare or front + behind > 1
+        or _FIGURE_RE.match(bare)
         or not any(char.isalpha() for char in bare)
     ):
         return "\t" * front + bare + "\t" * behind
@@ -913,8 +918,7 @@ def _equation(element: ET.Element, depth: int) -> str:
             return default
         return found.get(f"{_MATH_NS}val", default)
 
-    def scripts() -> str:
-        lower, upper = part("sub"), part("sup")
+    def scripts(lower: str, upper: str) -> str:
         return (
             (f"_{_grouped(lower, loose=True)}" if lower else "")
             + (f"^{_grouped(upper, signed=True)}" if upper else "")
@@ -934,11 +938,11 @@ def _equation(element: ET.Element, depth: int) -> str:
         return marked(f"{over}/{_grouped(part('den'))}", _FRACTION_END)
     if shape in ("sSub", "sSup", "sSubSup"):
         # (2x)^2 is not 2x^2. A word with an index is one name: NPV_t.
-        base = part("e")
-        name = bool(part("sub")) and base.translate(_NO_MARKS).isalpha()
-        return marked(f"{_grouped(base, loose=name)}{scripts()}")
+        base, lower, upper = part("e"), part("sub"), part("sup")
+        name = lower and not upper and base.translate(_NO_MARKS).isalpha()
+        return marked(f"{_grouped(base, loose=bool(name))}{scripts(lower, upper)}")
     if shape == "sPre":
-        return marked(scripts()) + marked(_grouped(part("e"), loose=True))
+        return marked(scripts(part("sub"), part("sup"))) + marked(_grouped(part("e"), loose=True))
     if shape == "rad":
         # Not a 3 in front, which is three times the square root.
         degree = part("deg")
@@ -948,7 +952,7 @@ def _equation(element: ET.Element, depth: int) -> str:
         )
     if shape == "nary":
         sign = character("chr", chr(0x222B))
-        return marked(f"{sign}{scripts()} {part('e')}")
+        return marked(f"{sign}{scripts(part('sub'), part('sup'))} {part('e')}")
     if shape in ("limLow", "limUpp"):
         mark = "_" if shape == "limLow" else "^"
         return marked(f"{part('e')}{mark}{_grouped(part('lim'), loose=True)}")

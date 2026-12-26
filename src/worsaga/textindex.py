@@ -2645,6 +2645,11 @@ def search_text_index(
             exclude_course_ids=hidden,
         )
         hits_hidden = store.count_matches(scope, query, left)
+        #: Which of the courses asked for by a code they are in.
+        hidden_in = [
+            cid for cid in left
+            if named and store.count_matches(scope, query, (cid,))
+        ]
         stats = store.stats(scope)
         resolved_path = str(store.path)
     return sanitize_payload({
@@ -2652,6 +2657,7 @@ def search_text_index(
         "query": query,
         "hits": hits,
         "hits_hidden": hits_hidden,
+        "hits_hidden_courses": hidden_in,
         "course_indexed": course_indexed,
         "course": searched,
         "unenrolled_courses": [

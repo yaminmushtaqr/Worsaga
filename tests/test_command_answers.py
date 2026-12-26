@@ -63,15 +63,35 @@ def _gradebook(*items, refused=()):
 BLANK = {"id": 8, "itemname": "Problem Set 2", "gradeformatted": ""}
 
 
-def test_a_course_left_under_the_same_code_is_pointed_to_by_its_id(capsys):
-    from worsaga.cli import _note_unenrolled
+def test_a_course_left_under_the_same_code_is_pointed_to_by_its_id(
+    capsys, monkeypatch, tmp_path,
+):
+    from worsaga.textindex import TextIndexStore, demo_index_path
 
-    left = [{"course_id": 202, "course_shortname": "BB202"}]
-    _note_unenrolled(left, 1, searched={"id": 203, "shortname": "BB202"})
-    assert "--include-unenrolled --course 202" in capsys.readouterr().err
-    _note_unenrolled(left, 1, searched=None)
-    said = capsys.readouterr().err
-    assert "(BB202)" in said and "--course" not in said
+    monkeypatch.setenv("WORSAGA_INDEX_PATH", str(tmp_path / "search.db"))
+    scope = scope_key(DEMO_BASE_URL, DEMO_USERID)
+    with TextIndexStore(demo_index_path()) as store:
+        store.bind_principal(scope, DEMO_USERID)
+        for cid, code, text in (
+            (201, "BB202", "nothing here"), (202, "bb202", "gradient"),
+            (203, "BB202", "gradient"), (204, "CC303", "gradient"),
+        ):
+            store.upsert_document(
+                scope, f"{cid}:doc", "fp",
+                {"course_id": cid, "course_shortname": code}, [(1, text)],
+            )
+    gone = {
+        cid: {"shortname": code, "since": 1}
+        for cid, code in ((201, "BB202"), (202, "bb202"), (204, "CC303"))
+    }
+    with patch.object(TextIndexStore, "unenrolled_courses", lambda *_: gone):
+        search = ["--demo", "search-text", "gradient"]
+        _, _, err = _run([*search, "--course", "BB202"], capsys)
+        assert "--include-unenrolled --course 202 to see" in err
+        _, _, err = _run([*search, "--course", "CC303"], capsys)
+        assert "add --include-unenrolled to see" in err
+        _, _, err = _run(search, capsys)
+        assert "2 more" in err and "add --include-unenrolled to see" in err
 
 
 class TestGradesWithNoneToShow:
@@ -125,6 +145,8 @@ class TestGradesWithNoneToShow:
     @pytest.mark.parametrize(("failure", "error_code", "said"), [
         (MoodleResponseError("the reply was not JSON"), "moodle_error",
          "no gradebook could be read"),
+        (MoodleRequestError("Moodle API error: x", errorcode="dmlreadexception"),
+         "moodle_error", "no gradebook could be read"),
         (MoodleRequestError("Moodle API error: hidden", errorcode="nopermissions"),
          "moodle_error", "does not allow this account"),
         (MoodleRequestError(SERVICE_DISABLED_MESSAGE, errorcode="servicenotavailable"),
@@ -143,6 +165,14 @@ class TestGradesWithNoneToShow:
                 assert said in answer["error"]
             else:
                 assert answer["error"] == SERVICE_DISABLED_MESSAGE
+
+    def test_a_gradebook_that_is_not_one_is_not_an_empty_one(self, capsys):
+        client = _gradebook()
+        client.get_user_grade_items.side_effect = lambda cid: {"usergrades": None}
+        for command in (["grades"], ["grades", "--summary"]):
+            code, out, _ = _run(["--json", *command], capsys, client)
+            assert code == 1
+            assert "no gradebook could be read" in json.loads(out)["error"]
 
     def test_the_summary_says_what_it_leaves_out(self, capsys):
         _, out, err = _run(

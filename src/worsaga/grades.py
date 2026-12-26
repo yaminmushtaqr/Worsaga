@@ -191,6 +191,14 @@ def _course_targets(
     raise CourseNotFoundError(course_id)
 
 
+#: How the codes begin that Moodle answers with when the account may not
+#: see a gradebook. Any other failure is not called a refusal.
+_REFUSALS = (
+    "nopermission", "notingroup", "accessdenied", "usernotenrolled",
+    "notenrolled", "cannotview", "required_capability",
+)
+
+
 def collect_grades(
     client: MoodleClient,
     course_id: int | None = None,
@@ -220,6 +228,12 @@ def collect_grades(
         shortname = str(course.get("shortname") or cid)
         try:
             payload = client.get_user_grade_items(cid)
+            if isinstance(payload, dict) and not isinstance(
+                payload.get("usergrades", []), list,
+            ):
+                raise MoodleResponseError(
+                    "Moodle sent a gradebook Worsaga cannot read.",
+                )
         except MoodleWriteAttemptError:
             raise
         except Exception as exc:
@@ -236,11 +250,9 @@ def collect_grades(
                 "failure_class": classify_failure(exc),
                 # Whether Moodle itself said no, rather than nothing usable
                 # having come back.
-                "refused": (
-                    isinstance(exc, MoodleRequestError)
-                    and not isinstance(exc, MoodleResponseError)
-                    and classify_failure(exc) == "other"
-                ),
+                "refused": isinstance(exc, MoodleRequestError) and str(
+                    exc.errorcode or "",
+                ).lower().startswith(_REFUSALS),
             }}
         return {"records": normalize_grade_items(
             payload if isinstance(payload, dict) else {},

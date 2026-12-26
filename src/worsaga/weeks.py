@@ -92,7 +92,8 @@ _GAP = r"\s*(?:#|no\b\.?|number\b|[:.(\-\u2013\u2014])?\s*"
 #: a list or range has begun: "Weeks 1-2 - 14 forces". It does where nothing
 #: but the end of the list follows: "Week 3 - 5: Trade".
 _SPACED_RANGE = (
-    rf"\s+[-\u2013\u2014]\s+(?={_DIGITS}\s*(?:$|:(?!\d)|[,;()\[\]|]))"
+    rf"\s+[-\u2013\u2014]\s+(?={_DIGITS}\s*(?:$|:(?!\d)|[,;()\[\]|]"
+    rf"|(?:and\b|&)\s*{_DIGITS}))"
 )
 _ANY_JOIN = (
     r"(?:\s*(?:[-\u2013\u2014/&+]|,(?:\s*(?:and\b|&))?)\s*"
@@ -110,8 +111,8 @@ _LIST_JOIN = (
 
 #: And after such a range: "Week 3 - 5, 7 - 9", not "Week 3 - 5, 4 essays".
 _AFTER_RANGE_JOIN = (
-    rf"(?:{_SPACED_RANGE}|[-\u2013\u2014]|\s*,\s*(?={_DIGITS}\s*"
-    r"(?:$|[,;:()\[\]|&\-\u2013\u2014]|and\b)))"
+    rf"(?:{_TIGHT_JOIN}|\s*,\s*(?={_DIGITS}\s*"
+    r"(?:$|[,;:()\[\]|/&+\-\u2013\u2014]|and\b)))"
 )
 
 _RANGE_JOIN_RE = re.compile(
@@ -229,7 +230,7 @@ _TWO_DAYS_RE = re.compile(
 _DATE_AFTER_LABEL_RE = re.compile(
     # "10:00", and not "Week 3:10 October - 16 October".
     rf"\d{{1,2}}:(?!(?:0?[1-9]|[12]\d|3[01]){_ORDINAL}?\s+(?:{_MONTHS})\b"
-    r"(?!\s+\d{1,2}\b))\d{2}\b"
+    rf"(?!\s+\d{{1,2}}{_ORDINAL}?\b))\d{{2}}\b"
     r"|\d{1,2}(?P<by>[./\-])\d{1,2}(?P=by)\d{2,4}\b"
     rf"|\d{{1,2}}(?:[-\u2013\u2014]|\s+to\s+)\d{{1,2}}{_ORDINAL}?\s+(?:{_MONTHS})\b",
     re.IGNORECASE,
@@ -250,7 +251,8 @@ _LEADING_NUMBER_RE = re.compile(
     r"|(?:minute|hour|day|week|month|page|word|mark|point|credit)s?"
     r"|things|ways|tips|steps|reasons|questions|essays|papers|articles"
     r"|readings|chapters|videos|exercises|problems|quizzes|tests|tasks|parts"
-    r")\b)|\s*$)"
+    r"|assignments|resources|files|links|slides|notes|sessions|seminars"
+    r"|lectures|classes)\b|[a-z]+\s+(?:per|due|left|remaining|available)\b)|\s*$)"
 )
 
 
@@ -314,7 +316,7 @@ def _numbers_after(name: str, label: _Label, found: re.Match[str]) -> list[int]:
         if between:
             numbers.extend(range(numbers[-1] + 1, number))
         numbers.append(number)
-        if between and onward is label.onward and " " in more.group():
+        if between and onward is label.onward:
             onward = label.onward_range
         ranged = between
         more = onward.match(name, more.end())

@@ -11,7 +11,6 @@ All operations are read-only — no Moodle writes.
 from __future__ import annotations
 
 import hashlib
-import html
 import os
 import re
 import urllib.parse
@@ -38,6 +37,7 @@ from worsaga.models import (
     course_section_record,
 )
 from worsaga.redact import (
+    cut_to_leave,
     fit_to_leave,
     redact_server_text,
     redact_url,
@@ -111,6 +111,11 @@ def name_contains(item: dict, needle: str) -> bool:
         needle in shown_name(item).lower()
         or needle in str(item.get("name") or "").lower()
     )
+
+
+def quoted_query(asked: object) -> str:
+    """Return what was asked for, fit to quote in an error, and not all of it."""
+    return cut_to_leave(redact_server_text(str(asked).strip()), 200, marker="...")
 
 
 def week_number(query: int | str) -> int | None:
@@ -208,20 +213,27 @@ def _build_material(
             f"{base_url}/mod/{modname}/view.php?id={module_id}"
         )
 
-    site_name = file_info.get("filename") if file_info else None
-    if isinstance(site_name, str) and site_name != file_name:
-        # The listing withheld the name the site gave the file; keep it
-        # beside the record for picking the file by, and nowhere else.
+    # The names the site gave the file and its activity, where a listing
+    # shows another (one withheld, or "Q&A" for "Q&amp;A"): kept beside the
+    # record for picking the file by, and nowhere else.
+    site_names = tuple(
+        given for given, shown in (
+            (file_info.get("filename") if file_info else None, file_name),
+            (module.get("name"), record["module_name"]),
+        )
+        if isinstance(given, str) and given != shown
+    )
+    if site_names:
         record = _Material(record)
-        record.site_names = (site_name,)
+        record.site_names = site_names
     return record
 
 
 class _Material(dict):
-    """A material record whose file goes by a name its listing withheld.
+    """A material record with a name its listing does not show.
 
     A plain record in everything that is seen: the name the site gave
-    the file is an attribute, not a key, so no listing, JSON output,
+    the file, or its activity, is an attribute, not a key, so no listing, JSON output,
     cache row or ``repr`` carries it, and a listing's copy of the record
     (built key by key) does not keep it. :func:`select_material` reads
     it, so that someone who saw the file on the course page can still
@@ -892,7 +904,7 @@ def _reserve_path(path: Path) -> Path:
 
 
 def _withheld_names(material: dict) -> tuple[str, ...]:
-    """Return the name a file goes by on the site, if its listing withheld it.
+    """Return the names a file goes by on the site and not in its listing.
 
     A name that hides a credential is replaced in every listing
     (:func:`listed_file_name`), and with it went the way a person picks
@@ -955,9 +967,7 @@ def select_material(
         candidates = [
             m for m in candidates
             if needle in m.get("file_name", "").lower()
-            # As a page shows an activity's name, and as Moodle sends it.
             or needle in m.get("module_name", "").lower()
-            or needle in html.escape(m.get("module_name", ""), quote=False).lower()
             or any(needle in name.lower() for name in _withheld_names(m))
         ]
 
@@ -966,7 +976,7 @@ def select_material(
         # a listing withheld: someone who saw it on the course page and
         # typed it in.
         raise MaterialSelectionError(
-            f"No materials matching '{redact_server_text(match)}'.",
+            f"No materials matching '{quoted_query(match)}'.",
             [],
         )
 

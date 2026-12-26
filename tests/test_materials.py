@@ -158,6 +158,28 @@ class TestAnActivityNamedAsMoodleSendsIt:
         }], 1)
         for asked in ("Q&A", "q&amp;a", "amp;", "notes"):
             assert select_material([material], match=asked) is material
+        assert "amp;" not in repr(material)
+
+    def test_a_spelling_moodle_did_not_send_finds_nothing_else(self):
+        from worsaga.materials import extract_materials, select_material
+
+        def _named(name, number):
+            return {
+                "id": number, "modname": "resource", "name": name,
+                "contents": [{
+                    "type": "file", "filename": f"{number}.pdf", "filesize": 1,
+                    "fileurl": f"https://moodle.example.com/pluginfile.php/{number}",
+                }],
+            }
+
+        questions, lab, coded = extract_materials([{
+            "id": 1, "section": 1, "name": "Week 1", "modules": [
+                _named("Q&A", 1), _named("Op Amp Lab", 2), _named("R&#38;D", 3),
+            ],
+        }], 1)
+        assert select_material([questions, lab, coded], match="amp") is lab
+        assert select_material([questions, lab, coded], match="r&#38;d") is coded
+        assert select_material([questions, lab, coded], match="R&D") is coded
 
     def test_what_is_asked_for_is_not_taken_for_markup(self):
         from worsaga.materials import select_material

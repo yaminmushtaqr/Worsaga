@@ -623,6 +623,8 @@ class TestBuildTextIndex:
     @pytest.mark.parametrize("script", [
         "/pluginfile.php/55/mod_resource/content/3/a.txt",
         "/draftfile.php/9/user/draft/3/a.txt",
+        "/PluginFile.php/55/mod_resource/content/3/a.txt",
+        "/DraftFile.php/9/user/draft/3/a.txt",
     ])
     @pytest.mark.parametrize(("extra", "kept"), [
         ("sesskey", "sesskey"), ("access_token", "access_token"),
