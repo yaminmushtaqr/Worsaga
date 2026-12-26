@@ -787,11 +787,12 @@ class TextIndexStore:
             # unreachable text — the opposite of what a privacy-motivated
             # migration should do. Reached when two spellings of one
             # origin canonicalise together, and when a partial build
-            # wrote some of a course before this ran; either way the row
-            # already in the scope wins — it is the newer one — and the
-            # duplicate goes with its pages.
+            # wrote some of a course before this ran. The one indexed
+            # last stays, which after a partial build is the one already
+            # in the scope; the other goes with its pages.
             for (doc_id,) in self._conn.execute(
-                "SELECT legacy.id FROM documents legacy"
+                "SELECT CASE WHEN legacy.indexed_at > kept.indexed_at"
+                " THEN kept.id ELSE legacy.id END FROM documents legacy"
                 " JOIN documents kept ON kept.site = ?"
                 " AND kept.doc_key = legacy.doc_key"
                 " WHERE legacy.site = ?"
@@ -2055,7 +2056,10 @@ def build_text_index(
             # are all zero, exactly as they are for a build with nothing
             # new.
             failure_reason = "fetch_failed"
-        if failure_reason is None and covered and week is not None and not week_found:
+        if (
+            failure_reason is None and week is not None and not week_found
+            and (covered or not courses)
+        ):
             # Every course that could be read was looked at, and none has
             # such a section. "Indexed", with counts of zero, read as a
             # week with nothing in it. It is said of the week, and is why
@@ -2459,6 +2463,15 @@ def build_text_index(
     return _summary(stats, resolved_path)
 
 
+def _exactly_named(code: str, courses: list[dict[str, Any]]) -> set[int]:
+    """Return the ids among *courses* listed under *code* itself."""
+    wanted = _listed_code(code)
+    return {
+        course["id"] for course in courses
+        if _listed_code(course["shortname"]) == wanted
+    }
+
+
 def _courses_named(code: str, courses: list[dict[str, Any]]) -> list[int]:
     """Return the ids among *courses* that *code* names, in id order.
 
@@ -2466,11 +2479,7 @@ def _courses_named(code: str, courses: list[dict[str, Any]]) -> list[int]:
     rules :func:`worsaga.courses.resolve_course_id` has for a code cut
     short. No id for a code that names none.
     """
-    wanted = _listed_code(code)
-    exact = {
-        course["id"] for course in courses
-        if _listed_code(course["shortname"]) == wanted
-    }
+    exact = _exactly_named(code, courses)
     if exact or numeric_course_id(code) is not None:
         return sorted(exact)
     try:
@@ -2566,14 +2575,19 @@ def search_text_index(
             # show are candidates first: a course left keeps its code
             # while its text waits out the window, and a course taken
             # since under that code is the one meant.
-            shown_ids = _courses_named(
-                course_shortname,
-                [course for course in indexed if course["id"] not in hidden],
-            )
-            left = tuple(_courses_named(
-                course_shortname,
-                [course for course in indexed if course["id"] in hidden],
-            ))
+            # But a code that is one course's own is never read as the
+            # start of another's, whichever of the two was left.
+            current = [c for c in indexed if c["id"] not in hidden]
+            gone = [c for c in indexed if c["id"] in hidden]
+            exact = _exactly_named(course_shortname, indexed)
+            if exact:
+                shown_ids = sorted(exact - set(hidden))
+                left = tuple(sorted(exact & set(hidden)))
+            else:
+                shown_ids = _courses_named(course_shortname, current)
+                left = () if shown_ids else tuple(
+                    _courses_named(course_shortname, gone),
+                )
             if len(shown_ids) > 1:
                 raise _ambiguous_code(course_shortname, indexed, shown_ids)
             if not shown_ids and not left and indexed:
@@ -2597,8 +2611,13 @@ def search_text_index(
             left = tuple(cid for cid in hidden if cid == course_id)
         #: Whether the index holds anything of the course asked about, so
         #: that "no match" and "never indexed" are two answers.
-        searched = next(
-            (course for course in indexed if course["id"] == course_id), None,
+        # Under the code it was asked for by, where it has had several.
+        searched = max(
+            (course for course in indexed if course["id"] == course_id),
+            key=lambda course: bool(named) and (
+                _listed_code(course["shortname"]) == _listed_code(course_shortname)
+            ),
+            default=None,
         )
         course_indexed = (
             searched is not None if named or course_id is not None else None

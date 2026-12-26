@@ -2146,11 +2146,9 @@ def get_week_materials(
     except CourseNotFoundError as exc:
         return _course_not_found(exc)
     if not sections_matching_week(sections, week):
-        return {
-            "error": week_not_found_message(week, resolved),
-            "error_code": "week_not_found",
-            "available_sections": section_names(sections),
-        }
+        return _week_not_found(
+            week_not_found_message(week, resolved), section_names(sections),
+        )
     return strip_file_urls(
         get_section_materials(sections, resolved, week, base_url=client.base_url)
     )
@@ -2232,11 +2230,7 @@ def get_weekly_summary(course_id: int | str, week: str) -> dict[str, Any]:
     except CourseNotFoundError as exc:
         return _course_not_found(exc)
     except WeekNotFoundError as exc:
-        return {
-            "error": str(exc),
-            "error_code": "week_not_found",
-            "available_sections": exc.available_sections,
-        }
+        return _week_not_found(str(exc), exc.available_sections)
     result["formatted"] = format_bullets(result["bullets"])
     return result
 
@@ -2418,11 +2412,9 @@ def _select_week_material(
     except CourseNotFoundError as exc:
         return _course_not_found(exc)
     if not sections_matching_week(sections, week):
-        return {
-            "error": week_not_found_message(week, course_id),
-            "error_code": "week_not_found",
-            "available_sections": section_names(sections),
-        }
+        return _week_not_found(
+            week_not_found_message(week, course_id), section_names(sections),
+        )
     materials = get_section_materials(
         sections, course_id, week, base_url=client.base_url,
     )
@@ -2456,6 +2448,30 @@ def _select_week_material(
         return _bounded_candidates({
             "error": said, "error_code": exc.code, "candidates": candidates,
         })
+
+
+#: How much of an answer the names of a course's sections may take. A
+#: course of a year's weeks, with long names, fits.
+_MAX_SECTION_NAMES_CHARS = 20_000
+
+
+def _week_not_found(message: str, names: list[str]) -> dict[str, Any]:
+    """Return the ``week_not_found`` answer with the sections there are."""
+    listed: list[str] = []
+    room = _MAX_SECTION_NAMES_CHARS
+    for name in names:
+        room -= _size_as_sent(name)
+        if room < 0:
+            break
+        listed.append(name)
+    answer: dict[str, Any] = {
+        "error": message,
+        "error_code": "week_not_found",
+        "available_sections": listed,
+    }
+    if len(listed) < len(names):
+        answer["sections_omitted"] = len(names) - len(listed)
+    return answer
 
 
 def _size_as_sent(value: Any) -> int:
@@ -3489,11 +3505,7 @@ def export_study_pack(
     except CourseNotFoundError as exc:
         return _course_not_found(exc)
     except WeekNotFoundError as exc:
-        return {
-            "error": str(exc),
-            "error_code": "week_not_found",
-            "available_sections": exc.available_sections,
-        }
+        return _week_not_found(str(exc), exc.available_sections)
     except DownloadError as exc:
         return {"error": str(exc), "error_code": exc.code}
     except RuntimeError as exc:

@@ -1100,6 +1100,27 @@ def without_link_revision(text: str) -> str:
     return _LINK_REVISION_RE.sub(r"\g<1>-", text)
 
 
+#: The parameters whose value is a Moodle credential: the two its file
+#: links take, and the two its own pages put in links.
+LINK_CREDENTIAL_NAMES = frozenset({"token", "wstoken", "access_token", "sesskey"})
+
+
+def _without_link_credentials(key: str) -> str:
+    """Return a file's key without the credential parameters of its link.
+
+    0.8.2 left out two of the four names a key is built without now.
+    """
+    at = key.rfind("pluginfile.php")
+    path, asked, query = key[at:].partition("?")
+    if at < 0 or not asked:
+        return key
+    kept = [
+        part for part in query.split("&")
+        if part.partition("=")[0].strip().lower() not in LINK_CREDENTIAL_NAMES
+    ]
+    return key[:at] + path + ("?" + "&".join(kept) if kept else "")
+
+
 def current_file_key(key: Any) -> str:
     """Return the key a stored file is filed under by this version.
 
@@ -1110,7 +1131,7 @@ def current_file_key(key: Any) -> str:
     over what is left, and taken over the revision too it named a file no
     listing has.
     """
-    return sanitize_key(without_link_revision(str(key)))
+    return sanitize_key(_without_link_credentials(without_link_revision(str(key))))
 
 
 def sanitize_key(key: Any) -> str:

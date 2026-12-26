@@ -76,7 +76,8 @@ changes what a script or an MCP host sees.
   changes. MCP `download_material` and `extract_material` give every
   selection error a code: `week_not_found` (with `available_sections`, where
   it was "No materials found"), `no_materials`, `material_not_found` or
-  `material_ambiguous`.
+  `material_ambiguous`. A very long list of sections is cut, and
+  `sections_omitted` counts the rest.
 - **Text sent to a file or another program on Windows is UTF-8.** It was in
   the system's code page, in which Greek letters and most maths came out as
   `?`. A console is written to as before, and `PYTHONIOENCODING` still
@@ -302,7 +303,8 @@ changes what a script or an MCP host sees.
   non-breaking hyphen that is often a minus sign, characters inserted from
   the Symbol font, and equations, which were left out entirely; a superscript
   is written with a `^` (10^6, not 106), in PowerPoint files too. What a
-  tracked change deleted is left out, and text in a text box is read once.
+  tracked change deleted, a table row included, is left out, and text in a
+  text box is read once.
 - **Weeks.** Every command reads a section's name by the same rules now, so
   one that `summary` finds is found by `contents`, `materials`, `download`
   and `index` as well. "Week 1" no longer matches a section about something
@@ -324,12 +326,14 @@ changes what a script or an MCP host sees.
   or an unsupported-type message.
 - **Answers that said nothing was there.** `grades` with nothing marked yet
   says how many items there are, and always how many gradebooks Moodle would
-  not show; `search-text --course` takes the short codes every other command
-  takes, says which course a shortened one was read as, and tells a course
-  that is not in the index from a search without a match; `assignments --status` refuses a status that does not exist; a
-  first `sync` no longer also reports no changes since the last one; and
-  `digest` says how many of the assignments it counts are still to be handed
-  in.
+  not show or could not be reached, and fails when none could be;
+  `search-text --course` takes the short codes every other command takes,
+  says which course a shortened one was read as, and tells a course that is
+  not in the index from a search without a match; `assignments --status`
+  refuses a status that does not exist; a first `sync` no longer also
+  reports no changes since the last one; and `digest` says how many of the assignments it counts are still to be handed
+  in, late ones that are still taken included, and how many it could not
+  check.
 - **Group assignments** another member handed in are `submitted`, not
   `missing`.
 - An announcements forum is recognised by its type, whatever it is called.

@@ -37,7 +37,9 @@ class TestSectionWeeks:
         "2", "2. Supply", "2 - Supply", "2 Supply", "02 supply", "2) Supply",
         "Module 1 - Lecture 2", "Lecture 2 (Topic 5)", "Week 2 - 4 theories",
         "Week 2: 5 forces", "Week 2: recap of Week 1", "Week 2, 4 theories",
-        "Week 2 (6 October)", "2 - March on Rome", "2. August Comte",
+        "Week 2 (6 October)", "Week 2:10 October - 16 October",
+        "2 supply", "2 introduction to trade", "2 demand and supply",
+        "WEEK TWO", "1.1 - 1.4 Basics".replace("1.", "2."), "2 - March on Rome", "2. August Comte",
         "Class 2 - 4 essays", "Reading Week 2", "Reading Week (2)",
         "Reading Week - 2", "Reading Period 2",
         "Week-2 supply and demand", "Week: 2 overview",
@@ -55,6 +57,8 @@ class TestSectionWeeks:
         "Week 3, 4, 5: Trade", "Week 3 - Week 5", "Weeks three to five",
         "Wks 3-5", "Topics 3-5", "Lectures 3 - 5", "Classes 3 - 5",
         "Topic 9: Weeks 3-5",
+        "Week 3 - 5", "Week 3 \u2013 5: Trade", "Week 3 - 5 (Trade)"[:10],
+        "Weeks 3 - 4, 5", "Weeks 3, 4 - 5",
         # What follows a range or a list is no part of it.
         "Weeks 3-5 - 14 October", "Weeks 3-5 - 14 to 27 October",
         "Weeks 3-5 - 7 forces", "Weeks 3, 4 and 5 - 10 October",
@@ -79,7 +83,8 @@ class TestSectionWeeks:
         "10.10.2025 - 16.10.2025", "10/10/2025", "10-Oct", "6th Oct seminar",
         "10 octobre - 16 octobre", "4 mars - 10 mars", "10. Oktober",
         "10 - 16 October", "10 \u2014 16 October", "10.10 - 16.10",
-        "03.11 - 09.11", "10:00 Tutorial", "Lecture 10:00",
+        "03.11 - 09.11", "1.10 \u2013 7.10", "10.10 - 12.10", "28.10 - 3.11",
+        "10 minute quiz", "3 hour exam", "10:00 Tutorial", "Lecture 10:00",
         "Week 14-20 October", "Week 14 to 20 October", "Seminar 14/10/2025",
  "10. - 16. Oktober", "10 de octubre - 16 de octubre",
         # Counts, years, and the numbers of other things
@@ -92,11 +97,23 @@ class TestSectionWeeks:
     @pytest.mark.parametrize("name", [
         "Weeks 1" + ", 2" * 20_000, "Week 1" + ", 2" * 20_000,
         "week " * 20_000, "Week" + " " * 50_000 + "x", "1" * 50_000,
-    ], ids=["plural list", "singular list", "labels", "spaces", "digits"])
+        "Week 1" + ", 01" * 120 + " readings", "Week 1" + ", 000" * 95 + " x",
+        "Weeks 1" + ", 0000001" * 50 + " readings",
+    ], ids=["plural list", "singular list", "labels", "spaces", "digits",
+            "padded list", "zeroes", "padded plural"])
     def test_a_name_of_any_length_is_read_at_once(self, name):
         started = time.perf_counter()
         section_weeks(name)
         assert time.perf_counter() - started < 1
+
+    @pytest.mark.parametrize("name", [
+        "WEEK S\u0130X", "week \u017fix", "WEE\u212a 6", "week f\u0131ve",
+    ])
+    def test_a_letter_that_only_looks_the_same_is_no_crash(self, name):
+        assert _weeks(name) in ({5}, {6})
+
+    def test_every_week_of_two_ranges(self):
+        assert _weeks("Weeks 1 - 3, 5 - 7") == {1, 2, 3, 5, 6, 7}
 
     def test_an_example_is_not_an_exam(self):
         assert classify_section("Worked examples") == "normal"
@@ -121,6 +138,10 @@ class TestTheSectionForAWeek:
         (["Week 5", "Worked examples", "Week 7"], 6, None),
         (["Week 5", "Exam information", "Week 7"], 6, None),
         (["Weeks 4-5", "Reading Week", "Weeks 7-8"], 6, "Reading Week"),
+        (["Week 5", "Reading Week", "Week 7", "Revision for the exam: Weeks 1-10"],
+         6, "Reading Week"),
+        (["Term 1 (Weeks 1-10)", "Week 5", "Reading Week", "Week 7"], 6,
+         "Reading Week"),
         (["Seminar 5", "Reading Week", "Seminar 7"], 6, "Reading Week"),
         (["Week-1: Introduction"], -1, None),
     ])

@@ -17,7 +17,11 @@ import urllib.parse
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from worsaga.cache import sanitize_key, without_link_revision
+from worsaga.cache import (
+    LINK_CREDENTIAL_NAMES,
+    sanitize_key,
+    without_link_revision,
+)
 from worsaga.client import DownloadError
 from worsaga.config import default_downloads_dir
 from worsaga.extraction import (
@@ -44,7 +48,7 @@ from worsaga.secureio import (
     open_new_private_file,
     open_private_temp,
 )
-from worsaga.weeks import names_week, week_between
+from worsaga.weeks import closeness, names_week, week_between
 
 if TYPE_CHECKING:
     from worsaga.client import MoodleClient
@@ -228,15 +232,10 @@ class _Material(dict):
     __slots__ = ("site_names",)
 
 
-#: The parameters whose value is a Moodle credential: the two its file
-#: URLs take, and the two its own pages put in links.
-_CREDENTIAL_NAMES = frozenset({"token", "wstoken", "access_token", "sesskey"})
-
-
 def _names_a_credential(name: str) -> bool:
     """Whether a parameter called *name* is one of Moodle's credentials.
 
-    One of :data:`_CREDENTIAL_NAMES` exactly, in any case. Not "any name
+    One of :data:`worsaga.cache.LINK_CREDENTIAL_NAMES` exactly, in any case. Not "any name
     ending in ``token``", which this once was: ``pageToken`` and
     ``nextToken`` are how a paginated link says which page it is, so two
     different links lost what told them apart, got one key, and the
@@ -254,7 +253,7 @@ def _names_a_credential(name: str) -> bool:
         return True
     readings, settled = decoded_readings(name, plus=True)
     return not settled or any(
-        reading.strip().lower() in _CREDENTIAL_NAMES for reading in readings
+        reading.strip().lower() in LINK_CREDENTIAL_NAMES for reading in readings
     )
 
 
@@ -676,15 +675,20 @@ def sections_matching_week(sections: list[dict], week: int | str) -> list[dict]:
     treat as an explicit week-not-found failure — distinct from a matched
     section that merely has no downloadable files (a valid empty state).
 
-    Where no name gives the week, a reading or revision week standing in
-    its place in the course does (:func:`worsaga.weeks.week_between`).
+    Where no name gives the week, or only names that take it in among
+    others do ("Revision for the exam: weeks 1-10"), a reading or revision
+    week standing in its place in the course is one of them
+    (:func:`worsaga.weeks.week_between`).
     """
-    matching = [s for s in sections if match_section(s, week)]
     number = week_number(week)
-    if matching or number is None:
-        return matching
-    place = week_between([shown_name(s) for s in sections], number)
-    return [] if place is None else [sections[place]]
+    places = [at for at, s in enumerate(sections) if match_section(s, week)]
+    if number is not None:
+        names = [shown_name(s) for s in sections]
+        if all(closeness(names[at], number) < 2 for at in places):
+            between = week_between(names, number)
+            if between is not None:
+                places = sorted({*places, between})
+    return [sections[at] for at in places]
 
 
 def get_section_materials(
@@ -974,10 +978,14 @@ def select_material(
     candidates = materials
     if match:
         needle = match.lower()
+        # As a page shows an activity's name, and as Moodle sends it, as
+        # :func:`name_contains` takes a section's.
+        shown = clean_text(match).lower() or needle
         candidates = [
             m for m in candidates
             if needle in m.get("file_name", "").lower()
             or needle in m.get("module_name", "").lower()
+            or shown in m.get("module_name", "").lower()
             or any(needle in name.lower() for name in _withheld_names(m))
         ]
 

@@ -199,10 +199,10 @@ def find_best_section(
         if number is None:
             return (0, files > 0, files)
         name = shown_name(section)
-        return (
-            closeness(name, number), files > 0,
-            score_section_match(name, number)[0],
-        )
+        score = score_section_match(name, number)[0]
+        # One that gives no week is there for its place in the course.
+        near = closeness(name, number) if score else 2
+        return (near, files > 0, score)
 
     # The first of the best, as the course orders them.
     section = max(matches, key=_rank)

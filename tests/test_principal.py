@@ -2037,6 +2037,39 @@ class TestDeferredKeyingNeverClobbers:
         # page is course text no search reaches and no purge can find.
         assert self._orphan_pages(path) == 0
 
+    @pytest.mark.parametrize("newer", ["first", "second"])
+    def test_of_two_spellings_the_copy_indexed_last_is_kept(self, tmp_path, newer):
+        """Whichever of them is merged first, and whatever the revision."""
+        import sqlite3
+
+        path = tmp_path / "search.db"
+        spellings = (SITE, SITE + ":443")
+        for site in spellings:
+            self._seed_two_documents(path, site=site, principal=41)
+        conn = sqlite3.connect(path, isolation_level=None)
+        for at, site in enumerate(spellings):
+            latest = (newer == "first") == (at == 0)
+            ((doc_id,),) = conn.execute(
+                "SELECT id FROM documents WHERE site = ? AND doc_key = '101:kept'",
+                (site,),
+            ).fetchall()
+            conn.execute(
+                "UPDATE documents SET doc_key = ?, indexed_at = ? WHERE id = ?",
+                (f"101:5:/pluginfile.php/9/mod_resource/content/{at}/a.pdf",
+                 20 if latest else 10, doc_id),
+            )
+            conn.execute(
+                "UPDATE pages SET text = ? WHERE doc_id = ?",
+                ("latest" if latest else "outdated", doc_id),
+            )
+        conn.close()
+        scope = scope_key(SITE, 41)
+        with TextIndexStore(path) as store:
+            assert store.stats(scope)["documents"] == 2
+            assert len(store.search(scope, "latest")) == 1
+            assert store.search(scope, "outdated") == []
+        assert self._orphan_pages(path) == 0
+
     def test_a_deferred_keying_still_lets_the_sync_write(self, tmp_path,
                                                         monkeypatch):
         """Deliberately *not* fail-closed, and this is the reason.

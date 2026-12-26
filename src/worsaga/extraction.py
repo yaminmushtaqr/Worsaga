@@ -415,7 +415,7 @@ def clean_text(
     credentials redacted on both sides of that, for the reason
     :func:`worsaga.redact.fit_to_leave` gives.
     """
-    lines = [line.strip() for line in fit_to_leave(text).split("\n")]
+    lines = [_trimmed(line) for line in fit_to_leave(text).split("\n")]
 
     freq: dict[str, int] = {}
     if aggressive:
@@ -440,7 +440,7 @@ def clean_text(
         if seen >= 3 or (seen >= 2 and len(line) < 40):
             continue
         cleaned.append(line)
-    return "\n".join(cleaned).strip()
+    return "\n".join(cleaned).strip("\n")
 
 
 #: How many pages have to agree before a line is taken for a running one.
@@ -454,26 +454,33 @@ _RUNNING_MAX_DEPTH = 4
 #: left in does no harm.
 _RUNNING_MIN_LETTERS = 12
 
+_ANSWER_RE = re.compile(r"\b(?:answers?|solutions?|correct)\b", re.IGNORECASE)
+
 #: A page number standing alone at the foot of a page: "7", "7 / 40", "p. 7".
 _PAGE_NUMBER_RE = re.compile(
     r"(?:pp?\.\s*)?(\d{1,4})(?:\s*(?:/|of)\s*(\d{1,4}))?", re.IGNORECASE,
 )
 
 
-def _page_number(line: str, index: int) -> tuple[int, str] | None:
+def _page_number(
+    line: str, index: int, pages: int,
+) -> tuple[int, str] | None:
     """Return what *line* agrees with other pages on if it is a page number.
 
     That is how far it runs ahead of the page's position, and the total it
     gives, if any. Neither is a year, or anything as large as one: a
     timeline has a page for 1848 and the next for 1849, and one of months
     counts "01/2025", "02/2025". Nor is a number past its total a page,
-    which leaves 4/3, 5/3 and 6/3 to be fractions.
+    which leaves 4/3, 5/3 and 6/3 to be fractions, and a small total has to
+    be the number of *pages*, which leaves 1/4, 2/4 and 3/4 on three.
     """
     match = _PAGE_NUMBER_RE.fullmatch(line)
     if match is None:
         return None
     number, total = int(match.group(1)), int(match.group(2) or 0)
     if not 0 < number < 1000 or total >= 1000 or 0 < total < number:
+        return None
+    if "/" in line and total < 10 and total != pages:
         return None
     return number - index, match.group(2) or ""
 
@@ -489,10 +496,13 @@ def _without_running_lines(pages: list[str]) -> list[str]:
     one, nor is a line of few letters, so a year, a figure, a unit or an
     answer in the same place on every page stays on every page. Nor is
     one that other pages have with a different last word, which is a form
-    filled in: "Correct answer: true", "Correct answer: false".
+    filled in: "Correct answer: true", "Correct answer: false". A line
+    that calls itself an answer is kept whatever the others say, and so is
+    the row of a table.
 
     A page number is recognised by counting up with the pages, and taken
-    out only at the foot. At the head of a page the same thing can be the
+    out only at the foot, and only one: figures above it that count up as
+    well are the page's own. At the head of a page the same thing can be the
     number of a question, so there it stays and only the lines below it
     are looked at.
     """
@@ -508,6 +518,7 @@ def _without_running_lines(pages: list[str]) -> list[str]:
     kept: list[set[int]] = [set() for _ in split]
     for at_foot in (False, True):
         seen: set[str] = set()
+        numbered = False
         for _ in range(_RUNNING_MAX_DEPTH):
             words: dict[str, list[int]] = {}
             numbers: dict[tuple[int, str], list[int]] = {}
@@ -522,12 +533,14 @@ def _without_running_lines(pages: list[str]) -> list[str]:
                 if first >= last:
                     continue
                 line = lines[last - 1 if at_foot else first]
-                number = _page_number(line, index)
+                number = _page_number(line, index, len(pages))
                 if number is not None:
-                    numbers.setdefault(number, []).append(index)
+                    if not numbered:
+                        numbers.setdefault(number, []).append(index)
                 elif (
-                    " " in line
+                    " " in line and "\t" not in line
                     and sum(c.isalpha() for c in line) >= _RUNNING_MIN_LETTERS
+                    and _ANSWER_RE.search(line) is None
                 ):
                     words.setdefault(line.lower(), []).append(index)
             endings: dict[str, int] = {}
@@ -549,6 +562,7 @@ def _without_running_lines(pages: list[str]) -> list[str]:
                         seen.add(key)
                         kept[index].add(place)
                     bounds[index][1 if at_foot else 0] += -1 if at_foot else 1
+            numbered = numbered or bool(counted)
             for on in counted:
                 for index in on:
                     if at_foot:
@@ -693,7 +707,7 @@ def _office_paragraphs(root: ET.Element) -> list[str]:
     waiting = [root]
     while waiting:
         element = waiting.pop()
-        if element.tag in _NOT_TEXT:
+        if element.tag in _NOT_TEXT or _is_deleted_cell(element):
             continue
         if element.tag in _PARAGRAPHS:
             text = _settled("".join(_inline(child) for child in element))
@@ -701,6 +715,34 @@ def _office_paragraphs(root: ET.Element) -> list[str]:
                 found.append(text)
         waiting.extend(reversed(element))
     return found
+
+
+def _is_deleted_cell(element: ET.Element) -> bool:
+    """Whether a tracked change deleted this table row or cell.
+
+    Said in its properties, while the text in it is left as it was.
+    """
+    if element.tag == f"{_WML_NS}tr":
+        return element.find(f"{_WML_NS}trPr/{_WML_NS}del") is not None
+    if element.tag == f"{_WML_NS}tc":
+        return element.find(f"{_WML_NS}tcPr/{_WML_NS}cellDel") is not None
+    return False
+
+
+def _trimmed(text: str) -> str:
+    """Return *text* without the space around it, save for empty columns.
+
+    A tab in front of a row set out with tabs, or of a figure, is a column
+    with nothing in it. Without it the figure stood under the heading of
+    another one. In front of words a tab is an indent.
+    """
+    bare = text.strip()
+    if "\t" not in text or not bare:
+        return bare
+    if "\t" not in bare and any(char.isalpha() for char in bare):
+        return bare
+    front = text[:len(text) - len(text.lstrip())]
+    return "\t" * front.rpartition("\n")[2].count("\t") + bare
 
 
 def _inline(element: ET.Element, depth: int = 0) -> str:
@@ -814,7 +856,7 @@ def _settled(text: str) -> str:
             apart = before.isalnum() and after.isalnum()
         return " " if before and after and apart else ""
 
-    return _MARKS_RE.sub(beside, text).strip()
+    return _trimmed(_MARKS_RE.sub(beside, text))
 
 
 def _grouped(text: str, *, loose: bool = False, signed: bool = False) -> str:
@@ -874,13 +916,24 @@ def _equation(element: ET.Element, depth: int) -> str:
         return ""
     if shape == "f":
         over = _grouped(part("num"), loose=True)
+        if character("type", "") == "noBar":
+            # One above the other and no line between: n choose k.
+            return marked(f"{over} over {_grouped(part('den'), loose=True)}")
         return marked(f"{over}/{_grouped(part('den'))}", _FRACTION_END)
     if shape in ("sSub", "sSup", "sSubSup"):
-        return marked(f"{_grouped(part('e'), loose=True)}{scripts()}")
+        # (2x)^2 is not 2x^2. A word with an index is one name: NPV_t.
+        base = part("e")
+        name = shape != "sSup" and base.translate(_NO_MARKS).isalpha()
+        return marked(f"{_grouped(base, loose=name)}{scripts()}")
     if shape == "sPre":
         return marked(scripts()) + marked(_grouped(part("e"), loose=True))
     if shape == "rad":
-        return marked(f"{part('deg')}\u221a({part('e')})")
+        # Not a 3 in front, which is three times the square root.
+        degree = part("deg")
+        return marked(
+            f"root({degree}, {part('e')})" if degree
+            else f"\u221a({part('e')})"
+        )
     if shape == "nary":
         sign = character("chr", chr(0x222B))
         return marked(f"{sign}{scripts()} {part('e')}")
@@ -1346,7 +1399,7 @@ def extract_file_structured(
     budget = max_chars if max_chars and max_chars > 0 else None
     truncated = False
     for number, raw in enumerate(raw_pages, 1):
-        text = raw["text"].strip()
+        text = raw["text"].strip(" \r\n")
         if clean:
             text = clean_text(
                 text, aggressive=aggressive, line_frequencies=line_frequencies,

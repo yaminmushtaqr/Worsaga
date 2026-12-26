@@ -1283,13 +1283,11 @@ def _open_to_others(mode: int, folders: list[int]) -> bool:
     """Whether a file's *mode* and those of the *folders* above let others in.
 
     A file anybody may read is still private in a home folder nobody else
-    can enter. Somebody in a file's group may be a stranger to a folder
-    above it, so for the group either way in counts.
+    can enter. Somebody can be let in by a folder's group and be a
+    stranger to the file's, or the other way round, so either way through
+    counts at every step.
     """
-    return any(
-        mode & read and all(folder & enter for folder in folders)
-        for read, enter in ((0o004, 0o001), (0o040, 0o011))
-    )
+    return bool(mode & 0o044) and all(folder & 0o011 for folder in folders)
 
 
 def _grants_reading(rights: str) -> bool:

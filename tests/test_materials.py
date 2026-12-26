@@ -143,6 +143,23 @@ COURSE_ID = 42
 # ── match_section ────────────────────────────────────────────────
 
 
+class TestAnActivityNamedAsMoodleSendsIt:
+    def test_is_chosen_by_either_spelling(self):
+        from worsaga.materials import extract_materials, select_material
+
+        [material] = extract_materials([{
+            "id": 1, "section": 1, "name": "Week 1", "modules": [{
+                "id": 5, "modname": "resource", "name": "Q&amp;A",
+                "contents": [{
+                    "type": "file", "filename": "notes.pdf", "filesize": 1,
+                    "fileurl": "https://moodle.example.com/pluginfile.php/1/n.pdf",
+                }],
+            }],
+        }], 1)
+        for asked in ("Q&A", "q&amp;a", "notes"):
+            assert select_material([material], match=asked) is material
+
+
 class TestMatchSection:
     def test_int_does_not_match_plain_section_number_without_week_label(self):
         section = {"name": "General", "section": 0}

@@ -5,6 +5,7 @@ same from outside unless the command says which it was, and a program
 reading ``--json`` has to be told as much as a person is.
 """
 
+import io
 import json
 import re
 import sys
@@ -73,6 +74,36 @@ class TestGradesWithNoneToShow:
         _, out, err = _run(["-q", "grades"], capsys, _gradebook())
         assert out.strip() == "No grade items found."
         assert err == ""
+
+    @pytest.mark.parametrize("mode", [[], ["--json"]])
+    def test_gradebooks_that_could_not_be_reached_are_not_refused(
+        self, capsys, mode,
+    ):
+        client = _gradebook(BLANK, refused=(2,))
+        read = client.get_user_grade_items.side_effect
+
+        def _drops(course_id):
+            if course_id == 3:
+                raise TimeoutError("timed out")
+            return read(course_id)
+
+        client.get_courses.return_value.append(
+            {"id": 3, "shortname": "CS3", "fullname": "Slow"},
+        )
+        client.get_user_grade_items.side_effect = _drops
+        code, out, err = _run([*mode, "grades", "--all"], capsys, client)
+        assert code == 0 and "Problem Set 2" in out
+        assert "Skipped 1 course gradebook(s) that Moodle would not" in err
+        assert "Could not read 1 course gradebook(s)" in err and "timed out" in err
+
+    def test_no_gradebook_reached_is_a_failure(self, capsys):
+        client = _gradebook(BLANK)
+        client.get_user_grade_items.side_effect = TimeoutError("timed out")
+        code, out, _ = _run(["--json", "grades"], capsys, client)
+        assert code == 1
+        assert json.loads(out)["error_code"] == "network"
+        code, out, err = _run(["grades"], capsys, client)
+        assert code == 1 and out == "" and "timed out" in err
 
     def test_the_summary_says_what_it_leaves_out(self, capsys):
         _, out, err = _run(
@@ -148,6 +179,14 @@ class TestErrorsInJson:
         answer = json.loads(out)
         assert answer["error_code"] == "moodle_error"
         assert "may not view these grades" in answer["error"]
+
+    def test_no_token_on_standard_input(self, capsys, monkeypatch):
+        monkeypatch.setattr("sys.stdin", io.StringIO(""))
+        code, out, _ = _run(["--json", "--token-stdin", "courses"], capsys)
+        assert code == 1
+        answer = json.loads(out)
+        assert answer["error_code"] == "configuration"
+        assert "contained no token" in answer["error"]
 
     def test_yaml_is_asked_for_the_same_way(self, capsys):
         pytest.importorskip("yaml")
@@ -296,4 +335,20 @@ def test_the_digest_says_how_many_assignments_are_open(capsys):
     }
     with patch("worsaga.cli.get_digest_data", return_value=digest):
         _, out, _ = _run(["--demo", "digest"], capsys)
-    assert "assignments: 4 (2 still to hand in)" in out
+    assert "assignments: 4 (1 still to hand in, 1 could not be checked)" in out
+
+
+def test_late_work_still_taken_is_still_to_hand_in(capsys):
+    now = int(time.time())
+    day = 86400
+    digest = {
+        "deadlines": [], "updates": [], "notifications": [], "messages": [],
+        "assignments": [
+            {"due_at": now - day, "cutoff_at": now + day, "submitted": False},
+            {"due_at": now - 3 * day, "cutoff_at": now - day, "submitted": False},
+            {"due_at": None, "submitted": False},
+        ],
+    }
+    with patch("worsaga.cli.get_digest_data", return_value=digest):
+        _, out, _ = _run(["--demo", "digest"], capsys)
+    assert "assignments: 3 (2 still to hand in)" in out

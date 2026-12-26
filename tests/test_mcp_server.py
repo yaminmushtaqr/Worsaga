@@ -441,6 +441,26 @@ class TestDownloadMaterialErrorShapes:
         assert result["error_code"] == "week_not_found"
         assert result["available_sections"] == []
 
+    def test_a_missing_week_of_a_huge_course_is_a_bounded_answer(self):
+        client = _FakeClient(contents=[
+            {"id": n, "section": n, "name": f"{n:04d} " + "\u00e9" * 250,
+             "modules": []}
+            for n in range(520)
+        ])
+        with patch.object(mcp_server, "_get_client", return_value=client):
+            for tool in (
+                mcp_server.download_material, mcp_server.get_week_materials,
+                mcp_server.extract_material, mcp_server.get_weekly_summary,
+            ):
+                result = tool(42, "nowhere")
+                assert result["error_code"] == "week_not_found"
+                assert mcp_server._size_as_sent(result) < 25_000
+                assert result["available_sections"][0].startswith("0000")
+                assert (
+                    len(result["available_sections"])
+                    + result["sections_omitted"] == 520
+                )
+
     def test_a_week_with_no_files_is_not_a_missing_week(self):
         client = _FakeClient(contents=[
             {"id": 1, "section": 1, "name": "Week 1", "modules": []},

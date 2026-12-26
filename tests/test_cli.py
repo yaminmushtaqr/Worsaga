@@ -2156,15 +2156,13 @@ class TestTokenSource:
 
         typed = self._a_terminal_that_echoes(monkeypatch)
 
-        with pytest.raises(SystemExit) as exc:
+        with pytest.raises(cli._NoTokenError, match="could not hide"):
             cli._read_token_from_stdin()
 
-        assert exc.value.code == 1
         # Nothing was read: the line is still there, and nothing echoed it.
         assert typed.read() == "typed-where-it-shows\n"
         captured = capsys.readouterr()
         assert "typed-where-it-shows" not in captured.out + captured.err
-        assert "could not hide" in captured.err
 
     @patch("worsaga.cli.test_connection")
     def test_and_the_command_does_not_run(self, mock_conn, monkeypatch, capsys):

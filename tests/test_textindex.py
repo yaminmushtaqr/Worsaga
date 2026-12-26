@@ -600,6 +600,63 @@ class TestBuildTextIndex:
             client, index_path=index_path,
         )["files_unchanged"] == 2
 
+    def test_a_course_with_two_codes_is_given_the_one_asked_for(self, index_path):
+        with TextIndexStore(index_path) as store:
+            for number, code in enumerate(("AAA", "ZZZ")):
+                store.upsert_document(
+                    SCOPE, f"1:{number}", "fp",
+                    {"course_id": 1, "course_shortname": code}, [(1, "supply")],
+                )
+        for code in ("AAA", "ZZZ"):
+            assert search_text_index(
+                SITE, "supply", course_shortname=code, index_path=index_path,
+                principal=USERID,
+            )["course"] == {"id": 1, "shortname": code}
+
+    def test_no_courses_at_all_have_no_such_week(self, index_path):
+        client = _MutableClient()
+        client.get_courses = list
+        result = build_text_index(client, index_path=index_path, week=99)
+        assert result["outcome"] == "failed"
+        assert result["failure_reason"] == "week_not_found"
+
+    @pytest.mark.parametrize("extra", ["sesskey", "access_token", "token"])
+    def test_a_link_with_a_credential_in_it_outlives_the_upgrade(
+        self, index_path, extra,
+    ):
+        """0.8.2 left "sesskey" in a key, which no listing builds now."""
+        from worsaga.client import DownloadError
+
+        client = _MutableClient()
+        client.files = {"a.txt": b"The duality theorem."}
+        client.module_ids = {"a.txt": 100}
+        contents = client.get_course_contents
+        link = "/pluginfile.php/55/mod_resource/content/3/a.txt"
+
+        def _contents(course_id):
+            sections = contents(course_id)
+            sections[0]["modules"][0]["contents"][0]["fileurl"] = (
+                f"{SITE}{link}?{extra}=example&forcedownload=1"
+            )
+            return sections
+
+        client.get_course_contents = _contents
+        client.download_file = lambda url: b"The duality theorem."
+        build_text_index(client, index_path=index_path)
+        conn = sqlite3.connect(index_path, isolation_level=None)
+        conn.execute("UPDATE documents SET doc_key = ?, fingerprint = 'old'", (
+            f"1:100:a.txt:/|{link}?{extra}=example&forcedownload=1",
+        ))
+        conn.close()
+
+        def _refuse(fileurl):
+            raise DownloadError("network", "no answer")
+
+        client.download_file = _refuse
+        result = build_text_index(client, index_path=index_path)
+        assert (result["files_failed"], result["files_removed"]) == (1, 0)
+        assert search_text_index(SITE, "duality", index_path=index_path)["hits"]
+
     def test_a_week_is_not_called_missing_while_a_course_went_unread(
         self, index_path,
     ):

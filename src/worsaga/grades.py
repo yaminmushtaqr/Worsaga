@@ -246,7 +246,7 @@ def collect_grades(
         elif "warning" in outcome:
             warnings.append(outcome["warning"])
     records.sort(key=lambda r: (r["course_shortname"], r["item_name"], r["item_id"] or 0))
-    return {"grades": records, "warnings": warnings}
+    return {"grades": records, "warnings": warnings, "courses": len(targets)}
 
 
 def get_grades(client: MoodleClient, course_id: int | None = None) -> list[dict[str, Any]]:

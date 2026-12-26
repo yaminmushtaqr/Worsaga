@@ -1157,6 +1157,10 @@ def _read_hidden(prompt: str) -> str:
         return getpass.getpass(prompt)
 
 
+class _NoTokenError(Exception):
+    """No token could be had from standard input; the message says why."""
+
+
 def _read_token_from_stdin() -> str:
     """Return the first line of stdin as the API token.
 
@@ -1174,34 +1178,27 @@ def _read_token_from_stdin() -> str:
             except EOFError:
                 line = ""
             except getpass.GetPassWarning:
-                print(
-                    "Error: --token-stdin could not hide what is typed at "
+                raise _NoTokenError(
+                    "--token-stdin could not hide what is typed at "
                     "this terminal, so nothing was read. Pipe the token in "
                     "instead, for example from a password manager: "
-                    "'<command that prints it> | worsaga ... --token-stdin'.",
-                    file=sys.stderr,
-                )
-                sys.exit(1)
+                    "'<command that prints it> | worsaga ... --token-stdin'."
+                ) from None
         else:
             line = sys.stdin.readline()
     except (OSError, ValueError) as exc:
-        print(
-            f"Error: could not read the token from standard input: {exc}",
-            file=sys.stderr,
-        )
-        sys.exit(1)
+        raise _NoTokenError(
+            f"could not read the token from standard input: {exc}",
+        ) from None
     # A leading BOM survives decoding when the producer wrote UTF-8 with a
     # signature (PowerShell redirection, some editors); it is not part of
     # the token and would make every request fail with an opaque
     # "invalid token" from Moodle.
     token = line.lstrip("\ufeff").strip()
     if not token:
-        print(
-            "Error: --token-stdin was given but standard input contained "
-            "no token.",
-            file=sys.stderr,
+        raise _NoTokenError(
+            "--token-stdin was given but standard input contained no token.",
         )
-        sys.exit(1)
     return token
 
 
@@ -1232,7 +1229,10 @@ def _apply_token_source(
         parser.error("--token and --token-stdin cannot be used together")
     args.token_from_stdin = bool(from_stdin)
     if from_stdin:
-        args.token = _read_token_from_stdin()
+        try:
+            args.token = _read_token_from_stdin()
+        except _NoTokenError as exc:
+            _end_failed(args, {"error": str(exc), "error_code": "configuration"})
     elif in_argv:
         print(
             "Warning: --token puts your Moodle token in the command line, "
@@ -2293,7 +2293,7 @@ def cmd_grades(args: argparse.Namespace) -> None:
         print(f"Grade items: {summary['total_items']}")
         for status, count in summary["status_counts"].items():
             print(f"  {status}: {count}")
-        _note_refused_gradebooks(summary.get("warnings"))
+        _note_missing_gradebooks(summary.get("warnings") or [])
         return
 
     grade_result = collect_grades_data(
@@ -2311,7 +2311,17 @@ def cmd_grades(args: argparse.Namespace) -> None:
             if grade.get("status") != "unknown"
         ]
 
+    warnings = grade_result.get("warnings") or []
+    unread = [w for w in warnings if w.get("failure_class") in _UNREAD]
+    if unread and len(warnings) == grade_result.get("courses"):
+        # Not one gradebook came back, and not for want of permission: an
+        # empty answer would say there are no grades.
+        _end_failed(args, {
+            "error": f"no gradebook could be read: {unread[0].get('message', '')}",
+            "error_code": unread[0]["failure_class"],
+        })
     if _emit_data(args, grades):
+        _note_missing_gradebooks(warnings)
         return
     if not grades:
         # "None found" was said of a gradebook full of items nobody has
@@ -2328,7 +2338,7 @@ def cmd_grades(args: argparse.Namespace) -> None:
                 f"No grades yet: {len(listed)} grade item(s) are listed "
                 "without one. Add --all to see them."
             )
-        _note_refused_gradebooks(grade_result.get("warnings"))
+        _note_missing_gradebooks(warnings)
         return
 
     print(
@@ -2352,15 +2362,26 @@ def cmd_grades(args: argparse.Namespace) -> None:
             f"{percent_text:>8}  {weight_text:>8}  "
             f"{grade['status']:<10}  {feedback}"
         )
-    _note_refused_gradebooks(grade_result.get("warnings"))
+    _note_missing_gradebooks(warnings)
 
 
-def _note_refused_gradebooks(warnings: list | None) -> None:
+#: The failures that say nothing about whether the account may look.
+_UNREAD = frozenset({"network", "rate_limited", "auth", "service_disabled"})
+
+
+def _note_missing_gradebooks(warnings: list) -> None:
     """Say how many courses' grades are not in what was just printed."""
-    if warnings:
+    unread = [w for w in warnings if w.get("failure_class") in _UNREAD]
+    if len(warnings) > len(unread):
         print(
-            f"Skipped {len(warnings)} course gradebook(s) "
+            f"Skipped {len(warnings) - len(unread)} course gradebook(s) "
             "that Moodle would not allow this account to view.",
+            file=sys.stderr,
+        )
+    if unread:
+        print(
+            f"Could not read {len(unread)} course gradebook(s), so their "
+            f"grades are missing here: {unread[0].get('message', '')}",
             file=sys.stderr,
         )
 
@@ -2608,13 +2629,20 @@ def cmd_digest(args: argparse.Namespace) -> None:
         items = digest.get(key, [])
         note = ""
         if key == "assignments" and items:
-            # Every one of the enrolled courses', whenever it was due.
-            open_ones = sum(
-                1 for item in items
-                if not item.get("submitted") and not item.get("graded")
-                and (item.get("due_at") or now) >= now
+            # Every one of the enrolled courses', whenever it was due. Late
+            # is still open until the date nothing is taken after.
+            ends = [
+                max(item.get("due_at") or 0, item.get("cutoff_at") or 0)
+                for item in items
+            ]
+            states = [
+                item.get("submitted") for item, end in zip(items, ends)
+                if not item.get("graded") and (not end or end >= now)
+            ]
+            to_do, unknown = states.count(False), states.count(None)
+            note = f" ({to_do} still to hand in" + (
+                f", {unknown} could not be checked)" if unknown else ")"
             )
-            note = f" ({open_ones} still to hand in)"
         print(f"{key}: {len(items)}{note}")
     if digest.get("warnings"):
         print("Warnings:")

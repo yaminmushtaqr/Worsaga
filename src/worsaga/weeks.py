@@ -66,7 +66,9 @@ _SPELLED = {
     **{numeral.lower(): n for n, numeral in enumerate(_ROMAN, 1)},
 }
 
-_DIGITS = r"0*\d{1,2}(?!\w)"
+#: One way to read each number, so that a long list of them cannot be read
+#: in very many.
+_DIGITS = r"(?:0*[1-9]\d?|0+)(?!\w)"
 
 #: A number after a label: "3", "03", "three", "III". Numerals only in
 #: capitals, and neither those nor words as the start of a longer word.
@@ -86,14 +88,22 @@ _GAP = r"\s*(?:#|no\b\.?|number\b|[:.(\-\u2013\u2014])?\s*"
 #: anything does. After the singular a spaced dash does not, because it is
 #: how a title is set off ("Week 3 - 4 theories of the firm"), and a comma
 #: only where the list is plainly one ("Week 3, 4 and 5"). Nor does it once
-#: a list or range has begun: "Weeks 1-2 - 14 forces".
+#: a list or range has begun: "Weeks 1-2 - 14 forces". It does where nothing
+#: but the end of the list follows: "Week 3 - 5: Trade".
+_SPACED_RANGE = (
+    rf"\s+[-\u2013\u2014]\s+(?={_DIGITS}\s*(?:$|:(?!\d)|[,)|]))"
+)
 _ANY_JOIN = (
     r"(?:\s*(?:[-\u2013\u2014/&+]|,(?:\s*(?:and\b|&))?)\s*"
     r"|\s+(?:to|through|until|till|and)\s+)"
 )
-_TIGHT_JOIN = r"(?:[-\u2013]|\s*[/&+]\s*|\s+(?:to|through|until|till|and)\s+)"
+_TIGHT_JOIN = (
+    rf"(?:{_SPACED_RANGE}|[-\u2013]|\s*[/&+]\s*"
+    r"|\s+(?:to|through|until|till|and)\s+)"
+)
 _LIST_JOIN = (
-    r"(?:[-\u2013\u2014]|\s*[/&+]\s*|\s*,(?:\s*(?:and\b|&))?\s*"
+    rf"(?:{_SPACED_RANGE}|[-\u2013\u2014]"
+    r"|\s*[/&+]\s*|\s*,(?:\s*(?:and\b|&))?\s*"
     r"|\s+(?:to|through|until|till|and)\s+)"
 )
 
@@ -192,8 +202,6 @@ _ORDINAL = r"(?:st|nd|rd|th|er)"
 _DATE_RE = re.compile(
     r"\d{1,2}:\d{2}\b"
     r"|\d{1,2}(?P<by>[./\-])\d{1,2}(?P=by)\d{2,4}\b"
-    r"|\d{1,2}\.\d{1,2}\.?\s*[-\u2013\u2014]\s*"
-    r"(?:0\d|1[3-9]|[23]\d)\.\d{1,2}\b"
     rf"|\d{{1,2}}{_ORDINAL}?(?:\s+(?:de\s+)?|[\-/])(?:{_MONTHS}|(?-i:mars))\b"
     rf"|\d{{1,2}}(?:{_ORDINAL}|\.)?\s*(?:[-\u2013\u2014]|to\b|au\b|bis\b|al?\b)\s*"
     rf"\d{{1,2}}(?:{_ORDINAL}|\.)?\s*(?:de\s+)?(?:{_MONTHS}|(?-i:mars))\b"
@@ -201,11 +209,17 @@ _DATE_RE = re.compile(
     re.IGNORECASE,
 )
 
+#: Two days with their months in figures, "28.10 - 3.11", or two numbered
+#: parts of a topic, "1.1 - 1.4": see :func:`_is_a_span_of_days`.
+_TWO_DAYS_RE = re.compile(
+    r"(\d{1,2})\.(\d{1,2})\.?\s*[-\u2013\u2014]\s*(\d{1,2})\.(\d{1,2})\b",
+)
+
 #: What is a time or a date even right after a label: "Lecture 10:00",
 #: "Seminar 14/10/2025", "Week 14-20 October". Not "Week 2 - 10 October",
 #: which gives both.
 _DATE_AFTER_LABEL_RE = re.compile(
-    r"\d{1,2}:\d{2}\b"
+    rf"\d{{1,2}}:\d{{2}}\b(?!{_ORDINAL}?\s+(?:{_MONTHS})\b)"
     r"|\d{1,2}(?P<by>[./\-])\d{1,2}(?P=by)\d{2,4}\b"
     rf"|\d{{1,2}}(?:[-\u2013\u2014]|\s+to\s+)\d{{1,2}}{_ORDINAL}?\s+(?:{_MONTHS})\b",
     re.IGNORECASE,
@@ -218,9 +232,12 @@ _DAY_OF_MONTH_RE = re.compile(
 
 #: A section numbered at the head of its name: "7. Topic", "7 - Topic", "7
 #: Topic", or "7" and nothing else. With only a space, what follows must
-#: not run on from it: "5 things to know before you start" is a count.
+#: not be what it counts: "5 things to know before you start", "10 minute
+#: quiz".
 _LEADING_NUMBER_RE = re.compile(
-    r"0*(\d{1,2})(?!\d)(?:\s*[.\-\u2013\u2014:)]|(?<=0\d)\s|\s+(?![a-z\d\s])|\s*$)"
+    r"0*(\d{1,2})(?!\d)(?:\s*[.\-\u2013\u2014:)]|(?<=0\d)\s"
+    r"|\s+(?![\d\s]|[a-z]+s\b|(?:x|of|or|to|more|per|percent|minute|hour|day"
+    r"|week|month|page|word|mark|point|credit|part|step|question)\b)|\s*$)"
 )
 
 
@@ -241,6 +258,10 @@ _LIST_GOES_ON_RE = re.compile(
     rf"(?:\s*,\s*{_NUMBER})+(?:\s*,?\s*(?:and\b|&)\s*{_NUMBER}|\s*(?=$|:(?!\d)|[)|]))",
     re.IGNORECASE,
 )
+
+#: The letters a pattern that ignores case takes for "i", "s" and "k", and
+#: that lower() does not turn into them.
+_LOOKALIKES = {0x130: "I", 0x131: "i", 0x17F: "s", 0x212A: "K"}
 
 #: Moodle's own limit on a section's name is 255 characters.
 _MAX_NAME_CHARS = 500
@@ -318,6 +339,22 @@ def _first_labelled(
     return best
 
 
+def _is_a_span_of_days(name: str) -> bool:
+    """Whether *name* opens with two days that follow each other.
+
+    Later in the same month, or earlier in the next one.
+    """
+    found = _TWO_DAYS_RE.match(name)
+    if found is None:
+        return False
+    day, month, last_day, last_month = map(int, found.groups())
+    if not (1 <= day <= 31 and 1 <= last_day <= 31 and 1 <= month <= 12):
+        return False
+    if last_month == month:
+        return last_day > day
+    return last_month == month % 12 + 1 and last_day < day
+
+
 def section_weeks(name: str) -> SectionWeeks | None:
     """Return the weeks *name* gives, or None if it gives none.
 
@@ -326,7 +363,7 @@ def section_weeks(name: str) -> SectionWeeks | None:
     ("Lecture 5 (Topic 2)" is 5), and without one a number at the head of
     the name, unless it is a date or a count.
     """
-    name = " ".join(name[:_MAX_NAME_CHARS].split())
+    name = " ".join(name[:_MAX_NAME_CHARS].translate(_LOOKALIKES).split())
     for labels in (_WEEK_LABELS, _OTHER_LABELS, _PART_LABELS):
         given = _first_labelled(name, labels)
         if given is not None:
@@ -338,7 +375,7 @@ def section_weeks(name: str) -> SectionWeeks | None:
                 frozenset(numbers), score, labels is _WEEK_LABELS,
             )
     leading = _LEADING_NUMBER_RE.match(name)
-    if leading is None or _DATE_RE.match(name):
+    if leading is None or _DATE_RE.match(name) or _is_a_span_of_days(name):
         return None
     return SectionWeeks(
         frozenset({int(leading.group(1))}), _LEADING_SCORE, False,

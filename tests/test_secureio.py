@@ -1118,7 +1118,8 @@ class TestWhoCanReadAFileOnPosix:
         (0o644, [0o755, 0o755], True),
         (0o600, [0o755, 0o755], False),
         (0o640, [0o750, 0o755], True),
-        (0o604, [0o750, 0o755], False),
+        # Let in by the folder's group, a stranger to the file's.
+        (0o604, [0o750, 0o755], True),
         # Open to all, below a folder nobody else can enter.
         (0o644, [0o700, 0o755], False),
         (0o644, [0o755, 0o700, 0o755], False),

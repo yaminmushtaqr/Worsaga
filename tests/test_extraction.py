@@ -8,6 +8,7 @@ import pytest
 
 from worsaga.extraction import (
     _office_paragraphs,
+    _without_running_lines,
     clean_text,
     extract_docx_text,
     extract_file_structured,
@@ -829,6 +830,11 @@ def _power(base: str, power: str) -> str:
     )
 
 
+def _root(degree: str, inside: str) -> str:
+    deg = f"<m:deg>{_run(degree)}</m:deg>" if degree else "<m:deg/>"
+    return f"<m:rad>{deg}<m:e>{_run(inside)}</m:e></m:rad>"
+
+
 class TestWordKeepsWhatIsOnThePage:
     """What Word writes as an element is as much text as a run is."""
 
@@ -941,6 +947,23 @@ class TestWordKeepsWhatIsOnThePage:
             (_power("10", "-6"), "10^-6"),
             (_run("r-") + _frac("1", "2") + _power("\u03c3", "2"), "r-1/2 \u03c3^2"),
             (_power("(1+r)", "2"), "(1+r)^2"),
+            # What looks different on the page is different in the text.
+            (_power("2x", "2"), "(2x)^2"),
+            (_run("2") + _power("x", "2"), "2 x^2"),
+            (_power("ab", "2"), "(ab)^2"),
+            (_root("3", "x"), "root(3, x)"),
+            (_run("3") + _root("", "x"), "3\u221a(x)"),
+            (
+                "<m:d><m:e><m:f><m:fPr><m:type m:val='noBar'/></m:fPr><m:num>"
+                + _run("n") + "</m:num><m:den>" + _run("k")
+                + "</m:den></m:f></m:e></m:d>",
+                "(n over k)",
+            ),
+            (
+                "<m:sSub><m:e>" + _run("NPV") + "</m:e><m:sub>" + _run("t")
+                + "</m:sub></m:sSub>",
+                "NPV_t",
+            ),
             (_power("(a)(b)", "2"), "((a)(b))^2"),
             (_run("a+") + _frac("b", "c") + _run("+d"), "a+b/c+d"),
             (
@@ -1022,6 +1045,34 @@ class TestWordKeepsWhatIsOnThePage:
             f"<w:sym w:font='{font}' w:char='{code}'/><w:t> 0.05</w:t></w:r></w:p>"
         )
         assert extract_docx_text(_docx_from(body)) == f"p {shown} 0.05"
+
+    def test_a_row_or_cell_a_tracked_change_deleted_is_not_read(self):
+        def cell(text, properties=""):
+            return f"<w:tc>{properties}<w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc>"
+
+        body = (
+            "<w:tbl><w:tr><w:trPr><w:del/></w:trPr>" + cell("Old rate 7%")
+            + "</w:tr><w:tr>" + cell("Rate 5%")
+            + cell("gone", "<w:tcPr><w:cellDel/></w:tcPr>") + "</w:tr></w:tbl>"
+        )
+        assert extract_docx_text(_docx_from(body)) == "Rate 5%"
+
+    @pytest.mark.parametrize("clean", [False, True])
+    def test_an_empty_first_column_keeps_its_place(self, clean):
+        body = "".join(
+            f"<w:p><w:r>{row}</w:r></w:p>" for row in (
+                "<w:tab/><w:t>2024</w:t><w:tab/><w:t>2025</w:t>",
+                "<w:t>Rent</w:t><w:tab/><w:t>7</w:t><w:tab/><w:t>8</w:t>",
+                "<w:tab/><w:tab/><w:t>5</w:t>",
+                "<w:tab/><w:t>An indented paragraph.</w:t>",
+            )
+        )
+        [page] = extract_file_structured(
+            _docx_from(body), "notes.docx", clean=clean,
+        )["pages"]
+        assert page["text"] == (
+            "\t2024\t2025\nRent\t7\t8\n\t\t5\nAn indented paragraph."
+        )
 
     def test_a_tab_to_the_margin_is_a_tab(self):
         body = "<w:p><w:r><w:t>A</w:t><w:ptab/><w:t>12</w:t></w:r></w:p>"
@@ -1617,6 +1668,30 @@ class TestRunningLines:
             )
         ]
         assert _cleaned_deck(slides) == ["\n".join(slide) for slide in slides]
+
+    @pytest.mark.parametrize("foot", [[], ["1", "2", "3"]])
+    def test_answers_that_count_up_with_the_pages_stay(self, foot):
+        slides = [[f"Q{letter}", f"{n}/4"] for n, letter in enumerate("abc", 1)]
+        numbered = [
+            slide + foot[at:at + 1] for at, slide in enumerate(slides)
+        ]
+        assert _cleaned_deck(numbered) == ["\n".join(slide) for slide in slides]
+
+    def test_the_same_answer_on_every_page_stays(self):
+        slides = [
+            [f"Question {letter}", "The correct answer is True"] for letter in "abc"
+        ]
+        assert _cleaned_deck(slides) == ["\n".join(slide) for slide in slides]
+
+    def test_a_table_row_the_same_on_every_page_stays(self):
+        pages = _without_running_lines(
+            [f"Division {n}\nNet operating income\t500" for n in "ABC"],
+        )
+        assert all(page.endswith("Net operating income\t500") for page in pages)
+
+    def test_a_small_deck_s_page_count_goes(self):
+        slides = [[f"Point {at}", f"{n}/3"] for n, at in enumerate("abc", 1)]
+        assert _cleaned_deck(slides) == ["Point a", "Point b", "Point c"]
 
     def test_a_short_line_the_same_on_every_page_stays(self):
         slides = [[f"Question {letter}", "Not given"] for letter in "abcd"]
