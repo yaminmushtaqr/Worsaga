@@ -22,7 +22,9 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
     "Topic :: Education",
 ]
-dependencies = ["platformdirs>=2.10", "pymupdf>=1.23", "rich>=13.0"]
+# PyMuPDF 2 installs a machine-learning runtime (onnxruntime, numpy) for a
+# layout reader Worsaga does not use; 1.x reads the same text without it.
+dependencies = ["platformdirs>=2.10", "pymupdf>=1.23,<2", "rich>=13.0"]
 
 [project.optional-dependencies]
 mcp = ["mcp>=1.28,<2"]

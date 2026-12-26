@@ -248,6 +248,10 @@ changes what a script or an MCP host sees.
   sits in an existing one that would leave SQLite's journal readable by
   others (purge gives it too before it removes rows there). A folder created by an
   older version keeps the permissions it already has.
+- **PyMuPDF stays below version 2.** Version 2 installs a machine-learning
+  runtime with it (onnxruntime, numpy) for a layout reader Worsaga does not
+  use. An environment that already has version 2 gets the newest 1.x back
+  when Worsaga is installed in it.
 - **Which site gets the token.** A token in the credential store is only
   sent to the site its entry was made for: a config whose address has been
   changed, or a `--url` / `WORSAGA_URL` naming another site, is refused
