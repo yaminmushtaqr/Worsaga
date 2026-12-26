@@ -5,7 +5,7 @@ local scratch files must stay out of the repository.
 
 ## Current baseline
 
-Version `0.9.0` — see `CHANGELOG.md` for the security and data-handling
+Version `0.9.1` — see `CHANGELOG.md` for the security and data-handling
 work of 0.9.0, and for the politeness, privacy-default and documentation
 hardening of 0.8.2, on top of the feature set below.
 

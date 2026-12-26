@@ -2,6 +2,26 @@
 
 All notable changes to Worsaga are documented in this file.
 
+## 0.9.1 (2026-12-25)
+
+### Fixed
+
+- **Answers read out of a PDF are JSON again with `--json`.** The newest
+  PyMuPDF prints a line of its own when it is loaded by its old name, and a
+  new installation of 0.9.0 gets that version. The line came out in front of
+  what `extract`, `summary`, `study-pack --stdout` and `index` print, which
+  left `--json` answers no program could read, and on the stream an MCP
+  client reads the server's answers from. PyMuPDF is now loaded by its
+  current name.
+- A damaged PDF no longer puts PyMuPDF's own error lines there either. This
+  one is older than 0.9.0.
+
+### Repository and CI (not part of the package)
+
+- The smoke test of a built package reads a PDF through the installed command
+  and requires the answer to be JSON, with the dependencies a new
+  installation gets on that day.
+
 ## 0.9.0 (2026-12-25)
 
 A security and data-handling release. It adds a way to see and delete what

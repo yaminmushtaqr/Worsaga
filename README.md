@@ -1462,7 +1462,7 @@ traffic, this section is for you.
 worsaga/<version> (+https://github.com/yaminmushtaqr/worsaga)
 ```
 
-for example `worsaga/0.9.0 (+https://github.com/yaminmushtaqr/worsaga)`.
+for example `worsaga/0.9.1 (+https://github.com/yaminmushtaqr/worsaga)`.
 Worsaga identifies itself deliberately; it does not imitate a browser or the
 mobile app.
 
