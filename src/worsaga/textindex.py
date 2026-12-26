@@ -2645,10 +2645,12 @@ def search_text_index(
             exclude_course_ids=hidden,
         )
         hits_hidden = store.count_matches(scope, query, left)
-        #: Which of the courses asked for by a code they are in.
+        #: Which courses they are in, where the code asked for names several
+        #: and so cannot be used to see them.
         hidden_in = [
             cid for cid in left
-            if named and store.count_matches(scope, query, (cid,))
+            if named and len({course_id, *left}) > 1
+            and store.count_matches(scope, query, (cid,))
         ]
         stats = store.stats(scope)
         resolved_path = str(store.path)

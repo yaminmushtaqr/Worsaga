@@ -13,6 +13,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
@@ -1137,6 +1138,30 @@ class TestWhoCanReadAFileOnPosix:
     ):
         steps = [(*file, 0o4), *((*folder, 0o1) for folder in folders)]
         assert secureio._open_to_others(steps, alone_in=self.MINE) is expected
+
+    @pytest.mark.parametrize(("group", "accounts", "alone"), [
+        (("alice", []), [("alice", 1000, 1000)], True),
+        (("alice", ["alice"]), [("alice", 1000, 1000), ("bob", 1001, 1001)], True),
+        (("alice", ["bob"]), [("alice", 1000, 1000)], False),
+        (("staff", []), [("alice", 1000, 1000)], False),
+        # Bob's first group is Alice's, which the group does not list.
+        (("alice", []), [("alice", 1000, 1000), ("bob", 1001, 1000)], False),
+        # The accounts cannot be listed.
+        (("alice", []), [], False),
+    ])
+    def test_whose_group_it_is(self, monkeypatch, group, accounts, alone):
+        def _account(name, uid, gid):
+            return SimpleNamespace(pw_name=name, pw_uid=uid, pw_gid=gid)
+
+        monkeypatch.setitem(sys.modules, "pwd", SimpleNamespace(
+            getpwuid=lambda uid: _account("alice", 1000, 1000),
+            getpwall=lambda: [_account(*account) for account in accounts],
+        ))
+        monkeypatch.setitem(sys.modules, "grp", SimpleNamespace(
+            getgrgid=lambda gid: SimpleNamespace(gr_name=group[0], gr_mem=group[1]),
+        ))
+        monkeypatch.setattr(os, "getuid", lambda: 1000, raising=False)
+        assert secureio._own_group() == (1000 if alone else None)
 
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
     def test_reads_them_from_the_disk(self, tmp_path, monkeypatch):

@@ -736,7 +736,9 @@ def _is_deleted_cell(element: ET.Element) -> bool:
 
 
 #: What opens with a figure, a sign or a currency in front of it or not.
-_FIGURE_RE = re.compile(r"[^\w\s]{0,3}\s?\d")
+_FIGURE_RE = re.compile(
+    r"[^\w\s]{0,3}\s?[\d\u00bc-\u00be\u2150-\u215f\u2189]",
+)
 
 
 def _trimmed(text: str) -> str:

@@ -1087,7 +1087,7 @@ class TestWordKeepsWhatIsOnThePage:
     @pytest.mark.parametrize("clean", [False, True])
     @pytest.mark.parametrize("cell", [
         "\t5\t", "\t5 kg\t", "\tn/a\t", "\t\t5 kg", "5 kg\t\t", "\t-5 kg",
-        "\t\u20ac5 a head", "\t\tnone",
+        "\t\u20ac5 a head", "\t\tnone", "\t\u00bd kg", "\t\u2153 cup",
     ])
     def test_a_figure_keeps_the_empty_columns_beside_it(self, cell, clean):
         row = "".join(

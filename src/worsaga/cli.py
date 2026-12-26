@@ -3219,9 +3219,6 @@ def cmd_search_text(args: argparse.Namespace) -> None:
 
     hits = result["hits"]
     hidden_in = result.get("hits_hidden_courses") or []
-    if len(hidden_in) == 1 and (result.get("course") or {}).get("id") in hidden_in:
-        # The code is that course's alone.
-        hidden_in = []
     read_as = shown_course_code((result.get("course") or {}).get("shortname", ""))
     if course_shortname and read_as and (
         read_as.casefold() != shown_course_code(course_shortname).casefold()

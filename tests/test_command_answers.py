@@ -92,6 +92,11 @@ def test_a_course_left_under_the_same_code_is_pointed_to_by_its_id(
         assert "add --include-unenrolled to see" in err
         _, _, err = _run(search, capsys)
         assert "2 more" in err and "add --include-unenrolled to see" in err
+        # Two courses left under one code, and none taken now.
+        with TextIndexStore(demo_index_path()) as store:
+            store._conn.execute("DELETE FROM documents WHERE course_id = 203")
+        _, _, err = _run([*search, "--course", "BB202"], capsys)
+        assert "--include-unenrolled --course 202 to see" in err
 
 
 class TestGradesWithNoneToShow:
@@ -166,9 +171,13 @@ class TestGradesWithNoneToShow:
             else:
                 assert answer["error"] == SERVICE_DISABLED_MESSAGE
 
-    def test_a_gradebook_that_is_not_one_is_not_an_empty_one(self, capsys):
+    @pytest.mark.parametrize("reply", [
+        {"usergrades": None}, {}, [], None, {"usergrades": [None]},
+        {"usergrades": [{"gradeitems": None}]},
+    ])
+    def test_a_gradebook_that_is_not_one_is_not_an_empty_one(self, capsys, reply):
         client = _gradebook()
-        client.get_user_grade_items.side_effect = lambda cid: {"usergrades": None}
+        client.get_user_grade_items.side_effect = lambda cid: reply
         for command in (["grades"], ["grades", "--summary"]):
             code, out, _ = _run(["--json", *command], capsys, client)
             assert code == 1

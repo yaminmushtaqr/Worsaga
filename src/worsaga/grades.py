@@ -199,6 +199,19 @@ _REFUSALS = (
 )
 
 
+def _is_a_gradebook(payload: Any) -> bool:
+    """Whether Moodle's reply has the lists a gradebook is read from.
+
+    Empty ones are a gradebook with nothing in it. Without them there is
+    no telling, and "no grades" would be a guess.
+    """
+    users = payload.get("usergrades") if isinstance(payload, dict) else None
+    return isinstance(users, list) and all(
+        isinstance(user, dict) and isinstance(user.get("gradeitems", []), list)
+        for user in users
+    )
+
+
 def collect_grades(
     client: MoodleClient,
     course_id: int | None = None,
@@ -228,9 +241,7 @@ def collect_grades(
         shortname = str(course.get("shortname") or cid)
         try:
             payload = client.get_user_grade_items(cid)
-            if isinstance(payload, dict) and not isinstance(
-                payload.get("usergrades", []), list,
-            ):
+            if not _is_a_gradebook(payload):
                 raise MoodleResponseError(
                     "Moodle sent a gradebook Worsaga cannot read.",
                 )

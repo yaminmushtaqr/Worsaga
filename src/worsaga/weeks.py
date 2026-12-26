@@ -53,6 +53,21 @@ def classify_section(name: str) -> str:
     return "normal"
 
 
+# ── Months ───────────────────────────────────────────────────────
+
+_MONTHS = (
+    "january|february|march|april|may|june|july|august|september|october|"
+    "november|december|jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec|"
+    r"janvier|f[e\u00e9]vrier|avril|mai|juin|juillet|ao[u\u00fb]t|septembre|"
+    r"octobre|novembre|d[e\u00e9]cembre|"
+    r"januar|februar|m(?:\u00e4|ae)rz|juni|juli|oktober|dezember|okt|dez|"
+    "enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|"
+    "noviembre|diciembre|gennaio|febbraio|aprile|maggio|giugno|luglio|"
+    "settembre|ottobre|dicembre|januari|februari|maart|mei|augustus"
+)
+
+_ORDINAL = r"(?:st|nd|rd|th|er)"
+
 # ── Numbers, and what joins them ─────────────────────────────────
 
 _WORDS = (
@@ -93,7 +108,7 @@ _GAP = r"\s*(?:#|no\b\.?|number\b|[:.(\-\u2013\u2014])?\s*"
 #: but the end of the list follows: "Week 3 - 5: Trade".
 _SPACED_RANGE = (
     rf"\s+[-\u2013\u2014]\s+(?={_DIGITS}\s*(?:$|:(?!\d)|[,;()\[\]|]"
-    rf"|(?:and\b|&)\s*{_DIGITS}))"
+    rf"|(?:and\b|&)\s*{_DIGITS}(?!{_ORDINAL}?\s+(?:{_MONTHS})\b)))"
 )
 _ANY_JOIN = (
     r"(?:\s*(?:[-\u2013\u2014/&+]|,(?:\s*(?:and\b|&))?)\s*"
@@ -111,8 +126,8 @@ _LIST_JOIN = (
 
 #: And after such a range: "Week 3 - 5, 7 - 9", not "Week 3 - 5, 4 essays".
 _AFTER_RANGE_JOIN = (
-    rf"(?:{_TIGHT_JOIN}|\s*,\s*(?={_DIGITS}\s*"
-    r"(?:$|[,;:()\[\]|/&+\-\u2013\u2014]|and\b)))"
+    rf"(?:{_TIGHT_JOIN}|\u2014|\s*,\s*(?:and\s+|&\s*)?(?={_DIGITS}\s*"
+    r"(?:$|[,;:()\[\]|/&+\-\u2013\u2014]|(?:and|to|through|until|till)\b)))"
 )
 
 _RANGE_JOIN_RE = re.compile(
@@ -190,19 +205,6 @@ _LEADING_SCORE = 70
 
 # ── Dates ────────────────────────────────────────────────────────
 
-_MONTHS = (
-    "january|february|march|april|may|june|july|august|september|october|"
-    "november|december|jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec|"
-    r"janvier|f[e\u00e9]vrier|avril|mai|juin|juillet|ao[u\u00fb]t|septembre|"
-    r"octobre|novembre|d[e\u00e9]cembre|"
-    r"januar|februar|m(?:\u00e4|ae)rz|juni|juli|oktober|dezember|okt|dez|"
-    "enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|"
-    "noviembre|diciembre|gennaio|febbraio|aprile|maggio|giugno|luglio|"
-    "settembre|ottobre|dicembre|januari|februari|maart|mei|augustus"
-)
-
-_ORDINAL = r"(?:st|nd|rd|th|er)"
-
 #: A name that opens with a date, which is what Moodle calls the sections
 #: of a course laid out by dates: "10 October - 16 October", "10-16 Oct",
 #: "10-Oct", "10.10.2025", "10.10 - 16.10", or with a time, "10:00". After
@@ -241,18 +243,26 @@ _DAY_OF_MONTH_RE = re.compile(
     rf"\d{{1,2}}{_ORDINAL}?\s+(?:{_MONTHS})\b", re.IGNORECASE,
 )
 
+#: What a number at the head of a name counts, rather than numbers. The
+#: things a course is made of can be its subject too ("3 classes and
+#: objects"), so for those what follows has to say it.
+_COUNTED = (
+    r"(?:(?:x|of|or|to|more|per|percent|points|pages|words"
+    r"|(?:minute|hour|day|week|month|mark|credit)s?)\b"
+    r"|(?i:(?:thing|way|tip|step|reason|question|essay|paper|article|reading"
+    r"|chapter|video|exercise|problem|quiz|quizze|test|task|part|assignment"
+    r"|resource|file|link|slide|note|session|seminar|lecture|class|classe)s?"
+    r"(?=\s*$|\s+(?:to|due|per|for|before|after|left|remaining|available|this"
+    r"|every|each|at|only|you|we|that)\b)))"
+)
+
 #: A section numbered at the head of its name: "7. Topic", "7 - Topic", "7
 #: Topic", or "7" and nothing else. With only a space, what follows must
 #: not be what it counts: "5 things to know before you start", "10 minute
 #: quiz". "2 markets" is a topic.
 _LEADING_NUMBER_RE = re.compile(
     r"0*(\d{1,2})(?!\d)(?:\s*[.\-\u2013\u2014:)]|(?<=0\d)\s"
-    r"|\s+(?![\d\s]|(?:x|of|or|to|more|per|percent"
-    r"|(?:minute|hour|day|week|month|page|word|mark|point|credit)s?"
-    r"|things|ways|tips|steps|reasons|questions|essays|papers|articles"
-    r"|readings|chapters|videos|exercises|problems|quizzes|tests|tasks|parts"
-    r"|assignments|resources|files|links|slides|notes|sessions|seminars"
-    r"|lectures|classes)\b|[a-z]+\s+(?:per|due|left|remaining|available)\b)|\s*$)"
+    rf"|\s+(?![\d\s]|{_COUNTED})|\s*$)"
 )
 
 
