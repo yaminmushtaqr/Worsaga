@@ -88,6 +88,7 @@ should never be able to read it out of its own environment.
 from __future__ import annotations
 
 import functools
+import hashlib
 import os
 import re
 import secrets
@@ -793,8 +794,18 @@ def _folder_shares_new_files(folder: Path) -> bool:
     return False
 
 
+#: What a notice about this computer, not about a site, is recorded under.
+_THIS_COMPUTER = "this-computer"
+
+
 def _warn_if_folder_shares(database: Path) -> None:
     """Say once if SQLite's journal beside *database* will not be private.
+
+    Once for each folder, on whichever command meets it first: this is
+    asked every time a store is opened, and said every time it was on
+    every line of a session. It is recorded with the other notices that
+    are given once (:mod:`worsaga.notices`), and 'worsaga doctor' goes on
+    saying which files other accounts can read.
 
     SQLite creates the journal itself, with no access list of its own, so
     it gets what the folder passes on: in a folder Worsaga did not create
@@ -810,12 +821,18 @@ def _warn_if_folder_shares(database: Path) -> None:
             return
     except Exception:  # noqa: BLE001 - a question, never a failure
         return
-    _warn_unprotected(
+    from worsaga.notices import give_once
+
+    folder = os.path.normcase(os.path.abspath(database.parent))
+    about = "shared_folder_" + hashlib.sha256(
+        folder.encode("utf-8", "surrogatepass"),
+    ).hexdigest()[:16]
+    give_once(_THIS_COMPUTER, about, lambda _stream: _warn_unprotected(
         database,
         "SQLite creates the journal it keeps beside a database there itself, "
         "with only what the folder passes on, which lets other accounts in",
         directory=False,
-    )
+    ))
 
 
 def _report_access_problem(path: Path, problem: str, *, directory: bool) -> None:
@@ -1226,6 +1243,108 @@ def private_to_this_account(path: str | Path) -> bool | None:
         return False
 
 
+def others_can_read(path: str | Path) -> bool | None:
+    """Whether an account besides this one is allowed to read *path*.
+
+    The administrators and the system are not counted: nothing here keeps
+    a file from them. None where it cannot be told, so that nobody is
+    warned about, or reassured by, an answer nothing was read for.
+    """
+    target = Path(path)
+    if not _ON_WINDOWS:
+        try:
+            whole = target.resolve(strict=True)
+            steps = [(whole.stat(), 0o4)]
+            steps += [(folder.stat(), 0o1) for folder in whole.parents]
+            return _open_to_others([
+                (found.st_gid, found.st_mode, needed) for found, needed in steps
+            ], alone_in=_own_group())
+        except (OSError, RuntimeError):
+            return None
+    try:
+        text = _dacl_text(target)
+        parsed = _dacl_entries(text) if text and text.startswith("D:") else None
+        if parsed is None:
+            return None
+        allowed = {
+            *_ALWAYS_ALLOWED_SIDS, *_PASSED_ON_TO_THE_CREATOR, _account_sid(),
+        }
+        return any(
+            kind == "A" and _grants_reading(rights)
+            # An inherit-only entry is for what a folder will hold.
+            and "IO" not in [flags[at:at + 2] for at in range(0, len(flags), 2)]
+            and _numeric_sid(account) not in allowed
+            for kind, flags, rights, account in parsed[1]
+        )
+    except Exception:  # noqa: BLE001 - a question, never a failure
+        return None
+
+
+def _own_group() -> int | None:
+    """The group made for this account alone, as many Linux systems do."""
+    try:
+        import grp
+        import pwd
+
+        account = pwd.getpwuid(os.getuid())
+        group = grp.getgrgid(account.pw_gid)
+        if group.gr_name != account.pw_name or (
+            set(group.gr_mem) - {account.pw_name}
+        ):
+            return None
+        # Somebody else can have it as their first group, which its own
+        # list of members does not say. Where the accounts cannot be
+        # listed, not even this one, nobody can say it has the group to
+        # itself.
+        first = {
+            other.pw_uid for other in pwd.getpwall()
+            if other.pw_gid == account.pw_gid
+        }
+    except (ImportError, KeyError, OSError):
+        return None
+    return account.pw_gid if first == {account.pw_uid} else None
+
+
+def _open_to_others(
+    steps: list[tuple[int, int, int]], *, alone_in: int | None = None,
+) -> bool:
+    """Whether somebody else can take every one of *steps* to a file.
+
+    A step is the group and the mode of the file or of a folder above it,
+    and the permission it takes: to read the one, to enter the others. An
+    account goes by a group's permissions where it is in the group and by
+    everybody's where it is not, and which groups the other accounts are
+    in is not known. So for each group both are tried, for all the steps
+    that belong to it at once. *alone_in* is a group with nobody else in
+    it.
+    """
+    def passes(group: int, shift: int) -> bool:
+        return all(
+            mode >> shift & needed for owner, mode, needed in steps
+            if owner == group
+        )
+
+    return all(
+        passes(group, 0) or (group != alone_in and passes(group, 3))
+        for group in {group for group, _mode, _needed in steps}
+    )
+
+
+def _grants_reading(rights: str) -> bool:
+    """Whether an access entry's *rights* include reading a file's data.
+
+    Written as a number, "0x1200a9", or as two-letter names run together.
+    "FA", full access, is one of the names and not the number 0xFA.
+    """
+    if rights[:2].lower() == "0x":
+        try:
+            return bool(int(rights, 16) & (0x1 | _GENERIC_READ | 0x10000000))
+        except ValueError:
+            return False
+    named = {rights[at:at + 2] for at in range(0, len(rights), 2)}
+    return bool(named & {"FA", "FR", "GA", "GR", "CC"})
+
+
 __all__ = [
     "PRIVATE_DIR_MODE",
     "PRIVATE_FILE_MODE",
@@ -1236,6 +1355,7 @@ __all__ = [
     "ensure_private_file",
     "open_new_private_file",
     "open_private_temp",
+    "others_can_read",
     "prepare_private_destination",
     "private_to_this_account",
     "write_private_file",

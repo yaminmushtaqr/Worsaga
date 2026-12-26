@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from worsaga import autosync, config, purge, synclock, syncstate
+from worsaga import autosync, config, notices, purge, synclock, syncstate
 from worsaga import cache as cache_module
 from worsaga.cache import CacheStore, default_cache_path
 from worsaga.cli import main
@@ -1728,7 +1728,9 @@ class TestAJournalInASharedFolder:
         _fill_cache(SITE, MINE, 1)
         theirs = _fill_cache(SITE, THEIRS, 1)
         # Said once a process, and the seeding above said it already.
+        # And once for a folder, which is recorded.
         secureio._reported_access_problems.clear()
+        notices.notices_path().unlink()
         capsys.readouterr()
 
         code, out, err = _run(["--json", "purge", "--cache", "--yes"], capsys)

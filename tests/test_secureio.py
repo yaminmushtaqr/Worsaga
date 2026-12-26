@@ -13,6 +13,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
@@ -454,6 +455,44 @@ def _this_user():
     return sid
 
 
+@functools.lru_cache(maxsize=None)
+def _account_named(alias):
+    """The number behind an SDDL abbreviation, asked of Windows directly.
+
+    Windows writes some accounts by abbreviation and not by number. The
+    built-in Administrator is ``LA`` whatever it has been renamed to, and
+    a suite run from that account, as hosted build machines do, meets it
+    in every list this account is on. Its number differs from machine to
+    machine, so it cannot be one of :data:`_WELL_KNOWN`. Not taken from
+    the module under test, for the reason :func:`_this_user` gives.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32.ConvertStringSidToSidW.argtypes = (
+        wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p),
+    )
+    advapi32.ConvertSidToStringSidW.argtypes = (
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+    )
+    kernel32.LocalFree.argtypes = (ctypes.c_void_p,)
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    sid, text = ctypes.c_void_p(), ctypes.c_void_p()
+    assert advapi32.ConvertStringSidToSidW(alias, ctypes.byref(sid)), (
+        f"account not understood: {alias}"
+    )
+    try:
+        assert advapi32.ConvertSidToStringSidW(sid, ctypes.byref(text)), alias
+        try:
+            return ctypes.wstring_at(text.value)
+        finally:
+            kernel32.LocalFree(text)
+    finally:
+        kernel32.LocalFree(sid)
+
+
 def _read_list(text):
     """``(flags, [(type, flags, rights, account number)])`` from SDDL text.
 
@@ -471,8 +510,7 @@ def _read_list(text):
         )
         account = fields[5]
         if not account.startswith("S-"):
-            assert account in _WELL_KNOWN, f"account not understood: {account}"
-            account = _WELL_KNOWN[account]
+            account = _WELL_KNOWN.get(account) or _account_named(account)
         entries.append((fields[0], fields[1], fields[2], account))
     return whole.group(1), entries
 
@@ -510,6 +548,13 @@ def _make_permissive(folder):
 @windows_only
 class TestWindowsAccessLists:
     """Real access lists on a real NTFS volume: the suite's own tmp_path."""
+
+    def test_the_reader_knows_the_built_in_administrator(self):
+        """Written ``LA``, never by number: a hosted build runs as it."""
+        _, [(_, _, _, account)] = _read_list("D:P(A;;FA;;;LA)")
+        assert re.fullmatch(r"S-1-5-21-\d+-\d+-\d+-500", account)
+        with pytest.raises(AssertionError, match="not understood"):
+            _read_list("D:P(A;;FA;;;QQ)")
 
     def test_a_written_file_is_private_to_this_account(self, tmp_path):
         dest = write_private_file(tmp_path / "config.json", "x")
@@ -912,6 +957,44 @@ class TestSQLitesOwnFiles:
         assert private_to_this_account(database) is True
         assert self._journal_is_private(database) is False
 
+        # Nor by the next command, which is another process.
+        secureio._reported_access_problems.clear()
+        ensure_private_file(shared / "cache.db")
+        assert capsys.readouterr().err == ""
+        # Another folder is another warning.
+        ensure_private_file(_make_permissive(tmp_path / "other") / "cache.db")
+        assert "'" + str(tmp_path / "other") + "'" in capsys.readouterr().err
+
+    def test_who_can_read_a_file_is_told(self, tmp_path):
+        shared = _make_permissive(tmp_path / "shared")
+        loose = shared / "config.json"
+        loose.write_text("{}", encoding="utf-8")
+        assert secureio.others_can_read(loose) is True
+        assert secureio.others_can_read(
+            ensure_private_file(shared / "cache.db"),
+        ) is False
+        assert secureio.others_can_read(shared / "missing") is None
+
+    def test_said_to_nobody_it_is_still_owed(self, tmp_path, monkeypatch, capsys):
+        from worsaga import notices
+
+        monkeypatch.setattr(secureio, "_folder_shares_new_files", lambda folder: True)
+        monkeypatch.setattr(secureio, "_no_permissions_here", lambda path: None)
+        with monkeypatch.context() as nobody:
+            nobody.setattr("sys.stderr", notices.DISCARDED_STREAM)
+            secureio._warn_if_folder_shares(tmp_path / "cache.db")
+        # Nor is it recorded over what another process is writing.
+        with monkeypatch.context() as contended:
+            contended.setattr(notices.SyncLock, "acquire", lambda self: False)
+            secureio._warn_if_folder_shares(tmp_path / "cache.db")
+        assert "lets other accounts in" in " ".join(capsys.readouterr().err.split())
+        secureio._reported_access_problems.clear()
+        secureio._warn_if_folder_shares(tmp_path / "cache.db")
+        assert "lets other accounts in" in " ".join(capsys.readouterr().err.split())
+        secureio._reported_access_problems.clear()
+        secureio._warn_if_folder_shares(tmp_path / "cache.db")
+        assert capsys.readouterr().err == ""
+
     def test_a_folder_that_passes_on_nothing_more_is_not_said(
         self, tmp_path, capsys,
     ):
@@ -1008,3 +1091,103 @@ class TestTheWarningIsOncePerFolder:
         path.write_text("x")
 
         assert private_to_this_account(path) is None
+
+
+class TestTheRightsOfAnAccessEntry:
+    @pytest.mark.parametrize(("rights", "reads"), [
+        # The two-letter names that are also numbers in base 16.
+        ("FA", True), ("CC", True), ("DC", False), ("CCDCLC", True),
+        ("FR", True), ("GA", True), ("GR", True), ("FW", False), ("FX", False),
+        ("0x1200a9", True), ("0x1f01ff", True), ("0x100116", False),
+        ("0x80000000", True), ("0x10000000", True), ("0x", False),
+    ])
+    def test_reading_is_among_them(self, rights, reads):
+        assert secureio._grants_reading(rights) is reads
+
+    def test_full_control_for_everybody_is_told(self, monkeypatch):
+        monkeypatch.setattr(secureio, "_ON_WINDOWS", True)
+        monkeypatch.setattr(secureio, "_account_sid", lambda: "S-1-5-21-1-2-3-4")
+        monkeypatch.setattr(
+            secureio, "_dacl_text",
+            lambda path: "D:(A;ID;FA;;;S-1-5-21-1-2-3-4)(A;ID;FA;;;S-1-5-32-545)",
+        )
+        assert secureio.others_can_read("x") is True
+
+
+class TestWhoCanReadAFileOnPosix:
+    MINE, STAFF = 1000, 50
+
+    @pytest.mark.parametrize(("file", "folders", "expected"), [
+        ((MINE, 0o644), [(MINE, 0o755), (0, 0o755)], True),
+        ((MINE, 0o600), [(MINE, 0o755), (0, 0o755)], False),
+        ((STAFF, 0o640), [(STAFF, 0o750), (0, 0o755)], True),
+        ((STAFF, 0o640), [(STAFF, 0o705), (0, 0o755)], False),
+        # One group: in it the file is shut, outside it the folder is.
+        ((STAFF, 0o604), [(STAFF, 0o750), (0, 0o755)], False),
+        # Two: let in by the folder's, a stranger to the file's.
+        ((MINE, 0o604), [(STAFF, 0o750), (0, 0o755)], True),
+        # Open to all, below a folder nobody else can enter.
+        ((MINE, 0o644), [(MINE, 0o700), (0, 0o755)], False),
+        ((MINE, 0o644), [(MINE, 0o755), (MINE, 0o700), (0, 0o755)], False),
+        # A home folder for a group with nobody else in it.
+        ((MINE, 0o644), [(MINE, 0o750), (0, 0o755)], False),
+        ((MINE, 0o640), [(0, 0o755)], False),
+    ])
+    def test_goes_by_the_file_and_every_folder_above_it(
+        self, file, folders, expected,
+    ):
+        steps = [(*file, 0o4), *((*folder, 0o1) for folder in folders)]
+        assert secureio._open_to_others(steps, alone_in=self.MINE) is expected
+
+    @pytest.mark.parametrize(("group", "accounts", "alone"), [
+        (("alice", []), [("alice", 1000, 1000)], True),
+        (("alice", ["alice"]), [("alice", 1000, 1000), ("bob", 1001, 1001)], True),
+        (("alice", ["bob"]), [("alice", 1000, 1000)], False),
+        (("staff", []), [("alice", 1000, 1000)], False),
+        # Bob's first group is Alice's, which the group does not list.
+        (("alice", []), [("alice", 1000, 1000), ("bob", 1001, 1000)], False),
+        # The accounts cannot be listed.
+        (("alice", []), [], False),
+        (("alice", []), None, False),
+        # And need not be, for a group that is plainly shared.
+        (("staff", []), None, False),
+    ])
+    def test_whose_group_it_is(self, monkeypatch, group, accounts, alone):
+        def _account(name, uid, gid):
+            return SimpleNamespace(pw_name=name, pw_uid=uid, pw_gid=gid)
+
+        def _everybody():
+            if accounts is None:
+                raise OSError("no listing")
+            return [_account(*account) for account in accounts]
+
+        monkeypatch.setitem(sys.modules, "pwd", SimpleNamespace(
+            getpwuid=lambda uid: _account("alice", 1000, 1000),
+            getpwall=_everybody,
+        ))
+        monkeypatch.setitem(sys.modules, "grp", SimpleNamespace(
+            getgrgid=lambda gid: SimpleNamespace(gr_name=group[0], gr_mem=group[1]),
+        ))
+        monkeypatch.setattr(os, "getuid", lambda: 1000, raising=False)
+        assert secureio._own_group() == (1000 if alone else None)
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+    def test_reads_them_from_the_disk(self, tmp_path, monkeypatch):
+        folder = tmp_path / "folder"
+        folder.mkdir()
+        file = folder / "config.json"
+        file.write_text("{}", encoding="utf-8")
+        folder.chmod(0o750)
+        file.chmod(0o640)
+        seen = []
+        monkeypatch.setattr(
+            secureio, "_open_to_others",
+            lambda steps, alone_in: seen.append(steps) or True,
+        )
+        assert secureio.others_can_read(file) is True
+        [steps] = seen
+        assert [(m & 0o777, needed) for _, m, needed in steps[:2]] == [
+            (0o640, 0o4), (0o750, 0o1),
+        ]
+        assert len(steps) == len(file.resolve().parents) + 1
+        assert secureio.others_can_read(folder / "missing") is None

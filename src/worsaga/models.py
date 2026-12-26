@@ -164,7 +164,7 @@ def course_record(course: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": as_int(course.get("id"), 0),
         "shortname": shown_course_code(course.get("shortname")),
-        "fullname": plain_text(course.get("fullname")),
+        "fullname": clean_text(course.get("fullname")),
         "category": as_int(course.get("category")),
         "start_at": as_int(course.get("startdate")),
         "end_at": as_int(course.get("enddate")),

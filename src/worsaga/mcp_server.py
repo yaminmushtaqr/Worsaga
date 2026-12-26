@@ -202,6 +202,7 @@ from worsaga.materials import (
     download_material as _download_material,
     extract_material_content as _extract_material_content,
     extraction_file_name,
+    quoted_query,
     get_section_materials,
     listed_file_name,
     material_display_name,
@@ -210,7 +211,7 @@ from worsaga.materials import (
     select_material as _select_material,
     strip_file_urls,
 )
-from worsaga.models import as_int, course_record, plain_text
+from worsaga.models import as_int, clean_text, course_record
 from worsaga.output import truncate_cell
 from worsaga.sections import (
     WeekNotFoundError,
@@ -451,6 +452,13 @@ ERROR_CODES = (
     "assignment_not_found",  # assignment id does not exist / not accessible
     "forum_not_found",      # forum id is not one of the course's forums
     "week_not_found",       # week query matched no section
+    # download_material / extract_material: the week has a section with no
+    # files in it, nothing in it is called what was asked for (or index is
+    # past the end), or several files are and none was picked. The last
+    # two come with the ``candidates`` there were.
+    "no_materials",
+    "material_not_found",
+    "material_ambiguous",
     # sync_now or get_changes was given a category name that is not one.
     # That includes a category this server's capability profile does not
     # include: a withheld category is not offered, exactly as a withheld
@@ -1432,7 +1440,7 @@ def _course_ambiguous(exc: CourseAmbiguousError) -> dict[str, Any]:
         {
             "id": as_int(course.get("id"), 0),
             "shortname": shown_course_code(course.get("shortname")),
-            "fullname": plain_text(course.get("fullname")),
+            "fullname": clean_text(course.get("fullname")),
         }
         for course in exc.candidates
     ]
@@ -2139,11 +2147,9 @@ def get_week_materials(
     except CourseNotFoundError as exc:
         return _course_not_found(exc)
     if not sections_matching_week(sections, week):
-        return {
-            "error": week_not_found_message(week, resolved),
-            "error_code": "week_not_found",
-            "available_sections": section_names(sections),
-        }
+        return _week_not_found(
+            week_not_found_message(week, resolved), section_names(sections),
+        )
     return strip_file_urls(
         get_section_materials(sections, resolved, week, base_url=client.base_url)
     )
@@ -2225,11 +2231,7 @@ def get_weekly_summary(course_id: int | str, week: str) -> dict[str, Any]:
     except CourseNotFoundError as exc:
         return _course_not_found(exc)
     except WeekNotFoundError as exc:
-        return {
-            "error": str(exc),
-            "error_code": "week_not_found",
-            "available_sections": exc.available_sections,
-        }
+        return _week_not_found(str(exc), exc.available_sections)
     result["formatted"] = format_bullets(result["bullets"])
     return result
 
@@ -2265,8 +2267,12 @@ def download_material(
     is available, then call this tool with ``match`` or ``index`` to
     fetch a specific file.
 
-    If multiple materials match, returns a structured error with a
-    candidate list so the caller can refine with *match* or *index*.
+    If multiple materials match, returns a structured error
+    (``material_ambiguous``) with a candidate list so the caller can
+    refine with *match* or *index*. ``material_not_found`` means nothing
+    there matched, ``no_materials`` that the week's section has no files,
+    and ``week_not_found`` that no section is that week; the last comes
+    with ``available_sections``.
 
     The result's ``local_path`` is the saved file's absolute path on this
     machine, because an agent working here has to be able to open it. It
@@ -2406,13 +2412,18 @@ def _select_week_material(
         sections = client.get_course_contents(course_id)
     except CourseNotFoundError as exc:
         return _course_not_found(exc)
+    if not sections_matching_week(sections, week):
+        return _week_not_found(
+            week_not_found_message(week, course_id), section_names(sections),
+        )
     materials = get_section_materials(
         sections, course_id, week, base_url=client.base_url,
     )
 
     if not materials:
         return {
-            "error": f"No materials found for week '{week}'.",
+            "error": f"No materials found for week '{quoted_query(week)}'.",
+            "error_code": "no_materials",
             "candidates": [],
         }
 
@@ -2435,7 +2446,33 @@ def _select_week_material(
                 f"{len(candidates)} materials match. Pass index to select "
                 "one, or match to narrow them."
             )
-        return _bounded_candidates({"error": said, "candidates": candidates})
+        return _bounded_candidates({
+            "error": said, "error_code": exc.code, "candidates": candidates,
+        })
+
+
+#: How much of an answer the names of a course's sections may take. A
+#: course of a year's weeks, with long names, fits.
+_MAX_SECTION_NAMES_CHARS = 20_000
+
+
+def _week_not_found(message: str, names: list[str]) -> dict[str, Any]:
+    """Return the ``week_not_found`` answer with the sections there are."""
+    listed: list[str] = []
+    room = _MAX_SECTION_NAMES_CHARS
+    for name in names:
+        room -= _size_as_sent(name)
+        if room < 0:
+            break
+        listed.append(name)
+    answer: dict[str, Any] = {
+        "error": message,
+        "error_code": "week_not_found",
+        "available_sections": listed,
+    }
+    if len(listed) < len(names):
+        answer["sections_omitted"] = len(names) - len(listed)
+    return answer
 
 
 def _size_as_sent(value: Any) -> int:
@@ -2625,8 +2662,10 @@ def extract_material(
     content — figure captions, learning objectives, references. Pages
     dominated by images are flagged rather than silently empty.
 
-    If multiple materials match, returns a structured error with a
-    candidate list so the caller can refine with *match* or *index*. The
+    If multiple materials match, returns a structured error
+    (``material_ambiguous``) with a candidate list so the caller can
+    refine with *match* or *index*. A week or a file that is not there is
+    answered as ``download_material()`` answers it. The candidate
     list is bounded like a result: past the bound, the first candidates
     are listed and ``candidates_omitted`` counts the rest. An
     unknown course name returns ``{"error", "error_code":
@@ -3111,7 +3150,9 @@ def get_changes(
         returns ``{"error", "error_code": "invalid_categories"}`` listing
         the valid ones.
     limit : int
-        Most events to return (default and maximum 500).
+        Most events to return, newest first (default and maximum 500). A
+        result holding exactly this many may have been cut short: ask again
+        with a shorter window or one category.
     """
     visible = visible_change_categories()
     wanted = str(category or "").strip().lower()
@@ -3201,7 +3242,8 @@ def build_search_index(
     read, and takes nothing from this build; ``write_refused`` is
     ``true``, and normally no request was made, because the index is
     looked at first), ``unverified_account`` (no Moodle account could be
-    verified), or ``fetch_failed`` (the course list, or every course's
+    verified), ``week_not_found`` (no course that was read has a section
+    for *week*), or ``fetch_failed`` (the course list, or every course's
     contents, could not be fetched - the same outcome whether or not a
     course was named). A ``fetch_failed`` result adds ``failure_class``
     - ``auth``, ``network``, ``rate_limited``, ``service_disabled`` or
@@ -3327,9 +3369,11 @@ def search_text(
     returns the best-matching pages — each hit carries course, section,
     file, 1-based ``page``, a bracket-highlighted ``snippet``, and a
     relevance ``score`` (higher is better). The ``index`` stats in the
-    result distinguish "no match" from "nothing indexed yet". In the
-    latter case run ``build_search_index()`` if you have it; if you do
-    not, say that the index is empty and that the user can build it with
+    result distinguish "no match" from "nothing indexed yet", and
+    ``course_indexed`` is ``false`` when nothing of the course asked
+    about is in the index. In either of those cases run
+    ``build_search_index()`` if you have it; if you do not, say that the
+    index is empty and that the user can build it with
     ``worsaga index`` or by enabling the ``index`` capability.
 
     A search adds nothing to the index, but opening it can write to
@@ -3351,7 +3395,8 @@ def search_text(
         (exact match or an unambiguous prefix); ``0`` or ``null`` = all
         courses. A
         numeric id filters the local index directly and keeps this tool
-        offline; an id that was never indexed simply yields no hits. A
+        offline; an id that was never indexed yields no hits and
+        ``course_indexed: false``. A
         short-code has to be matched against your enrolled courses, which
         is the one case that contacts Moodle: an unknown name then returns
         ``course_not_found`` and an ambiguous prefix ``course_ambiguous``
@@ -3461,11 +3506,7 @@ def export_study_pack(
     except CourseNotFoundError as exc:
         return _course_not_found(exc)
     except WeekNotFoundError as exc:
-        return {
-            "error": str(exc),
-            "error_code": "week_not_found",
-            "available_sections": exc.available_sections,
-        }
+        return _week_not_found(str(exc), exc.available_sections)
     except DownloadError as exc:
         return {"error": str(exc), "error_code": exc.code}
     except RuntimeError as exc:

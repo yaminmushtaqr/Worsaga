@@ -1273,6 +1273,26 @@ class TestCliSurface:
         # Render-before-separator: a failed render emits nothing at all.
         assert "---" not in captured.out
         assert "PyYAML" in captured.err
+        assert "Traceback" not in captured.err
+
+    def test_a_failure_after_the_first_cycle_is_not_put_in_the_stream(
+        self, capsys,
+    ):
+        from worsaga.watch import run_watch
+
+        def _then_fails(*args, **kwargs):
+            run_watch(*args, **{**kwargs, "max_cycles": 1})
+            raise ValueError("the configured site changed")
+
+        with patch("worsaga.cli.run_watch", side_effect=_then_fails):
+            with pytest.raises(SystemExit) as exc:
+                main(["--demo", "--json", "watch", "--cycles", "2",
+                      "--no-notify"])
+        assert exc.value.code == 1
+        captured = capsys.readouterr()
+        [line] = captured.out.splitlines()
+        assert json.loads(line)["cycle"] == 1
+        assert "the configured site changed" in captured.err
 
     def test_watch_zero_cycles_cli(self, capsys):
         main(["--demo", "watch", "--cycles", "0", "--no-notify"])

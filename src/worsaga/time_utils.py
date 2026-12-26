@@ -23,6 +23,7 @@ def timestamp_to_display(
     ts: int | float | None,
     *,
     tz: timezone | None = None,
+    now: int | float | None = None,
 ) -> str:
     """Return a compact display string in the system local timezone.
 
@@ -31,6 +32,10 @@ def timestamp_to_display(
     Machine-readable output keeps UTC ISO-8601 via
     :func:`timestamp_to_iso`. Pass ``tz`` to override the zone (tests
     pass ``timezone.utc`` for determinism).
+
+    The year is given when it is not this year, as it is for *now* in
+    that zone: a deadline of last October otherwise reads as one of this
+    October.
     """
     if not ts:
         return ""
@@ -44,7 +49,12 @@ def timestamp_to_display(
         sign = "+" if total >= 0 else "-"
         hours, minutes = divmod(abs(total) // 60, 60)
         label = f"UTC{sign}{hours:02d}:{minutes:02d}"
-    return f"{dt.strftime('%b %d %H:%M')} {label}"
+    today = datetime.fromtimestamp(
+        time.time() if now is None else now, tz=timezone.utc,
+    )
+    today = today.astimezone(tz) if tz is not None else today.astimezone()
+    year = "" if dt.year == today.year else f" {dt.year}"
+    return f"{dt.strftime('%b %d')}{year} {dt.strftime('%H:%M')} {label}"
 
 
 def calculate_days_left(ts: int | float | None, *, now: int | float | None = None) -> int | None:

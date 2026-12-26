@@ -89,6 +89,27 @@ def test_normalize_assignment_no_due_date_is_not_overdue():
     assert record["overdue"] is False
 
 
+@pytest.mark.parametrize(("own", "group", "submitted", "status"), [
+    # Another member handed the group's work in.
+    ("new", "submitted", True, "submitted"),
+    # Nobody has.
+    ("new", "new", False, "missing"),
+    # This member has done their part, and the group waits for the rest.
+    ("submitted", "draft", True, "submitted"),
+    (None, "submitted", True, "submitted"),
+])
+def test_a_groups_submission_is_every_members(own, group, submitted, status):
+    attempt = {"teamsubmission": {"status": group}}
+    if own is not None:
+        attempt["submission"] = {"status": own}
+    record = normalize_assignment(
+        _assignment(duedate=1000), course_id=1, course_shortname="CS210",
+        status_payload={"lastattempt": attempt}, now=2000,
+    )
+    assert record["submitted"] is submitted
+    assert record["status"] == status
+
+
 def test_normalize_assignments_handles_missing_keys():
     records = normalize_assignments(
         {"courses": [{"id": 1, "assignments": [{"id": 1, "name": "A"}]}]},

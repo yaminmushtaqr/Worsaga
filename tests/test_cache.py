@@ -1771,6 +1771,62 @@ class TestRowKeysAreSanitized:
         assert items[clean]["fingerprint"] == "new-fp"
         assert set(items) == {clean, "plain"}
 
+    LINK = "55:https://moodle.example.com/pluginfile.php/9/mod_resource/content/{}/{}"
+
+    def test_the_row_seen_last_wins_whichever_key_it_is_under(self, tmp_path):
+        # An older installation synced after this one had, and filed the
+        # file by its revision again: the row under today's key is stale.
+        with CacheStore(tmp_path / "cache.db") as store:
+            for revision, fingerprint, now in (
+                (1, "oldest", 1), ("-", "older", 2), (2, "newest", 3),
+            ):
+                store.upsert_item(
+                    self.SCOPE, "files", self.LINK.format(revision, "a.pdf"),
+                    fingerprint, {}, now=now,
+                )
+            assert store.scrub_keys(self.SCOPE) == 2
+            items = store.get_items(self.SCOPE, "files")
+        assert {key: row["fingerprint"] for key, row in items.items()} == {
+            self.LINK.format("-", "a.pdf"): "newest",
+        }
+
+    @pytest.mark.parametrize(
+        "name", ["lexer_token=int.pdf", "0123456789abcdef" * 2 + ".pdf"],
+    )
+    def test_a_key_that_needs_a_digest_moves_to_the_one_built_today(self, name):
+        from worsaga.cache import (
+            current_file_key,
+            sanitize_key,
+            without_link_revision,
+        )
+
+        stored = self.LINK.format(7, name)
+        built = sanitize_key(without_link_revision(stored))
+        assert built != without_link_revision(stored)
+        assert current_file_key(stored) == built
+        assert current_file_key(built) == built
+
+    def test_a_full_change_history_is_moved_in_one_pass(self, tmp_path):
+        with CacheStore(tmp_path / "cache.db") as store:
+            store._conn.executemany(
+                "INSERT INTO changes (site, category, item_key, kind, detail,"
+                " detected_at) VALUES (?, 'files', ?, 'new_file', '{}', 1)",
+                [
+                    (self.SCOPE, self.LINK.format(3, f"{n % 1500}.pdf"))
+                    for n in range(3000)
+                ],
+            )
+            statements = []
+            store._conn.set_trace_callback(statements.append)
+            assert store.scrub_keys(self.SCOPE) == 1500
+            store._conn.set_trace_callback(None)
+            by_key = [s for s in statements if s.startswith("UPDATE changes")]
+            assert all("rowid = " in s for s in by_key) and len(by_key) == 3000
+            keys = {row[0] for row in store._conn.execute(
+                "SELECT item_key FROM changes",
+            )}
+        assert self.LINK.format("-", "7.pdf") in keys and len(keys) == 1500
+
     def test_a_key_sqlite_cannot_bind_is_made_storable(self, tmp_path):
         """A lone surrogate, which JSON decodes and SQLite refuses."""
         from worsaga.cache import sanitize_key

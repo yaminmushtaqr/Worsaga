@@ -125,7 +125,12 @@ from worsaga.principal import (
     scope_principal,
     scopes_for_origin,
 )
-from worsaga.redact import REDACTED, decoded_readings, redact_text
+from worsaga.redact import (
+    MAX_SERVER_TEXT_CHARS,
+    REDACTED,
+    decoded_readings,
+    redact_text,
+)
 from worsaga.secureio import (
     SecureWriteError,
     _refuse_unsafe_destination,
@@ -1075,6 +1080,100 @@ def _key_text(text: str) -> str:
     ):
         return REDACTED
     return cleaned
+
+
+#: The number Moodle puts in the link of a file it serves for one of these
+#: activities: a count of how often the activity was saved, not part of
+#: where the file is. Only these four. In another activity's link the same
+#: place holds the id of an entry, and two entries are two files.
+_LINK_REVISION_RE = re.compile(
+    r"(pluginfile\.php(?:\?(?:[^&|]*&)*?file=)?(/|%2F)\d+\2"
+    r"mod_(?:resource|folder|page|imscp)\2content\2)\d+(?=\2)",
+    re.IGNORECASE,
+)
+
+
+def without_link_revision(text: str) -> str:
+    """Return a file's link, or a key built from one, without its revision.
+
+    A teacher who opens a file activity and saves it again raises the
+    number, and every link in it changes with nothing else about the file.
+    Kept in the key, it made the file a new one: announced as added,
+    fetched and indexed again, and a file that really was replaced was
+    announced as new instead of updated.
+    """
+    return _LINK_REVISION_RE.sub(r"\g<1>-", text)
+
+
+#: The parameters whose value is a Moodle credential: the two its file
+#: links take, and the two its own pages put in links.
+_LINK_CREDENTIAL_NAMES = frozenset({"token", "wstoken", "access_token", "sesskey"})
+
+#: Where the link starts in a file's key, which is made of ids, a name, the
+#: folder and the link: at one of the two scripts Moodle serves files by,
+#: or behind the empty name of an entry that is only a link.
+_LINK_IN_KEY_RE = re.compile(
+    r"(?:pluginfile|draftfile)\.php(?=[/?])|(?<=\d::)", re.IGNORECASE,
+)
+
+
+def names_a_credential(name: str) -> bool:
+    """Whether a parameter called *name* is one of Moodle's credentials.
+
+    One of :data:`_LINK_CREDENTIAL_NAMES` exactly, in any case. Not "any name
+    ending in ``token``", which this once was: ``pageToken`` and
+    ``nextToken`` are how a paginated link says which page it is, so two
+    different links lost what told them apart, got one key, and the
+    second was dropped from the listing. Every other parameter is part
+    of the link. If its value is a credential all the same, that is
+    struck where the key is printed and where it is stored, like any
+    other text.
+
+    The name is read at every depth of percent-encoding, because
+    ``%74oken`` is the same parameter to whoever receives it. One still
+    changing when the reader stops, or too long to be read at all, is
+    counted as a credential: nothing can be said for it.
+    """
+    if len(name) > MAX_SERVER_TEXT_CHARS:
+        return True
+    readings, settled = decoded_readings(name, plus=True)
+    return not settled or any(
+        reading.strip().lower() in _LINK_CREDENTIAL_NAMES for reading in readings
+    )
+
+
+def _without_link_credentials(key: str) -> str:
+    """Return a file's key without the credential parameters of its link.
+
+    Left out by the same rule as when a key is built
+    (:mod:`worsaga.materials`). 0.8.2 knew two of the four names, and only
+    spelt out.
+    """
+    starts = [found.start() for found in _LINK_IN_KEY_RE.finditer(key)]
+    if not starts:
+        return key
+    at = starts[-1]
+    path, asked, query = key[at:].partition("?")
+    if not asked:
+        return key
+    kept = [
+        part for part in query.split("&")
+        if not names_a_credential(part.partition("=")[0])
+    ]
+    return key[:at] + path + ("?" + "&".join(kept) if kept else "")
+
+
+def current_file_key(key: Any) -> str:
+    """Return the key a stored file is filed under by this version.
+
+    For the passes that move rows an earlier Worsaga wrote. A key built
+    now has no revision in it (:mod:`worsaga.materials`), so this is
+    :func:`sanitize_key` for every one of those. The revision goes first,
+    as it does there: the digest in a key that had to be cleaned is taken
+    over what is left, and taken over the revision too it named a file no
+    listing has.
+    """
+    return sanitize_key(_without_link_credentials(without_link_revision(str(key))))
 
 
 def sanitize_key(key: Any) -> str:
@@ -2916,9 +3015,12 @@ class CacheStore:
 
     @_mutates
     def scrub_keys(self, scope: str) -> int:
-        """Re-key the rows under *scope* whose key carries a credential.
+        """Move the rows under *scope* to the key they are written by now.
 
-        Returns how many keys were rewritten. Writing a key now passes it
+        Returns how many keys were rewritten. Two things an earlier
+        Worsaga left in a key are taken out: a credential, and the
+        revision number in a file's link (:func:`without_link_revision`).
+        Writing a key now passes it
         through :func:`sanitize_key`, but a row an earlier Worsaga stored
         is still under whatever its key held, and the next sync — which
         looks the item up by its sanitized key — would not find it: the
@@ -2929,36 +3031,59 @@ class CacheStore:
 
         Every key is read and nearly none is touched: a key that holds
         nothing is byte-identical after sanitizing and is skipped, which
-        is every key in an ordinary cache. Two stored keys can no longer
-        land on one clean key — each carries its own digest — so the only
-        collision left is a row already written under the clean key, by a
-        sync that ran before this did. That row is the newer one and
-        wins, as in :meth:`_move_scope`.
+        is every key in an ordinary cache. Several rows can belong under
+        one key: a file saved again left a row for each revision, and an
+        older installation that syncs in between adds its own. The one
+        seen last is the one that stays, whichever key it is under.
         """
-        rows = self._conn.execute(
+        def current(category: str, stored: str) -> str:
+            return (
+                current_file_key(stored) if category == "files"
+                else sanitize_key(stored)
+            )
+
+        moved: set[tuple[str, str]] = set()
+        taken: set[tuple[str, str]] = set()
+        stale: list[tuple[str, str, str]] = []
+        renamed: list[tuple[str, str, str, str]] = []
+        for category, stored in self._conn.execute(
             "SELECT category, item_key FROM items WHERE site = ?"
-            " UNION SELECT category, item_key FROM changes WHERE site = ?",
-            (scope, scope),
-        ).fetchall()
-        rewritten = 0
-        for category, stored in rows:
-            clean = sanitize_key(stored)
-            if clean == stored:
+            " ORDER BY last_seen_at DESC, updated_at DESC, rowid DESC",
+            (scope,),
+        ).fetchall():
+            clean = current(category, stored)
+            if clean != stored:
+                moved.add((category, stored))
+            if (category, clean) in taken:
+                stale.append((scope, category, stored))
                 continue
-            where = " WHERE site = ? AND category = ? AND item_key = ?"
-            self._conn.execute(
-                "UPDATE OR IGNORE items SET item_key = ?" + where,
-                (clean, scope, category, stored),
-            )
-            self._conn.execute(
-                "DELETE FROM items" + where, (scope, category, stored),
-            )
-            self._conn.execute(
-                "UPDATE changes SET item_key = ?" + where,
-                (clean, scope, category, stored),
-            )
-            rewritten += 1
-        return rewritten
+            taken.add((category, clean))
+            if clean != stored:
+                renamed.append((clean, scope, category, stored))
+        where = " WHERE site = ? AND category = ? AND item_key = ?"
+        self._conn.executemany("DELETE FROM items" + where, stale)
+        self._conn.executemany("UPDATE items SET item_key = ?" + where, renamed)
+
+        # By row, in one pass: this table has no index on the key, and
+        # looking each one up in it took seconds on a full cache.
+        rows = self._conn.execute(
+            "SELECT rowid, category, item_key FROM changes WHERE site = ?",
+            (scope,),
+        ).fetchall()
+        keys = {
+            pair: current(*pair)
+            for pair in {(category, stored) for _, category, stored in rows}
+        }
+        moved.update(pair for pair, clean in keys.items() if clean != pair[1])
+        self._conn.executemany(
+            "UPDATE changes SET item_key = ? WHERE rowid = ?",
+            [
+                (keys[category, stored], rowid)
+                for rowid, category, stored in rows
+                if keys[category, stored] != stored
+            ],
+        )
+        return len(moved)
 
     # ── Account binding ───────────────────────────────────────────
 

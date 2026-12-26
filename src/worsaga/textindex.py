@@ -80,6 +80,7 @@ from worsaga.cache import (
     _open_read_only,
     _open_store,
     _principal_stamps,
+    current_file_key,
     _read_snapshot,
     _reads,
     _statements,
@@ -100,10 +101,14 @@ from worsaga.demo import DEMO_BASE_URL
 from worsaga.extraction import (
     MAX_TEXT_PER_FILE,
     SUPPORTED_EXTENSIONS,
+    TEXT_VERSION,
     extract_file_structured,
 )
 from worsaga.courses import (
     CourseAmbiguousError,
+    CourseNotMatchedError,
+    CourseResolutionError,
+    numeric_course_id,
     resolve_course_id,
     shown_course_code,
 )
@@ -111,6 +116,7 @@ from worsaga.materials import (
     FileRecordError,
     extract_materials,
     get_section_materials,
+    sections_matching_week,
 )
 from worsaga.principal import (
     assert_principal,
@@ -133,6 +139,7 @@ from worsaga.sync import (
     course_sections,
     resolve_retention,
 )
+from worsaga.sections import week_not_found_message
 from worsaga.syncstate import classify_failure, worst_failure_class
 
 if TYPE_CHECKING:
@@ -410,14 +417,18 @@ def material_fingerprint(material: dict[str, Any]) -> str:
     Based on identity and metadata only (never file bytes), so change
     detection works without downloading: a re-uploaded file changes
     ``time_modified``/``file_size`` and gets re-indexed.
+
+    :data:`worsaga.extraction.TEXT_VERSION` is part of it, so that a file
+    indexed by a version that read less of it is read again. Nothing else
+    would ever do that, because the file itself has not changed.
     """
     parts = "|".join(
         str(material.get(field, ""))
         for field in ("dedupe_key", "file_name", "file_size", "time_modified")
-    )
+    ) + f"|text:{TEXT_VERSION}"
     # surrogatepass, so a file name JSON decoded with a lone surrogate in
     # it is hashed rather than aborting the build; identical to strict
-    # UTF-8 for every other name, so no stored fingerprint changes.
+    # UTF-8 for every other name.
     return hashlib.sha256(parts.encode("utf-8", "surrogatepass")).hexdigest()
 
 
@@ -776,11 +787,13 @@ class TextIndexStore:
             # unreachable text — the opposite of what a privacy-motivated
             # migration should do. Reached when two spellings of one
             # origin canonicalise together, and when a partial build
-            # wrote some of a course before this ran; either way the row
-            # already in the scope wins — it is the newer one — and the
-            # duplicate goes with its pages.
+            # wrote some of a course before this ran. The one indexed
+            # last stays, which after a partial build is the one already
+            # in the scope; the other goes with its pages.
             for (doc_id,) in self._conn.execute(
-                "SELECT legacy.id FROM documents legacy"
+                "SELECT CASE WHEN (legacy.indexed_at, legacy.id)"
+                " > (kept.indexed_at, kept.id)"
+                " THEN kept.id ELSE legacy.id END FROM documents legacy"
                 " JOIN documents kept ON kept.site = ?"
                 " AND kept.doc_key = legacy.doc_key"
                 " WHERE legacy.site = ?"
@@ -1101,10 +1114,10 @@ class TextIndexStore:
         download had failed, that was the only copy.
 
         The build calls this before it looks anything up. A moved
-        document keeps its id, so its pages stay its own. Where a
-        document already sits under the clean key it is the newer one and
-        wins, and the older goes with its pages, as in the keying
-        migration. One transaction: a key is never half-moved.
+        document keeps its id, so its pages stay its own. Of several that
+        belong under one key the one indexed last stays, whichever key it
+        is under, and the others go with their pages. One transaction: a
+        key is never half-moved.
         """
         self._conn.execute("BEGIN IMMEDIATE")
         try:
@@ -1118,30 +1131,29 @@ class TextIndexStore:
     def _scrub_keys_locked(self, scope: str) -> int:
         """:meth:`scrub_keys` for a caller already inside a transaction."""
         moved = 0
-        rows = self._conn.execute(
-            "SELECT id, doc_key FROM documents WHERE site = ?", (scope,),
-        ).fetchall()
-        for doc_id, stored in rows:
-            clean = sanitize_key(stored)
-            if clean == stored:
+        taken: set[str] = set()
+        stale: list[tuple[int]] = []
+        renamed: list[tuple[str, int]] = []
+        # The newest of the copies that belong under one key stays, as in
+        # :meth:`worsaga.cache.CacheStore.scrub_keys`.
+        for doc_id, stored in self._conn.execute(
+            "SELECT id, doc_key FROM documents WHERE site = ?"
+            " ORDER BY indexed_at DESC, id DESC",
+            (scope,),
+        ).fetchall():
+            clean = current_file_key(stored)
+            moved += clean != stored
+            if clean in taken:
+                stale.append((doc_id,))
                 continue
-            taken = self._conn.execute(
-                "SELECT 1 FROM documents WHERE site = ? AND doc_key = ?",
-                (scope, clean),
-            ).fetchone()
-            if taken is not None:
-                self._conn.execute(
-                    "DELETE FROM pages WHERE doc_id = ?", (doc_id,),
-                )
-                self._conn.execute(
-                    "DELETE FROM documents WHERE id = ?", (doc_id,),
-                )
-            else:
-                self._conn.execute(
-                    "UPDATE documents SET doc_key = ? WHERE id = ?",
-                    (clean, doc_id),
-                )
-            moved += 1
+            taken.add(clean)
+            if clean != stored:
+                renamed.append((clean, doc_id))
+        self._conn.executemany("DELETE FROM pages WHERE doc_id = ?", stale)
+        self._conn.executemany("DELETE FROM documents WHERE id = ?", stale)
+        self._conn.executemany(
+            "UPDATE documents SET doc_key = ? WHERE id = ?", renamed,
+        )
         return moved
 
     # ── Account binding ───────────────────────────────────────────
@@ -1543,29 +1555,23 @@ class TextIndexStore:
         return int(rows[0][0]) if rows else 0
 
     @_reads
-    def courses_listed_as(
-        self, scope: str | None, code: str,
-    ) -> list[dict[str, Any]]:
-        """Return each course of *scope* whose documents carry *code*.
+    def indexed_courses(self, scope: str | None) -> list[dict[str, Any]]:
+        """Return the courses of *scope* this index holds documents of.
 
-        Compared as the course listing shows a code, as a search compares
-        it. One entry per course id, in id order, with a code its
-        documents store. Nothing for a ``None`` *scope*.
+        One entry for each code a course's documents store, in id order:
+        a course renamed since some of them were indexed has two. Nothing
+        for a ``None`` *scope*.
         """
         if scope is None:
             return []
         rows = self._conn.execute(
-            "SELECT course_id, course_shortname FROM documents"
-            f" WHERE site = ? AND {_LISTED_CODE_SQL}(course_shortname) = ?"
-            " ORDER BY course_id, id",
-            (scope, _listed_code(code)),
+            "SELECT DISTINCT course_id, course_shortname FROM documents"
+            " WHERE site = ? ORDER BY course_id, course_shortname",
+            (scope,),
         ).fetchall()
-        courses: dict[int, str] = {}
-        for course_id, shortname in rows:
-            courses[int(course_id)] = str(shortname or "")
         return [
-            {"id": course_id, "shortname": shortname}
-            for course_id, shortname in courses.items()
+            {"id": int(course_id), "shortname": str(shortname or "")}
+            for course_id, shortname in rows
         ]
 
     @staticmethod
@@ -1984,8 +1990,9 @@ def build_text_index(
       after that look, had its course list fetched first),
       ``unverified_account`` (no Moodle account was verified, so there
       is nobody to file documents
-      under), or ``fetch_failed`` (the course list could not be fetched,
-      or every course's contents could not be). A ``fetch_failed``
+      under), ``week_not_found`` (no course that was read has a section
+      for *week*), or ``fetch_failed`` (the course list could not be
+      fetched, or every course's contents could not be). A ``fetch_failed``
       result also carries ``failure_class``, the coarse reason
       ``run_sync`` reports the same way: ``auth``, ``network``,
       ``rate_limited``, ``service_disabled`` or ``other``.
@@ -2029,6 +2036,8 @@ def build_text_index(
     indexed = unchanged = failed = unsupported = removed = 0
     pages_indexed = courses_failed = 0
     budget_exhausted = False
+    #: Whether a course read this run has the week asked for.
+    week_found = False
     failure_reason: str | None = None
     failures: list[str] = []
     covered: list[dict[str, Any]] = []
@@ -2048,6 +2057,21 @@ def build_text_index(
             # are all zero, exactly as they are for a build with nothing
             # new.
             failure_reason = "fetch_failed"
+        if (
+            failure_reason is None and week is not None and not week_found
+            and (covered or not courses)
+        ):
+            # Every course that could be read was looked at, and none has
+            # such a section. "Indexed", with counts of zero, read as a
+            # week with nothing in it. It is said of the week, and is why
+            # the build failed, only when no course went unread.
+            named = covered[0] if len(courses) == 1 else None
+            warnings.append(week_not_found_message(
+                week, (named["course_shortname"] or named["course_id"])
+                if named else "",
+            ))
+            if not courses_failed:
+                failure_reason = "week_not_found"
         if failure_reason is not None:
             outcome = "failed"
         else:
@@ -2241,6 +2265,9 @@ def build_text_index(
                     else:
                         materials = get_section_materials(
                             sections, cid, week, base_url=client.base_url,
+                        )
+                        week_found = week_found or bool(
+                            sections_matching_week(sections, week),
                         )
                 except FileRecordError as exc:
                     unreadable = str(exc)
@@ -2437,6 +2464,51 @@ def build_text_index(
     return _summary(stats, resolved_path)
 
 
+def _exactly_named(code: str, courses: list[dict[str, Any]]) -> set[int]:
+    """Return the ids among *courses* listed under *code* itself."""
+    wanted = _listed_code(code)
+    return {
+        course["id"] for course in courses
+        if _listed_code(course["shortname"]) == wanted
+    }
+
+
+def _courses_named(code: str, courses: list[dict[str, Any]]) -> list[int]:
+    """Return the ids among *courses* that *code* names, in id order.
+
+    A code as a listing shows it first, digits included, and then by the
+    rules :func:`worsaga.courses.resolve_course_id` has for a code cut
+    short. No id for a code that names none.
+    """
+    exact = _exactly_named(code, courses)
+    if exact or numeric_course_id(code) is not None:
+        return sorted(exact)
+    try:
+        return [resolve_course_id(None, code, courses=courses)]
+    except CourseAmbiguousError as exc:
+        return sorted({course["id"] for course in exc.candidates})
+    except CourseResolutionError:
+        return []
+
+
+def _ambiguous_code(
+    code: str, indexed: list[dict[str, Any]], ids: list[int],
+) -> CourseAmbiguousError:
+    """Return the error for a *code* that names several indexed courses."""
+    matched = {
+        course["id"]: course for course in indexed if course["id"] in ids
+    }
+    named = ", ".join(
+        f"{shown_course_code(course['shortname'])} (id {course['id']})"
+        for course in matched.values()
+    )
+    return CourseAmbiguousError(
+        code, list(matched.values()),
+        f"'{shown_course_code(code)}' names more than one indexed course: "
+        f"{named}. Use the numeric id.",
+    )
+
+
 def search_text_index(
     site: str,
     query: str,
@@ -2451,7 +2523,14 @@ def search_text_index(
     """Search the local index (no network) and return hits plus coverage.
 
     The ``index`` stats let callers distinguish "no match" from "nothing
-    indexed yet" and prompt for a ``worsaga index`` run.
+    indexed yet" and prompt for a ``worsaga index`` run, and
+    ``course_indexed`` does the same for the course asked about (``None``
+    when none was), and ``course`` is that course as it is indexed, since
+    a code cut short can name one the caller did not mean.
+    *course_shortname* is read as every other command
+    reads a course code; one that names no indexed course raises
+    :class:`worsaga.courses.CourseNotMatchedError`, unless nothing at all
+    is indexed.
 
     Courses the account is no longer enrolled in are not searched unless
     *include_unenrolled*. The result names them (``unenrolled_courses``)
@@ -2481,37 +2560,71 @@ def search_text_index(
         store.check_principal(scope, principal)
         marks = store.unenrolled_courses(scope)
         hidden = () if include_unenrolled else tuple(sorted(marks))
-        #: Whether the code was read as one course's id, below.
-        code_named_one = False
-        if course_shortname and course_id is None:
-            # A code is matched as listed, so two courses whose codes
-            # differ only in spacing share one. Searched as a code, both
-            # courses' pages came back as one course's; a code is now a
-            # course id first, and a numeric id is asked for when it is
-            # several. A code no indexed course carries still finds none.
-            # Only courses this search would show are counted: a course
-            # left keeps its code while its text waits out the window,
-            # and a course taken since under that code is the one meant.
-            listed = [
-                course
-                for course in store.courses_listed_as(scope, course_shortname)
-                if course["id"] not in hidden
-            ]
-            if len(listed) > 1:
+        #: The courses left that were asked about, for the count of what
+        #: was held back: all of them when no course was named.
+        left = hidden
+        indexed = store.indexed_courses(scope)
+        named = course_shortname is not None and course_id is None
+        if named:
+            if not shown_course_code(course_shortname):
+                # Nothing but spaces, which is also how a course without a
+                # code is stored. Refused as every other command does.
+                resolve_course_id(None, course_shortname, courses=[])
+            # Read by the rules every other command reads a course by, but
+            # against the courses indexed here, so that this stays a
+            # search that contacts nobody. Only courses this search would
+            # show are candidates first: a course left keeps its code
+            # while its text waits out the window, and a course taken
+            # since under that code is the one meant.
+            # But a code that is one course's own is never read as the
+            # start of another's, whichever of the two was left.
+            current = [c for c in indexed if c["id"] not in hidden]
+            gone = [c for c in indexed if c["id"] in hidden]
+            exact = _exactly_named(course_shortname, indexed)
+            if exact:
+                shown_ids = sorted(exact - set(hidden))
+                left = tuple(sorted(exact & set(hidden)))
+            else:
+                shown_ids = _courses_named(course_shortname, current)
+                left = () if shown_ids else tuple(
+                    _courses_named(course_shortname, gone),
+                )
+            if len(shown_ids) > 1:
+                raise _ambiguous_code(course_shortname, indexed, shown_ids)
+            if not shown_ids and not left and indexed:
+                # Said, not answered with no matches: a search that looked
+                # at nothing is not a search that found nothing.
                 shown = shown_course_code(course_shortname)
-                named = ", ".join(
-                    f"{shown_course_code(course['shortname'])} "
-                    f"(id {course['id']})"
-                    for course in listed
+                codes = ", ".join(sorted({
+                    shown_course_code(course["shortname"]) or str(course["id"])
+                    for course in indexed if course["id"] not in hidden
+                }))
+                raise CourseNotMatchedError(
+                    shown,
+                    f"no indexed course matching '{shown}'.\n"
+                    f"Indexed short-codes: {codes or '(none)'}. 'worsaga "
+                    "index' adds the text of a course that is not there yet.",
                 )
-                raise CourseAmbiguousError(
-                    course_shortname, listed,
-                    f"'{shown}' is the short code of more than one indexed "
-                    f"course: {named}. Use the numeric id.",
-                )
-            if listed:
-                course_id = listed[0]["id"]
-                code_named_one = True
+            # Nothing is asked of the index for a code only courses left
+            # carry: they are not searched, and are counted below.
+            course_id = next(iter(shown_ids or left), None)
+        elif course_id is not None:
+            left = tuple(cid for cid in hidden if cid == course_id)
+        #: Whether the index holds anything of the course asked about, so
+        #: that "no match" and "never indexed" are two answers.
+        # Under the code it was asked for by, where it has had several:
+        # that very one, or else one it is the start of.
+        searched = max(
+            (course for course in indexed if course["id"] == course_id),
+            key=lambda course: (
+                len(_exactly_named(course_shortname, [course]))
+                + len(_courses_named(course_shortname, [course]))
+            ) if named else 0,
+            default=None,
+        )
+        course_indexed = (
+            searched is not None if named or course_id is not None else None
+        )
         if scope is None and len(store.scopes_for(site)) > 1:
             logger.warning(
                 "The search index at %s holds documents for more than one "
@@ -2528,17 +2641,17 @@ def search_text_index(
         hits = store.search(
             scope, query,
             course_id=course_id,
-            course_shortname=course_shortname,
             limit=limit,
             exclude_course_ids=hidden,
         )
-        # Counted by the code when the code chose the course: the course
-        # left under the same code is left out, and that is to be said.
-        hits_hidden = store.count_matches(
-            scope, query, hidden,
-            course_id=None if code_named_one else course_id,
-            course_shortname=course_shortname,
-        )
+        hits_hidden = store.count_matches(scope, query, left)
+        #: Which courses they are in, where the code asked for names several
+        #: and so cannot be used to see them.
+        hidden_in = [
+            cid for cid in left
+            if named and len({course_id, *left}) > 1
+            and store.count_matches(scope, query, (cid,))
+        ]
         stats = store.stats(scope)
         resolved_path = str(store.path)
     return sanitize_payload({
@@ -2546,10 +2659,13 @@ def search_text_index(
         "query": query,
         "hits": hits,
         "hits_hidden": hits_hidden,
+        "hits_hidden_courses": hidden_in,
+        "course_indexed": course_indexed,
+        "course": searched,
         "unenrolled_courses": [
-            {"course_id": course_id, "course_shortname": mark["shortname"],
+            {"course_id": cid, "course_shortname": mark["shortname"],
              "since": mark["since"]}
-            for course_id, mark in sorted(marks.items())
+            for cid, mark in sorted(marks.items())
         ],
         "index": stats,
         "index_path": resolved_path,

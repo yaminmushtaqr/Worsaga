@@ -4,9 +4,11 @@ import copy
 import json
 import re
 import urllib.parse
+from unittest.mock import MagicMock
 
 import pytest
 
+from worsaga.client import DownloadError
 from worsaga.config import MoodleConfig
 from worsaga.demo import DEMO_BASE_URL, DemoMoodleClient
 from worsaga.extraction import FILE_PRIORITY
@@ -14,8 +16,9 @@ from worsaga.materials import (
     _sanitize_filename,
     _token_free_url_key,
     build_course_contents,
+    download_material,
+    extract_material_content,
     extract_materials,
-    extract_week_number,
     get_section_materials,
     listed_raw_contents,
     match_section,
@@ -137,41 +140,55 @@ SAMPLE_SECTIONS = [
 COURSE_ID = 42
 
 
-# ── extract_week_number ──────────────────────────────────────────
-
-
-class TestExtractWeekNumber:
-    @pytest.mark.parametrize(
-        "name, expected",
-        [
-            ("Week 1: Introduction", 1),
-            ("Week 01 - Lecture notes", 1),
-            ("week 12", 12),
-            ("Wk 3", 3),
-            ("wk3", 3),
-            ("Topic 5: Markets", 5),
-            ("Session 7", 7),
-            ("Lecture 4 slides", 4),
-            ("Week 10: Revision", 10),
-        ],
-    )
-    def test_extracts_number(self, name, expected):
-        assert extract_week_number(name) == expected
-
-    @pytest.mark.parametrize(
-        "name",
-        [
-            "General",
-            "Course Information",
-            "",
-            "Assessment Overview",
-        ],
-    )
-    def test_returns_none_for_no_match(self, name):
-        assert extract_week_number(name) is None
-
-
 # ── match_section ────────────────────────────────────────────────
+
+
+class TestAnActivityNamedAsMoodleSendsIt:
+    def test_is_chosen_by_either_spelling(self):
+        from worsaga.materials import extract_materials, select_material
+
+        [material] = extract_materials([{
+            "id": 1, "section": 1, "name": "Week 1", "modules": [{
+                "id": 5, "modname": "resource", "name": "Q&amp;A",
+                "contents": [{
+                    "type": "file", "filename": "notes.pdf", "filesize": 1,
+                    "fileurl": "https://moodle.example.com/pluginfile.php/1/n.pdf",
+                }],
+            }],
+        }], 1)
+        for asked in ("Q&A", "q&amp;a", "amp;", "notes"):
+            assert select_material([material], match=asked) is material
+        assert "amp;" not in repr(material)
+
+    def test_a_spelling_moodle_did_not_send_finds_nothing_else(self):
+        from worsaga.materials import extract_materials, select_material
+
+        def _named(name, number):
+            return {
+                "id": number, "modname": "resource", "name": name,
+                "contents": [{
+                    "type": "file", "filename": f"{number}.pdf", "filesize": 1,
+                    "fileurl": f"https://moodle.example.com/pluginfile.php/{number}",
+                }],
+            }
+
+        questions, lab, coded = extract_materials([{
+            "id": 1, "section": 1, "name": "Week 1", "modules": [
+                _named("Q&A", 1), _named("Op Amp Lab", 2), _named("R&#38;D", 3),
+            ],
+        }], 1)
+        assert select_material([questions, lab, coded], match="amp") is lab
+        assert select_material([questions, lab, coded], match="r&#38;d") is coded
+        assert select_material([questions, lab, coded], match="R&D") is coded
+
+    def test_what_is_asked_for_is_not_taken_for_markup(self):
+        from worsaga.materials import select_material
+
+        named = [
+            {"file_name": "a.pdf", "module_name": "List of exercises"},
+            {"file_name": "b.pdf", "module_name": "List<T>"},
+        ]
+        assert select_material(named, match="List<T>", index=0) is named[1]
 
 
 class TestMatchSection:
@@ -193,6 +210,32 @@ class TestMatchSection:
         section = {"name": "Using Generative AI", "section": 1}
         assert match_section(section, 1) is False
         assert match_section(section, "1") is False
+
+    @pytest.mark.parametrize(
+        ("name", "weeks"),
+        [
+            ("Weeks 3-5: Trade", {3, 4, 5}),
+            ("Weeks 3 to 5", {3, 4, 5}),
+            ("Weeks 3 \u2013 4", {3, 4}),
+            ("Weeks 3, 5", {3, 5}),
+            ("Week 3-4", {3, 4}),
+            ("Week 3/4: Growth", {3, 4}),
+            ("Week 3 & 4", {3, 4}),
+            ("Week 3 and 4", {3, 4}),
+            # The dash sets off a title.
+            ("Week 3 - 4 theories of the firm", {3}),
+            ("Week 3: 5 forces", {3}),
+        ],
+    )
+    def test_a_section_may_hold_several_weeks(self, name, weeks):
+        section = {"name": name, "section": 1}
+        assert {n for n in range(1, 13) if match_section(section, n)} == weeks
+
+    def test_a_name_is_matched_as_the_course_page_shows_it(self):
+        section = {"name": "Lists &amp; Trees", "section": 1}
+        assert match_section(section, "lists & trees") is True
+        assert match_section(section, "Lists &amp; Trees") is True
+        assert match_section(section, "lists and trees") is False
 
     def test_string_numeric_treated_as_int(self):
         section = {"name": "Week 2: Supply", "section": 2}
@@ -604,17 +647,17 @@ class TestTokenFreeUrlKey:
 
     def test_a_parameter_name_too_long_to_read_is_not_decoded(self, monkeypatch):
         """It is counted as a credential unread, like the rest of the bound."""
-        from worsaga import materials
+        from worsaga import cache
         from worsaga.redact import MAX_SERVER_TEXT_CHARS
 
         lengths = []
-        real = materials.decoded_readings
+        real = cache.decoded_readings
 
         def _watched(text, **options):
             lengths.append(len(text))
             return real(text, **options)
 
-        monkeypatch.setattr(materials, "decoded_readings", _watched)
+        monkeypatch.setattr(cache, "decoded_readings", _watched)
         name = "%25" * (MAX_SERVER_TEXT_CHARS + 1)
         key = _token_free_url_key(f"https://moodle.example.com/x?{name}=1&v=2")
         assert key == "/x?v=2"
@@ -1439,3 +1482,103 @@ class TestSanitizeFilename:
         self, name, expected,
     ):
         assert _sanitize_filename(name) == expected
+
+
+# ── Names as the course page shows them ─────────────────────────
+
+
+class TestShownNames:
+    """Moodle's web service sends names as HTML: "&" arrives as "&amp;"."""
+
+    SECTIONS = [{
+        "id": 1, "section": 1, "name": "Week 1: Supply &amp; demand",
+        "modules": [
+            {
+                "id": 10, "name": "Costs &amp; benefits &lt;b&gt;", "modname": "resource",
+                "contents": [_make_file("a&amp;b.pdf")],
+            },
+            {
+                "id": 11, "name": "Q&amp;A", "modname": "page",
+                "url": "https://moodle.example.com/mod/page/view.php?id=11",
+            },
+        ],
+    }]
+
+    def test_material_records(self):
+        records = extract_materials(self.SECTIONS, COURSE_ID)
+        assert {r["section_name"] for r in records} == {"Week 1: Supply & demand"}
+        assert [r["module_name"] for r in records] == ["Costs & benefits <b>", "Q&A"]
+        # A file's name is not HTML and is left as the site gave it.
+        assert records[0]["file_name"] == "a&amp;b.pdf"
+
+    @pytest.mark.parametrize(
+        ("query", "found"),
+        [
+            ("supply & demand", [10, 11]),
+            ("supply &amp; demand", [10, 11]),
+            ("costs & benefits", [10]),
+            ("q&a", [11]),
+            ("amp;", [10, 11]),
+            ("nothing like it", []),
+        ],
+    )
+    def test_search(self, query, found):
+        hits = search_course_content(self.SECTIONS, query)
+        assert [hit["module_id"] for hit in hits] == found
+        for hit in hits:
+            assert "&amp;" not in hit["section_name"] + hit["module_name"]
+
+
+# ── Links listed among the files ────────────────────────────────
+
+
+class TestLinksAreNotFiles:
+    def _link(self, filename: str, url: str) -> dict:
+        module = {
+            "id": 20, "name": "Reading: trade &amp; growth", "modname": "url",
+            "contents": [{
+                "type": "url", "filename": filename, "fileurl": url,
+                "filesize": 0, "timemodified": 0,
+            }],
+        }
+        sections = [{"id": 1, "section": 1, "name": "Week 1", "modules": [module]}]
+        return extract_materials(
+            sections, COURSE_ID, base_url="https://moodle.example.com",
+        )[0]
+
+    def _client(self):
+        client = MagicMock()
+        client.download_file.side_effect = DownloadError(
+            "invalid_url", "'abc123': the link does not lead to the site",
+        )
+        return client
+
+    @pytest.mark.parametrize("filename", ["Notes (part 1.2)", "paper.pdf"])
+    @pytest.mark.parametrize("act", [download_material, extract_material_content])
+    def test_the_activity_is_named_and_its_page_given(self, act, filename):
+        link = self._link(filename, "https://files.invalid/s/abc123")
+        with pytest.raises(DownloadError) as caught:
+            act(self._client(), link)
+        assert caught.value.code == "invalid_url"
+        said = str(caught.value)
+        assert said.startswith("'Reading: trade & growth' is a link")
+        assert "https://moodle.example.com/mod/url/view.php?id=20" in said
+        assert "abc123" not in said
+
+    def test_a_link_to_a_file_on_the_same_site_still_downloads(self, tmp_path):
+        link = self._link(
+            "paper.txt",
+            "https://moodle.example.com/webservice/pluginfile.php/1/x/paper.txt",
+        )
+        client = MagicMock()
+        client.download_file.return_value = b"Some text to read."
+        assert download_material(client, link, output_dir=tmp_path)[
+            "bytes_written"
+        ] == 18
+        pages = extract_material_content(client, link)["pages"]
+        assert pages[0]["text"] == "Some text to read."
+
+    def test_a_refused_file_keeps_its_own_message(self):
+        link = {**self._link("paper.pdf", "https://x.invalid/a"), "module_type": "resource"}
+        with pytest.raises(DownloadError, match="does not lead to the site"):
+            download_material(self._client(), link)

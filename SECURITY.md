@@ -199,7 +199,11 @@ What stands between an upstream problem and a Worsaga release:
   request whose latest commit message asks to skip CI (`[skip ci]` and the
   like) starts no workflow, nor does a push of more than three tags at
   once, and a push runs the workflows of the commit it pushed, so a tag on
-  a commit from before the scan was added is not scanned.
+  a commit from before the scan was added is not scanned. The made-up
+  tokens the tests have used are listed in the workflow, each by its
+  commit, file and line; the list counts only where all of history is
+  read, and only for commits `main` already has, so a change cannot use it
+  to excuse what it brings.
 - **Workflows that can do little.** Third-party actions are pinned to
   commits, tokens are read-only unless a job has to write, and releases go
   to PyPI through trusted publishing, so there is no stored upload

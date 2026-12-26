@@ -1,7 +1,10 @@
 """One-time notices Worsaga shows a person, recorded per site.
 
-Exactly one notice lives here today. The first time a run reads content
-other people wrote — forum posts, private messages, notifications —
+One notice lives here, and the record of another: that a folder shares
+with other accounts what is written beside a store in it, which is about
+this computer and is worded where it is found
+(:mod:`worsaga.secureio`). The first time a run reads content other
+people wrote — forum posts, private messages, notifications —
 against a real Moodle, Worsaga says so on stderr: that this material is
 about to sit in a local cache on the user's own machine, that it is
 somebody else's writing, and that an agent reading it should treat it as
@@ -49,7 +52,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, Callable, TextIO
 
 from worsaga.config import default_state_dir
 from worsaga.secureio import write_private_file
@@ -216,6 +219,49 @@ class _DiscardedStream:
 DISCARDED_STREAM = _DiscardedStream()
 
 
+def give_once(
+    site: str,
+    notice: str,
+    say: Callable[[TextIO], object],
+    *,
+    stream: TextIO | None = None,
+    path: Path | None = None,
+) -> bool:
+    """Have *say* give *notice* for *site* unless it was given before.
+
+    Returns whether it was given now. The re-read happens *inside* the
+    lock, so a process that waited for another one sees what that one
+    recorded rather than the snapshot it took before waiting.
+
+    When the file lock could not be had, the notice is still given but
+    deliberately **not** recorded: recording means rewriting the whole
+    file from a snapshot of it, and doing that unserialised can drop the
+    entry another process just wrote for a different site. Giving a
+    notice again on a later run is a repeat; dropping a record makes one
+    that was already given look as though it never was.
+    """
+    target = stream if stream is not None else sys.stderr
+    if target is None or target is DISCARDED_STREAM:
+        # No error stream at all: a host that started this process
+        # without one. print(file=None) writes to stdout, which is a data
+        # channel and, for the MCP server, the protocol itself, and the
+        # command line drops what it would have written there. Nothing
+        # is shown, so nothing is recorded: the notice is still owed.
+        return False
+    # Cheap unlocked check first: after the first run this is the answer
+    # every time, and taking a file lock on every 'worsaga updates'
+    # forever would be a poor trade for a one-off notice.
+    if notice_shown(site, notice, path=path):
+        return False
+    with _serialised(path) as locked:
+        if notice_shown(site, notice, path=path):
+            return False
+        say(target)
+        if locked:
+            record_notice(site, notice, path=path)
+    return True
+
+
 def announce_third_party_collection(
     site: str,
     *,
@@ -230,40 +276,14 @@ def announce_third_party_collection(
     under ``quiet``. Not recording is the point: a notice skipped because
     the user asked for silence has not been given, so it is still owed the
     next time they run something that is not silent.
-
-    The re-read happens *inside* the lock, so a process that waited for
-    another one sees what that one recorded rather than the snapshot it
-    took before waiting.
-
-    When the file lock could not be had, the notice is still shown but
-    deliberately **not** recorded: recording means rewriting the whole
-    file from a snapshot of it, and doing that unserialised can drop the
-    entry another process just wrote for a different site. Showing this
-    notice again on a later run is a repeat; dropping a record makes a
-    notice that was already given look as though it never was.
     """
     if is_demo or quiet or not site:
         return False
-    target = stream if stream is not None else sys.stderr
-    if target is None or target is DISCARDED_STREAM:
-        # No error stream at all: a host that started this process
-        # without one. print(file=None) writes to stdout, which is a data
-        # channel and, for the MCP server, the protocol itself, and the
-        # command line drops what it would have written there. Nothing
-        # is shown, so nothing is recorded: the notice is still owed.
-        return False
-    # Cheap unlocked check first: after the first run this is the answer
-    # every time, and taking a file lock on every 'worsaga updates'
-    # forever would be a poor trade for a one-off notice.
-    if notice_shown(site, path=path):
-        return False
-    with _serialised(path) as locked:
-        if notice_shown(site, path=path):
-            return False
-        print(THIRD_PARTY_NOTICE, file=target)
-        if locked:
-            record_notice(site, path=path)
-    return True
+    return give_once(
+        site, THIRD_PARTY_NOTICE_KEY,
+        lambda target: print(THIRD_PARTY_NOTICE, file=target),
+        stream=stream, path=path,
+    )
 
 
 __all__ = [
@@ -273,6 +293,7 @@ __all__ = [
     "THIRD_PARTY_NOTICE",
     "THIRD_PARTY_NOTICE_KEY",
     "announce_third_party_collection",
+    "give_once",
     "notice_shown",
     "notices_lock_path",
     "notices_path",

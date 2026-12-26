@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "worsaga"
-version = "0.8.2"
+version = "0.9.0"
 description = "Open-source, local-first study toolkit for Moodle"
 requires-python = ">=3.10"
 readme = "README.md"
@@ -22,7 +22,9 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
     "Topic :: Education",
 ]
-dependencies = ["platformdirs>=2.10", "pymupdf>=1.23", "rich>=13.0"]
+# PyMuPDF 2 installs a machine-learning runtime (onnxruntime, numpy) for a
+# layout reader Worsaga does not use; 1.x reads the same text without it.
+dependencies = ["platformdirs>=2.10", "pymupdf>=1.23,<2", "rich>=13.0"]
 
 [project.optional-dependencies]
 mcp = ["mcp>=1.28,<2"]
@@ -41,6 +43,12 @@ worsaga-mcp = "worsaga.mcp_server:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+# The rules this code is held to, said here rather than left to ruff's own
+# choice of them, which grows from one release to the next: an update of the
+# tool should not decide what counts as an error.
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

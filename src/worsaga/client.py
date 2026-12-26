@@ -2754,6 +2754,14 @@ class MoodleClient:
             raise DownloadError("empty", f"server returned no data for '{name}'.")
         return data
 
+    def is_site_file(self, fileurl: str) -> bool:
+        """Whether *fileurl* is one :meth:`download_file` would ask for."""
+        try:
+            self._authenticated_file_url(fileurl)
+        except ValueError:
+            return False
+        return True
+
     def _authenticated_file_url(self, fileurl: str) -> str:
         """Return a Moodle-local pluginfile URL with this client's token.
 

@@ -579,7 +579,7 @@ class TestFingerprintMigration:
         """Categories that never changed shape must not migrate anything."""
         from worsaga.sync import _CATEGORIES
 
-        for name in ("deadlines", "files", "forums"):
+        for name in ("deadlines", "forums"):
             spec = _CATEGORIES[name]
             assert spec.fingerprint_state("anything at all") == "current"
 
@@ -1449,7 +1449,7 @@ class TestStoredFeedbackScrub:
         assert self.SPILLED.encode() not in cache_path.read_bytes()
 
     def test_a_pathological_row_neither_crashes_nor_holds_a_transaction(
-        self, cache_path,
+        self, cache_path, monkeypatch,
     ):
         """Deeply nested JSON raises RecursionError, not a parse error.
 
@@ -1457,22 +1457,36 @@ class TestStoredFeedbackScrub:
         deleted, the open completes, everything else is scrubbed, and
         nothing is left holding a write transaction on the cache.
 
-        How deep is deep enough depends on the interpreter and the
-        platform's stack: 4000 levels parse on Linux with Python 3.12 and
-        raise on Windows with 3.13. A hundred thousand raise on both.
+        The error is raised here for that one row, not provoked by nesting
+        it. How deep is too deep depends on the interpreter, how it was
+        built and the stack it was given: 4,000 levels parsed on one Linux
+        Python and 100,000 on another, and a depth that parses tests
+        nothing. The row is one that would otherwise be scrubbed and kept,
+        so only the caught error can account for its being gone.
         """
-        depth = 100_000
-        nested = '{"a":' * depth + '{"feedback": "deep"}' + "}" * depth
-        with pytest.raises(RecursionError):
-            json.loads(nested)
+        from worsaga import cache as cache_module
+
+        too_deep = json.dumps({"feedback": "nested past the limit"})
+        real_loads = json.loads
+        refused = []
+
+        def _loads(text, *args, **kwargs):
+            raw = text if isinstance(text, str) else bytes(text).decode("utf-8")
+            if raw == too_deep:
+                refused.append(raw)
+                raise RecursionError("maximum recursion depth exceeded")
+            return real_loads(text, *args, **kwargs)
+
         self._write_old_shape(
             cache_path, _FakeClient(feedback=self.OLD_TEXT),
-            extra_rows=[("grades", "101:deep", "a" * 64, nested)],
+            extra_rows=[("grades", "101:deep", "a" * 64, too_deep)],
         )
+        monkeypatch.setattr(cache_module.json, "loads", _loads)
 
         with CacheStore(cache_path) as store:
             assert store._conn.in_transaction is False
 
+        assert refused
         rows = dict(
             (key, payload) for key, _, payload in self._raw_rows(cache_path)
         )

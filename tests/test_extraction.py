@@ -1,11 +1,15 @@
 """Tests for text extraction and boilerplate filtering."""
 
 import io
+import re
 import zipfile
+from xml.etree import ElementTree as ET
 
 import pytest
 
 from worsaga.extraction import (
+    _office_paragraphs,
+    _without_running_lines,
     clean_text,
     extract_docx_text,
     extract_file_structured,
@@ -41,86 +45,145 @@ class TestStripHtml:
 # ── is_boilerplate ──────────────────────────────────────────────
 
 
+#: Lines that say nothing, whoever is reading.
+EMPTY_LINES = [
+    "",
+    "   ",
+    "\t\t\t\t",
+    "=========",
+    "---",
+    ".....",
+    "\u2022",
+    "\uf0b7",
+    "##$%^& @#$%^& *&^%",
+    "Page 3",
+    "slide 12",
+    "Page 3 of 40",
+    "© 2024 Example University",
+    "Example University © 2024",
+    "Copyright 2024",
+    "Copyright (c) 2024 Example University",
+    "All Rights Reserved",
+    "Example University. All rights reserved.",
+    "Confidential",
+    "Strictly private and confidential",
+    "Confidential - do not distribute",
+    "Click to edit",
+    "Click to edit Master title style",
+    "Click to edit Master text styles",
+    "Click to add title",
+    "Click icon to add picture",
+    "Insert title here",
+    "Questions?",
+    "Any questions?",
+    "Thank you",
+    "Thank you!",
+    "Q & A",
+    "Q&A",
+    "End of lecture",
+    "See you next week!",
+]
+
+#: Lines that make no summary bullet and are still what the document says.
+#: Every one of these used to be deleted from extracted text.
+KEPT_BUT_NO_BULLET = [
+    # Figures
+    "42",
+    "12,345.67",
+    "(310)",
+    "-5%",
+    "12.34 / 56.78 % 90.12",
+    "NPV = -1,000 + 400/1.1 + 500/1.21",
+    "2025",
+    "2025-26",
+    "USD1000",
+    # Short words, variables, operators and nil
+    "ab",
+    "Cash",
+    "P0",
+    "=",
+    "-",
+    "\u2264",
+    # Table rows
+    "|||a|||b|||c|||",
+    "Revenue\t1,250\t1,410\t1,520",
+    # Links and addresses
+    "https://example.com",
+    "user@example.com",
+    # Title-slide lines
+    "Dr. Jane Smith",
+    "Prof. Michael Brown",
+    "Professor Anderson",
+    "Autumn Term 2025",
+    "Michaelmas Term",
+    "Spring Semester",
+    "AT 2025",
+    "WT 2026",
+    "CS210",
+    "ECON101_2526",
+    "STAT120",
+    "Department of Management",
+    "School of Economics",
+    "Faculty of Social Sciences",
+    "Thursday, 16th October 12-1.30 pm",
+    "October",
+    # Sentences that merely open with, or use, a word of those
+    "At 2019 prices, real output fell by a tenth.",
+    "School of thought: the classical economists",
+    "Mr. Market offers a price every day",
+    "Copyright protects expression, not ideas.",
+    "The duty to keep confidential information",
+    "Accounts are prepared in accordance with accounting standards.",
+    "Content you share will be processed in accordance with Lovable terms",
+    "A survey will be used to collect that consent.",
+    "Multiple choice: which of these is a sunk cost",
+]
+
+
 class TestIsBoilerplate:
-    @pytest.mark.parametrize(
-        "line",
-        [
-            "",
-            "   ",
-            "42",
-            "Page 3",
-            "slide 12",
-            "p. 5",
-            "© 2024 Example University",
-            "Copyright 2024",
-            "=========",
-            "---",
-            "ab",
-            "hi",  # short single word < 6 chars
-            "|||a|||b|||c|||",  # table-like
-            "https://example.com",
-            "user@example.com",
-            ".....",
-            "All Rights Reserved",
-            "Click to edit",
-            "12,345.67",
-            "\t\t\t\t",
-        ],
-    )
-    def test_detects_boilerplate(self, line):
+    @pytest.mark.parametrize("line", EMPTY_LINES)
+    def test_a_line_that_says_nothing_goes_in_both_tiers(self, line):
         assert is_boilerplate(line) is True
+        assert is_boilerplate(line, aggressive=True) is True
+
+    @pytest.mark.parametrize("line", KEPT_BUT_NO_BULLET)
+    def test_the_default_keeps_what_the_document_says(self, line):
+        assert is_boilerplate(line) is False
 
     @pytest.mark.parametrize(
         "line",
         [
-            # End-of-slide lines
-            "Questions?",
-            "Any questions?",
-            "Thank you",
-            "Thank you!",
-            "Q & A",
-            "Q&A",
-            "End of lecture",
-            "See you next week!",
-            # Speaker / professor lines
-            "Dr. Jane Smith",
-            "Prof. Michael Brown",
-            "Professor Anderson",
-            # Academic term / date lines
-            "Autumn Term 2025",
-            "Michaelmas Term",
-            "Spring Semester",
-            "AT 2025",
-            "WT 2026",
-            "2025",
-            "2025-26",
-            # Course code only
-            "CS210",
-            "ECON101_2526",
-            "STAT120",
-            # Institutional boilerplate
-            "Department of Management",
-            "School of Economics",
-            "Faculty of Social Sciences",
+            line for line in KEPT_BUT_NO_BULLET
+            # Kept by both: the summary may pick these.
+            if line != "NPV = -1,000 + 400/1.1 + 500/1.21"
         ],
     )
-    def test_detects_slide_boilerplate(self, line):
-        assert is_boilerplate(line) is True
+    def test_the_summary_tier_still_passes_them_over(self, line):
+        assert is_boilerplate(line, aggressive=True) is True
 
-    @pytest.mark.parametrize(
-        "line",
-        [
-            "Content you share will be processed in accordance with Lovable terms",
-            "A survey will be used to collect that consent.",
-        ],
-    )
-    def test_detects_consent_and_survey_boilerplate(self, line):
-        assert is_boilerplate(line) is True
+    def test_significance_stars_are_not_a_rule(self):
+        for stars in ("*", "**", "***", "****"):
+            assert is_boilerplate(stars) is False
+        assert is_boilerplate("*" * 12) is True
 
-    def test_detects_garbled_text(self):
-        """Lines with very low alphabetic ratio are garbled artifacts."""
-        assert is_boilerplate("##$%^& @#$%^& *&^%") is True
-        assert is_boilerplate("12.34 / 56.78 % 90.12") is True
+    @pytest.mark.parametrize("line", [
+        # Where to find something, in a column of its own.
+        "p. 45", "p. 5",
+        # Sentences that end or begin like a notice.
+        "Creative Commons vs all rights reserved",
+        "Click to add a calculated field, then type the formula",
+        # Answers and ratings
+        "\u2713 \u2713 \u2713 \u2713 \u2713", "\u25cf \u25cf \u25cf \u25cb \u25cb",
+        "+ - + - + -", "+\t\u2212\t+\t\u2212\t+",
+        # The cells of a row that say nil, and those of significance levels
+        "-\t-\t-", "-\t-\t-\t-\t-\t-", "*\t**\t***",
+        # A paragraph, which Word gives as one line
+        "Under the 1952 convention, contracts commonly ended with all "
+        "rights reserved.",
+        "The history of the notice. " * 8 + "It then read \u00a9 1952",
+    ])
+    def test_a_line_that_only_looks_empty_is_kept(self, line):
+        assert is_boilerplate(line) is False
 
     @pytest.mark.parametrize(
         "line",
@@ -135,6 +198,7 @@ class TestIsBoilerplate:
     )
     def test_allows_content(self, line):
         assert is_boilerplate(line) is False
+        assert is_boilerplate(line, aggressive=True) is False
 
 
 # Educational-context lines: preserved by the default tier, stripped
@@ -173,8 +237,8 @@ EDUCATIONAL_CONTEXT_LINES = [
     "Table 4",
     "Chart 1: Revenue",
     "Diagram 5",
-    # Standalone citation markers ("[1]" alone stays core noise via the
-    # short-single-word rule)
+    # Standalone citation markers
+    "[1]",
     "[2, 3]",
     # Bibliography entries
     (
@@ -196,31 +260,36 @@ class TestBoilerplateTiers:
     def test_aggressive_strips_educational_context(self, line):
         assert is_boilerplate(line, aggressive=True) is True
 
-    @pytest.mark.parametrize(
-        "line",
-        [
-            "Page 3",
-            "© 2024 Example University",
-            "https://example.com",
-            "All Rights Reserved",
-        ],
-    )
-    def test_core_noise_stripped_in_both_tiers(self, line):
-        assert is_boilerplate(line) is True
-        assert is_boilerplate(line, aggressive=True) is True
-
 
 # ── clean_text ──────────────────────────────────────────────────
 
 
 class TestCleanText:
     def test_removes_boilerplate_lines(self):
-        text = "Important content here.\nPage 1\nAnother good line here.\n42"
+        text = "Important content here.\nPage 1\nAnother good line here.\n----"
         result = clean_text(text)
         assert "Important content here." in result
         assert "Another good line here." in result
         assert "Page 1" not in result
-        assert "\n42" not in result
+        assert "----" not in result
+
+    def test_a_table_keeps_its_figures(self):
+        """Labels without their figures read like a complete table."""
+        text = (
+            "Cash flow statement for the year\n"
+            "Item\n2023\n2024\n"
+            "Revenue\n1,250\n1,410\n"
+            "Net cash\n310\n275\n"
+            "NPV = -1,000 + 400/1.1 + 500/1.21 = -223.1"
+        )
+        assert clean_text(text) == text
+
+    def test_a_figure_or_label_that_stands_twice_is_kept_twice(self):
+        text = (
+            "Opening balance\nTotal\n1,250\n0\n"
+            "Closing balance\nTotal\n1,250\n0\n0"
+        )
+        assert clean_text(text) == text
 
     def test_collapses_blank_lines(self):
         text = "Line A\n\n\n\nLine B"
@@ -231,11 +300,11 @@ class TestCleanText:
         assert clean_text("") == ""
 
     def test_all_boilerplate(self):
-        text = "Page 1\n42\nhttps://example.com"
+        text = "Page 1\n====\n© 2024 Example University"
         assert clean_text(text) == ""
 
     def test_suppresses_repeated_headers(self):
-        """Lines appearing 3+ times (per-slide headers) are removed."""
+        """The summary tier drops lines appearing 3+ times."""
         text = (
             "Lecture 3: Markets\n"
             "Supply creates its own demand.\n\n"
@@ -244,21 +313,21 @@ class TestCleanText:
             "Lecture 3: Markets\n"
             "Price signals coordinate economic activity."
         )
-        result = clean_text(text)
+        result = clean_text(text, aggressive=True)
         assert "Lecture 3: Markets" not in result
         assert "Supply creates its own demand" in result
         assert "Equilibrium" in result
         assert "Price signals" in result
 
     def test_suppresses_short_lines_repeated_twice(self):
-        """Short lines appearing 2+ times (per-slide footers) are removed."""
+        """The summary tier drops short lines appearing twice."""
         text = (
             "Topic: Trade\n"
             "Countries benefit from specialisation and exchange.\n\n"
             "Topic: Trade\n"
             "Comparative advantage drives international trade patterns."
         )
-        result = clean_text(text)
+        result = clean_text(text, aggressive=True)
         # "Topic: Trade" is short (< 40 chars) and appears 2 times
         assert "Topic: Trade" not in result
         assert "Countries benefit" in result
@@ -324,7 +393,7 @@ class TestCleanText:
             "\x1b[33mLecture 3: Markets\x1b[0m\n"
             "Price signals coordinate economic activity."
         )
-        result = clean_text(text)
+        result = clean_text(text, aggressive=True)
         assert "Lecture 3: Markets" not in result
         assert "Price signals coordinate economic activity." in result
 
@@ -722,6 +791,366 @@ def _make_docx(paragraphs: list[str]) -> bytes:
     return buf.getvalue()
 
 
+_A = "http://schemas.openxmlformats.org/drawingml/2006/main"
+_W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+_M = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+_MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+
+
+def _docx_from(body: str) -> bytes:
+    """A DOCX whose document body is the given markup."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(
+            "word/document.xml",
+            f'<w:document xmlns:w="{_W}" xmlns:m="{_M}" xmlns:mc="{_MC}">'
+            f"<w:body>{body}</w:body></w:document>",
+        )
+    return buf.getvalue()
+
+
+def _equation_text(markup: str) -> str:
+    return extract_docx_text(
+        _docx_from(f"<w:p><m:oMath>{markup}</m:oMath></w:p>")
+    )
+
+
+def _run(text: str) -> str:
+    return f"<m:r><m:rPr/><m:t>{text}</m:t></m:r>"
+
+
+def _frac(top: str, bottom: str) -> str:
+    return (
+        f"<m:f><m:num>{_run(top)}</m:num><m:den>{_run(bottom)}</m:den></m:f>"
+    )
+
+
+def _power(base: str, power: str) -> str:
+    return (
+        f"<m:sSup><m:e>{_run(base)}</m:e><m:sup>{_run(power)}</m:sup></m:sSup>"
+    )
+
+
+def _root(degree: str, inside: str) -> str:
+    deg = f"<m:deg>{_run(degree)}</m:deg>" if degree else "<m:deg/>"
+    return f"<m:rad>{deg}<m:e>{_run(inside)}</m:e></m:rad>"
+
+
+class TestWordKeepsWhatIsOnThePage:
+    """What Word writes as an element is as much text as a run is."""
+
+    def test_columns_set_with_tabs_stay_apart(self):
+        # Run together these read as one number, 1,2501,410.
+        body = (
+            "<w:p><w:pPr><w:tabs><w:tab w:val='left' w:pos='720'/></w:tabs>"
+            "</w:pPr><w:r><w:t>Revenue</w:t><w:tab/><w:t>1,250</w:t>"
+            "<w:tab/><w:t>1,410</w:t></w:r></w:p>"
+        )
+        assert extract_docx_text(_docx_from(body)) == "Revenue\t1,250\t1,410"
+        for clean in (False, True):
+            pages = extract_file_structured(
+                _docx_from(body), "notes.docx", clean=clean,
+            )["pages"]
+            assert pages[0]["text"] == "Revenue\t1,250\t1,410"
+
+    def test_a_non_breaking_hyphen_is_a_minus_sign(self):
+        body = (
+            "<w:p><w:r><w:t>Growth </w:t><w:noBreakHyphen/><w:t>5%</w:t>"
+            "<w:br/><w:t>in real terms</w:t></w:r></w:p>"
+        )
+        assert extract_docx_text(_docx_from(body)) == (
+            "Growth -5%\nin real terms"
+        )
+
+    def test_a_text_box_is_read_once(self):
+        box = "<w:p><w:r><w:t>In the box</w:t></w:r></w:p>"
+        body = (
+            "<w:p><w:r><w:t>Beside it</w:t><mc:AlternateContent>"
+            f"<mc:Choice>{box}</mc:Choice><mc:Fallback>{box}</mc:Fallback>"
+            "</mc:AlternateContent></w:r></w:p>"
+        )
+        assert extract_docx_text(_docx_from(body)) == "Beside it\nIn the box"
+
+    def test_text_a_tracked_change_moved_is_read_where_it_went(self):
+        body = (
+            "<w:p><w:moveFrom><w:r><w:t>Moved line</w:t></w:r></w:moveFrom>"
+            "</w:p><w:p><w:r><w:t>First</w:t></w:r></w:p>"
+            "<w:p><w:moveTo><w:r><w:t>Moved line</w:t></w:r></w:moveTo></w:p>"
+        )
+        assert extract_docx_text(_docx_from(body)) == "First\nMoved line"
+
+    @pytest.mark.parametrize(
+        ("markup", "expected"),
+        [
+            # Run together, a fraction reads as a different number: 1001.05.
+            (
+                _run("NPV=") + "<m:f><m:num>" + _run("100")
+                + "</m:num><m:den>" + _run("1.05") + "</m:den></m:f>",
+                "NPV=100/1.05",
+            ),
+            (
+                "<m:f><m:num>" + _run("D") + "</m:num><m:den>" + _run("r-g")
+                + "</m:den></m:f>",
+                "D/(r-g)",
+            ),
+            (
+                "<m:sSup><m:e>" + _run("x") + "</m:e><m:sup>" + _run("2")
+                + "</m:sup></m:sSup>",
+                "x^2",
+            ),
+            (
+                "<m:sSubSup><m:e>" + _run("x") + "</m:e><m:sub>" + _run("i")
+                + "</m:sub><m:sup>" + _run("n+1") + "</m:sup></m:sSubSup>",
+                "x_i^(n+1)",
+            ),
+            ("<m:rad><m:deg/><m:e>" + _run("2x") + "</m:e></m:rad>", "\u221a(2x)"),
+            (
+                "<m:nary><m:naryPr><m:chr m:val='\u2211'/></m:naryPr><m:sub>"
+                + _run("i=1") + "</m:sub><m:sup>" + _run("n") + "</m:sup><m:e>"
+                + _run("i") + "</m:e></m:nary>",
+                "\u2211_(i=1)^n i",
+            ),
+            ("<m:d><m:e>" + _run("a+b") + "</m:e></m:d>", "(a+b)"),
+            (
+                "<m:d><m:dPr><m:begChr m:val='['/><m:endChr m:val=''/></m:dPr>"
+                "<m:e>" + _run("a") + "</m:e></m:d>",
+                "[a",
+            ),
+            (
+                "<m:m><m:mr><m:e>" + _run("1") + "</m:e><m:e>" + _run("0")
+                + "</m:e></m:mr><m:mr><m:e>" + _run("0") + "</m:e><m:e>"
+                + _run("1") + "</m:e></m:mr></m:m>",
+                "1, 0; 0, 1",
+            ),
+            (
+                "<m:func><m:fName>" + _run("ln") + "</m:fName><m:e>"
+                + _run("x") + "</m:e></m:func>",
+                "ln x",
+            ),
+        ],
+    )
+    def test_an_equation_is_written_out_on_a_line(self, markup, expected):
+        assert _equation_text(markup) == expected
+
+    @pytest.mark.parametrize(
+        ("markup", "expected"),
+        [
+            # Side by side these made one number, or another formula.
+            (_run("y=2") + _frac("1", "3"), "y=2 1/3"),
+            (_power("1.05", "2") + _run("100"), "1.05^2 100"),
+            (_run("100") + _power("1.05", "2"), "100 1.05^2"),
+            (_frac("1", "2") + _frac("3", "4"), "1/2 3/4"),
+            (_frac("1", "2") + _run("x"), "1/2 x"),
+            (_frac("1", "2x"), "1/(2x)"),
+            (_frac("1", "1+r") + _run("(a+b)"), "1/(1+r) (a+b)"),
+            (_power("e", "rt"), "e^(rt)"),
+            (_power("e", "r") + _run("t"), "e^r t"),
+            (_power("10", "-6"), "10^-6"),
+            (_run("r-") + _frac("1", "2") + _power("\u03c3", "2"), "r-1/2 \u03c3^2"),
+            (_power("(1+r)", "2"), "(1+r)^2"),
+            # What looks different on the page is different in the text.
+            (_power("2x", "2"), "(2x)^2"),
+            (_run("2") + _power("x", "2"), "2 x^2"),
+            (_power("ab", "2"), "(ab)^2"),
+            (
+                "<m:sSubSup><m:e>" + _run("ab") + "</m:e><m:sub/><m:sup>"
+                + _run("2") + "</m:sup></m:sSubSup>",
+                "(ab)^2",
+            ),
+            (
+                "<m:sSubSup><m:e>" + _run("ab") + "</m:e><m:sub>" + _run("i")
+                + "</m:sub><m:sup>" + _run("2") + "</m:sup></m:sSubSup>",
+                "(ab)_i^2",
+            ),
+            (_root("3", "x"), "root(3, x)"),
+            (_run("3") + _root("", "x"), "3\u221a(x)"),
+            (
+                "<m:d><m:e><m:f><m:fPr><m:type m:val='noBar'/></m:fPr><m:num>"
+                + _run("n") + "</m:num><m:den>" + _run("k")
+                + "</m:den></m:f></m:e></m:d>",
+                "(n over k)",
+            ),
+            (
+                "<m:sSub><m:e>" + _run("NPV") + "</m:e><m:sub>" + _run("t")
+                + "</m:sub></m:sSub>",
+                "NPV_t",
+            ),
+            (_power("(a)(b)", "2"), "((a)(b))^2"),
+            (_run("a+") + _frac("b", "c") + _run("+d"), "a+b/c+d"),
+            (
+                "<m:f><m:num>" + _frac("1", "2") + _run("x") + "</m:num><m:den>"
+                + _run("y") + "</m:den></m:f>",
+                "(1/2 x)/y",
+            ),
+        ],
+    )
+    def test_an_equation_s_parts_do_not_run_into_each_other(
+        self, markup, expected,
+    ):
+        assert _equation_text(markup) == expected
+
+    def test_an_equation_does_not_run_into_the_words_beside_it(self):
+        body = (
+            "<w:p><w:r><w:t>Rate: 3</w:t></w:r><m:oMath>" + _frac("1", "2")
+            + "</m:oMath><w:r><w:t>% a year</w:t></w:r></w:p>"
+        )
+        assert extract_docx_text(_docx_from(body)) == "Rate: 3 1/2% a year"
+
+    def test_what_a_tracked_change_deleted_is_not_read(self):
+        # Its minus sign was, in front of the figure that replaced it.
+        body = (
+            "<w:p><w:r><w:t>Growth was </w:t></w:r><w:del><w:r>"
+            "<w:noBreakHyphen/><w:delText>3%</w:delText><w:tab/></w:r></w:del>"
+            "<w:ins><w:r><w:t>5%</w:t></w:r></w:ins></w:p>"
+        )
+        assert extract_docx_text(_docx_from(body)) == "Growth was 5%"
+
+    @pytest.mark.parametrize(("parts", "expected"), [
+        (["10", "^6", " units"], "10^6 units"),
+        (["10", "^-", "^6"], "10^-6"),
+        (["1.05", "^3", "100"], "1.05^3 100"),
+        (["e", "^rt"], "e^(rt)"),
+        (["(1+r)", "^2"], "(1+r)^2"),
+        (["the 1", "^st", " of May"], "the 1st of May"),
+        (["the n", "^th", " term"], "the nth term"),
+        (["grew.", "^1", " Then"], "grew.1 Then"),
+        (["CO", "_2"], "CO2"),
+    ])
+    def test_a_superscript_is_told_from_the_figure_it_stands_on(
+        self, parts, expected,
+    ):
+        kinds = {"^": ("superscript", "30000"), "_": ("subscript", "-25000")}
+        word = slide = ""
+        for part in parts:
+            align, baseline = kinds.get(part[0], ("", ""))
+            text = part[1:] if align else part
+            word += (
+                f"<w:r><w:rPr><w:vertAlign w:val='{align or 'baseline'}'/></w:rPr>"
+                f"<w:t>{text}</w:t></w:r>"
+            )
+            slide += (
+                f"<a:r><a:rPr baseline='{baseline or 0}'/><a:t>{text}</a:t></a:r>"
+            )
+        assert extract_docx_text(_docx_from(f"<w:p>{word}</w:p>")) == expected
+        root = ET.fromstring(f"<a:p xmlns:a='{_A}'>{slide}</a:p>")
+        assert _office_paragraphs(root) == [expected]
+
+    @pytest.mark.parametrize(("font", "code", "shown"), [
+        ("Symbol", "F0B3", "\u2265"), ("Symbol", "F062", "\u03b2"),
+        ("Symbol", "F061", "\u03b1"), ("Symbol", "F07E", "\u223c"),
+        ("Symbol", "F0B9", "\u2260"), ("Symbol", "F0BB", "\u2248"),
+        ("Symbol", "F0CE", "\u2208"), ("Symbol", "F0DE", "\u21d2"),
+        ("Symbol", "F0E5", "\u2211"), ("Symbol", "F0F2", "\u222b"),
+        ("Symbol", "F0D6", "\u221a"), ("Symbol", "0053", "\u03a3"),
+        ("Wingdings", "F0E0", "\u2192"), ("Wingdings", "F0FC", "\u2713"),
+        ("Times New Roman", "2264", "\u2264"),
+        # A character given as itself, whatever the font
+        ("Symbol", "2264", "\u2264"), ("Symbol", "03B1", "\u03b1"),
+        ("Wingdings", "2713", "\u2713"),
+        # Shown as missing, not left out.
+        ("Webdings", "F061", "\ufffd"), ("Symbol", "F0FF", "\ufffd"),
+    ])
+    def test_an_inserted_symbol_is_read(self, font, code, shown):
+        body = (
+            "<w:p><w:r><w:t xml:space='preserve'>p </w:t>"
+            f"<w:sym w:font='{font}' w:char='{code}'/><w:t> 0.05</w:t></w:r></w:p>"
+        )
+        assert extract_docx_text(_docx_from(body)) == f"p {shown} 0.05"
+
+    def test_a_row_or_cell_a_tracked_change_deleted_is_not_read(self):
+        def cell(text, properties=""):
+            return f"<w:tc>{properties}<w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc>"
+
+        body = (
+            "<w:tbl><w:tr><w:trPr><w:del/></w:trPr>" + cell("Old rate 7%")
+            + "</w:tr><w:tr>" + cell("Rate 5%")
+            + cell("gone", "<w:tcPr><w:cellDel/></w:tcPr>") + "</w:tr></w:tbl>"
+        )
+        assert extract_docx_text(_docx_from(body)) == "Rate 5%"
+
+    @pytest.mark.parametrize("clean", [False, True])
+    def test_an_empty_first_column_keeps_its_place(self, clean):
+        body = "".join(
+            f"<w:p><w:r>{row}</w:r></w:p>" for row in (
+                "<w:tab/><w:t>2024</w:t><w:tab/><w:t>2025</w:t>",
+                "<w:t>Rent</w:t><w:tab/><w:t>7</w:t><w:tab/><w:t>8</w:t>",
+                "<w:tab/><w:tab/><w:t>5</w:t>",
+                "<w:tab/><w:t>An indented paragraph.</w:t>",
+            )
+        )
+        [page] = extract_file_structured(
+            _docx_from(body), "notes.docx", clean=clean,
+        )["pages"]
+        text = "\t2024\t2025\nRent\t7\t8\n\t\t5\nAn indented paragraph."
+        assert page["text"] == page["markdown"] == text
+
+    @pytest.mark.parametrize("clean", [False, True])
+    @pytest.mark.parametrize("cell", [
+        "\t5\t", "\t5 kg\t", "\tn/a\t", "\t\t5 kg", "5 kg\t\t", "\t-5 kg",
+        "\t\u20ac5 a head", "\t\tnone", "\t\u00bd kg", "\t\u2153 cup",
+        "\t\u00b9\u2044\u2082 kg", "\t\u2075\u2044\u2081\u2086 in",
+    ])
+    def test_a_figure_keeps_the_empty_columns_beside_it(self, cell, clean):
+        row = "".join(
+            "<w:tab/>" if part == "\t" else f"<w:t>{part}</w:t>"
+            for part in re.split("(\t)", cell) if part
+        )
+        body = (
+            "<w:p><w:r><w:t>A</w:t><w:tab/><w:t>B</w:t><w:tab/><w:t>C</w:t></w:r></w:p>"
+            f"<w:p><w:r>{row}</w:r></w:p>"
+        )
+        [page] = extract_file_structured(
+            _docx_from(body), "notes.docx", clean=clean,
+        )["pages"]
+        assert page["text"] == page["markdown"] == f"A\tB\tC\n{cell}"
+
+    def test_a_tab_to_the_margin_is_a_tab(self):
+        body = "<w:p><w:r><w:t>A</w:t><w:ptab/><w:t>12</w:t></w:r></w:p>"
+        assert extract_docx_text(_docx_from(body)) == "A\t12"
+
+    def test_a_deeply_wrapped_text_box_is_read_once(self):
+        box = "<w:p><w:r><w:t>Box</w:t></w:r></w:p>"
+        body = (
+            "<w:p>" + "<w:smartTag>" * 80 + "<mc:AlternateContent><mc:Choice>"
+            + box + "</mc:Choice><mc:Fallback>" + box
+            + "</mc:Fallback></mc:AlternateContent>" + "</w:smartTag>" * 80
+            + "</w:p>"
+        )
+        assert extract_docx_text(_docx_from(body)) == "Box"
+
+    def test_a_bracket_element_that_names_no_character_is_the_usual_one(self):
+        assert _equation_text(
+            "<m:d><m:dPr><m:begChr/></m:dPr><m:e>" + _run("x") + "</m:e></m:d>",
+        ) == "(x)"
+
+    def test_nested_indices_are_read_once_each(self, monkeypatch):
+        from worsaga import extraction
+
+        calls = []
+        real = extraction._inline
+        monkeypatch.setattr(
+            extraction, "_inline",
+            lambda element, depth=0: (calls.append(1), real(element, depth))[1],
+        )
+        nested = "<m:sSub><m:e>" + _run("x") + "</m:e><m:sub>"
+        _equation_text(nested * 12 + _run("i") + "</m:sub></m:sSub>" * 12)
+        assert len(calls) < 200
+
+    def test_nothing_the_reader_marks_a_paragraph_with_is_left_in_it(self):
+        body = "<w:p><w:r><w:t>a\ufdd0b\ufdd3c\ufdd4</w:t></w:r></w:p>"
+        assert extract_docx_text(_docx_from(body)) == "abc"
+
+    def test_markup_nested_beyond_reason_is_still_read(self):
+        depth = 3000
+        body = (
+            "<w:p>" + "<w:smartTag>" * depth + "<w:r><w:t>Deep</w:t></w:r>"
+            + "</w:smartTag>" * depth + "</w:p>"
+        )
+        assert extract_docx_text(_docx_from(body)) == "Deep"
+        nested = "<m:sSup><m:e>" * 400 + _run("x") + "</m:e></m:sSup>" * 400
+        assert "x" in _equation_text(nested)
+
+
 class TestExtractDocx:
     def test_extracts_paragraphs(self):
         data = _make_docx(["First paragraph", "Second paragraph"])
@@ -781,11 +1210,11 @@ class TestExtractFileText:
         assert len(result) == 50
 
     def test_clean_flag(self):
-        # "42" on its own line is boilerplate
-        data = b"Important content line here.\n42\nAnother good line here."
+        data = b"Important content line here.\nPage 4\n42\nAnother good line here."
         result = extract_file_text(data, "notes.txt", clean=True)
-        assert "Important content line here." in result
-        assert "\n42\n" not in result
+        assert result == (
+            "Important content line here.\n42\nAnother good line here."
+        )
 
     def test_case_insensitive_extension(self):
         assert extract_file_text(b"hello", "notes.TXT") == "hello"
@@ -982,7 +1411,7 @@ class TestExtractFileStructured:
         result = extract_file_structured(data, "deck.pptx", clean=True)
         texts = [page["text"] for page in result["pages"]]
         assert texts == [
-            "Supply creates its own demand.",
+            "Lecture 3: Markets\nSupply creates its own demand.",
             "Equilibrium is where they meet.",
             "Price signals coordinate activity.",
         ]
@@ -1161,7 +1590,7 @@ class TestPptxStructuredContract:
         )
         result = extract_file_structured(data, "deck.pptx", clean=True)
         joined = "\n".join(p["text"] for p in result["pages"])
-        assert header not in joined
+        assert joined.count(header) == 1
         assert "Unique substantive point number 2" in joined
 
     def test_corrupt_pptx_warns(self):
@@ -1232,3 +1661,150 @@ class TestLegacyFormats:
         result = extract_file_structured(b"binary junk", "old-slides.ppt")
         assert result["pages"] == []
         assert any("convert" in w.lower() for w in result["warnings"])
+
+
+# ── Running headers, footers and page numbers ───────────────────
+
+
+def _cleaned_deck(slides: list[list[str]]) -> list[str]:
+    result = extract_file_structured(
+        _make_pptx(slides), "deck.pptx", clean=True,
+    )
+    return [page["text"] for page in result["pages"]]
+
+
+class TestRunningLines:
+    def test_header_footer_and_page_number_go_after_the_first_page(self):
+        slides = [
+            ["Market structures", f"Point {word}", "Example University", str(n)]
+            for n, word in enumerate(("one", "two", "three", "four"), 1)
+        ]
+        assert _cleaned_deck(slides) == [
+            "Market structures\nPoint one\nExample University",
+            "Point two", "Point three", "Point four",
+        ]
+
+    def test_page_numbers_may_start_anywhere_and_give_a_total(self):
+        slides = [
+            ["Title slide"],
+            ["Demand curve", "15 / 40"],
+            ["Supply curve", "16 / 40"],
+            ["Equilibrium", "17 / 40"],
+        ]
+        assert _cleaned_deck(slides) == [
+            "Title slide", "Demand curve", "Supply curve", "Equilibrium",
+        ]
+
+    def test_a_label_under_a_page_s_own_heading_stays_on_every_page(self):
+        slides = [
+            [f"Segment {letter}", "Revenue", figure, "Total assets", "900"]
+            for letter, figure in (("A", "10"), ("B", "25"), ("C", "31"))
+        ]
+        assert _cleaned_deck(slides) == ["\n".join(slide) for slide in slides]
+
+    @pytest.mark.parametrize("prefix", ["", "Answer: ", "The correct answer is "])
+    def test_an_answer_at_the_foot_of_every_page_stays(self, prefix):
+        slides = [
+            [f"Statement {letter}", f"{prefix}{answer}"]
+            for letter, answer in zip(
+                "abcde", ("True", "False", "True", "True", "True"),
+            )
+        ]
+        assert _cleaned_deck(slides) == ["\n".join(slide) for slide in slides]
+
+    @pytest.mark.parametrize("foot", ["", "{}", "Page {}", "{}/3", "{} of 3"])
+    @pytest.mark.parametrize("answer", ["{}/4", "{}/10", "{}/100", "{}"])
+    def test_answers_that_count_up_with_the_pages_stay(self, foot, answer):
+        if not foot and answer == "{}":
+            pytest.skip("nothing tells these from page numbers")
+        slides = [
+            [f"Q{letter}", answer.format(n)] for n, letter in enumerate("abc", 1)
+        ]
+        numbered = [
+            slide + ([foot.format(n)] if foot else [])
+            for n, slide in enumerate(slides, 1)
+        ]
+        assert _cleaned_deck(numbered) == ["\n".join(slide) for slide in slides]
+
+    def test_a_figure_in_a_column_is_not_a_page_number(self):
+        pages = [f"Division {n}\n\t{at}\t" for at, n in enumerate("ABC", 1)]
+        assert _without_running_lines(pages) == pages
+
+    def test_the_same_answer_on_every_page_stays(self):
+        slides = [
+            [f"Question {letter}", "The correct answer is True"] for letter in "abc"
+        ]
+        assert _cleaned_deck(slides) == ["\n".join(slide) for slide in slides]
+
+    def test_a_table_row_the_same_on_every_page_stays(self):
+        pages = _without_running_lines(
+            [f"Division {n}\nNet operating income\t500" for n in "ABC"],
+        )
+        assert all(page.endswith("Net operating income\t500") for page in pages)
+
+    def test_a_small_deck_s_page_count_goes(self):
+        slides = [[f"Point {at}", f"{n}/3"] for n, at in enumerate("abc", 1)]
+        assert _cleaned_deck(slides) == ["Point a", "Point b", "Point c"]
+
+    def test_a_short_line_the_same_on_every_page_stays(self):
+        slides = [[f"Question {letter}", "Not given"] for letter in "abcd"]
+        assert _cleaned_deck(slides) == ["\n".join(slide) for slide in slides]
+
+    def test_an_abbreviated_page_number_goes_from_the_foot(self):
+        slides = [[f"Point {letter}", f"p. {n}"] for n, letter in enumerate("abc", 7)]
+        assert _cleaned_deck(slides) == ["Point a", "Point b", "Point c"]
+
+    def test_a_unit_or_a_year_at_the_head_of_every_page_stays(self):
+        slides = [["2024", "$m", f"Division {n}", "15"] for n in "ABC"]
+        assert _cleaned_deck(slides) == ["\n".join(slide) for slide in slides]
+
+    @pytest.mark.parametrize("feet", [
+        ("01/2025", "02/2025", "03/2025"), ("1848", "1849", "1850"),
+        ("4/3", "5/3", "6/3"),
+    ])
+    def test_a_date_or_a_fraction_at_the_foot_is_not_a_page_number(self, feet):
+        slides = [[f"Point {at}", foot] for at, foot in zip("abc", feet)]
+        assert _cleaned_deck(slides) == ["\n".join(slide) for slide in slides]
+
+    def test_a_page_number_in_capitals_goes(self):
+        slides = [[f"Point {at}", f"{n} OF 3"] for n, at in enumerate("abc", 1)]
+        assert _cleaned_deck(slides) == ["Point a", "Point b", "Point c"]
+
+    def test_the_years_of_a_timeline_are_not_page_numbers(self):
+        slides = [[f"Event {n}", str(2018 + n)] for n in range(4)]
+        assert _cleaned_deck(slides) == ["\n".join(slide) for slide in slides]
+
+    def test_the_number_of_a_question_at_the_head_of_a_page_stays(self):
+        slides = [
+            [str(n), "Example examination", f"Explain model {name}."]
+            for n, name in enumerate(("one", "two", "three"), 1)
+        ]
+        assert _cleaned_deck(slides) == [
+            "1\nExample examination\nExplain model one.",
+            "2\nExplain model two.",
+            "3\nExplain model three.",
+        ]
+
+    def test_figures_that_do_not_count_with_the_pages_stay(self):
+        slides = [["Sales", "7"], ["Costs", "9"], ["Profit", "4"]]
+        assert _cleaned_deck(slides) == ["Sales\n7", "Costs\n9", "Profit\n4"]
+
+    def test_two_pages_agreeing_is_not_enough(self):
+        slides = [["Worked example", "First part"], ["Worked example", "1"]]
+        assert _cleaned_deck(slides) == ["\n".join(slide) for slide in slides]
+
+    def test_a_title_on_less_than_half_the_pages_stays(self):
+        slides = [["Worked example", f"Step {n}"] for n in "abc"] + [
+            [f"Slide {n}", f"Text {n}"] for n in "defg"
+        ]
+        assert _cleaned_deck(slides) == ["\n".join(slide) for slide in slides]
+
+    def test_the_note_under_a_table_keeps_its_star_in_markdown(self):
+        result = extract_file_structured(
+            b"Table 4\n1,250\n*p < 0.05", "notes.txt", clean=True,
+        )
+        assert result["pages"][0]["markdown"] == "## Table 4\n1,250\n*p < 0.05"
+
+    def test_a_figure_is_not_made_a_heading(self):
+        result = extract_file_structured(b"1,250\nRevenue", "notes.txt")
+        assert result["pages"][0]["markdown"] == "1,250\nRevenue"

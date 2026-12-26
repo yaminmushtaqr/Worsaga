@@ -438,8 +438,66 @@ class TestDownloadMaterialErrorShapes:
             result = mcp_server.download_material(42, "99")
 
         assert isinstance(result, dict)
-        assert "No materials found for week '99'." in result["error"]
+        assert result["error_code"] == "week_not_found"
+        assert result["available_sections"] == []
+
+    def test_a_missing_week_of_a_huge_course_is_a_bounded_answer(self):
+        client = _FakeClient(contents=[
+            {"id": n, "section": n, "name": f"{n:04d} " + "\u00e9" * 250,
+             "modules": []}
+            for n in range(520)
+        ])
+        with patch.object(mcp_server, "_get_client", return_value=client):
+            for tool in (
+                mcp_server.download_material, mcp_server.get_week_materials,
+                mcp_server.extract_material, mcp_server.get_weekly_summary,
+            ):
+                result = tool(42, "nowhere")
+                assert result["error_code"] == "week_not_found"
+                assert mcp_server._size_as_sent(result) < 25_000
+                assert result["available_sections"][0].startswith("0000")
+                assert (
+                    len(result["available_sections"])
+                    + result["sections_omitted"] == 520
+                )
+
+    def test_a_missing_week_is_quoted_back_in_part(self):
+        client = _FakeClient(contents=[
+            {"id": 1, "section": 1, "name": "Week 1", "modules": []},
+        ])
+        with patch.object(mcp_server, "_get_client", return_value=client):
+            result = mcp_server.extract_material(42, "missing " * 18_000)
+            empty = mcp_server.extract_material(42, " " * 140_000 + "Week 1")
+        assert result["error_code"] == "week_not_found"
+        assert empty["error_code"] == "no_materials"
+        for answer in (result, empty):
+            assert mcp_server._size_as_sent(answer) < 1_000
+
+    def test_a_week_with_no_files_is_not_a_missing_week(self):
+        client = _FakeClient(contents=[
+            {"id": 1, "section": 1, "name": "Week 1", "modules": []},
+        ])
+        with patch.object(mcp_server, "_get_client", return_value=client):
+            result = mcp_server.download_material(42, "1")
+            missing = mcp_server.download_material(42, "2")
+
+        assert "No materials found for week '1'." in result["error"]
+        assert result["error_code"] == "no_materials"
         assert result["candidates"] == []
+        assert missing["error_code"] == "week_not_found"
+        assert missing["available_sections"] == ["Week 1"]
+
+    def test_each_way_of_not_choosing_a_file_has_its_code(self):
+        client = _FakeClient(contents=_section_with_materials("notes_a", "notes_b"))
+        with patch.object(mcp_server, "_get_client", return_value=client):
+            codes = [
+                mcp_server.download_material(42, "1", **chosen)["error_code"]
+                for chosen in ({}, {"match": "nothing"}, {"index": 9})
+            ]
+        assert codes == [
+            "material_ambiguous", "material_not_found", "material_not_found",
+        ]
+        assert set(codes) <= set(mcp_server.ERROR_CODES)
 
     def test_ambiguous_match_returns_candidate_list(self):
         sections = _section_with_materials("notes_a", "notes_b")
@@ -586,8 +644,8 @@ class TestExtractMaterialTool:
             result = mcp_server.extract_material(42, "99")
 
         assert isinstance(result, dict)
-        assert "No materials found for week '99'." in result["error"]
-        assert result["candidates"] == []
+        assert result["error_code"] == "week_not_found"
+        assert result["available_sections"] == []
 
     def test_ambiguous_match_returns_candidate_list(self):
         sections = _section_with_materials("notes_a", "notes_b")

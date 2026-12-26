@@ -95,7 +95,7 @@ from worsaga import autosync
 from worsaga import cache as cache_store
 from worsaga import config
 from worsaga import credstore
-from worsaga import notices, ratelimit, syncstate
+from worsaga import notices, ratelimit, secureio, syncstate
 from worsaga import textindex
 from worsaga.demo import DEMO_BASE_URL, DEMO_USERID
 from worsaga.principal import (
@@ -580,7 +580,8 @@ def _state_records() -> tuple[tuple[Path, str, bool], ...]:
         (syncstate.state_lock_path(),
          "lock held while the sync state is written", False),
         (notices.notices_path(),
-         "which sites have been shown the third-party-content notice", True),
+         "which sites, and which folders, a one-time notice was given for",
+         True),
         (notices.notices_lock_path(),
          "lock held while the notice record is written", False),
     )
@@ -887,7 +888,9 @@ def storage_locations(
     line on what it contains), ``remove_with`` (the command that removes
     it), and ``files`` (the individual files that make it up, each with
     its own ``exists`` and ``size_bytes``). A directory of downloads
-    reports ``file_count`` instead of listing them.
+    reports ``file_count`` instead of listing them. ``others_can_read``
+    is there, and ``True``, when another account on this computer is
+    allowed to read one of the files.
 
     A location that cannot be worked out or looked at — an override that
     names a drive root, a folder that may not be listed — carries an
@@ -930,6 +933,12 @@ def storage_locations(
                 any(item["exists"] for item in files) or path.is_dir()
             )
             entry["size_bytes"] = sum(item["size_bytes"] for item in files)
+            answers = [
+                secureio.others_can_read(item["path"])
+                for item in files if item["exists"]
+            ]
+            if any(answers):
+                entry["others_can_read"] = True
             problems = [item["error"] for item in files if item.get("error")]
         except (OSError, ValueError) as exc:
             problems = [f"could not be worked out or looked at: {exc}"]

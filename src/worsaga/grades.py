@@ -5,7 +5,13 @@ from __future__ import annotations
 from collections import Counter
 from typing import Any
 
-from worsaga.client import CourseNotFoundError, MoodleClient, MoodleWriteAttemptError
+from worsaga.client import (
+    CourseNotFoundError,
+    MoodleClient,
+    MoodleRequestError,
+    MoodleResponseError,
+    MoodleWriteAttemptError,
+)
 from worsaga.concurrency import ProgressCallback, run_parallel
 from worsaga.models import as_bool, as_float, as_int, clean_text, grade_record
 from worsaga.syncstate import classify_failure
@@ -185,6 +191,28 @@ def _course_targets(
     raise CourseNotFoundError(course_id)
 
 
+#: How the codes begin that Moodle answers with when the account may not
+#: see a gradebook. Any other failure is not called a refusal.
+_REFUSALS = (
+    "nopermission", "notingroup", "accessdenied", "usernotenrolled",
+    "notenrolled", "cannotview", "required_capability",
+)
+
+
+def _is_a_gradebook(payload: Any) -> bool:
+    """Whether Moodle's reply has the lists a gradebook is read from.
+
+    Empty ones are a gradebook with nothing in it. Without them there is
+    no telling, and "no grades" would be a guess.
+    """
+    users = payload.get("usergrades") if isinstance(payload, dict) else None
+    return isinstance(users, list) and all(
+        isinstance(user, dict) and isinstance(user.get("gradeitems"), list)
+        and all(isinstance(item, dict) for item in user["gradeitems"])
+        for user in users
+    )
+
+
 def collect_grades(
     client: MoodleClient,
     course_id: int | None = None,
@@ -214,6 +242,10 @@ def collect_grades(
         shortname = str(course.get("shortname") or cid)
         try:
             payload = client.get_user_grade_items(cid)
+            if not _is_a_gradebook(payload):
+                raise MoodleResponseError(
+                    "Moodle sent a gradebook Worsaga cannot read.",
+                )
         except MoodleWriteAttemptError:
             raise
         except Exception as exc:
@@ -228,6 +260,11 @@ def collect_grades(
                 # :func:`worsaga.sync.collect_snapshots`) never has to
                 # string-match a localised error.
                 "failure_class": classify_failure(exc),
+                # Whether Moodle itself said no, rather than nothing usable
+                # having come back.
+                "refused": isinstance(exc, MoodleRequestError) and str(
+                    exc.errorcode or "",
+                ).lower().startswith(_REFUSALS),
             }}
         return {"records": normalize_grade_items(
             payload if isinstance(payload, dict) else {},
@@ -246,7 +283,7 @@ def collect_grades(
         elif "warning" in outcome:
             warnings.append(outcome["warning"])
     records.sort(key=lambda r: (r["course_shortname"], r["item_name"], r["item_id"] or 0))
-    return {"grades": records, "warnings": warnings}
+    return {"grades": records, "warnings": warnings, "courses": len(targets)}
 
 
 def get_grades(client: MoodleClient, course_id: int | None = None) -> list[dict[str, Any]]:
@@ -276,4 +313,5 @@ def get_grade_summary(
         "status_counts": dict(sorted(counts.items())),
         "course_totals": totals,
         "warnings": result["warnings"],
+        "courses": result["courses"],
     }

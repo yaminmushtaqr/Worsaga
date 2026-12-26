@@ -10,6 +10,7 @@ and how to rebuild it.
 import json
 import sqlite3
 import time
+from unittest.mock import patch
 
 import pytest
 
@@ -681,6 +682,41 @@ class TestIndexEnrolment:
                 SITE, "gradient", index_path=index_path,
                 course_shortname="BB202", include_unenrolled=True,
             )
+
+    @pytest.mark.parametrize(("left", "current"), [
+        ("ECON101", "ECON101A"), ("ECON101A", "ECON101"),
+    ])
+    def test_a_course_s_own_code_is_never_the_start_of_another_s(
+        self, index_path, left, current,
+    ):
+        """Whether courses left are shown must not change which one is meant."""
+        with TextIndexStore(index_path) as store:
+            for cid, code in ((1, left), (2, current)):
+                store.upsert_document(
+                    SCOPE, f"{cid}:doc", "fp",
+                    {"course_id": cid, "course_shortname": code},
+                    [(1, "gradient descent")],
+                )
+            store.bind_principal(SCOPE, USERID)
+
+        def _search(hidden, **asked):
+            with patch.object(
+                TextIndexStore, "unenrolled_courses", lambda self, scope: hidden,
+            ):
+                return search_text_index(
+                    SITE, "gradient", index_path=index_path, principal=USERID,
+                    course_shortname="ECON101", **asked,
+                )
+
+        wanted = 1 if left == "ECON101" else 2
+        gone = {1: {"shortname": left, "since": T0}}
+        found = _search(gone)
+        assert [h["course_id"] for h in found["hits"]] == ([] if wanted == 1 else [2])
+        # What is counted as held back is what the option would show.
+        assert found["hits_hidden"] == (1 if wanted == 1 else 0)
+        shown = _search(gone, include_unenrolled=True)
+        assert [h["course_id"] for h in shown["hits"]] == [wanted]
+        assert shown["course"]["shortname"] == "ECON101"
 
     def test_a_code_only_hidden_courses_carry_finds_their_pages_hidden(
         self, index_path,

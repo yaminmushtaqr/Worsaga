@@ -17,7 +17,11 @@ import urllib.parse
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from worsaga.cache import sanitize_key
+from worsaga.cache import (
+    names_a_credential,
+    sanitize_key,
+    without_link_revision,
+)
 from worsaga.client import DownloadError
 from worsaga.config import default_downloads_dir
 from worsaga.extraction import (
@@ -27,13 +31,13 @@ from worsaga.extraction import (
     routing_extension,
 )
 from worsaga.models import (
+    clean_text,
     course_module_file_record,
     course_module_record,
     course_section_record,
 )
 from worsaga.redact import (
-    MAX_SERVER_TEXT_CHARS,
-    decoded_readings,
+    cut_to_leave,
     fit_to_leave,
     redact_server_text,
     redact_url,
@@ -43,6 +47,7 @@ from worsaga.secureio import (
     open_new_private_file,
     open_private_temp,
 )
+from worsaga.weeks import names_week, section_weeks, week_between
 
 if TYPE_CHECKING:
     from worsaga.client import MoodleClient
@@ -55,11 +60,19 @@ class MaterialSelectionError(ValueError):
     ----------
     candidates : list[dict]
         Matching material records (empty if nothing matched).
+    code : str
+        ``no_materials`` (there was nothing to choose from),
+        ``material_not_found`` (nothing by that name, or no such index)
+        or ``material_ambiguous`` (several, and no index given).
     """
 
-    def __init__(self, message: str, candidates: list[dict] | None = None):
+    def __init__(
+        self, message: str, candidates: list[dict] | None = None,
+        *, code: str = "material_not_found",
+    ):
         super().__init__(message)
         self.candidates = candidates or []
+        self.code = code
 
 
 class FileRecordError(ValueError):
@@ -77,22 +90,40 @@ def _named(value: object) -> bool:
 
 # ── Week / section matching ──────────────────────────────────────
 
-_WEEK_PATTERNS = [
-    re.compile(r"\bweek\s*0*(\d+)\b", re.IGNORECASE),
-    re.compile(r"\bwk\s*0*(\d+)\b", re.IGNORECASE),
-    re.compile(r"\btopic\s*0*(\d+)\b", re.IGNORECASE),
-    re.compile(r"\bsession\s*0*(\d+)\b", re.IGNORECASE),
-    re.compile(r"\blecture\s*0*(\d+)\b", re.IGNORECASE),
-]
+def shown_name(item: dict) -> str:
+    """Return a section's or module's name as its course page shows it.
+
+    Moodle's web service sends names as HTML: "Supply & demand" arrives
+    as ``Supply &amp; demand``. Listed as sent, the name on the screen was
+    not the name in the course, and neither spelling found the other.
+    """
+    return clean_text(item.get("name"))
 
 
-def extract_week_number(section_name: str) -> int | None:
-    """Extract a week/topic number from a section name, or None."""
-    for pattern in _WEEK_PATTERNS:
-        m = pattern.search(section_name)
-        if m:
-            return int(m.group(1))
-    return None
+def name_contains(item: dict, needle: str) -> bool:
+    """Whether a section's or module's name holds *needle*, in any case.
+
+    Asked of the name as it is shown, and of the name as Moodle sent it,
+    so a query copied from either is found.
+    """
+    needle = needle.lower()
+    return (
+        needle in shown_name(item).lower()
+        or needle in str(item.get("name") or "").lower()
+    )
+
+
+def quoted_query(asked: object) -> str:
+    """Return what was asked for, fit to quote in an error, and not all of it."""
+    return cut_to_leave(redact_server_text(str(asked).strip()), 200, marker="...")
+
+
+def week_number(query: int | str) -> int | None:
+    """Return the number a week query asks for, or None if it is a name."""
+    try:
+        return int(str(query).strip())
+    except ValueError:
+        return None
 
 
 def match_section(section: dict, query: int | str) -> bool:
@@ -103,8 +134,8 @@ def match_section(section: dict, query: int | str) -> bool:
     section : dict
         A Moodle section dict (from ``core_course_get_contents``).
     query : int | str
-        * ``int`` or numeric ``str`` — matches a week/topic number extracted
-          from the section name.
+        * ``int`` or numeric ``str`` — matches a week the section's name
+          gives (:func:`worsaga.weeks.section_weeks`).
         * non-numeric ``str`` — case-insensitive substring match on the
           section name.
 
@@ -115,19 +146,11 @@ def match_section(section: dict, query: int | str) -> bool:
     order rather than teaching week, which can make ``week=1`` pull unrelated
     sections like "Using Generative AI" simply because they sit in slot 1.
     """
-    name = section.get("name", "")
-
-    if isinstance(query, str):
-        stripped = query.strip()
-        if not stripped:
-            return False
-        try:
-            query = int(stripped)
-        except ValueError:
-            return stripped.lower() in name.lower()
-
-    extracted = extract_week_number(name)
-    return extracted is not None and extracted == query
+    number = week_number(query)
+    if number is not None:
+        return names_week(shown_name(section), number)
+    needle = str(query).strip()
+    return bool(needle) and name_contains(section, needle)
 
 
 # ── Material record builder ──────────────────────────────────────
@@ -165,16 +188,16 @@ def _build_material(
         mime_type = ""
         time_modified = module.get("added", 0)
         dedupe_key = _listed_key(
-            f"{module_id}::{_token_free_url_key(file_url)}"
+            f"{module_id}::{_dedupe_location_key({'fileurl': file_url})}"
         )
 
     record = {
         "course_id": course_id,
         "section_id": section.get("id", 0),
-        "section_name": section.get("name", ""),
+        "section_name": shown_name(section),
         "section_num": section.get("section", 0),
         "module_id": module_id,
-        "module_name": module.get("name", ""),
+        "module_name": shown_name(module),
         "module_type": module.get("modname", ""),
         "file_name": file_name,
         "file_url": file_url,
@@ -190,20 +213,27 @@ def _build_material(
             f"{base_url}/mod/{modname}/view.php?id={module_id}"
         )
 
-    site_name = file_info.get("filename") if file_info else None
-    if isinstance(site_name, str) and site_name != file_name:
-        # The listing withheld the name the site gave the file; keep it
-        # beside the record for picking the file by, and nowhere else.
+    # The names the site gave the file and its activity, where a listing
+    # shows another (one withheld, or "Q&A" for "Q&amp;A"): kept beside the
+    # record for picking the file by, and nowhere else.
+    site_names = tuple(
+        given for given, shown in (
+            (file_info.get("filename") if file_info else None, file_name),
+            (module.get("name"), record["module_name"]),
+        )
+        if isinstance(given, str) and given != shown
+    )
+    if site_names:
         record = _Material(record)
-        record.site_names = (site_name,)
+        record.site_names = site_names
     return record
 
 
 class _Material(dict):
-    """A material record whose file goes by a name its listing withheld.
+    """A material record with a name its listing does not show.
 
     A plain record in everything that is seen: the name the site gave
-    the file is an attribute, not a key, so no listing, JSON output,
+    the file, or its activity, is an attribute, not a key, so no listing, JSON output,
     cache row or ``repr`` carries it, and a listing's copy of the record
     (built key by key) does not keep it. :func:`select_material` reads
     it, so that someone who saw the file on the course page can still
@@ -211,36 +241,6 @@ class _Material(dict):
     """
 
     __slots__ = ("site_names",)
-
-
-#: The parameters whose value is a Moodle credential: the two its file
-#: URLs take, and the two its own pages put in links.
-_CREDENTIAL_NAMES = frozenset({"token", "wstoken", "access_token", "sesskey"})
-
-
-def _names_a_credential(name: str) -> bool:
-    """Whether a parameter called *name* is one of Moodle's credentials.
-
-    One of :data:`_CREDENTIAL_NAMES` exactly, in any case. Not "any name
-    ending in ``token``", which this once was: ``pageToken`` and
-    ``nextToken`` are how a paginated link says which page it is, so two
-    different links lost what told them apart, got one key, and the
-    second was dropped from the listing. Every other parameter is part
-    of the link. If its value is a credential all the same, that is
-    struck where the key is printed and where it is stored, like any
-    other text.
-
-    The name is read at every depth of percent-encoding, because
-    ``%74oken`` is the same parameter to whoever receives it. One still
-    changing when the reader stops, or too long to be read at all, is
-    counted as a credential: nothing can be said for it.
-    """
-    if len(name) > MAX_SERVER_TEXT_CHARS:
-        return True
-    readings, settled = decoded_readings(name, plus=True)
-    return not settled or any(
-        reading.strip().lower() in _CREDENTIAL_NAMES for reading in readings
-    )
 
 
 def _holds_a_named_credential(text: str) -> bool:
@@ -254,7 +254,7 @@ def _holds_a_named_credential(text: str) -> bool:
     name read here would be ``/callback?name``.
     """
     return any(
-        _names_a_credential(piece.partition("=")[0])
+        names_a_credential(piece.partition("=")[0])
         for piece in re.split(r"[&;?]", text)
         if "=" in piece
     )
@@ -275,7 +275,7 @@ def _token_free_url_key(url: str) -> str:
     """Return a stable URL-derived key that carries no credential parameter.
 
     Normally the path and what is left of the query once every parameter
-    :func:`_names_a_credential` recognises has been dropped. An ordinary
+    :func:`names_a_credential` recognises has been dropped. An ordinary
     link keeps exactly the key it has always had.
 
     A URL with neither — a link to a bare site root, which is an ordinary
@@ -319,7 +319,7 @@ def _url_key(raw: str) -> str:
     """:func:`_token_free_url_key`, for a URL the parser accepts."""
     parsed = urllib.parse.urlparse(raw)
     pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
-    wanted = [(key, value) for key, value in pairs if not _names_a_credential(key)]
+    wanted = [(key, value) for key, value in pairs if not names_a_credential(key)]
     key = urllib.parse.urlunparse(
         ("", "", parsed.path, "", urllib.parse.urlencode(wanted), ""),
     )
@@ -353,13 +353,20 @@ def _url_key(raw: str) -> str:
 
 
 def _dedupe_location_key(file_info: dict) -> str:
-    """Return the file location component used for material dedupe."""
-    file_url = file_info.get("fileurl", "")
+    """Return the file location component used for material dedupe.
+
+    Where the file is, not which save of its activity the link came from
+    (:func:`worsaga.cache.without_link_revision`). Asked of the link, for
+    the digest a key may take of it, and again of the finished key: that
+    is what a stored key is measured against, and one the two disagreed
+    on would be moved, missed and reported as new on every sync.
+    """
+    file_url = without_link_revision(str(file_info.get("fileurl") or ""))
     filepath = file_info.get("filepath", "")
-    return "|".join(
+    return without_link_revision("|".join(
         part for part in (str(filepath or ""), _token_free_url_key(file_url))
         if part
-    )
+    ))
 
 
 def _hides_a_credential(text: str) -> bool:
@@ -653,8 +660,21 @@ def sections_matching_week(sections: list[dict], week: int | str) -> list[dict]:
     empty result means the query matched no section at all, which callers
     treat as an explicit week-not-found failure — distinct from a matched
     section that merely has no downloadable files (a valid empty state).
+
+    Where no name gives the week, or only names that take it in among
+    other weeks do ("Revision for the exam: weeks 1-10"), a reading or revision
+    week standing in its place in the course is one of them
+    (:func:`worsaga.weeks.week_between`).
     """
-    return [s for s in sections if match_section(s, week)]
+    number = week_number(week)
+    places = [at for at, s in enumerate(sections) if match_section(s, week)]
+    if number is not None:
+        names = [shown_name(s) for s in sections]
+        if all(len(section_weeks(names[at]).numbers) > 1 for at in places):
+            between = week_between(names, number)
+            if between is not None:
+                places = sorted({*places, between})
+    return [sections[at] for at in places]
 
 
 def get_section_materials(
@@ -684,26 +704,24 @@ def search_course_content(
     Useful for agents that need to locate a topic without knowing the
     week number.
     """
-    needle = query.lower()
     results: list[dict] = []
     seen_ids: set[int] = set()
 
     for section in sections:
-        sec_name = section.get("name", "")
-        sec_hit = needle in sec_name.lower()
+        sec_name = shown_name(section)
+        sec_hit = name_contains(section, query)
 
         for module in section.get("modules", []):
             mod_id = module.get("id", 0)
-            mod_name = module.get("name", "")
 
-            if sec_hit or needle in mod_name.lower():
+            if sec_hit or name_contains(module, query):
                 if mod_id not in seen_ids:
                     seen_ids.add(mod_id)
                     results.append({
                         "section_name": sec_name,
                         "section_num": section.get("section", 0),
                         "module_id": mod_id,
-                        "module_name": mod_name,
+                        "module_name": shown_name(module),
                         "module_type": module.get("modname", ""),
                         "module_url": redact_url(module.get("url", "")),
                     })
@@ -886,7 +904,7 @@ def _reserve_path(path: Path) -> Path:
 
 
 def _withheld_names(material: dict) -> tuple[str, ...]:
-    """Return the name a file goes by on the site, if its listing withheld it.
+    """Return the names a file goes by on the site and not in its listing.
 
     A name that hides a credential is replaced in every listing
     (:func:`listed_file_name`), and with it went the way a person picks
@@ -939,7 +957,9 @@ def select_material(
         holds the matching records so callers can present them.
     """
     if not materials:
-        raise MaterialSelectionError("No materials available.", [])
+        raise MaterialSelectionError(
+            "No materials available.", [], code="no_materials",
+        )
 
     candidates = materials
     if match:
@@ -956,7 +976,7 @@ def select_material(
         # a listing withheld: someone who saw it on the course page and
         # typed it in.
         raise MaterialSelectionError(
-            f"No materials matching '{redact_server_text(match)}'.",
+            f"No materials matching '{quoted_query(match)}'.",
             [],
         )
 
@@ -976,6 +996,7 @@ def select_material(
         f"{len(candidates)} materials match. Use --index to select one, "
         f"or --match to narrow results.",
         candidates,
+        code="material_ambiguous",
     )
 
 
@@ -1165,7 +1186,7 @@ def download_material(
             material.get("module_name", ""), fallback="download",
         )))
 
-    data = client.download_file(file_url)
+    data = _fetch_material(client, material)
     if data is None:
         # Defensive: the real client raises, but stand-ins may return None.
         raise DownloadError("empty", f"Download failed for '{file_name}'.")
@@ -1214,6 +1235,44 @@ def download_material(
     if material.get("view_url"):
         result["view_url"] = material["view_url"]
     return result
+
+
+def _is_link(material: dict) -> bool:
+    """Whether *material* is a link somebody added, not a file.
+
+    A "URL" activity is listed with the files because a link can lead to
+    one kept on the same Moodle, and then it downloads like any other.
+    """
+    return material.get("module_type") == "url"
+
+
+def _not_a_file(material: dict) -> DownloadError:
+    """Return the error for a link that does not lead to a file here.
+
+    It names the activity, which is what the course page shows. The entry
+    has a file name too, but Moodle makes that up from the link's name or
+    its address, and quoting it told nobody which item was meant.
+    """
+    name = fit_to_leave(_repeatable_file_name(
+        str(material.get("module_name") or ""), fallback="this item",
+    ))
+    page = material.get("view_url")
+    where = f" Open it from its page: {page}" if page else ""
+    return DownloadError(
+        "invalid_url",
+        f"'{name}' is a link to a web page or another site, not a file on "
+        f"this Moodle.{where}",
+    )
+
+
+def _fetch_material(client: "MoodleClient", material: dict) -> bytes | None:
+    """Download what *material* points to, saying so when it is no file."""
+    try:
+        return client.download_file(material["file_url"])
+    except DownloadError as exc:
+        if exc.code == "invalid_url" and _is_link(material):
+            raise _not_a_file(material) from None
+        raise
 
 
 def extraction_file_name(material: dict) -> str:
@@ -1295,12 +1354,17 @@ def extract_material_content(
 
     file_name = extraction_file_name(material)
     if routing_extension(file_name) not in SUPPORTED_EXTENSIONS:
+        # A link to a file kept on this Moodle is one, of a kind that is
+        # not read: `download` fetches it.
+        on_site = getattr(client, "is_site_file", None)
+        if _is_link(material) and not (on_site and on_site(file_url) is True):
+            raise _not_a_file(material)
         # The extractor turns such a file away on its name alone, so it
         # is not fetched: the bytes, up to the download limit, would be
         # thrown away unread.
         data = b""
     else:
-        data = client.download_file(file_url)
+        data = _fetch_material(client, material)
     if data is None:
         # Defensive: the real client raises, but stand-ins may return None.
         raise DownloadError("empty", f"Download failed for '{file_name}'.")
