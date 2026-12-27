@@ -1264,9 +1264,8 @@ class TestTextThatCannotBeEncoded:
         assert result["files"][0]["file_name"] == "odd\\ud800.txt"
 
     def test_the_server_sends_the_result_as_utf8(self, tmp_path):
-        # Through FastMCP's own serialisation, which is where it failed.
-        import asyncio
-
+        # Through the SDK's own serialisation, which is where it failed.
+        from mcp_client import called_directly
         from worsaga import mcp_server
 
         client = _PackClient({"odd\ud800.txt": _PLAIN_TEXT})
@@ -1275,15 +1274,11 @@ class TestTextThatCannotBeEncoded:
                           return_value=tmp_path), \
              patch.object(mcp_server, "ACTIVE_CAPABILITIES",
                           frozenset({"materials"})):
-            server = mcp_server.RedactingFastMCP("pack-probe")
+            server = mcp_server.RedactingServer("pack-probe")
             server.tool()(mcp_server.export_study_pack)
-            content = asyncio.run(server.call_tool(
-                "export_study_pack", {"course_id": 1, "week": "1"},
-            ))
-        texts = [
-            item.text for item in
-            (content[0] if isinstance(content, tuple) else content)
-        ]
+            texts = [item.text for item in called_directly(
+                server, "export_study_pack", {"course_id": 1, "week": "1"},
+            )]
         for text in texts:
             text.encode("utf-8")
         assert json.loads(texts[0])["files"][0]["file_name"] == "odd\\ud800.txt"

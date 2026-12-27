@@ -3140,7 +3140,7 @@ def test_an_ordinary_exception_keeps_its_type(leaky_mcp):
 
 
 def test_an_argument_validation_failure_is_redacted(leaky_mcp):
-    """FastMCP validates *before* the tool body, so the wrapper never sees it.
+    """The SDK validates *before* the tool body, so the wrapper never sees it.
 
     A token passed where an int belongs comes back as a ToolError quoting
     the offending ``input_value`` — which is the token.
@@ -3151,8 +3151,10 @@ def test_an_argument_validation_failure_is_redacted(leaky_mcp):
                 "get_deadlines", {"lookahead_days": SENTINEL},
             )
         )
-    assert SENTINEL not in str(excinfo.value)
-    assert REDACTED in str(excinfo.value)
+    message = str(excinfo.value)
+    assert SENTINEL not in message
+    # Struck where it is quoted. The SDK's 2.x line quotes nothing.
+    assert REDACTED in message or "input_value" not in message
 
 
 def test_a_fresh_server_is_armed_before_the_first_call(monkeypatch):
@@ -3180,8 +3182,10 @@ def test_a_fresh_server_is_armed_before_the_first_call(monkeypatch):
                 "get_deadlines", {"lookahead_days": SENTINEL},
             )
         )
-    assert SENTINEL not in str(excinfo.value)
-    assert REDACTED in str(excinfo.value)
+    message = str(excinfo.value)
+    assert SENTINEL not in message
+    # Struck where it is quoted. The SDK's 2.x line quotes nothing.
+    assert REDACTED in message or "input_value" not in message
 
 
 def test_arming_an_unconfigured_server_does_not_raise(monkeypatch):

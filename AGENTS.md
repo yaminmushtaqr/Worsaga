@@ -129,8 +129,11 @@ collects. `worsaga changes` shows everything.
 Which categories a run collects is not fixed. An **unattended** run —
 `worsaga watch`, the scheduled auto-sync, `sync_now()` — collects
 `deadlines`, `files`, `grades`; a foreground `worsaga sync` collects all
-four. `--categories` / the `categories` argument /
-`WORSAGA_SYNC_CATEGORIES` override either way. Read
+four. `watch` and the auto-sync collect `files` at most every two hours:
+a run that leaves them marks them not selected, with `waits_until` for when
+they are due. `--categories` / the `categories` argument /
+`WORSAGA_SYNC_CATEGORIES` override either way, and what they name is
+collected every time. Read
 `selected_categories` on the result, and the per-category `"selected"`
 flag, before concluding anything from an empty list.
 

@@ -2,6 +2,83 @@
 
 All notable changes to Worsaga are documented in this file.
 
+## 0.10.0 (unreleased)
+
+Fewer requests to your Moodle, a closer reading of section names and of
+tables, and the MCP server on the current line of the MCP SDK.
+
+### Changed
+
+- **An unattended sync collects files at most every two hours.** The
+  scheduled sync and `worsaga watch` asked for the files of every course on
+  every run: with eight courses, 8 of the 20 requests of a run, for
+  something that changes a few times a week. At one run every half hour that
+  is 672 requests a day instead of 960. What was added meanwhile is reported
+  by the next run that collects them. A `worsaga sync` you type yourself
+  collects everything, as before, and so does every run for categories you
+  name with `--categories` or in `WORSAGA_SYNC_CATEGORIES`
+  (`deadlines,files,grades` brings the old behaviour back). In the result,
+  `files` is then not `selected` and `waits_until` gives the time;
+  `worsaga auto-sync status` shows when files were last collected if the
+  last sync left them (`files_synced_at`).
+- **A row of a Word or PowerPoint table is one line, `| Sales |  | 100 |`.**
+  Each cell was a line of its own and an empty one left no trace, so nothing
+  said whether the 100 after "Sales" was the figure for 2023 or for 2024. A
+  table that only lays out the page (a box, passages side by side) reads as
+  before. Files already in the search index are not fetched again for this.
+- **The MCP server runs on the 1.x line of the MCP SDK (1.28 and later) and
+  on 2.x**, and a host gets the same answers from it on either. A new
+  installation gets 2.x. The tracing 2.x puts in front of every request is
+  taken out: Worsaga reports to nobody.
+- A summary and a study pack say the week once: "Week 3 - Elasticity", not
+  "Week 3 - Week 3 - Elasticity".
+
+### Fixed
+
+- **Section names with a time or a date in them.** "Week 3 - 9am Tutorial"
+  gave no week at all, "Weeks 3-5 - 9am workshops" lost weeks 4 and 5,
+  "Week 2 - 4, 5, and 6 October" took in weeks 3 to 5, and "Week 3-5, 7:30pm"
+  took in week 7. "Lecture 9.30am" was lecture 9.
+- **Numbers in front of a name are read beside the course's other sections.**
+  "3 Quizzes" is the third section of a course that numbers them, and not the
+  third week of one that has "Week 2" and "Week 4": it displaced the reading
+  week between them. "3 GDP per capita" and "3 Moving Left and Right" are
+  found as week 3 again. Sections named for the day a week begins on ("Week
+  10 October", "Week 17 October") are no longer offered as weeks 10 and 17.
+- **`worsaga auto-sync status`, `install` and `remove` on a Windows PC with
+  many scheduled tasks.** Windows could take longer to list them all than
+  Worsaga waits, and then the status was "unknown" and nothing could be
+  removed. The one task is now asked for by name. On a Windows in another
+  language, German for one, reading that list could also fail with an error.
+- **A damaged PDF says so.** One cut short on the way came back with empty
+  pages and nothing to say why. The result now warns that pages or text may
+  be missing, and a summary names each file that gave no text.
+- **A gradebook reply without its items is not an empty gradebook.** A sync
+  took the course as read, after which the grades it had kept for it were due
+  to be forgotten. The MCP tool `get_grades` answers with an error
+  (`moodle_error`) where not one course's gradebook could be read, as the
+  command line does; it answered with an empty list.
+- Nothing PyMuPDF prints as it is loaded, and nothing a credential-store
+  plug-in prints, comes out in front of an answer any more.
+- "No section matching week '99'" names the course by its code also when it
+  was asked for by its id.
+- `worsaga setup` in demo mode ends before it reads a token piped into it,
+  and a token typed with `--token` is warned about even when `setup` refuses
+  the rest of the line.
+- `purge`, `config` and `doctor` say so when a file sits where the state or
+  downloads folder goes, instead of reporting an empty folder.
+- `logout` names the right site when a credentials file of yours points to an
+  empty credential-store entry, and no longer reports a token behind an entry
+  the store says is empty.
+
+### Repository and CI (not part of the package)
+
+- The tests of the MCP server run on both lines of the SDK, including the
+  first release of each that Worsaga accepts.
+- No test asks the scheduler of the machine it runs on.
+- The check of a built package asks for text that is in the demo's files, not
+  only for an answer of the right shape.
+
 ## 0.9.1 (2026-12-25)
 
 ### Fixed

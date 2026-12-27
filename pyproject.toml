@@ -27,7 +27,9 @@ classifiers = [
 dependencies = ["platformdirs>=2.10", "pymupdf>=1.23,<2", "rich>=13.0"]
 
 [project.optional-dependencies]
-mcp = ["mcp>=1.28,<2"]
+# Both lines of the SDK, 1.x and 2.x. From 2.4 it needs Python 3.11, and an
+# installer on 3.10 finds 2.3 by itself.
+mcp = ["mcp>=1.28,<3"]
 yaml = ["PyYAML>=6.0"]
 secure = ["keyring>=25.0"]
 dev = ["pytest>=7.0", "ruff>=0.4"]

@@ -3065,7 +3065,8 @@ class TestDependabot:
             assert (("schedule", "interval"), "weekly") in entry
 
     def test_the_declared_ranges_are_left_to_a_person(self):
-        """mcp 2 is outside the range on purpose; only the lock is updated."""
+        """A next major mcp is outside the range on purpose; only the lock is
+        updated."""
         assert (("versioning-strategy",), "lockfile-only") in self._updates()["uv"]
 
     def test_every_package_in_the_lock_is_kept_current(self):

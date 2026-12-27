@@ -21,6 +21,8 @@ from unittest.mock import patch
 pytest.importorskip("mcp")
 
 from worsaga import mcp_server  # noqa: E402
+
+from mcp_client import hints  # noqa: E402
 from worsaga.cache import cache_path_for  # noqa: E402
 from worsaga.client import OTHERS_PERSONAL_FUNCTIONS  # noqa: E402
 from worsaga.extraction import MAX_TEXT_PER_FILE  # noqa: E402
@@ -366,10 +368,10 @@ class TestAnnotations:
         server = server_with("all")
         advertised = {
             registered.name: (
-                registered.annotations.readOnlyHint,
-                registered.annotations.destructiveHint,
-                registered.annotations.idempotentHint,
-                registered.annotations.openWorldHint,
+                hints(registered).readOnlyHint,
+                hints(registered).destructiveHint,
+                hints(registered).idempotentHint,
+                hints(registered).openWorldHint,
             )
             for registered in server.mcp._tool_manager.list_tools()
         }
@@ -381,7 +383,7 @@ class TestAnnotations:
         """Opening the cache or the index can create it and upgrade it."""
         server = server_with(None)
         annotations = {
-            registered.name: registered.annotations
+            registered.name: hints(registered)
             for registered in server.mcp._tool_manager.list_tools()
         }
         for name in STORE_READERS:
@@ -394,7 +396,7 @@ class TestAnnotations:
     def test_every_other_default_tool_is_read_only(self, server_with):
         server = server_with(None)
         annotations = {
-            registered.name: registered.annotations
+            registered.name: hints(registered)
             for registered in server.mcp._tool_manager.list_tools()
         }
         assert set(annotations) == DEFAULT_PROFILE
@@ -407,7 +409,7 @@ class TestAnnotations:
         """A download and a study pack never take an existing file's name."""
         server = server_with("all")
         annotations = {
-            registered.name: registered.annotations
+            registered.name: hints(registered)
             for registered in server.mcp._tool_manager.list_tools()
         }
         for name in ("download_material", "export_study_pack"):
@@ -421,7 +423,7 @@ class TestAnnotations:
     def test_offline_tools_are_not_open_world(self, server_with):
         server = server_with("all")
         annotations = {
-            registered.name: registered.annotations
+            registered.name: hints(registered)
             for registered in server.mcp._tool_manager.list_tools()
         }
         for name in ("get_changes", "get_autosync_status"):
@@ -438,7 +440,7 @@ class TestAnnotations:
         """
         server = server_with("all")
         annotations = {
-            registered.name: registered.annotations
+            registered.name: hints(registered)
             for registered in server.mcp._tool_manager.list_tools()
         }
         assert annotations["search_text"].openWorldHint is True
@@ -1014,7 +1016,7 @@ def test_a_host_may_send_null_for_every_course_to_the_build(server_with):
     """``None`` meant every course to the function, but the published type
     had no ``null`` in it, so the argument check refused a host's
     explicit null before the tool ran."""
-    from test_mcp_server import call_through_a_client
+    from mcp_client import call_through_a_client
     from worsaga.demo import DemoMoodleClient
 
     server = server_with("index")
@@ -1212,7 +1214,7 @@ class TestSyncFollowsTheProfile:
         own answer could not be sent: the host got a failure for a sync
         that had worked. It is left out, as the replay leaves it out, and
         the answer says so."""
-        from test_mcp_server import call_through_a_client
+        from mcp_client import call_through_a_client
 
         server = server_with("sync,forums")
         client = _forum_watcher()
@@ -1517,7 +1519,7 @@ class TestDigestFollowsTheProfile:
 
     def test_a_host_given_digest_alone_receives_none_of_it(self, server_with):
         """The same thing, as a real client session is answered."""
-        from test_mcp_server import call_through_a_client
+        from mcp_client import call_through_a_client
 
         server = server_with("digest")
         with patch.object(server, "_get_client", return_value=_watched_demo()):
@@ -1839,7 +1841,7 @@ class TestForumPostsInNotifications:
         assert not [w for w in digest["warnings"] if w.startswith("notifications")]
 
     def test_a_host_receives_the_same_answer(self, server_with):
-        from test_mcp_server import call_through_a_client
+        from mcp_client import call_through_a_client
 
         server = server_with("notifications")
         with patch.object(
@@ -1867,8 +1869,9 @@ class TestWhatAHostIsToldAboutAStoreAWriterCannotUse:
     def test_it_is_an_answer_and_names_no_file(
         self, name, arguments, code, server_with, tmp_path, monkeypatch,
     ):
+        from mcp_client import call_through_a_client
         from test_mcp_server import (
-            _denied, _names_no_local_path, call_through_a_client,
+            _denied, _names_no_local_path,
         )
         from worsaga.demo import DemoMoodleClient
 
@@ -1933,7 +1936,7 @@ class TestSyncNowPausesOnAStateFileItCannotUse:
         return _CountingMoodle()
 
     def _call(self, server, client):
-        from test_mcp_server import call_through_a_client
+        from mcp_client import call_through_a_client
 
         with patch.object(server, "_get_client", return_value=client):
             received = call_through_a_client(
@@ -2015,7 +2018,7 @@ class TestACategoryNameIsNeverSentBack:
     SECRET = "AbCdEf" + "02468" + "Testing"
 
     def _text_a_host_receives(self, server, name, arguments):
-        from test_mcp_server import call_through_a_client
+        from mcp_client import call_through_a_client
         from worsaga.redact import remember_secret
 
         remember_secret(self.SECRET)
@@ -2249,7 +2252,7 @@ class TestInputCaps:
         self, server_with, sent, expected,
     ):
         """Through a real client session: validated, then clamped."""
-        from test_mcp_server import call_through_a_client
+        from mcp_client import call_through_a_client
 
         server = server_with("materials")
         seen = {}
@@ -2282,7 +2285,7 @@ class TestInputCaps:
         The fallback to the default that the in-process tests exercise is
         for callers the schema does not stand in front of.
         """
-        from test_mcp_server import call_through_a_client
+        from mcp_client import call_through_a_client
 
         server = server_with("materials")
         reached = []
@@ -2315,7 +2318,7 @@ class TestInputCaps:
     def test_a_host_meets_the_same_caps_on_the_change_replay(
         self, server_with, sent, expected,
     ):
-        from test_mcp_server import call_through_a_client
+        from mcp_client import call_through_a_client
 
         server = server_with(None)
         seen = {}
@@ -2492,7 +2495,7 @@ class TestWhatAHostIsToldAboutWhereFilesGo:
 
     @staticmethod
     def _call(server, tool, arguments, downloads):
-        from test_mcp_server import call_through_a_client
+        from mcp_client import call_through_a_client
         from worsaga.demo import DemoMoodleClient
 
         with patch.object(
@@ -2619,10 +2622,10 @@ class TestWhatASyncSaysAboutTheFeedbackKey:
 
     @staticmethod
     def _synced(server, tmp_path):
+        from mcp_client import call_through_a_client
         from test_mcp_server import (
             _GradesWithFeedback,
             _names_no_local_path,
-            call_through_a_client,
         )
 
         with patch.object(
@@ -2735,7 +2738,7 @@ class TestACourseArgumentAsAHostSendsIt:
     ):
         # Read as an int, false was 0, which a search reads as every
         # course, and true was course 1.
-        from test_mcp_server import call_through_a_client
+        from mcp_client import call_through_a_client
         from worsaga.demo import DemoMoodleClient
 
         server = server_with(None)
@@ -2769,7 +2772,8 @@ class TestACourseArgumentAsAHostSendsIt:
         assert named == set(mcp_server._ID_ARGUMENTS)
 
     def test_course_ambiguity_is_bounded_like_a_result(self, server_with):
-        from test_mcp_server import _FakeClient, call_through_a_client
+        from mcp_client import call_through_a_client
+        from test_mcp_server import _FakeClient
 
         server = server_with("materials")
         courses = [
@@ -2809,7 +2813,8 @@ class TestACourseArgumentAsAHostSendsIt:
     ):
         # The terminal's answer lists every enrolled code; here that was
         # past the bound for an account with hundreds of long ones.
-        from test_mcp_server import _FakeClient, call_through_a_client
+        from mcp_client import call_through_a_client
+        from test_mcp_server import _FakeClient
 
         server = server_with("materials,index")
         courses = [

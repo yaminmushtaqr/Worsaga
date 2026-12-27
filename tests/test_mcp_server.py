@@ -15,6 +15,13 @@ from unittest.mock import patch
 pytest.importorskip("mcp")
 
 from worsaga import mcp_server  # noqa: E402
+
+from mcp_client import (  # noqa: E402
+    MODERN,
+    SDK_LINE,
+    call_through_a_client,
+    introduced,
+)
 from worsaga.cache import cache_path_for  # noqa: E402
 from worsaga.materials import MaterialSelectionError  # noqa: E402
 
@@ -694,10 +701,10 @@ class TestExtractMaterialTool:
         assert list(tmp_path.iterdir()) == []
 
 
-# ── FastMCP registration invariants ───────────────────────────────
+# ── Registration invariants ───────────────────────────────────────
 
 
-class TestFastMCPRegistration:
+class TestRegistration:
     """Lock in that every exposed tool is declared with a non-string return type
     so MCP clients receive structured content, not JSON strings to re-parse."""
 
@@ -1271,26 +1278,6 @@ class TestSecondAccountMcp:
 
 
 # ── A store this build cannot use answers in the tool's own shape ──────
-
-
-def call_through_a_client(server, name, arguments=None):
-    """Call one tool the way a host does: a real client session.
-
-    Arguments are validated against the tool's schema and the answer
-    comes back as a protocol result, so ``isError`` and the structured
-    content are what a host would see. *server* is the module, because
-    the capability tests reload it.
-    """
-    import anyio
-    from mcp.shared.memory import create_connected_server_and_client_session
-
-    async def _call():
-        async with create_connected_server_and_client_session(
-            server.mcp._mcp_server,
-        ) as session:
-            return await session.call_tool(name, arguments or {})
-
-    return anyio.run(_call)
 
 
 def _store_from_a_newer_worsaga(path):
@@ -2821,44 +2808,12 @@ class TestMissingConfiguration:
 
 
 class TestServerIdentity:
-    def _initialize(self):
-        """Run a real initialize handshake against the server, in memory."""
-        import anyio
-        from mcp.client.session import ClientSession
-        from mcp.shared.memory import create_client_server_memory_streams
-
-        low_level = mcp_server.mcp._mcp_server
-
-        async def _handshake():
-            async with create_client_server_memory_streams() as (
-                client_streams, server_streams,
-            ):
-                async with anyio.create_task_group() as group:
-                    group.start_soon(
-                        lambda: low_level.run(
-                            server_streams[0],
-                            server_streams[1],
-                            # What the stdio transport passes too.
-                            low_level.create_initialization_options(),
-                        )
-                    )
-                    async with ClientSession(
-                        client_streams[0], client_streams[1],
-                    ) as session:
-                        result = await session.initialize()
-                    group.cancel_scope.cancel()
-            return result
-
-        return anyio.run(_handshake)
-
     def test_initialize_reports_worsagas_version_not_the_sdks(self):
         from importlib.metadata import version
 
         import worsaga
 
-        info = self._initialize().serverInfo
-        assert info.name == "worsaga"
-        assert info.version == worsaga.__version__
+        assert introduced(mcp_server) == ("worsaga", worsaga.__version__)
         # The two differ, or this would pass with the bug in place.
         assert worsaga.__version__ != version("mcp")
 
@@ -3457,3 +3412,120 @@ def test_module_docstring_lists_the_default_profile():
     assert "get_connection_info" in default_profile
     assert len(mcp_server.ALL_TOOLS) == 26
     assert len(default_profile) == 14
+
+
+# ── The same server on both lines of the SDK ───────────────────────────
+
+
+class TestWhatTheSdkIsHanded:
+    """The 2.x line hides an error's words and runs tools side by side."""
+
+    @pytest.fixture
+    def probe(self, monkeypatch):
+        """Register tools on a server of the test's own, and call them."""
+        monkeypatch.setattr(mcp_server, "mcp", mcp_server._new_server("probe"))
+        monkeypatch.setattr(mcp_server, "ALL_TOOLS", list(mcp_server.ALL_TOOLS))
+        return lambda fn: mcp_server.tool()(fn)
+
+    @pytest.mark.parametrize("protocol", ["legacy", MODERN])
+    def test_a_failure_says_what_was_wrong(self, probe, protocol):
+        """All a client was told on the 2.x line was "Error executing tool"."""
+        def without_a_configuration() -> dict:
+            raise ValueError("No Moodle configuration found. Run 'worsaga setup'.")
+
+        kept = probe(without_a_configuration)
+        answer = call_through_a_client(
+            mcp_server, "without_a_configuration", protocol=protocol,
+        )
+        assert answer.isError
+        [said] = answer.content
+        assert "Run 'worsaga setup'." in said.text
+        # Python that calls the function gets its own exception, as before.
+        with pytest.raises(ValueError, match="worsaga setup"):
+            kept()
+
+    @pytest.mark.parametrize("protocol", ["legacy", MODERN])
+    def test_what_it_says_is_still_cleaned(self, probe, protocol):
+        from worsaga.redact import remember_secret
+
+        secret = "0f1e2d3c" * 4
+        remember_secret(secret)
+
+        def quoting_the_token() -> dict:
+            raise ValueError(f"no reply to ?wstoken={secret}\x1b[31m")
+
+        probe(quoting_the_token)
+        answer = call_through_a_client(
+            mcp_server, "quoting_the_token", protocol=protocol,
+        )
+        assert answer.isError
+        assert "no reply to" in answer.content[0].text
+        assert secret not in str(answer) and "\x1b" not in answer.content[0].text
+
+    def test_no_two_tools_run_at_once(self, probe):
+        """The client, the stores and the module's state are shared."""
+        import threading
+        import time
+
+        import anyio
+
+        running, most = [], []
+
+        def busy() -> dict:
+            running.append(threading.get_ident())
+            most.append(len(running))
+            time.sleep(0.05)
+            running.pop()
+            return {}
+
+        probe(busy)
+
+        async def _all_at_once():
+            async with anyio.create_task_group() as group:
+                for _ in range(5):
+                    group.start_soon(mcp_server.mcp.call_tool, "busy", {})
+
+        anyio.run(_all_at_once)
+        assert most == [1] * 5
+
+    def test_a_tool_that_failed_does_not_hold_up_the_next(self, probe):
+        def failing() -> dict:
+            raise ValueError("no")
+
+        probe(failing)
+        for _ in range(2):
+            assert call_through_a_client(mcp_server, "failing").isError
+
+    @pytest.mark.skipif(SDK_LINE == 1, reason="the 1.x line has no tracing")
+    def test_nothing_traces_what_is_called(self):
+        """With a tracer set up in the process, every call would be sent to
+        it, its failure included."""
+        from mcp.server.mcpserver import MCPServer
+
+        def names(server):
+            return {type(each).__name__ for each in server.middleware}
+
+        assert "OpenTelemetryMiddleware" in names(MCPServer("as it comes"))
+        assert not any("Telemetry" in name for name in names(mcp_server.mcp))
+
+    @pytest.mark.skipif(SDK_LINE == 1, reason="the 1.x line does not speak it")
+    @pytest.mark.parametrize(("name", "arguments"), [
+        ("list_courses", {}),
+        ("get_week_materials", {"course_id": "ECON101", "week": "3"}),
+        ("get_week_materials", {"course_id": "ECON101", "week": "99"}),
+        ("get_grade_summary", {}),
+        ("get_connection_info", {}),
+    ])
+    def test_a_newer_host_is_told_what_an_older_one_is(
+        self, monkeypatch, name, arguments,
+    ):
+        from worsaga.demo import DemoMoodleClient
+
+        monkeypatch.setattr(mcp_server, "_get_client", DemoMoodleClient)
+        older = call_through_a_client(mcp_server, name, arguments)
+        newer = call_through_a_client(
+            mcp_server, name, arguments, protocol=MODERN,
+        )
+        assert [b.text for b in newer.content] == [b.text for b in older.content]
+        assert newer.isError is older.isError is False
+        assert newer.structuredContent == older.structuredContent

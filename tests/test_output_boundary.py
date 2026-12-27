@@ -864,18 +864,20 @@ def _assert_the_expected_shape(tool, number, result):
         assert any("99.00" in str(change) for change in result)
 
 
-def test_a_tools_error_message_is_cleaned_like_its_result():
+def test_a_tools_error_message_is_cleaned_like_its_result(monkeypatch):
+    # On a server of its own: left on the module's, the probe is a tool too
+    # many for every test after this one that counts them.
+    monkeypatch.setattr(mcp_server, "mcp", mcp_server._new_server("probe"))
+    monkeypatch.setattr(mcp_server, "ALL_TOOLS", list(mcp_server.ALL_TOOLS))
+
     @mcp_server.tool()
     def boundary_probe() -> dict:
         raise ValueError(f"no course named ECON101{PLANT}")
 
-    try:
-        with pytest.raises(RuntimeError) as exc_info:
-            boundary_probe()
-        assert _obeyed(str(exc_info.value)) == []
-        assert "ECON101" in str(exc_info.value)
-    finally:
-        mcp_server.ALL_TOOLS.remove("boundary_probe")
+    with pytest.raises(RuntimeError) as exc_info:
+        boundary_probe()
+    assert _obeyed(str(exc_info.value)) == []
+    assert "ECON101" in str(exc_info.value)
 
 
 #: Tool names no tool has, which a call quotes back before any tool runs:
@@ -897,16 +899,9 @@ def test_a_failure_before_any_tool_runs_is_cleaned_like_its_result(name):
 
 @pytest.mark.parametrize("name", _UNKNOWN_TOOLS, ids=["controls", "and a token"])
 def test_a_host_is_answered_the_same_way(name):
-    import anyio
-    from mcp.shared.memory import create_connected_server_and_client_session
+    from mcp_client import call_through_a_client
 
-    async def _call():
-        async with create_connected_server_and_client_session(
-            mcp_server.mcp._mcp_server,
-        ) as session:
-            return await session.call_tool(name, {})
-
-    result = anyio.run(_call)
+    result = call_through_a_client(mcp_server, name)
     assert result.isError
     text = " ".join(getattr(part, "text", "") for part in result.content)
     assert "no_such_tool" in text

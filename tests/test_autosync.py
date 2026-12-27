@@ -3050,7 +3050,8 @@ class TestDemoModeLeavesTheSchedulerAlone:
         self, real_record, tmp_path, monkeypatch,
     ):
         """Through a real client session, on macOS, with a job installed."""
-        from test_mcp_server import _names_no_local_path, call_through_a_client
+        from mcp_client import call_through_a_client
+        from test_mcp_server import _names_no_local_path
         from worsaga import mcp_server
 
         def _tripwire(argv, **kwargs):

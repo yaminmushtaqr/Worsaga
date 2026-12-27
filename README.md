@@ -338,7 +338,9 @@ extra, then run:
 worsaga-mcp
 ```
 
-The server runs over stdio. **By default it offers 14 of its 26 tools** —
+The server runs over stdio, on the 1.x line of the MCP SDK (1.28 and later)
+or on 2.x, with the same tools and answers. **By default it offers 14 of its
+26 tools** —
 the ones that describe your own academic picture:
 
 `list_courses`, `get_deadlines`, `get_grades`, `get_grade_summary`,
@@ -597,9 +599,11 @@ that carry no content are left out — page numbers, bullets on their own,
 copyright lines, headers and footers repeated at the edge of most pages —
 and everything else, figures and tables included, is kept (`--raw` skips
 that cleaning; terminal control sequences are removed from the text either
-way).
-Pages dominated by images are flagged rather than silently empty. Nothing is
-written to disk.
+way). A row of a Word or PowerPoint table is one line, `| Sales |  | 100 |`,
+so a cell with nothing in it still shows which column a figure is in; a PDF
+does not say where its tables are, and gives their cells in order.
+Pages dominated by images are flagged rather than silently empty, and so is a
+PDF that is damaged. Nothing is written to disk.
 
 If multiple materials match, you get a structured candidate list with indices
 to pick from (`--index 0`).
@@ -652,13 +656,22 @@ watching** leaves them alone: `worsaga watch`, the scheduled auto-sync, and
 the MCP `sync_now()` collect deadlines, files, and grades. A foreground
 `worsaga sync` you typed yourself still collects all four.
 
-`--categories` overrides that in either direction, and
-`WORSAGA_SYNC_CATEGORIES` sets a persistent default for both:
+`worsaga watch` and the scheduled auto-sync collect **files at most every two
+hours**, however often they run. A course's files take a request of their own
+every time, which makes them the larger part of what an unattended sync asks
+of your Moodle, and they change a few times a week. A file added meanwhile is
+reported by the next run that collects them. A run that leaves them says so:
+in `--json`, `files` is then not `selected` and `waits_until` is the time they
+are due again.
+
+`--categories` overrides both rules in either direction, and
+`WORSAGA_SYNC_CATEGORIES` sets a persistent default. What you name there is
+collected on every run:
 
 ```bash
 worsaga sync --categories deadlines,grades   # collect less
 worsaga watch --categories all               # opt forums back in
-export WORSAGA_SYNC_CATEGORIES=deadlines,files,grades
+export WORSAGA_SYNC_CATEGORIES=deadlines,files,grades   # files every time
 ```
 
 A category you did not select is reported as `(not selected)` and is *not*
@@ -867,8 +880,9 @@ their screen is private. Being precise about what that costs:
   titles are something you switch on deliberately.
 
 Each cycle is an unattended sync, so it takes the narrower collection
-default described above — deadlines, files, and grades — unless
-`--categories` or `WORSAGA_SYNC_CATEGORIES` says otherwise.
+default described above — deadlines and grades every time, files at most
+every two hours — unless `--categories` or `WORSAGA_SYNC_CATEGORIES` says
+otherwise.
 
 If cycles start failing — the network is down, the site is unreachable —
 the interval backs off: it doubles per consecutive failure, up to eight
@@ -902,7 +916,8 @@ touch. Install re-checks the scheduler afterwards and reports whether the
 registration was verified; `status` is strictly read-only and also shows
 the cache's most recent sync time — manual or scheduled, since Worsaga
 does not record which trigger ran a sync — so you can see whether data has
-moved recently. Removal refuses to delete anything while the scheduled job
+moved recently, and when files were last collected if that sync left them.
+Removal refuses to delete anything while the scheduled job
 is still active, or when the scheduler cannot be queried at all; if you need
 to clear stale local state anyway, `worsaga auto-sync remove --force-local`
 deletes only Worsaga's own files, never touches the scheduler, and tells you
@@ -1486,7 +1501,9 @@ It is built to be a quiet client:
 - a circuit breaker that stops unattended syncing after a sync in which
   the site rejected the credentials, rather than retrying a rejected token
   forever;
-- one sync per site at a time, enforced by an interprocess lock.
+- one sync per site at a time, enforced by an interprocess lock;
+- an unattended sync asks for the contents of each course at most every two
+  hours, however often it runs, unless the user asks for them every time.
 
 **What it never does.** It does not ask for, accept, or transmit a user's
 password. It does not call `login/token.php` or any other login endpoint. It

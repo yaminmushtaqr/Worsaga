@@ -69,6 +69,15 @@ Version `0.8.0` established:
 - Text extraction that keeps a document's figures, rows and equations,
   and one reading of a section's name as a teaching week for every command.
 
+## Next: 0.10.0 (on main, not yet released)
+
+- Unattended syncs that ask a Moodle for a course's files at most every two
+  hours.
+- Section names read beside the others of their course, with whole dates and
+  times recognised for what they are.
+- Rows of Word and PowerPoint tables that keep which cells are empty.
+- The MCP server on both lines of the MCP SDK, 1.x and 2.x.
+
 ## Later: optional AI workflows
 
 - Optional local study assistant workflows over cached data.

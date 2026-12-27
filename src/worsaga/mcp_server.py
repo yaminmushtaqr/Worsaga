@@ -111,10 +111,18 @@ against someone's Moodle.
 Structured domain errors
 -------------------------
 Tools return an agent-branchable ``{"error", "error_code", ...}`` dict for
-expected domain failures rather than raising (which FastMCP would surface
+expected domain failures rather than raising (which the SDK would surface
 as an ``isError`` string built from raw Moodle DB wording). The
 ``error_code`` values form a small, stable vocabulary — see
 :data:`ERROR_CODES`. Genuinely unexpected failures still raise.
+
+The SDK
+-------
+The server runs on both lines of the MCP Python SDK: 1.28 and later, and
+2.x, which calls ``FastMCP`` ``MCPServer``. What a host sees is the same on
+either. The differences are dealt with where the
+server is made (:class:`RedactingServer`, :func:`_new_server`) and where a
+tool is handed to it (:func:`_served`), and nowhere else.
 """
 
 from __future__ import annotations
@@ -130,9 +138,15 @@ import sys
 import threading
 from typing import Any, Callable, get_origin
 
-from mcp.server.fastmcp import FastMCP
-from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
+
+try:
+    from mcp.server.mcpserver import MCPServer as _SdkServer
+    from mcp.server.mcpserver.exceptions import ToolError
+except ImportError:
+    # The 1.x line, or no SDK at all, which this then says.
+    from mcp.server.fastmcp import FastMCP as _SdkServer
+    from mcp.server.fastmcp.exceptions import ToolError
 
 from worsaga import __version__
 from worsaga.assignments import get_assignment_status as _get_assignment_status
@@ -268,11 +282,11 @@ from worsaga.messages import (
 _ID_ARGUMENTS = ("course_id", "assignment_id", "forum_id")
 
 
-class RedactingFastMCP(FastMCP):
-    """A FastMCP whose tool-call failures cannot carry a credential.
+class RedactingServer(_SdkServer):
+    """The SDK's server, whose tool-call failures cannot carry a credential.
 
     The per-tool wrapper in :func:`tool` is not enough on its own.
-    FastMCP validates arguments against each tool's schema *before* the
+    The SDK validates arguments against each tool's schema *before* the
     function body runs, so a token passed where an ``int`` was expected
     never reaches the wrapper at all — it comes back as a ``ToolError``
     quoting the offending ``input_value``, which is the token. Overriding
@@ -285,7 +299,7 @@ class RedactingFastMCP(FastMCP):
     Only a message that actually changed is replaced, so ordinary
     failures keep their exact wording. The replacement is a
     :class:`ToolError` because that is what this boundary already raises
-    and what FastMCP turns into an ``isError`` response.
+    and what the SDK turns into an ``isError`` response.
 
     It is also the one place an argument is seen as the host sent it. The
     validation that follows reads a JSON Boolean as an ``int`` for an
@@ -295,7 +309,9 @@ class RedactingFastMCP(FastMCP):
     Boolean, so one sent for an id is refused here, before that reading.
     """
 
-    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any], *context: Any, **more: Any,
+    ) -> Any:
         for key in _ID_ARGUMENTS:
             value = (arguments or {}).get(key)
             if isinstance(value, bool):
@@ -306,7 +322,7 @@ class RedactingFastMCP(FastMCP):
                     + "."
                 )
         try:
-            return await super().call_tool(name, arguments)
+            return await super().call_tool(name, arguments, *context, **more)
         except Exception as exc:
             message = str(exc)
             cleaned = fit_to_leave(message)
@@ -315,17 +331,14 @@ class RedactingFastMCP(FastMCP):
             raise ToolError(cleaned) from None
 
 
-mcp = RedactingFastMCP("worsaga")
-
-
 def _report_own_version(server: Any) -> bool:
     """Make ``initialize`` report Worsaga's version rather than the SDK's.
 
-    ``FastMCP`` takes no version, and the low-level server it wraps falls
-    back to the installed ``mcp`` package's version when its own is unset,
-    so a client asking which server it had reached was told which SDK
-    release that server was built on. The low-level server does carry a
-    ``version``, and that is where this sets it.
+    For the 1.x line, whose ``FastMCP`` takes no version. The low-level
+    server it wraps falls back to the installed ``mcp`` package's version
+    when its own is unset, so a client asking which server it had reached
+    was told which SDK release that server was built on. The low-level
+    server does carry a ``version``, and that is where this sets it.
 
     Both names are looked for rather than assumed: ``_mcp_server`` is a
     private attribute and ``version`` a detail of how the 1.x line builds
@@ -346,7 +359,30 @@ def _report_own_version(server: Any) -> bool:
     return True
 
 
-_report_own_version(mcp)
+def _new_server(name: str) -> RedactingServer:
+    """Make a server that says it is Worsaga, and records nothing.
+
+    The 2.x line takes the version, and puts a tracer in front of every
+    request. It does nothing by itself, but as soon as anything in the
+    process has set one up it sends which tools were called, and how they
+    failed, to wherever that goes. Worsaga says it reports to nobody, so
+    it is taken out.
+    """
+    try:
+        server = RedactingServer(name, version=__version__)
+    except TypeError:
+        server = RedactingServer(name)
+        _report_own_version(server)
+    middleware = getattr(server, "middleware", None)
+    if isinstance(middleware, list):
+        middleware[:] = [
+            each for each in middleware
+            if "OpenTelemetry" not in type(each).__name__
+        ]
+    return server
+
+
+mcp = _new_server("worsaga")
 
 # Lazily initialised so the server module can be imported without
 # credentials (e.g. for tests or tooling introspection).
@@ -869,6 +905,39 @@ def _returns_a_list(fn: Callable[..., Any]) -> bool:
     return get_origin(annotation) is list
 
 
+#: Held while a tool runs: see :func:`_served`.
+_one_at_a_time = threading.Lock()
+
+
+def _served(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Return *fn* as the SDK is given it, so that both lines treat it alike.
+
+    - **Its failures are said.** The 2.x line takes any exception but a
+      :class:`ToolError` for a crash and tells the client nothing but the
+      tool's name. "No Moodle configuration found. Run 'worsaga setup'" is
+      what the person at the other end needs, and what the wrapper around
+      *fn* lets out has been cleaned (:func:`tool`).
+    - **One at a time.** The 1.x line runs a tool on its event loop, so no
+      two ever overlapped, and the client they share, the stores and this
+      module's own state were written for that. The 2.x line gives each
+      call a thread. The rest of the server stays free to answer meanwhile.
+
+    In-process callers keep *fn* itself, and the exceptions it raises.
+    """
+
+    @functools.wraps(fn)
+    def served(*args: Any, **kwargs: Any) -> Any:
+        with _one_at_a_time:
+            try:
+                return fn(*args, **kwargs)
+            except ToolError:
+                raise
+            except Exception as exc:
+                raise ToolError(str(exc)) from None
+
+    return served
+
+
 #: Every tool name this module defines, in definition order, and the
 #: subset that carries the third-party note. Built by the decorator so
 #: they cannot drift from the tools themselves, and asserted against in
@@ -907,7 +976,7 @@ def tool(
       that turns out to carry either is replaced rather than raised on
       to a client that will log it. This is the MCP half of the output
       boundary; the CLI half wraps its streams.
-    - **The third-party note**, appended to the docstring FastMCP uses as
+    - **The third-party note**, appended to the docstring the SDK uses as
       the tool description.
 
     Only :class:`~worsaga.client.MoodleRateLimitedError` is translated
@@ -957,7 +1026,8 @@ def tool(
             return wrapper
         if annotations is not None:
             decorator_kwargs.setdefault("annotations", annotations)
-        return mcp.tool(*decorator_args, **decorator_kwargs)(wrapper)
+        mcp.tool(*decorator_args, **decorator_kwargs)(_served(wrapper))
+        return wrapper
 
     return decorate
 
@@ -965,7 +1035,7 @@ def tool(
 def registered_tool_names() -> tuple[str, ...]:
     """Return the names of the tools this server actually advertises.
 
-    Reads the FastMCP tool manager rather than :data:`ALL_TOOLS`, so a
+    Reads the server's tool manager rather than :data:`ALL_TOOLS`, so a
     test asserting on the default profile is asserting on what a client
     would really be offered.
     """
@@ -2489,10 +2559,11 @@ def _week_not_found(message: str, names: list[str]) -> dict[str, Any]:
 def _size_as_sent(value: Any) -> int:
     """Return how many characters *value* takes as a host receives it.
 
-    FastMCP sends a tool's answer as text indented by two spaces (and as
-    structured content beside it), and the indentation is not small: a
-    list of a few hundred short records grows by a fifth. Measured
-    without it, an answer inside the bound arrived well outside it.
+    The SDK's 1.x line sends a tool's answer as text indented by two spaces
+    (and as structured content beside it), and the indentation is not
+    small: a list of a few hundred short records grows by a fifth. Measured
+    without it, an answer inside the bound arrived well outside it. The 2.x
+    line indents nothing, so there this measures long.
     ``json`` escapes every character beyond ASCII where the transport
     writes it as it is, so this never measures short.
     """
@@ -3778,10 +3849,10 @@ def main() -> None:
 
     - the tool wrapper covers results and the exceptions tool bodies
       raise;
-    - :class:`RedactingFastMCP` covers argument-validation failures,
+    - :class:`RedactingServer` covers argument-validation failures,
       which never reach a tool body;
     - the logging hooks cover everything the orchestrators log. Those are
-      not optional: FastMCP configures logging at import and its handler
+      not optional: the SDK configures logging at import and its handler
       captured ``sys.stderr`` then, so wrapping the stream now would not
       reach it. Here they also keep this machine's paths out of every
       record Worsaga's own modules make (:func:`_no_local_path_in`).

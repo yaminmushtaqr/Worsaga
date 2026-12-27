@@ -32,8 +32,9 @@ version: 2
 updates:
   # uv.lock only. The ranges in pyproject.toml say which versions Worsaga
   # supports, and they are changed by hand: a lock-only update never
-  # proposes a version outside them, so mcp 2, which removed the module
-  # the MCP server imports, is not offered while the range excludes it.
+  # proposes a version outside them. So a next major version of mcp, each
+  # of which has renamed what the MCP server imports, is not offered while
+  # the range excludes it.
   #
   # Every package in the lock, not only the ones pyproject.toml names:
   # left to its default, Dependabot proposes updates to direct

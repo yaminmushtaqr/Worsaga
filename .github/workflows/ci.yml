@@ -131,14 +131,14 @@ jobs:
         run: uv run --no-sync python -m pytest -q
 
   mcp-compat:
-    # mcp 2.0 dropped mcp.server.fastmcp, which the MCP server imports, so
-    # the extra is pinned to >=1.28,<2. The lock holds one release from
-    # that window and the test job runs it; latest-dependencies runs the
-    # newest. This job holds the other end, the declared floor, which
-    # neither of those would ever install. The floor is named as one
-    # exact release: a selection like 1.28.* installs the newest release
-    # it allows, and would be testing 1.28.1 under the floor's name.
-    # Another release can be held the same way by adding it to the list.
+    # The MCP server runs on two lines of the mcp package, which name and
+    # do things differently: 1.28 and later, and 2.x. The lock holds a
+    # release of 2.x and the test job runs it; latest-dependencies runs
+    # the newest. This job holds what neither of those would ever install:
+    # the declared floor, the newest release of the 1.x line, and the
+    # first of 2.x. The floor is named as one exact release: a selection
+    # like 1.28.* installs the newest release it allows, and would be
+    # testing 1.28.1 under the floor's name.
     #
     # Everything else stays as the lock has it. uv changes mcp, and with
     # it only what that release of mcp cannot work with, and `uv pip
@@ -147,7 +147,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mcp-spec: ["mcp==1.28.0"]
+        mcp-spec: ["mcp==1.28.0", "mcp>=1.28,<2", "mcp==2.0.0"]
     runs-on: ubuntu-latest
     env:
       UV_PYTHON: "3.12"

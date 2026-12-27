@@ -14,7 +14,7 @@ questions this asks of the artifact that is about to be published:
 1. Does the installed wheel import the MCP server at all, and is the
    module that answered actually the installed one? The ``mcp``
    dependency is the one that can be right in the repository and wrong in
-   the wheel — mcp 2.0 removed ``mcp.server.fastmcp``, which this server
+   the wheel — each major version of mcp has renamed what this server
    imports, so a mistaken range fails at start-up, in the client's hands,
    with nothing in the packaged tests reaching it first. The imported
    module's own file is then checked to be inside this environment's
@@ -58,6 +58,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import sysconfig
@@ -193,6 +194,16 @@ def check_json_answers(
     print("command line: --json answers read out of PDFs are JSON")
 
 
+def field(answer: Any, name: str) -> Any:
+    """Return what the protocol calls *name*, however this SDK spells it.
+
+    ``serverInfo`` is an attribute of that name in the SDK's 1.x line, and
+    ``server_info`` in 2.x.
+    """
+    spelt = re.sub(r"[A-Z]", lambda capital: f"_{capital.group().lower()}", name)
+    return getattr(answer, spelt if hasattr(answer, spelt) else name)
+
+
 def check_over_stdio(
     command: list[str],
     root: Path,
@@ -252,9 +263,8 @@ def check_over_stdio(
                 try:
                     with anyio.fail_after(timeout):
                         started = await session.initialize()
-                        seen["server"] = (
-                            started.serverInfo.name, started.serverInfo.version,
-                        )
+                        server = field(started, "serverInfo")
+                        seen["server"] = (server.name, server.version)
                         listed = await session.list_tools()
                         seen["tools"] = sorted(tool.name for tool in listed.tools)
                         seen["answer"] = await session.call_tool(TOOL, {})
@@ -292,9 +302,9 @@ def check_over_stdio(
             f"unexpected={sorted(set(seen['tools']) - set(tools))}"
         )
     answer = seen["answer"]
-    if answer.isError:
+    if field(answer, "isError"):
         fail(f"{TOOL} answered over stdio with an error: {answer.content!r}")
-    served = (answer.structuredContent or {}).get("result")
+    served = (field(answer, "structuredContent") or {}).get("result")
     # What the imported module returned, as JSON carries it.
     if served != json.loads(json.dumps(courses)):
         fail(
