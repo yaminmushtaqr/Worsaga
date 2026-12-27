@@ -14,6 +14,7 @@ import pytest
 from worsaga.cache import (
     CacheStore,
     default_cache_path,
+    read_category_synced_at,
     read_last_sync_at,
     sanitize_payload,
 )
@@ -99,6 +100,28 @@ class TestReadLastSyncAt:
         before = path.read_bytes()
         read_last_sync_at(self.SITE, path)
         assert path.read_bytes() == before
+
+    def test_a_categorys_own_time_is_read_the_same_way(self, tmp_path):
+        path = tmp_path / "cache.db"
+        assert read_category_synced_at(self.SITE, "files", path) is None
+        assert not path.exists()
+        with CacheStore(path) as store:
+            store.set_category_state(self.SCOPE, "files", now=100)
+            store.set_category_state(self.SCOPE, "grades", now=300)
+        before = path.read_bytes()
+        assert read_category_synced_at(self.SITE, "files", path) == 100
+        assert read_category_synced_at(self.SITE, "grades", path) == 300
+        assert read_category_synced_at(self.SITE, "forums", path) is None
+        assert path.read_bytes() == before
+        with CacheStore(path) as store:
+            store.set_category_state(scope_key(self.SITE, 77), "files", now=500)
+        assert read_category_synced_at(self.SITE, "files", path) is None
+        assert read_category_synced_at(
+            self.SITE, "files", path, principal=41,
+        ) == 100
+        assert read_category_synced_at(
+            self.SITE, "files", path, principal=99,
+        ) is None
 
     def test_an_account_with_a_stamp_and_no_run_is_still_an_account(
         self, tmp_path,

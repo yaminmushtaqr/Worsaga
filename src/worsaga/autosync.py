@@ -1534,7 +1534,8 @@ def _attach_last_sync(result: dict[str, Any], *, demo: bool = False) -> None:
     records no provenance — so it shows the data is moving, not that
     the scheduler specifically ran. It only ever advances on a run that
     actually synced something, so it cannot report "just now" for a site
-    that has been failing all day.
+    that has been failing all day. ``files_synced_at`` is the same for
+    files, which an unattended run does not collect every time.
 
     ``sync_state`` adds what the timestamp alone cannot show: the last
     outcome, how many runs have failed in a row, and whether a sync whose
@@ -1547,7 +1548,7 @@ def _attach_last_sync(result: dict[str, Any], *, demo: bool = False) -> None:
     file is the real account's record, and demo mode keeps none in it.
     """
     try:
-        from worsaga.cache import read_last_sync_at
+        from worsaga.cache import read_category_synced_at, read_last_sync_at
         from worsaga.syncstate import read_site_state
 
         client = _local_client(demo)
@@ -1563,6 +1564,13 @@ def _attach_last_sync(result: dict[str, Any], *, demo: bool = False) -> None:
         )
         if ts is not None:
             result["last_sync_at"] = ts
+            # A scheduled run does not collect files every time, so the
+            # last sync does not say how old they are.
+            files = read_category_synced_at(
+                client.base_url, "files", principal=known_principal(client),
+            )
+            if files is not None:
+                result["files_synced_at"] = files
         if demo:
             return
         state = read_site_state(canonical_origin(client.base_url))

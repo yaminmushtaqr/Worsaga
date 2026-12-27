@@ -57,7 +57,7 @@ Correctness rules:
 
 What a run collects
 -------------------
-Two data-minimisation defaults sit here rather than at the surfaces, so
+Three defaults sit here rather than at the surfaces, so
 the CLI, the MCP server, ``watch``, and the scheduled auto-sync cannot
 disagree about them:
 
@@ -67,6 +67,11 @@ disagree about them:
   ``worsaga updates``. ``deadlines``, ``files``, and ``grades`` are the
   unattended default; a foreground ``worsaga sync`` still collects all
   four. Either way ``--categories`` (``WORSAGA_SYNC_CATEGORIES``) decides.
+- **Files are collected at most every two hours by an unattended run**
+  (:data:`UNATTENDED_PERIODS`). They take one request for every course,
+  each time, and change a few times a week. Categories named with
+  ``--categories`` or ``WORSAGA_SYNC_CATEGORIES`` are collected on every
+  run, and a foreground run collects what it selects, always.
 - **Instructor feedback text is never persisted** unless it is explicitly
   asked for. The cache keeps ``feedback_present`` and a truncated, keyed
   ``feedback_hash`` so a feedback-only change is still detected, and the
@@ -114,7 +119,7 @@ import os
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from worsaga.cache import (
     CacheStore,
@@ -128,6 +133,7 @@ from worsaga.cache import (
     demo_routed_path,
     forgotten_digest,
     is_demo_site,
+    read_category_synced_at,
     sanitize_key,
     sanitize_payload,
     storable_text,
@@ -177,6 +183,18 @@ SYNC_CATEGORIES = ("deadlines", "files", "grades", "forums")
 #: accumulating it in the background is not a default anyone asked for.
 #: Opt back in with ``--categories`` or ``WORSAGA_SYNC_CATEGORIES``.
 UNATTENDED_SYNC_CATEGORIES = ("deadlines", "files", "grades")
+
+#: How many seconds an unattended run leaves a category alone once it has
+#: been collected, unless the category was named. A course's files take a
+#: request of their own, the heaviest a sync makes, so with eight courses
+#: this is 8 of the 20 requests a run makes, for something that changes a
+#: few times a week.
+UNATTENDED_PERIODS = {"files": 2 * 60 * 60}
+
+#: A run this close to the end of a period counts as after it. A scheduler
+#: starts a run a little early or late, and one that came a second early
+#: would leave the category for a whole interval more.
+_PERIOD_SLACK_SECONDS = 5 * 60
 
 #: Persistent default for both foreground and unattended runs, overriding
 #: the built-ins above. Comma-separated category names, or ``all``.
@@ -333,6 +351,20 @@ def resolve_sync_categories(
     if from_env:
         return parse_sync_categories(from_env)
     return UNATTENDED_SYNC_CATEGORIES if unattended else SYNC_CATEGORIES
+
+
+def unattended_periods(
+    categories: str | Sequence[str] | None = None,
+) -> dict[str, int]:
+    """Return how long an unattended run waits between collecting each category.
+
+    :data:`UNATTENDED_PERIODS`, or nothing where the categories were named,
+    by the *categories* argument or in ``WORSAGA_SYNC_CATEGORIES``: what
+    somebody asked for by name is what every run then collects.
+    """
+    if categories is not None or os.environ.get(SYNC_CATEGORIES_ENV, "").strip():
+        return {}
+    return dict(UNATTENDED_PERIODS)
 
 
 def resolve_store_feedback(store_feedback: bool | None = None) -> bool:
@@ -1007,6 +1039,7 @@ def _collect_snapshots(
     heartbeat: Callable[[], None] | None = None,
     categories: Sequence[str] | None = None,
     make_key: bool = False,
+    leave_out: Callable[[], Iterable[str]] | None = None,
 ) -> tuple[
     dict[str, list[dict[str, Any]] | None],
     dict[str, list[Any] | None],
@@ -1035,6 +1068,10 @@ def _collect_snapshots(
     An unselected category costs nothing here: its fetch is not attempted,
     so no request is made for it and it contributes no warning and no
     failure class.
+
+    ``leave_out`` (when given) is asked, once the course list is in and the
+    account behind it is therefore known, which of the selected categories
+    this run leaves for a later one. They are then unselected ones.
     """
     selected = tuple(
         SYNC_CATEGORIES if categories is None else categories
@@ -1067,6 +1104,10 @@ def _collect_snapshots(
         )
 
     course_ids = [c["id"] for c in courses if c.get("id")]
+    if leave_out is not None:
+        later = set(leave_out())
+        selected = tuple(name for name in selected if name not in later)
+        scopes = {name: None for name in selected}
     _beat()
 
     grades_result = _safe_fetch(
@@ -1270,8 +1311,10 @@ def run_sync(
     or the scheduled auto-sync. Those consult the credential circuit
     breaker first and refuse to touch the network while it is open,
     *and* collect the narrower :data:`UNATTENDED_SYNC_CATEGORIES` by
-    default. Foreground runs always attempt, because a successful one is
-    what closes the circuit.
+    default, some of them not every time (:func:`unattended_periods`): one
+    left for a later run is reported as not selected, with the time it is
+    due again in ``waits_until``. Foreground runs always attempt, because a
+    successful one is what closes the circuit.
 
     ``pause_on_unusable_state=True`` stops a foreground run where an
     unattended one stops for a sync state file that cannot be used
@@ -1302,6 +1345,7 @@ def run_sync(
     # configuration error, and one that has to surface before a run makes
     # requests it may not have been allowed to make.
     selected = resolve_sync_categories(categories, unattended=unattended)
+    periods = unattended_periods(categories) if unattended else {}
     keep_feedback = resolve_store_feedback(store_feedback)
     # Demo mode is offline and single-purpose: no lock file, no
     # cross-process state, nothing left behind on the user's machine.
@@ -1416,6 +1460,7 @@ def run_sync(
             is_demo=is_demo,
             heartbeat=None if lock is None else lock.touch,
             selected=selected,
+            periods=periods,
             store_feedback=keep_feedback,
             index_path=index_path,
         )
@@ -1440,6 +1485,7 @@ def _run_sync_locked(
     is_demo: bool,
     heartbeat: Callable[[], None] | None = None,
     selected: Sequence[str] = SYNC_CATEGORIES,
+    periods: Mapping[str, int] | None = None,
     store_feedback: bool = False,
     index_path: str | Path | None = None,
 ) -> dict[str, Any]:
@@ -1528,11 +1574,32 @@ def _run_sync_locked(
     if refusal is not None:
         return _refused(refusal, _resolved_cache_path(cache_path))
 
+    waits_until: dict[str, int] = {}
+
+    def _not_due_yet() -> Iterable[str]:
+        """Work out what this run leaves for a later one, and until when."""
+        for name, period in (periods or {}).items():
+            last = read_category_synced_at(
+                site, name, cache_path, principal=known_principal(client),
+            )
+            # A time ahead of this run's is a clock put back since, and
+            # says nothing about how long ago that was.
+            if last is not None and last <= started_at and (
+                started_at < last + period - _PERIOD_SLACK_SECONDS
+            ):
+                waits_until[name] = last + period
+        if not set(selected) - set(waits_until):
+            # A run that would collect nothing has nothing to wait for.
+            waits_until.clear()
+        return waits_until
+
     listed = _CourseListRecorder(client)
     snapshots, scopes, warnings, failures = _collect_snapshots(
         listed, lookahead_days=lookahead_days, on_progress=on_progress,
         heartbeat=heartbeat, categories=selected, make_key=True,
+        leave_out=_not_due_yet if periods else None,
     )
+    selected = [name for name in selected if name not in waits_until]
     enrolled = complete_enrolment(listed.courses)
 
     def _unattributed(path: str) -> dict[str, Any]:
@@ -1636,6 +1703,8 @@ def _run_sync_locked(
                                     "items": 0, "new": 0, "updated": 0,
                                     "adopted": 0, "migrated": 0,
                                     "baseline": False}
+                if name in waits_until:
+                    categories[name]["waits_until"] = waits_until[name]
                 continue
             snapshot = snapshots[name]
             if snapshot is None:

@@ -1,9 +1,10 @@
 """Third-party-data collection defaults: what a sync gathers, and what it keeps.
 
-Three invariants live here:
+Four invariants live here:
 
 - an unattended run does not collect forums, a foreground one does, and
   ``--categories`` overrides both;
+- nor does it collect files every time, unless they were named;
 - a category nobody selected is not a category that failed — no change
   events, no tombstones, no effect on the outcome;
 - instructor feedback text does not reach the cache unless it was asked
@@ -24,6 +25,7 @@ from worsaga.grademeta import GRADE_FINGERPRINT_VERSION, fingerprint_version
 from worsaga.principal import scope_key
 from worsaga.sync import (
     SYNC_CATEGORIES,
+    UNATTENDED_PERIODS,
     UNATTENDED_SYNC_CATEGORIES,
     feedback_hash,
     parse_sync_categories,
@@ -31,6 +33,7 @@ from worsaga.sync import (
     resolve_sync_categories,
     run_sync,
     sync_outcome,
+    unattended_periods,
 )
 
 NOW = int(time.time())
@@ -234,6 +237,191 @@ class TestUnattendedCollection:
         with pytest.raises(ValueError):
             _sync(client, cache_path, categories="forum")
         assert client.calls == []
+
+
+class TestFilesAreNotCollectedEveryTime:
+    """A course's files take a request of their own, every time."""
+
+    PERIOD = UNATTENDED_PERIODS["files"]
+
+    def _files_read(self, client):
+        """Whether the last run asked for a course's files. Forgets the run."""
+        asked = "contents" in client.calls
+        client.calls.clear()
+        return asked
+
+    def _with_another_file(self, client):
+        """What the course holds once somebody has added a file to it."""
+        [section] = type(client).get_course_contents(client, 101)
+        client.calls.clear()
+        [first] = section["modules"]
+        [entry] = first["contents"]
+        added = {**first, "id": 20, "name": "Week 2 slides", "contents": [{
+            **entry, "filename": "week2.pdf",
+            "fileurl": f"{SITE}/webservice/pluginfile.php/20/week2.pdf",
+        }]}
+
+        def contents(course_id):
+            client.calls.append("contents")
+            return [{**section, "modules": [first, added]}]
+
+        client.get_course_contents = contents
+
+    def test_a_run_soon_after_leaves_them_and_says_until_when(self, cache_path):
+        client = _FakeClient()
+        _sync(client, cache_path, unattended=True, now=NOW)
+        assert self._files_read(client)
+        with CacheStore(cache_path) as cache:
+            before = cache.get_items(SCOPE, "files")
+
+        later = _sync(client, cache_path, unattended=True, now=NOW + 1800)
+
+        assert not self._files_read(client)
+        files = later["categories"]["files"]
+        assert (files["selected"], files["synced"]) == (False, False)
+        assert files["waits_until"] == NOW + self.PERIOD
+        assert later["selected_categories"] == ["deadlines", "grades"]
+        assert later["outcome"] == "success"
+        assert later["changes"] == [] and later["warnings"] == []
+        with CacheStore(cache_path) as cache:
+            assert cache.get_items(SCOPE, "files") == before
+            state = cache.get_category_state(SCOPE, "files")
+        assert state["last_synced_at"] == NOW
+
+    @pytest.mark.parametrize(("after", "collected"), [
+        # A scheduler's run a few minutes early is the one that was due.
+        (UNATTENDED_PERIODS["files"] - 301, False),
+        (UNATTENDED_PERIODS["files"] - 300, True),
+        (UNATTENDED_PERIODS["files"], True),
+        # A clock put back since: how long ago it was cannot be told.
+        (-60, True),
+    ])
+    def test_when_they_are_due_again(self, cache_path, after, collected):
+        client = _FakeClient()
+        _sync(client, cache_path, unattended=True, now=NOW)
+        self._files_read(client)
+        result = _sync(client, cache_path, unattended=True, now=NOW + after)
+        assert self._files_read(client) is collected
+        assert result["categories"]["files"]["synced"] is collected
+        assert ("waits_until" in result["categories"]["files"]) is not collected
+
+    def test_what_was_added_meanwhile_is_reported_when_they_are(self, cache_path):
+        client = _FakeClient()
+        _sync(client, cache_path, unattended=True, now=NOW)
+        self._with_another_file(client)
+        assert _sync(
+            client, cache_path, unattended=True, now=NOW + 1800,
+        )["changes"] == []
+        due = _sync(client, cache_path, unattended=True, now=NOW + self.PERIOD)
+        assert [change["kind"] for change in due["changes"]] == ["new_file"]
+
+    def test_a_foreground_run_always_collects_and_starts_the_wait_again(
+        self, cache_path,
+    ):
+        client = _FakeClient()
+        _sync(client, cache_path, unattended=True, now=NOW)
+        self._files_read(client)
+        _sync(client, cache_path, now=NOW + 3600)
+        assert self._files_read(client)
+        result = _sync(
+            client, cache_path, unattended=True, now=NOW + self.PERIOD,
+        )
+        assert not self._files_read(client)
+        assert result["categories"]["files"]["waits_until"] == (
+            NOW + 3600 + self.PERIOD
+        )
+
+    def test_named_they_are_collected_every_time(self, cache_path, monkeypatch):
+        client = _FakeClient()
+        for number in range(3):
+            _sync(
+                client, cache_path, unattended=True, now=NOW + number * 900,
+                categories="files,grades",
+            )
+            assert self._files_read(client)
+        monkeypatch.setenv("WORSAGA_SYNC_CATEGORIES", "deadlines,files,grades")
+        assert unattended_periods() == {}
+        _sync(client, cache_path, unattended=True, now=NOW + 3600)
+        assert self._files_read(client)
+        monkeypatch.delenv("WORSAGA_SYNC_CATEGORIES")
+        assert unattended_periods() == UNATTENDED_PERIODS
+
+    def test_a_run_that_could_not_read_them_is_not_one_that_did(self, cache_path):
+        client = _FakeClient()
+
+        def refuse(course_id):
+            client.calls.append("contents")
+            raise RuntimeError("not now")
+
+        client.get_course_contents = refuse
+        first = _sync(client, cache_path, unattended=True, now=NOW)
+        assert first["outcome"] == "partial"
+        self._files_read(client)
+        del client.get_course_contents
+        _sync(client, cache_path, unattended=True, now=NOW + 900)
+        assert self._files_read(client)
+
+    def test_another_accounts_do_not_stand_for_this_ones(self, cache_path):
+        class Another(_FakeClient):
+            verified_userid = USERID + 1
+
+        _sync(_FakeClient(), cache_path, unattended=True, now=NOW)
+        other = Another()
+        _sync(other, cache_path, unattended=True, now=NOW + 900)
+        assert self._files_read(other)
+
+    def test_a_run_that_reached_nothing_waits_for_nothing(self, cache_path):
+        client = _FakeClient()
+        _sync(client, cache_path, unattended=True, now=NOW)
+
+        def unreachable():
+            raise RuntimeError("no route")
+
+        client.get_courses = unreachable
+        failed = _sync(client, cache_path, unattended=True, now=NOW + 900)
+        assert failed["outcome"] == "failed"
+        assert failed["selected_categories"] == list(UNATTENDED_SYNC_CATEGORIES)
+        assert "waits_until" not in failed["categories"]["files"]
+
+    def test_a_watch_collects_them_once_and_says_so(self, monkeypatch, capsys):
+        from worsaga import cli
+        from worsaga.demo import DemoMoodleClient
+
+        asked = []
+        contents = DemoMoodleClient.get_course_contents
+        monkeypatch.setattr(
+            DemoMoodleClient, "get_course_contents",
+            lambda self, cid: asked.append(cid) or contents(self, cid),
+        )
+        monkeypatch.setattr("worsaga.watch.time.sleep", lambda seconds: None)
+        watch = ["--demo", "watch", "--cycles", "3", "--no-notify"]
+        cli.main(watch)
+        assert len(asked) == len(set(asked))
+        assert "every 900s, files every 2 hours (Ctrl+C" in capsys.readouterr().err
+        cli.main([*watch, "--interval", "3h"])
+        assert "every 10800s (Ctrl+C" in capsys.readouterr().err
+        asked.clear()
+        cli.main([*watch, "--categories", "files"])
+        assert len(asked) == 3 * len(set(asked))
+        assert "every 900s (Ctrl+C" in capsys.readouterr().err
+
+    def test_the_command_line_says_when_they_are_due(self, capsys):
+        from worsaga import cli
+
+        for _ in range(2):
+            cli.main(["--demo", "sync", "--unattended"])
+        out = capsys.readouterr().out
+        assert "left for later: an unattended sync collects these every 2 hours" in out
+        cli.main(["--demo", "sync"])
+        assert "left for later" not in capsys.readouterr().out
+
+    def test_an_agent_that_asks_for_a_sync_gets_one(self, monkeypatch):
+        mcp_server = pytest.importorskip("worsaga.mcp_server")
+        from worsaga.demo import DemoMoodleClient
+
+        monkeypatch.setattr(mcp_server, "_get_client", DemoMoodleClient)
+        for _ in range(2):
+            assert mcp_server.sync_now()["categories"]["files"]["synced"] is True
 
 
 class TestUnselectedIsNotUnsynced:

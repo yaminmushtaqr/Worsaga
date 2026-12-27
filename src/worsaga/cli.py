@@ -197,7 +197,9 @@ from worsaga.sync import (
     RETAIN_DISAPPEARED_ENV,
     SYNC_CATEGORIES,
     SYNC_LOOKAHEAD_DAYS,
+    UNATTENDED_PERIODS,
     UNATTENDED_SYNC_CATEGORIES,
+    unattended_periods,
     get_recent_changes,
     parse_sync_categories,
     resolve_retention,
@@ -791,8 +793,9 @@ def _build_parser() -> argparse.ArgumentParser:
             "foreground sync, and "
             f"{','.join(UNATTENDED_SYNC_CATEGORIES)} for --unattended "
             "(forums are other people's writing, so a run nobody is "
-            "watching leaves them alone). WORSAGA_SYNC_CATEGORIES sets a "
-            "persistent default"
+            "watching leaves them alone), which collects files every 2 "
+            "hours at most unless they are named. WORSAGA_SYNC_CATEGORIES "
+            "sets a persistent default, and names them too"
         ),
     )
     sy.add_argument(
@@ -904,7 +907,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "Comma-separated categories each cycle collects, or 'all'. "
             f"Default: {','.join(UNATTENDED_SYNC_CATEGORIES)} - a watch "
-            "loop is unattended, so it leaves forums alone unless asked"
+            "loop is unattended, so it leaves forums alone unless asked, "
+            "and collects files every 2 hours at most unless they are named"
         ),
     )
     wt.add_argument(
@@ -3460,7 +3464,8 @@ def cmd_sync(args: argparse.Namespace) -> None:
         if "forums" in selected else client,
         lookahead_days=args.days, on_progress=_progress_reporter(args),
         unattended=unattended,
-        categories=selected,
+        # As given, not as resolved: what was named is collected every time.
+        categories=getattr(args, "categories", None),
         store_feedback=True if getattr(args, "store_feedback", False) else None,
     )
     outcome = result.get("outcome", "success")
@@ -3493,6 +3498,13 @@ def cmd_sync(args: argparse.Namespace) -> None:
             # Deliberately not collected. Said plainly so it never reads
             # as a category that failed: the cached rows for it are
             # untouched, not stale-and-pretending.
+            if stats.get("waits_until"):
+                print(
+                    f"  {name:<10}  (left for later: an unattended sync "
+                    f"collects these every {_every(name)}, next after "
+                    f"{_display_timestamp(stats['waits_until'])})"
+                )
+                continue
             print(f"  {name:<10}  (not selected - use --categories to include it)")
             continue
         if not stats["synced"]:
@@ -3531,6 +3543,11 @@ def cmd_sync(args: argparse.Namespace) -> None:
     _print_sync_housekeeping(result)
     for warning in result["warnings"]:
         print(f"Warning: {warning}", file=sys.stderr)
+
+
+def _every(category: str) -> str:
+    """How often an unattended sync collects *category*, in words."""
+    return f"{UNATTENDED_PERIODS[category] // 3600} hours"
 
 
 def _print_sync_housekeeping(result: dict) -> None:
@@ -3711,8 +3728,14 @@ def cmd_watch(args: argparse.Namespace) -> None:
         )
 
     if not structured and not args.quiet:
+        slower = "".join(
+            f", {name} every {_every(name)}"
+            for name, period in unattended_periods(
+                getattr(args, "categories", None),
+            ).items() if period > interval
+        )
         print(
-            f"Watching {client.base_url} every {interval}s "
+            f"Watching {client.base_url} every {interval}s{slower} "
             "(Ctrl+C to stop)...",
             file=sys.stderr,
         )
@@ -3877,7 +3900,8 @@ def cmd_watch(args: argparse.Namespace) -> None:
             notify=not args.no_notify,
             notify_details=getattr(args, "notify_details", False),
             lookahead_days=args.days,
-            categories=selected,
+            # As given, not as resolved: see cmd_sync.
+            categories=getattr(args, "categories", None),
             store_feedback=(
                 True if getattr(args, "store_feedback", False) else None
             ),
@@ -3998,6 +4022,10 @@ def cmd_autosync(args: argparse.Namespace) -> None:
                 "  last sync (manual or scheduled): "
                 f"{_display_timestamp(result['last_sync_at'])}"
             )
+            files_at = result.get("files_synced_at") or 0
+            if 0 < files_at < result["last_sync_at"] - 600:
+                # Not collected by every run, so that line is not about them.
+                print(f"  files last collected: {_display_timestamp(files_at)}")
         sync_state = result.get("sync_state") or {}
         if sync_state.get("last_outcome"):
             print(f"  last outcome: {sync_state['last_outcome']}")

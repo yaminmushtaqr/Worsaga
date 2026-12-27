@@ -2324,6 +2324,28 @@ class TestLastSyncReporting:
             result = autosync_status()
         assert result["last_sync_at"] > 0
 
+    def test_status_says_how_old_the_files_are_when_a_run_left_them(
+        self, windows, monkeypatch, capsys,
+    ):
+        """A scheduled run does not collect them every time, so the time of
+        the last sync is not theirs."""
+        from worsaga.demo import DemoMoodleClient
+        from worsaga.sync import run_sync
+
+        monkeypatch.setenv("WORSAGA_DEMO", "1")
+        now = 1_790_000_000
+        run_sync(DemoMoodleClient(), unattended=True, now=now)
+        assert autosync_status()["files_synced_at"] == now
+        main(["auto-sync", "status"])
+        assert "files last collected" not in capsys.readouterr().out
+
+        run_sync(DemoMoodleClient(), unattended=True, now=now + 3600)
+        status = autosync_status()
+        assert status["last_sync_at"] == now + 3600
+        assert status["files_synced_at"] == now
+        main(["auto-sync", "status"])
+        assert "files last collected" in capsys.readouterr().out
+
     def test_status_without_site_omits_last_sync(self, windows, monkeypatch):
         monkeypatch.delenv("WORSAGA_DEMO", raising=False)
         with patch.object(autosync, "_run", return_value=_ok()), \

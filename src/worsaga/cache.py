@@ -1468,6 +1468,35 @@ def read_last_sync_at(
     Being read-only is what makes the legacy-key handling necessary; see
     :func:`_last_sync_keys`.
     """
+    return _read_time(
+        site, path, principal, "SELECT MAX(finished_at) FROM sync_runs WHERE",
+    )
+
+
+def read_category_synced_at(
+    site: str,
+    category: str,
+    path: str | Path | None = None,
+    *,
+    principal: int | None = None,
+) -> int | None:
+    """Read when *category* was last collected for an account, read-only.
+
+    The time of the last run that synced it, and not of one that tried.
+    Read as :func:`read_last_sync_at` reads the last run of all.
+    """
+    return _read_time(
+        site, path, principal,
+        "SELECT MAX(last_synced_at) FROM category_syncs WHERE category = ? AND",
+        category,
+    )
+
+
+def _read_time(
+    site: str, path: str | Path | None, principal: int | None,
+    query: str, *values: Any,
+) -> int | None:
+    """Run *query*, which ends where the account's key goes, read-only."""
     # The demo site's history is in demo's own file; see
     # :func:`demo_cache_path`.
     path = cache_path_for(site, path)
@@ -1482,14 +1511,14 @@ def read_last_sync_at(
         if not keys:
             return None
         row = conn.execute(
-            "SELECT MAX(finished_at) FROM sync_runs WHERE site IN"
-            f" ({', '.join('?' for _ in keys)})", keys,
+            f"{query} site IN ({', '.join('?' for _ in keys)})",
+            [*values, *keys],
         ).fetchone()
-    except sqlite3.Error:
+        return int(row[0]) if row and row[0] is not None else None
+    except (sqlite3.Error, TypeError, ValueError):
         return None
     finally:
         conn.close()
-    return int(row[0]) if row and row[0] is not None else None
 
 
 def _last_sync_keys(
