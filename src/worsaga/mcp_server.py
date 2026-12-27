@@ -128,6 +128,8 @@ tool is handed to it (:func:`_served`), and nowhere else.
 from __future__ import annotations
 
 import contextlib
+import contextvars
+import dataclasses
 import functools
 import inspect
 import json
@@ -404,12 +406,27 @@ def _new_server(name: str) -> RedactingServer:
 
 mcp = _new_server("worsaga")
 
-# Lazily initialised so the server module can be imported without
-# credentials (e.g. for tests or tooling introspection).
-_client: MoodleClient | None = None
 
-#: Whose client that is. Another one for each session (:func:`main`).
-_session = object()
+@dataclasses.dataclass
+class _Session:
+    """What a session has to itself.
+
+    A tool that outlives its session goes on with that one's, and takes
+    neither the client nor the turn of the next.
+    """
+
+    #: Made when a tool first needs it, so that the server can be imported
+    #: and introspected without credentials.
+    client: MoodleClient | None = None
+    #: Held by the call whose tool runs, see :func:`_served`.
+    turn: anyio.Lock = dataclasses.field(default_factory=anyio.Lock)
+
+
+#: Of whoever calls the tools without a session (:func:`main`).
+_no_session = _Session()
+_session: contextvars.ContextVar[_Session] = contextvars.ContextVar(
+    "worsaga_mcp_session", default=_no_session,
+)
 
 
 #: What a tool says when the credentials file is there and cannot be
@@ -423,13 +440,12 @@ _CREDENTIALS_UNREADABLE = (
 
 
 def _get_client() -> MoodleClient:
-    global _client
-    client, session = _client, _session
-    if client is None:
+    session = _session.get()
+    if session.client is None:
         if demo_mode_enabled():
             # WORSAGA_DEMO=1: serve built-in fake data with no
             # credentials and no network access.
-            client = DemoMoodleClient()
+            session.client = DemoMoodleClient()
         else:
             try:
                 config = MoodleConfig.load()
@@ -449,11 +465,8 @@ def _get_client() -> MoodleClient:
                 if shown == message:
                     raise
                 raise ValueError(shown) from None
-            client = MoodleClient(config)
-        if session is _session:
-            # Not for the session after, where a tool has outlived its own.
-            _client = client
-    return client
+            session.client = MoodleClient(config)
+    return session.client
 
 
 def _config_locations() -> list[tuple[str, str]]:
@@ -933,9 +946,8 @@ def _returns_a_list(fn: Callable[..., Any]) -> bool:
     return get_origin(annotation) is list
 
 
-#: Held by the call whose tool runs, and by the thread it runs in: see
-#: :func:`_served`.
-_turn = anyio.Lock()
+#: Held by the thread a tool runs in: see :func:`_served`. Of whichever
+#: session, because the stores are the same.
 _at_work = threading.Lock()
 
 #: How many seconds a session that is over waits for the tool under way. Only
@@ -975,7 +987,7 @@ def _served(fn: Callable[..., Any]) -> Callable[..., Any]:
 
     @functools.wraps(fn)
     async def served(*args: Any, **kwargs: Any) -> Any:
-        async with _turn:
+        async with _session.get().turn:
             # Whoever cancels a task itself, and not a scope it is in, takes
             # only the task away: its thread works on. That one is waited for
             # as well, here, where this call can still be cancelled.
@@ -3966,8 +3978,8 @@ def main() -> None:
     session's credentials made - its token no longer registered once that
     session gave it back, and demo mode or new credentials set since
     ignored. When the session ends, however it ends, the stream is put
-    back, the client the module held before is put back, the logging
-    hooks come off, and the secrets this session registered are given
+    back, the logging hooks come off, and the secrets this session
+    registered are given
     back, so a host running the server inside its own process is left
     with what it had and does not keep every token a session saw. A tool
     still at work then is waited for a little; if it is at it even after
@@ -3982,8 +3994,9 @@ def main() -> None:
     redactor has not seen. A Ctrl-C is still an interrupt and an exit
     still an exit with its status.
     """
-    global _client, _served_spellings, _session
+    global _served_spellings
     secrets = own_secrets()
+    session = _session.set(_Session())
     # Where the stores are is worked out once, quietly, before anything
     # is logged: what Worsaga's modules log names no place on this
     # machine, as what the tools return does not (_no_local_path_in).
@@ -3998,8 +4011,6 @@ def main() -> None:
     log_redaction = install_log_redaction(also=_no_local_path_in)
     original_stderr = sys.stderr
     wrapper = None
-    held_before, _client = _client, None
-    session_before, _session = _session, object()
     ending: BaseException | None = None
     try:
         try:
@@ -4048,7 +4059,7 @@ def main() -> None:
             try:
                 if wrapper is not None and sys.stderr is wrapper:
                     sys.stderr = original_stderr
-                _client, _session = held_before, session_before
+                _session.reset(session)
             finally:
                 try:
                     try:

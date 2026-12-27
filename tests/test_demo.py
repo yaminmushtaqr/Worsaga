@@ -341,9 +341,9 @@ class TestMcpDemo:
         from worsaga import mcp_server
 
         monkeypatch.setenv("WORSAGA_DEMO", "1")
-        mcp_server._client = None
+        mcp_server._no_session.client = None
         yield
-        mcp_server._client = None
+        mcp_server._no_session.client = None
 
     def test_uses_demo_client(self):
         from worsaga import mcp_server

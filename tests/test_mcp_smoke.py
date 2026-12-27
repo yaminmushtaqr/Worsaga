@@ -264,7 +264,7 @@ def as_installed(smoke, expected, tmp_path, monkeypatch):
     for name, value in smoke.server_environment(stores).items():
         monkeypatch.setenv(name, value)
     monkeypatch.delenv("WORSAGA_MCP_CAPABILITIES", raising=False)
-    monkeypatch.setattr(mcp_server, "_client", None)
+    monkeypatch.setattr(mcp_server._no_session, "client", None)
 
     scripts = tmp_path / "scripts"
     scripts.mkdir()

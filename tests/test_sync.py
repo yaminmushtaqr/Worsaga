@@ -967,10 +967,10 @@ class TestMcpSurface:
     def _demo_client(self, monkeypatch, tmp_path):
         mcp_server = pytest.importorskip("worsaga.mcp_server")
         monkeypatch.setenv("WORSAGA_CACHE_PATH", str(tmp_path / "mcp.db"))
-        monkeypatch.setattr(mcp_server, "_client", DemoMoodleClient())
+        monkeypatch.setattr(mcp_server._no_session, "client", DemoMoodleClient())
         self.mcp_server = mcp_server
         yield
-        mcp_server._client = None
+        mcp_server._no_session.client = None
 
     def test_sync_now_returns_native_dict(self):
         result = self.mcp_server.sync_now()

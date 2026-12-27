@@ -193,6 +193,26 @@ class TestSecretOwners:
         remember_secret(HOST_SECRET)
         assert HOST_SECRET in known_secrets()
 
+    def test_an_owner_steps_down_in_the_context_that_asks_and_no_other(self):
+        """What is registered there next is for the owner around it."""
+        around = own_secrets()
+        inside = own_secrets()
+        elsewhere = contextvars.copy_context()
+
+        def after_it_stepped_down():
+            inside.step_down()
+            remember_secret(HOST_SECRET)
+
+        elsewhere.run(after_it_stepped_down)
+        remember_secret(TOKEN)
+        around.release()
+        assert TOKEN in known_secrets() and HOST_SECRET not in known_secrets()
+        inside.step_down()
+        # It still holds what it held, until it is released: here or there.
+        assert TOKEN in known_secrets()
+        elsewhere.run(inside.release)
+        assert TOKEN not in known_secrets()
+
     def test_a_reset_does_not_let_an_old_owner_take_a_new_holders_secret(self):
         elsewhere = contextvars.copy_context()
         old = elsewhere.run(own_secrets)
@@ -631,7 +651,7 @@ class TestASessionOwnsWhatItArmed:
         """
         stderr = sys.stderr
         factory = logging.getLogRecordFactory()
-        monkeypatch.setattr(server, "_client", None)
+        monkeypatch.setattr(server._no_session, "client", None)
         signed_in = []
 
         def _session():
@@ -646,7 +666,7 @@ class TestASessionOwnsWhatItArmed:
             assert "transport failed near" in str(failure)
             assert TOKEN not in str(failure)
             assert failure.__context__ is None and failure.__cause__ is None
-            assert signed_in and server._client is None
+            assert signed_in and server._no_session.client is None
             assert sys.stderr is stderr
             assert known_secrets() == ()
             assert logging.getLogRecordFactory() is factory
@@ -666,7 +686,7 @@ class TestASessionOwnsWhatItArmed:
         """
         factory = logging.getLogRecordFactory()
         before = object()
-        monkeypatch.setattr(server, "_client", before)
+        monkeypatch.setattr(server._no_session, "client", before)
 
         class _FailsAtTheEnd(io.StringIO):
             ending = False
@@ -689,7 +709,7 @@ class TestASessionOwnsWhatItArmed:
         assert TOKEN not in str(caught.value)
         assert caught.value.__context__ is None
         assert sys.stderr is host_stream
-        assert server._client is before
+        assert server._no_session.client is before
         assert known_secrets() == ()
         assert logging.getLogRecordFactory() is factory
 
@@ -723,7 +743,7 @@ class TestASessionOwnsWhatItArmed:
             server.mcp, "run", lambda: clients.append(server._get_client()),
         )
         before = object()
-        monkeypatch.setattr(server, "_client", before)
+        monkeypatch.setattr(server._no_session, "client", before)
         monkeypatch.delenv("WORSAGA_DEMO")
         try:
             server.main()
@@ -735,4 +755,4 @@ class TestASessionOwnsWhatItArmed:
         assert live is not before and not isinstance(live, DemoMoodleClient)
         assert isinstance(demo, DemoMoodleClient)
         # And the module holds what it held before either session.
-        assert server._client is before
+        assert server._no_session.client is before

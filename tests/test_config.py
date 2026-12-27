@@ -118,7 +118,7 @@ class TestConfigLoad:
         cfg_file = tmp_path / "config.json"
         cfg_file.write_text(json.dumps({"url": 12345, "token": "file_tok"}))
         monkeypatch.setenv("WORSAGA_CREDS_PATH", str(cfg_file))
-        monkeypatch.setattr(mcp_server, "_client", None)
+        monkeypatch.setattr(mcp_server._no_session, "client", None)
 
         answer = mcp_server.get_connection_info()
 

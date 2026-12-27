@@ -328,7 +328,7 @@ class TestMcpSyncNow:
         monkeypatch.setenv("WORSAGA_CACHE_PATH", str(tmp_path / "cache.db"))
         from worsaga import mcp_server
 
-        monkeypatch.setattr(mcp_server, "_client", None, raising=False)
+        monkeypatch.setattr(mcp_server._no_session, "client", None, raising=False)
         result = mcp_server.sync_now()
         assert result["outcome"] == "success"
 

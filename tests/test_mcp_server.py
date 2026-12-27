@@ -103,9 +103,9 @@ class _FakeClient:
 @pytest.fixture(autouse=True)
 def _reset_client_cache():
     """Drop the module-level client so tests patch cleanly."""
-    mcp_server._client = None
+    mcp_server._no_session.client = None
     yield
-    mcp_server._client = None
+    mcp_server._no_session.client = None
 
 
 # ── Native structure returns (no json.dumps) ───────────────────────
@@ -1470,7 +1470,7 @@ class TestConfigurationErrorsNameNoLocalFile:
             "userid": 5,
         }), encoding="utf-8")
         monkeypatch.delenv("WORSAGA_TOKEN")
-        monkeypatch.setattr(mcp_server, "_client", None)
+        monkeypatch.setattr(mcp_server._no_session, "client", None)
         return path
 
     def test_a_tool_says_why_and_not_where(self, another_sites_token, tmp_path):
@@ -3742,10 +3742,13 @@ class TestWhatTheSdkIsHanded:
         assert not {first, second} & set(known_secrets())
         assert logging.getLogRecordFactory() is held[1]
 
-    def test_a_tool_that_outlives_its_session_leaves_the_next_no_client(
-        self, monkeypatch,
+    @pytest.mark.parametrize("late", ["to sign in", "signing in"])
+    def test_a_tool_that_outlives_its_session_shares_no_client(
+        self, monkeypatch, late,
     ):
-        """Its own, signed in with the credentials of the one before."""
+        """Its own is made with the credentials of its session, and the next
+        session's with others."""
+        import contextvars
         import threading
 
         made, begun, let_go = [], threading.Event(), threading.Event()
@@ -3753,31 +3756,84 @@ class TestWhatTheSdkIsHanded:
         def sign_in():
             client = object()
             made.append(client)
-            if len(made) == 1:
+            if late == "signing in" and len(made) == 1:
                 begun.set()
                 let_go.wait(20)
             return client
 
-        tool = threading.Thread(target=mcp_server._get_client)
+        got = []
+
+        def work():
+            if late == "to sign in":
+                begun.set()
+                let_go.wait(20)
+            got.extend([mcp_server._get_client(), mcp_server._get_client()])
+
+        tools = []
 
         def first():
-            tool.start()
+            # A tool's thread is given the context of its session.
+            context = contextvars.copy_context()
+            tools.append(threading.Thread(target=context.run, args=(work,)))
+            tools[0].start()
             assert begun.wait(20)
 
         def second():
+            own = [mcp_server._get_client()]
             let_go.set()
-            tool.join(20)
-            assert mcp_server._get_client() is made[1]
-            assert mcp_server._get_client() is made[1]
+            tools[0].join(20)
+            own.append(mcp_server._get_client())
+            assert own[0] is own[1] and got[0] is got[1]
+            assert own[0] is not got[0]
 
         monkeypatch.setenv("WORSAGA_DEMO", "1")
         monkeypatch.setattr(mcp_server, "DemoMoodleClient", sign_in)
-        before = mcp_server._client
+        before = mcp_server._no_session.client
         for run in (first, second):
             monkeypatch.setattr(mcp_server.mcp, "run", run)
             mcp_server.main()
-            assert mcp_server._client is before
+            assert mcp_server._no_session.client is before
         assert len(made) == 2
+
+    def test_a_session_has_its_own_turn(self, monkeypatch):
+        """One that was broken off may have taken its turn with it, with a
+        tool still at work: nothing gives that back."""
+        import anyio
+
+        ran = []
+        served = mcp_server._served(lambda: ran.append(1))
+
+        async def _broken_off():
+            await mcp_server._session.get().turn.acquire()
+
+        async def _the_next():
+            with anyio.fail_after(20):
+                await served()
+
+        monkeypatch.setenv("WORSAGA_DEMO", "1")
+        for talk in (_broken_off, _the_next):
+            monkeypatch.setattr(mcp_server.mcp, "run", lambda: anyio.run(talk))
+            mcp_server.main()
+        assert ran == [1]
+
+    def test_the_tools_of_a_session_share_one_client(self, monkeypatch):
+        """Through the SDK, which runs each in a thread of its own."""
+        made = []
+
+        class Client(mcp_server.DemoMoodleClient):
+            def __init__(self):
+                super().__init__()
+                made.append(self)
+
+        def run():
+            for _ in range(3):
+                assert not call_through_a_client(mcp_server, "list_courses").isError
+
+        monkeypatch.setenv("WORSAGA_DEMO", "1")
+        monkeypatch.setattr(mcp_server, "DemoMoodleClient", Client)
+        monkeypatch.setattr(mcp_server.mcp, "run", run)
+        mcp_server.main()
+        assert len(made) == 1
 
     @pytest.mark.parametrize("protocol", ["legacy", MODERN])
     def test_a_failure_of_the_sdks_own_is_said_and_not_traced(
