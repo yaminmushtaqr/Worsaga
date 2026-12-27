@@ -17,7 +17,9 @@ So every test gets, automatically:
   both kept beside the config file;
 - cache, index, and operational-state paths redirected into ``tmp_path``;
 - the auto-sync launchd agent and systemd unit directory redirected into
-  ``tmp_path``, so a faked scheduler never pairs with a real agent file;
+  ``tmp_path``, so a faked scheduler never pairs with a real agent file,
+  and a stand-in for the scheduler itself: it has no Worsaga entry, and
+  it fails a test that would change it;
 - a `urlopen` *and* a client wire seam that raise instead of reaching the
   network;
 - a fresh set of per-origin rate coordinators whose pacing sleeps do
@@ -51,6 +53,7 @@ to reach the real network. `urlopen` stays blocked anyway, because it is
 the name any *other* module (or a future one) would reach for.
 """
 
+import subprocess
 import sys
 import types
 import urllib.request
@@ -354,6 +357,28 @@ def unusable_store(monkeypatch):
     monkeypatch.setattr(credstore_module, "_find_backend", _unusable)
 
 
+def _empty_scheduler(args):
+    """Answer as a scheduler that is working and has no Worsaga entry.
+
+    In place of :func:`worsaga.autosync._run`, so that no test asks the
+    machine it runs on: what is registered there is the developer's, and
+    listing every task on Windows can take longer than the program waits.
+    A test about an entry fakes the one it wants. Anything but a question
+    is refused, because a test must never change a real scheduler.
+    """
+    asked = [str(part) for part in args]
+    said = {
+        "schtasks /Query": '"\\SomeOtherTask","21/07/2026 15:00:00","Ready"\n',
+        "launchctl list": "PID\tStatus\tLabel\n-\t0\tcom.example.other\n",
+        "systemctl --user show": "LoadState=not-found\nActiveState=inactive\n",
+    }
+    for question, answer in said.items():
+        words = question.split()
+        if asked[:len(words)] == words:
+            return subprocess.CompletedProcess(asked, 0, answer, "")
+    raise AssertionError(f"unmocked scheduler command in test: {asked}")
+
+
 @pytest.fixture(autouse=True)
 def isolate_worsaga_environment(tmp_path):
     """Point every credential and store path at throwaway test state.
@@ -424,6 +449,7 @@ def _isolated(tmp_path, pinned):
         autosync_module, "autosync_record_path",
         lambda: tmp_path / "autosync-data" / "autosync.json",
     )
+    pinned.setattr(autosync_module, "_run", _empty_scheduler)
 
     # Coordinators live in a module-level registry, so without this a
     # cooldown or a spent retry budget from one test would be inherited by

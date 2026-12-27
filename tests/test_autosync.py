@@ -1,7 +1,8 @@
 """Tests for auto-sync scheduler registration (install/status/remove).
 
 All scheduler subprocess calls are mocked — the test suite never
-touches the real Task Scheduler, launchd, or systemd.
+touches the real Task Scheduler, launchd, or systemd. The fixture in
+``conftest.py`` sees to it for every other test file as well.
 """
 
 import json
@@ -28,6 +29,10 @@ from worsaga.autosync import (
     sync_command,
 )
 from worsaga.cli import main
+
+#: The real one. The suite's own fixture puts a stand-in in its place, so
+#: that no test asks the machine's scheduler anything.
+_REAL_RUN = autosync._run
 
 
 def _ok(stdout=""):
@@ -291,7 +296,7 @@ class TestSubprocessEnvironment:
             return _ok()
 
         monkeypatch.setattr(autosync.subprocess, "run", fake_run)
-        autosync._run(["schtasks", "/Query"])
+        _REAL_RUN(["schtasks", "/Query"])
         return recorded["env"]
 
     def test_token_is_stripped(self, monkeypatch):
@@ -309,6 +314,35 @@ class TestSubprocessEnvironment:
             if name in os.environ:
                 assert env[name] == os.environ[name]
         assert env["WORSAGA_URL"] == "https://moodle.example.edu"
+
+
+class TestSchedulerOutput:
+    """What a scheduler prints is read whatever bytes are in it."""
+
+    #: Prints the bytes given to it in hexadecimal, and nothing else.
+    _PRINTS = "import sys; sys.stdout.buffer.write(bytes.fromhex(sys.argv[1]))"
+
+    def _said(self, raw):
+        return _REAL_RUN([sys.executable, "-c", self._PRINTS, raw.hex()])
+
+    def test_a_byte_that_means_nothing_stops_nothing(self):
+        # A German Windows writes the status of a running task with byte
+        # 0x81, which the code page Python reads a pipe in does not have.
+        # Reading a task listing raised UnicodeDecodeError.
+        said = self._said(
+            b'"Ausgef\x81hrt"\n' + bytes(range(128, 256)) + b"\nend\n"
+        )
+        assert said.returncode == 0
+        assert said.stdout.startswith('"Ausgef')
+        assert said.stdout.endswith("end\n")
+
+    @pytest.mark.skipif(os.name != "nt", reason="the console code page")
+    def test_windows_output_is_read_in_the_console_code_page(self):
+        try:
+            raw = "\u00fc".encode("oem")
+        except UnicodeEncodeError:
+            pytest.skip("this console's code page has no such letter")
+        assert self._said(raw).stdout == "\u00fc"
 
 
 class TestInstallWindows:
@@ -1398,9 +1432,80 @@ class TestStatus:
         assert result["state"] == "installed"
         assert result["installed"] is True
         assert result["method"] == "schtasks"
-        assert run.call_args[0][0] == [
+        # Asked for by name, and the answer taken: a listing of every task
+        # can take longer than this waits.
+        assert [call[0][0] for call in run.call_args_list] == [[
             "schtasks", "/Query", "/FO", "CSV", "/NH",
-        ]
+            "/TN", "\\WorsagaAutoSync",
+        ]]
+
+    #: What Windows says for error 2 in three of its languages.
+    _NO_SUCH_FILE = (
+        "The system cannot find the file specified.",
+        "Das System kann die angegebene Datei nicht finden.",
+        "Le fichier sp\u00e9cifi\u00e9 est introuvable.",
+    )
+
+    @pytest.mark.parametrize("sentence", _NO_SUCH_FILE)
+    def test_windows_own_words_for_no_such_task_are_an_answer(
+        self, windows, monkeypatch, sentence,
+    ):
+        monkeypatch.setattr(
+            autosync, "_windows_error_text",
+            lambda code: sentence if code == 2 else None,
+        )
+        with patch.object(
+            autosync, "_run", return_value=_fail(f"ERROR: {sentence}\r\r\n"),
+        ) as run:
+            result = autosync_status()
+        assert result["state"] == "absent"
+        assert "error" not in result
+        assert run.call_count == 1
+
+    @pytest.mark.parametrize(
+        ("listing", "state"),
+        [(_ok('"\\SomeOtherTask","x","Ready"'), "absent"),
+         (_ok('"\\WorsagaAutoSync","x","Ready"'), "installed"),
+         (_fail("ERROR: Access is denied."), "unknown")],
+        ids=["listed-without-it", "listed-with-it", "no-listing"],
+    )
+    def test_any_other_complaint_is_settled_by_the_full_listing(
+        self, windows, monkeypatch, listing, state,
+    ):
+        monkeypatch.setattr(
+            autosync, "_windows_error_text", lambda code: self._NO_SUCH_FILE[0],
+        )
+
+        def schtasks(argv):
+            return _fail("ERROR: Access is denied.") if "/TN" in argv else listing
+
+        with patch.object(autosync, "_run", side_effect=schtasks) as run:
+            result = autosync_status()
+        assert result["state"] == state
+        assert run.call_count == 2
+        assert ("denied" in result.get("error", "")) is (state == "unknown")
+
+    def test_a_failure_with_nothing_to_compare_is_not_an_absence(
+        self, windows, monkeypatch,
+    ):
+        # Off Windows there is no sentence to look for.
+        monkeypatch.setattr(autosync, "_windows_error_text", lambda code: None)
+        with patch.object(autosync, "_run", return_value=_fail("")):
+            assert autosync_status()["state"] == "unknown"
+
+    def test_a_scheduler_that_does_not_answer_is_asked_once(self, windows):
+        def slow(argv):
+            raise subprocess.TimeoutExpired(argv, 30)
+
+        with patch.object(autosync, "_run", side_effect=slow) as run:
+            result = autosync_status()
+        assert result["state"] == "unknown"
+        assert run.call_count == 1
+
+    @pytest.mark.skipif(os.name != "nt", reason="Windows' own words")
+    def test_windows_has_words_for_the_error(self):
+        text = autosync._windows_error_text(2)
+        assert text and text == " ".join(text.split())
 
     def test_windows_absent_from_successful_listing(self, windows):
         with patch.object(autosync, "_run", return_value=_ok(_OTHER_ROW)):

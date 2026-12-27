@@ -563,12 +563,22 @@ def _delete_record() -> None:
     _stale_record_path().unlink(missing_ok=True)
 
 
+#: How what a scheduler program prints is decoded. ``schtasks`` writes in
+#: the console's code page and Python reads a pipe in the other one Windows
+#: has, where some bytes stand for nothing at all: on a German Windows the
+#: status of a task that is running holds one, and reading the list raised.
+#: ``os.name`` and not ``sys.platform``: the codec exists only on Windows.
+_SCHEDULER_ENCODING = "oem" if os.name == "nt" else None
+
+
 def _run(args: list[str]) -> subprocess.CompletedProcess:
     # env=: schedulers need the ordinary environment, but none of them
     # needs WORSAGA_TOKEN, so the child never gets a copy of it.
+    # errors=: everything looked for in the output is plain ASCII, so a
+    # byte that will not decode is somebody else's and stops nothing.
     return subprocess.run(
         args, capture_output=True, text=True, timeout=_SUBPROCESS_TIMEOUT,
-        env=child_env(),
+        encoding=_SCHEDULER_ENCODING, errors="replace", env=child_env(),
     )
 
 
@@ -1270,23 +1280,72 @@ def install_autosync(
 # ── Status ───────────────────────────────────────────────────────
 
 
-def _windows_state() -> tuple[str, str | None, dict[str, Any]]:
-    """Classify the Windows task state from a full CSV task listing.
+#: Windows' code for "The system cannot find the file specified", which is
+#: how the Task Scheduler answers for a task it does not have.
+_ERROR_FILE_NOT_FOUND = 2
 
-    ``schtasks /Query /TN`` exits nonzero both for "no such task" and
-    for real failures (access denied), and its messages are localized —
-    so absence is only ever concluded from a *successful* full listing
-    that does not contain the task's exact quoted CSV path field.
+
+def _windows_error_text(code: int) -> str | None:
+    """Return Windows' own sentence for *code*, in this user's language.
+
+    ``None`` where there is none to be had, which is every other platform.
     """
     try:
-        proc = _run(["schtasks", "/Query", "/FO", "CSV", "/NH"])
+        import ctypes
+
+        text = ctypes.FormatError(code)  # type: ignore[attr-defined]
+    except Exception:
+        return None
+    return " ".join(text.split()) or None
+
+
+def _says_no_such_task(proc: subprocess.CompletedProcess) -> bool:
+    """Whether ``schtasks`` answered that the task it was asked for is absent.
+
+    Its exit code is 1 for that and for every real failure, and its
+    messages are translated. The sentence is Windows' own for the error,
+    though, so it is compared with what Windows says for that error here.
+    A message that does not match proves nothing and is not read as an
+    answer either way.
+    """
+    sentence = _windows_error_text(_ERROR_FILE_NOT_FOUND)
+    if proc.returncode == 0 or sentence is None:
+        return False
+    said = " ".join(f"{proc.stderr or ''} {proc.stdout or ''}".split())
+    return sentence.casefold() in said.casefold()
+
+
+def _windows_state() -> tuple[str, str | None, dict[str, Any]]:
+    """Classify the Windows task state: by name, or from the full listing.
+
+    The task is asked for by name first. Windows can take longer over a
+    listing of every task than this waits for an answer (40 seconds, for
+    under 300 of them, on one PC), and there the state was always unknown:
+    status had nothing to say and remove refused to remove. One task takes
+    about a second.
+
+    ``schtasks /Query /TN`` exits nonzero both for "no such task" and
+    for real failures (access denied), so the exit code decides nothing
+    here. What does: the task's own row, by its exact quoted CSV path
+    field; Windows' own sentence for a task that is not there
+    (:func:`_says_no_such_task`); and, when the answer is neither, a
+    *successful* full listing that has the row or does not.
+    """
+    listing = ["schtasks", "/Query", "/FO", "CSV", "/NH"]
+    row = f'"\\{WINDOWS_TASK_NAME}"'
+    try:
+        proc = _run([*listing, "/TN", f"\\{WINDOWS_TASK_NAME}"])
+        if proc.returncode == 0 and row in proc.stdout:
+            return "installed", None, {}
+        if _says_no_such_task(proc):
+            return "absent", None, {}
+        proc = _run(listing)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return "unknown", str(exc), {}
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip()
         return "unknown", detail or f"schtasks exit {proc.returncode}", {}
-    present = f'"\\{WINDOWS_TASK_NAME}"' in proc.stdout
-    return ("installed" if present else "absent"), None, {}
+    return ("installed" if row in proc.stdout else "absent"), None, {}
 
 
 def _macos_state() -> tuple[str, str | None, dict[str, Any]]:
@@ -1363,10 +1422,10 @@ def autosync_status(*, demo: bool = False) -> dict[str, Any]:
     affirmatively lists the job), ``"absent"`` (the scheduler answered
     and the job is not there), or ``"unknown"`` (the scheduler could
     not be queried — missing binary, permissions, timeouts). Absence is
-    only ever concluded from machine-readable evidence — a successful
-    full listing without the job, or ``LoadState=not-found`` — never
-    from a bare nonzero exit code. ``installed`` is the boolean
-    ``state == "installed"``.
+    only ever concluded from evidence that says so — a successful full
+    listing without the job, Windows' own words for a task it does not
+    have, or ``LoadState=not-found`` — never from a bare nonzero exit
+    code. ``installed`` is the boolean ``state == "installed"``.
 
     ``needs_reinstall`` is present when the job is installed and its
     record could be read. True means the entry is not what an install
