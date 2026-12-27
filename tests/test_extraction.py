@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,6 +28,11 @@ from worsaga.extraction import (
     strip_control_sequences,
     strip_html,
 )
+from worsaga.summaries import build_summary
+
+#: The namespaces of what Word and PowerPoint write.
+_WORD = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+_DRAWING = "http://schemas.openxmlformats.org/drawingml/2006/main"
 
 
 # ── strip_html ──────────────────────────────────────────────────
@@ -1240,6 +1246,49 @@ class TestPdfReadingPrintsNothing:
             [warning] = read["warnings"]
             assert "damaged" in warning and "may be missing" in warning
 
+    def test_a_page_that_could_not_be_read_is_not_a_blank_one(self):
+        """The file is sound and what is on a page is not. The library
+        reads such a page as one with nothing on it."""
+        _needs_pymupdf()
+        from worsaga.demo import _render_pdf
+
+        good = _render_pdf([["Rental income 1,250"], ["Page two"]])
+        read = extract_file_structured(
+            good.replace(b"stream\n", b"stream!", 1), "notes.pdf",
+        )
+        first, second = read["pages"]
+        assert first["text"] == ""
+        [warning] = first["warnings"]
+        assert "damaged" in warning
+        assert (second["text"].strip(), second["warnings"]) == ("Page two", [])
+        # Of a file with a hole in it as well, whose own warning is not
+        # about any page.
+        cut = extract_file_structured(good[: good.index(b"5 0 obj")], "notes.pdf")
+        assert cut["warnings"] and all(page["warnings"] for page in cut["pages"])
+
+    def test_a_page_with_all_its_text_and_a_slip_in_it_is_not_damaged(self):
+        """Files with an operator nobody knows are common, and read well."""
+        _needs_pymupdf()
+        from worsaga.demo import _render_pdf
+
+        good = _render_pdf([["Rental income 1,250"], ["Page two"]])
+        for slip, text, damaged in ((b" Tj zz", "Rental income", False),
+                                    (b" Xj", "", True)):
+            read = extract_file_structured(good.replace(b" Tj", slip), "n.pdf")
+            assert read["pages"][0]["text"].startswith(text)
+            assert bool(read["pages"][0]["warnings"]) is damaged, slip
+
+    def test_a_blank_page_and_a_scan_are_not_damaged(self):
+        library = _needs_pymupdf()
+        document = library.open()
+        document.new_page()
+        picture = library.Pixmap(library.csRGB, library.IRect(0, 0, 8, 8))
+        picture.clear_with(200)
+        document.new_page().insert_image(library.Rect(0, 0, 100, 100), pixmap=picture)
+        read = extract_file_structured(document.tobytes(), "scan.pdf")
+        assert [page["warnings"] for page in read["pages"]] == [[], []]
+        assert not any("damaged" in warning for warning in read["warnings"])
+
     def test_what_the_library_keeps_about_files_does_not_pile_up(self):
         library = _needs_pymupdf()
         from worsaga.demo import _render_pdf
@@ -1371,6 +1420,11 @@ class TestTables:
             # Whole passages side by side.
             (_table([_cell(*passage), _cell("On the right.")]),
              [*passage, "On the right."]),
+            # And of one paragraph each. Beside a word, one explains it.
+            (_table([_cell("Left. " * 40), _cell("Right. " * 40)]),
+             [("Left. " * 40).strip(), ("Right. " * 40).strip()]),
+            (_table([_cell("Demand"), _cell("Right. " * 40)]),
+             [f"| Demand | {('Right. ' * 40).strip()} |"]),
         ):
             assert _lines(body) == expected
 
@@ -1386,16 +1440,60 @@ class TestTables:
             deep = _table(f"<w:tr>{_cell('a')}<w:tc>{deep}</w:tc></w:tr>")
         assert _lines(deep)[-1] == "| a | deepest |"
 
+    def test_a_table_that_was_deleted_is_not_in_the_cell(self):
+        gone = f"<w:del>{_table([_cell('a'), _cell('b')])}</w:del>"
+        assert _lines(_table(
+            f"<w:tr>{_cell('Rate')}<w:tc>{gone}{_paragraph('5%')}</w:tc></w:tr>",
+        )) == ["| Rate | 5% |"]
+
+    @pytest.mark.parametrize("office", ["w", "a"])
+    def test_tables_in_tables_are_each_read_once(self, office):
+        """Whichever program's they are. Looking in every cell for the other
+        program's read all that was under it, again for each one around it:
+        20 seconds for these, or none, as the hash of two names had it."""
+        name = "{" + {"w": _WORD, "a": _DRAWING}[office] + "}"
+        deep = ET.Element(f"{name}p")
+        for _ in range(10_000):
+            table = ET.Element(f"{name}tbl")
+            row = ET.SubElement(table, f"{name}tr")
+            ET.SubElement(row, f"{name}tc")
+            ET.SubElement(row, f"{name}tc").append(deep)
+            deep = table
+        started = time.perf_counter()
+        assert _office_paragraphs(deep) == []
+        assert time.perf_counter() - started < 8
+
     def test_an_entry_is_never_taken_for_two(self):
         assert _lines(_table(
             [_cell("P(A | B)"), _cell("0.3")], [_cell("one\ttwo"), _cell("4")],
         )) == ["| P(A|B) | 0.3 |", "| one two | 4 |"]
 
     def test_a_summary_may_still_pick_a_definition(self):
-        meaning = "Elasticity measures how far demand moves when the price changes."
+        meaning = "How far demand moves when the price of a product changes."
         body = _table([_cell("Elasticity"), _cell(meaning)], [_cell("5"), _cell("7")])
-        assert meaning in _lines(body, aggressive=True)
-        assert not any("|" in line for line in _lines(body, aggressive=True))
+        assert _lines(body) == [f"| Elasticity | {meaning} |", "| 5 | 7 |"]
+        assert _lines(body, aggressive=True)[0] == f"Elasticity: {meaning}"
+
+    @pytest.mark.parametrize("cells", [
+        ("Demand rises with the price of a product in every market", "False"),
+        ("False", "Demand rises with the price of a product in every market"),
+        ("Demand rises with the price of a product in every market", ""),
+        ("1", "Demand rises with the price of a product in every market", "F"),
+        ("1", "Demand rises with the price of a product in every market"),
+        ("Q2", "Demand rises with the price of a product in every market"),
+    ])
+    def test_a_statement_is_not_taken_from_its_verdict(self, cells):
+        """Apart from the cell that says it is false, it reads as a fact."""
+        body = _table([_cell(cell) for cell in cells], [_cell("5"), _cell("7")])
+        assert _lines(body)[0] == f"| {' | '.join(cells)} |"
+        picked = _lines(body, aggressive=True)
+        assert not any("Demand rises" in line for line in picked)
+        assert build_summary([("quiz.docx", _lines(body)[0])])["method"] != (
+            "extractive"
+        )
+
+    def test_bars_around_one_thing_are_no_row(self):
+        assert clean_text("| x + y |", aggressive=True) == "| x + y |"
 
     def test_a_slides_table_is_read_the_same_way(self):
         def cell(text, props=""):
@@ -1981,10 +2079,12 @@ class TestRunningLines:
         assert _cleaned_deck(slides) == ["\n".join(slide) for slide in slides]
 
     def test_a_table_row_the_same_on_every_page_stays(self):
-        pages = _without_running_lines(
-            [f"Division {n}\nNet operating income\t500" for n in "ABC"],
-        )
-        assert all(page.endswith("Net operating income\t500") for page in pages)
+        for row in ("Net operating income\t500", "| Net operating income | 500 |"):
+            for pages in (
+                [f"Division {n}\n{row}" for n in "ABC"],
+                [f"{row}\nDivision {n}" for n in "ABC"],
+            ):
+                assert _without_running_lines(pages) == pages
 
     def test_a_small_deck_s_page_count_goes(self):
         slides = [[f"Point {at}", f"{n}/3"] for n, at in enumerate("abc", 1)]

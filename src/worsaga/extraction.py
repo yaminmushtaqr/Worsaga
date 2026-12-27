@@ -42,8 +42,9 @@ MAX_PDF_PAGES = 150  # pages beyond this are not extracted
 #: different text in a way worth fetching an indexed file again for. 2: the
 #: cleaning stopped removing figures, short words, table rows and repeated
 #: lines, and Word's tabs, minus signs and equations are read. Not raised
-#: for the rows of tables, whose words were all there before: only a search
-#: reads the index, and it finds the same.
+#: for the rows of tables: their words were there before, but for a cell
+#: that said only "Confidential" or the like, and a search is not made much
+#: better by fetching every Word and PowerPoint file again.
 TEXT_VERSION = 2
 
 # Supported extensions in download priority order (lower = preferred).
@@ -391,6 +392,36 @@ def _is_poor_bullet(line: str) -> bool:
     return False
 
 
+#: What a table of statements says of each, and not what it defines.
+_VERDICTS = frozenset({
+    "true", "false", "t", "f", "yes", "no", "y", "n", "correct", "incorrect",
+    "right", "wrong", "agree", "disagree", "valid", "invalid",
+})
+
+
+def _definition(line: str) -> str:
+    """Return the row of a glossary as "Term: what it means", else *line*.
+
+    No other row makes a sentence. Its cells apart would: "Demand rises
+    with the price" out of a row that ends in "False", or out of a numbered
+    list of statements to judge, read as a fact.
+    """
+    if _ROW_RE.fullmatch(line) is None:
+        return line
+    entries = line[2:-2].split(" | ")
+    if len(entries) != 2:
+        return line
+    term, meaning = entries
+    if (
+        # "1", "Q2" and "(b)" are no terms, and nor is "True".
+        sum(char.isalpha() for char in term) < 2
+        or term.strip(" .").lower() in _VERDICTS
+        or len(term) > 40 or len(meaning) <= max(len(term), 20)
+    ):
+        return line
+    return f"{term}: {meaning}"
+
+
 def clean_text(
     text: str,
     *,
@@ -424,12 +455,7 @@ def clean_text(
     """
     lines = [_trimmed(line) for line in fit_to_leave(text).split("\n")]
     if aggressive:
-        # A definition in a table may make a bullet, and its row does not.
-        lines = [
-            entry for line in lines for entry in (
-                line[2:-2].split(" | ") if _ROW_RE.fullmatch(line) else [line]
-            )
-        ]
+        lines = [_definition(line) for line in lines]
 
     freq: dict[str, int] = {}
     if aggressive:
@@ -559,6 +585,7 @@ def _without_running_lines(pages: list[str]) -> list[str]:
                         numbers.setdefault(number, []).append(index)
                 elif (
                     " " in line and "\t" not in line
+                    and _ROW_RE.fullmatch(line) is None
                     and sum(c.isalpha() for c in line) >= _RUNNING_MIN_LETTERS
                     and _ANSWER_RE.search(line) is None
                 ):
@@ -754,11 +781,15 @@ _CELLS = frozenset({f"{_WML_NS}tc", f"{_DML_NS}tc"})
 _ENTRY_MAX_PARAGRAPHS = 3
 _ENTRY_MAX_CHARS = 100
 
+#: And from how long a single paragraph is a passage of text. One in a row
+#: explains the entry beside it. Two are columns of a page.
+_PASSAGE_CHARS = 200
+
 #: As many columns as Word lets a table have.
 _MAX_COLUMNS = 63
 
 #: A row of a table as it is written on a line: "| Sales |  | 100 |".
-_ROW_RE = re.compile(r"\| .*? \|")
+_ROW_RE = re.compile(r"\| .*? \| .*? \|")
 
 #: How deep a paragraph's markup is followed before the rest of it is read
 #: as plain runs. Real documents nest a couple of dozen elements.
@@ -804,8 +835,8 @@ def _rows(table: ET.Element) -> list[ET.Element | str] | None:
     (:func:`_trimmed`).
 
     A table none of whose rows says two things is a box, or a way to place
-    text on the page. So is a row with whole passages in it, or a table: it
-    comes back as the element it is, for its paragraphs to be read.
+    text on the page. So is a row of whole passages, or with a table in it:
+    it comes back as the element it is, for its paragraphs to be read.
     """
     rows = [(row, _entries(row)) for row in _parts(table, _ROWS)]
     if not any(entries and len(list(filter(None, entries))) > 1 for _, entries in rows):
@@ -817,10 +848,11 @@ def _rows(table: ET.Element) -> list[ET.Element | str] | None:
 
 
 def _parts(element: ET.Element, wanted: frozenset[str]) -> list[ET.Element]:
-    """Return the rows of a table, or the cells of a row, in order.
+    """Return the rows of a table, the cells of a row, or a cell's tables.
 
-    Through whatever stands around them, a content control for one, and
-    not from a table inside a cell.
+    In order, through whatever stands around them, a content control for
+    one, and not from a table inside a cell. What a tracked change deleted
+    is not there.
     """
     found: list[ET.Element] = []
     waiting = list(reversed(element))
@@ -842,7 +874,7 @@ def _entries(row: ET.Element) -> list[str] | None:
     """
     entries = [""] * _columns(row, "trPr", "gridBefore", 0)
     for cell in _parts(row, _CELLS):
-        if any(next(cell.iter(table), None) is not None for table in _TABLES):
+        if _parts(cell, _TABLES):
             return None
         said = _office_paragraphs(cell)
         # Nothing but the row itself sets " | " between two words.
@@ -853,6 +885,8 @@ def _entries(row: ET.Element) -> list[str] | None:
             return None
         entries.append(entry)
         entries.extend([""] * (_columns(cell, "tcPr", "gridSpan", 1) - 1))
+    if sum(len(entry) >= _PASSAGE_CHARS for entry in entries) > 1:
+        return None
     return entries
 
 
@@ -1421,6 +1455,16 @@ def _page_markdown(text: str) -> str:
     return "\n".join(out).strip("\n")
 
 
+#: What MuPDF says of a page when it leaves something out.
+_LEFT_OUT_RE = re.compile(
+    r"ignoring rest of page|content stream|non-page object", re.IGNORECASE,
+)
+#: And of one with anything wrong in it. Many are, with all their text there,
+#: so this says something only where there is none.
+_PERHAPS_LEFT_OUT = "page may not be correct"
+_PAGE_DAMAGED = "The page is damaged, so some of its text may be missing."
+
+
 def _pdf_structured_pages(data: bytes) -> tuple[list[dict], list[str]]:
     """Extract raw per-page records from PDF bytes via PyMuPDF.
 
@@ -1441,17 +1485,18 @@ def _pdf_structured_pages(data: bytes) -> tuple[list[dict], list[str]]:
             f"Only the first {MAX_PDF_PAGES} of {doc.page_count} pages "
             "were extracted."
         )
-    if getattr(doc, "is_repaired", False):
+    repaired = bool(getattr(doc, "is_repaired", False))
+    if repaired:
         # A file cut short opens, with whatever could be found in it.
         warnings.append(
             "The PDF is damaged and was repaired to be read, so some of its "
             "pages or text may be missing."
         )
     pages: list[dict] = []
-    for page_index, page in enumerate(doc):
-        if page_index >= MAX_PDF_PAGES:
-            break
+    for page_index in range(min(doc.page_count, MAX_PDF_PAGES)):
+        pymupdf.TOOLS.reset_mupdf_warnings()
         try:
+            page = doc[page_index]
             text = page.get_text()
         except Exception:
             pages.append({
@@ -1464,7 +1509,16 @@ def _pdf_structured_pages(data: bytes) -> tuple[list[dict], list[str]]:
             image_count = len(page.get_images(full=True))
         except Exception:
             image_count = 0
-        pages.append({"text": text, "image_count": image_count, "warnings": []})
+        said = pymupdf.TOOLS.mupdf_warnings()
+        # A scan has no text either, and has its picture.
+        blank = not text.strip() and not image_count
+        lost = _LEFT_OUT_RE.search(said) or (
+            blank and (repaired or _PERHAPS_LEFT_OUT in said)
+        )
+        pages.append({
+            "text": text, "image_count": image_count,
+            "warnings": [_PAGE_DAMAGED] if lost else [],
+        })
     doc.close()
     return pages, warnings
 
@@ -1565,7 +1619,7 @@ def extract_file_structured(
             line_frequencies = {}
             for raw in raw_pages:
                 for raw_line in raw["text"].split("\n"):
-                    key = raw_line.strip().lower()
+                    key = _definition(raw_line.strip()).lower()
                     if key:
                         line_frequencies[key] = line_frequencies.get(key, 0) + 1
         else:

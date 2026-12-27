@@ -1338,6 +1338,24 @@ class TestAFileThatCouldNotBeReadIsNotAnIndexedFile:
         assert result["index"]["documents"] == 1
         assert search_text_index(SITE, "duality", index_path=index_path)["hits"]
 
+    def test_nor_does_a_damaged_one_with_nothing_left_replace_it(
+        self, index_path,
+    ):
+        """It opens, repaired, with its pages and nothing on them."""
+        pytest.importorskip("pymupdf")
+        from worsaga.demo import _render_pdf
+
+        whole = _render_pdf([["Convex duality notes"], ["Page two"]])
+        client = self._client("notes.pdf", whole)
+        assert build_text_index(client, index_path=index_path)["files_indexed"] == 1
+
+        client.files["notes.pdf"] = whole[: whole.index(b"5 0 obj")]
+        result = build_text_index(client, index_path=index_path)
+
+        assert (result["files_indexed"], result["files_failed"]) == (0, 1)
+        assert [w for w in result["warnings"] if "damaged" in w]
+        assert search_text_index(SITE, "duality", index_path=index_path)["hits"]
+
     def test_a_file_that_reads_as_empty_is_still_indexed(self, index_path):
         """Read, and nothing in it: there is no reason to give."""
         client = self._client("blank.txt", b"   \n")
