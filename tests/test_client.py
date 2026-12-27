@@ -711,6 +711,27 @@ class TestEnrolmentScope:
             client.get_course_contents(11)
         assert "core_course_get_contents" in transport.functions
 
+    def test_a_courses_code_is_remembered_and_never_asked_for(self, client):
+        transport = _FakeTransport(courses=[
+            {"id": 10, "shortname": "ECON101"}, {"id": "11", "shortname": "CS210"},
+            {"id": 12},
+        ])
+        with patch("worsaga.client._open_url", side_effect=transport):
+            assert client.listed_course_code(10) == ""
+            assert transport.functions == []
+            client.get_courses()
+            asked = list(transport.functions)
+            assert client.listed_course_code(10) == "ECON101"
+            assert client.listed_course_code("10") == "ECON101"
+            assert client.listed_course_code(11) == "CS210"
+            for unknown in (12, 99, "x", None):
+                assert client.listed_course_code(unknown) == ""
+            transport.courses = [{"id": 11, "shortname": "CS211"}]
+            client.get_courses()
+            assert client.listed_course_code(11) == "CS211"
+            assert client.listed_course_code(10) == ""
+        assert transport.functions == [*asked, "core_enrol_get_users_courses"]
+
     # Raw call() must be bound by the same rule as the wrappers: the
     # dispatcher, not the convenience layer, is where the guarantee lives.
     RAW_COURSE_CALLS = [

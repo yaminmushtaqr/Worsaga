@@ -870,6 +870,26 @@ class TestDownloads:
         assert target.read_text() == "a file\n"
         assert "is not a directory" in out
 
+    def test_a_path_that_is_a_file_is_not_a_state_directory(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        # Listed as "not there": the records looked for by name were not,
+        # and nobody had looked at what they were to be in.
+        target = tmp_path / "not-a-directory"
+        target.write_text("a file\n")
+        monkeypatch.setenv("WORSAGA_STATE_DIR", str(target))
+
+        code, out, _ = _run(["purge", "--state"], capsys)
+        assert code == 0
+        assert "would NOT be removed" in out
+        assert "is not a directory" in out
+        assert "not there" not in out
+
+        code, out, _ = _run(["purge", "--state", "--yes"], capsys)
+        assert code == 1
+        assert "is not a directory" in out
+        assert target.read_text() == "a file\n"
+
     def test_a_link_out_of_the_directory_is_removed_not_followed(
         self, tmp_path, capsys,
     ):

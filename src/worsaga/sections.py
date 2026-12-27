@@ -23,7 +23,12 @@ from worsaga.materials import (
     week_number,
 )
 from worsaga.redact import cut_to_leave
-from worsaga.weeks import classify_section, closeness, score_section_match
+from worsaga.weeks import (
+    classify_section,
+    closeness,
+    names_week,
+    score_section_match,
+)
 
 
 # ── Errors ───────────────────────────────────────────────────────
@@ -38,6 +43,24 @@ def week_not_found_message(week: int | str, course_label: str | int = "") -> str
     """
     location = f" in course {course_label}" if course_label != "" else ""
     return f"no section matching week '{quoted_query(week)}'{location}"
+
+
+def week_heading(week: int | str, section_name: str) -> str:
+    """Return the heading for the section found for *week*.
+
+    The week and the section's name. The name alone when it says the week
+    itself, as most do: "Week 3 - " in front of "Week 3 - Elasticity" read
+    twice. The name alone, too, for a section asked for by its name, which
+    is no week to put in front of anything.
+    """
+    number = week_number(week)
+    if number is None:
+        return section_name or str(week).strip()
+    if not section_name:
+        return f"Week {number}"
+    if "week" in section_name.lower() and names_week(section_name, number):
+        return section_name
+    return f"Week {number} - {section_name}"
 
 
 class WeekNotFoundError(ValueError):

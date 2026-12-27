@@ -62,6 +62,20 @@ def numeric_course_id(raw: object) -> int | None:
     return None
 
 
+def course_label(client: Any, course_id: int | str) -> str:
+    """Return what a message calls *course_id*: its short code, or the id.
+
+    The code as a listing shows it, which is what most people typed and
+    what every other message uses. It comes from the course list this
+    client has already read; a client that keeps none, or a course with
+    no code, leaves the id.
+    """
+    listed = getattr(client, "listed_course_code", None)
+    code = listed(course_id) if callable(listed) else ""
+    shown = shown_course_code(code) if isinstance(code, str) else ""
+    return shown or str(course_id)
+
+
 class CourseResolutionError(ValueError):
     """Raised when a course identifier cannot be resolved to one course."""
 

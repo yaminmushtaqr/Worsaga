@@ -759,7 +759,7 @@ class TestPackIsPassiveMarkdown:
         markdown = result["markdown"]
         assert _shape(markdown) == _ONE_FILE_SHAPE
         assert _headings(markdown) == [
-            ("h1", "AA101: Week 1 - Week 1"),
+            ("h1", "AA101: Week 1"),
             ("h2", "Study notes"),
             ("h2", "Materials"),
             ("h2", "reading.txt"),
@@ -913,7 +913,7 @@ class TestPackIsPassiveMarkdown:
         ]
         assert 'From the Moodle course "Economics & R&D Policy".' in paragraphs
         assert _headings(result["markdown"])[0] == (
-            "h1", "ECON101: Week 1 - Week 1 - Supply & demand",
+            "h1", "ECON101: Week 1 - Supply & demand",
         )
 
     def test_ordinary_punctuation_in_page_text_is_untouched(self):
@@ -959,7 +959,7 @@ class TestPackIsPassiveMarkdown:
         assert result["section_name"] == "Week 1"
         assert result["files"][0]["file_name"] == "reading.txt"
         assert result["suggested_filename"] == "AA101-week-1-study-pack.md"
-        assert _headings(result["markdown"])[0] == ("h1", "AA101: Week 1 - Week 1")
+        assert _headings(result["markdown"])[0] == ("h1", "AA101: Week 1")
 
     def test_progress_and_warnings_name_files_without_control_sequences(self):
         from worsaga.client import DownloadError

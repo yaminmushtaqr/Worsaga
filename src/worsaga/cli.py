@@ -69,6 +69,7 @@ from worsaga.client import (
 from worsaga.courses import (
     CourseAmbiguousError,
     CourseResolutionError,  # noqa: F401  re-exported for backward compat / tests
+    course_label,
     numeric_course_id,
     resolve_course_id as _resolve_course_id,
     shown_course_code,
@@ -169,6 +170,7 @@ from worsaga.sections import (
     find_best_section,
     section_names,
     summarize_modules,
+    week_heading,
     week_not_found_message,
 )
 from worsaga.synclock import SKIPPED_UNAVAILABLE
@@ -1202,17 +1204,16 @@ def _read_token_from_stdin() -> str:
     return token
 
 
-def _apply_token_source(
+def _check_token_options(
     args: argparse.Namespace, parser: argparse.ArgumentParser,
 ) -> None:
-    """Resolve where the token comes from, before any command runs.
+    """Refuse a token given twice, and warn about one typed in the open.
 
-    ``--token-stdin`` (global or on ``setup``) is read here and lands on
-    ``args.token``, so every downstream consumer keeps reading one
-    attribute. A token passed as ``--token VALUE`` still works, but earns
-    a deprecation warning on stderr: an argument is visible in shell
+    A token passed as ``--token VALUE`` still works, but earns a
+    deprecation warning on stderr: an argument is visible in shell
     history and in any process listing on the machine, which a secret
-    should never be.
+    should never be. Said before anything can refuse the command: the
+    token has been typed by then, whatever becomes of it.
     """
     from_stdin = (
         getattr(args, "token_stdin", False)
@@ -1228,18 +1229,27 @@ def _apply_token_source(
     if from_stdin and in_argv:
         parser.error("--token and --token-stdin cannot be used together")
     args.token_from_stdin = bool(from_stdin)
-    if from_stdin:
-        try:
-            args.token = _read_token_from_stdin()
-        except _NoTokenError as exc:
-            _end_failed(args, {"error": str(exc), "error_code": "configuration"})
-    elif in_argv:
+    if in_argv:
         print(
             "Warning: --token puts your Moodle token in the command line, "
             "where shell history and process listings can expose it. Use "
             "WORSAGA_TOKEN, a credentials file, or --token-stdin instead.",
             file=sys.stderr,
         )
+
+
+def _apply_token_source(args: argparse.Namespace) -> None:
+    """Resolve where the token comes from, before any command runs.
+
+    ``--token-stdin`` (global or on ``setup``) is read here and lands on
+    ``args.token``, so every downstream consumer keeps reading one
+    attribute.
+    """
+    if args.token_from_stdin:
+        try:
+            args.token = _read_token_from_stdin()
+        except _NoTokenError as exc:
+            _end_failed(args, {"error": str(exc), "error_code": "configuration"})
     # Arm the output redactor from every command-line source, including
     # the stdin one. Config-supplied tokens register themselves when
     # MoodleConfig is built, but a token given here may never reach one —
@@ -2708,7 +2718,9 @@ def cmd_contents(args: argparse.Namespace) -> None:
         if not contents:
             _fail_week_not_found(
                 args,
-                week_not_found_message(args.week, course_id),
+                week_not_found_message(
+                    args.week, course_label(client, course_id),
+                ),
                 available,
             )
 
@@ -2744,7 +2756,9 @@ def cmd_materials(args: argparse.Namespace) -> None:
             # not an empty listing (unmatched weeks used to be silent).
             _fail_week_not_found(
                 args,
-                week_not_found_message(args.week, course_id),
+                week_not_found_message(
+                    args.week, course_label(client, course_id),
+                ),
                 section_names(sections),
             )
         materials = extract_materials(
@@ -2788,7 +2802,10 @@ def cmd_materials(args: argparse.Namespace) -> None:
             else f"{size / 1024:.0f} KB" if size > 0
             else ""
         )
+        # A name of spaces alone is a file's, and showed as an empty cell.
         file_display = m["file_name"] or "(link)"
+        if not str(file_display).strip():
+            file_display = "(unnamed)"
         print(
             f"{truncate_cell(m['section_name'], 30):<30}  "
             f"{truncate_cell(m['module_name'], 25):<25}  "
@@ -2817,7 +2834,7 @@ def _select_week_material(
         # message (exit 1), the same signal both surfaces now use.
         _fail_week_not_found(
             args,
-            week_not_found_message(args.week, course_id),
+            week_not_found_message(args.week, course_label(client, course_id)),
             section_names(sections),
         )
 
@@ -2857,10 +2874,12 @@ def _select_week_material(
             print(f"Error: {exc}", file=sys.stderr)
             if candidates:
                 print("\nAvailable materials:", file=sys.stderr)
+                # Named as the line printed before a fetch names it: a file
+                # name of spaces alone is called after its module, and one
+                # with no name at all what this command calls it.
+                unnamed = "material" if args.command == "extract" else "download"
                 for c in candidates:
-                    # Named as the line printed before a fetch names it: a
-                    # file name of spaces alone is called after its module.
-                    shown = material_display_name(c, fallback="material")
+                    shown = material_display_name(c, fallback=unnamed)
                     print(
                         f"  [{c['index']}] {shown}  ({c['section_name']})",
                         file=sys.stderr,
@@ -3043,12 +3062,12 @@ def cmd_summary(args: argparse.Namespace) -> None:
     if section is None:
         _fail_week_not_found(
             args,
-            week_not_found_message(week_query, course_id),
+            week_not_found_message(week_query, course_label(client, course_id)),
             section_names(sections),
         )
 
     if not wants_structured(args):
-        print(f"Week {week_query} - {section_name or '(no section found)'}")
+        print(week_heading(week_query, section_name))
         if section and section.get("modules"):
             overview = summarize_modules(section["modules"])
             if overview:
@@ -5285,6 +5304,22 @@ def _setup_userid(args: argparse.Namespace) -> int | None:
     return before or after
 
 
+def _refuse_setup_in_demo_mode(args: argparse.Namespace) -> None:
+    """End setup in demo mode, which has nothing to set up.
+
+    Demo mode uses no credentials, and the real ones — the config file and
+    the credential store — are not a demo's to read or change, the token
+    moved by ``--move-to-keyring`` included. Nor is one waiting on standard
+    input, so :func:`_main` asks before that is read.
+    """
+    if _demo_mode(args):
+        _setup_fail(
+            "setup configures a real Moodle account, and demo mode uses no "
+            "credentials, so nothing was read or saved. Run 'worsaga setup' "
+            "without --demo (and with WORSAGA_DEMO unset).",
+        )
+
+
 def _refuse_move_with_other_options(args: argparse.Namespace) -> None:
     """End setup when ``--move-to-keyring`` is given with an option it takes none of.
 
@@ -5322,15 +5357,7 @@ def cmd_setup(args: argparse.Namespace) -> None:
         getattr(args, dest, None) is not None for dest in ("userid", "setup_userid")
     )
 
-    if _demo_mode(args):
-        # Demo mode uses no credentials, and the real ones — the config
-        # file and the credential store — are not a demo's to read or
-        # change, the token moved by --move-to-keyring included.
-        _setup_fail(
-            "setup configures a real Moodle account, and demo mode uses no "
-            "credentials, so nothing was read or saved. Run 'worsaga setup' "
-            "without --demo (and with WORSAGA_DEMO unset).",
-        )
+    _refuse_setup_in_demo_mode(args)
 
     if getattr(args, "setup_move_to_keyring", False):
         _refuse_move_with_other_options(args)
@@ -6165,13 +6192,16 @@ def _main(argv: list[str] | None = None) -> None:
     if getattr(args, "json", False) and getattr(args, "yaml", False):
         parser.error("--json and --yaml cannot be used together")
 
+    _check_token_options(args, parser)
     if args.command == "setup":
         # Checked as typed before the token is read from standard input or
-        # anything is asked: a user id no account has ends setup first, and
-        # so does an option --move-to-keyring takes none of.
+        # anything is asked: demo mode, which sets nothing up, ends setup
+        # first, and so does a user id no account has, or an option
+        # --move-to-keyring takes none of.
+        _refuse_setup_in_demo_mode(args)
         _setup_userid(args)
         _refuse_move_with_other_options(args)
-    _apply_token_source(args, parser)
+    _apply_token_source(args)
     # Every check that ends in a usage error has passed. What the line
     # registered by its shape alone is settled now: a folder named like a
     # token is given back, and anything else stays (see

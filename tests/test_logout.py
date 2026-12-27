@@ -1235,6 +1235,57 @@ class TestWhatTheChecksFindIsNotPrinted:
         [["--json", "logout"], ["--json", "purge", "--config", "--yes"]],
         ids=["logout", "purge-config"],
     )
+    def test_nor_is_another_site_named_for_a_file_of_the_users(
+        self, memory_store, monkeypatch, capsys, tmp_path, argv,
+    ):
+        """The same for a credentials file Worsaga did not write: with no
+        token anywhere, the one its empty entry once held is the one there
+        is to revoke, and not on the site the environment names."""
+        other = tmp_path / "other.json"
+        other.write_text(json.dumps({
+            "url": SITE, "userid": 42, "token_store": "keyring",
+        }))
+        monkeypatch.delenv("WORSAGA_TOKEN")
+        monkeypatch.setenv("WORSAGA_URL", "https://other.test.invalid")
+
+        code, out, _ = _run(["--creds-path", str(other), *argv], capsys)
+
+        assert code == 1
+        assert self._logout_answer(out, argv)["revoke_url"] == TOKEN_PAGE
+        assert "other.test.invalid/user/managetoken.php" not in out
+
+    def test_a_config_pointing_to_an_empty_entry_holds_no_token(
+        self, memory_store, monkeypatch, capsys, tmp_path,
+    ):
+        """Worsaga's own file, behind another in use, points to an entry
+        the store was asked about and has nothing in. The logout said a
+        token was also stored there."""
+        self._owned(monkeypatch, {
+            "url": SITE, "userid": 42, "token_store": "keyring",
+        })
+        other = tmp_path / "other.json"
+        other.write_text(json.dumps({"url": SITE, "userid": 9}))
+        argv = ["--creds-path", str(other), "--json", "logout"]
+
+        code, out, _ = _run(argv, capsys)
+
+        assert code == 0
+        result = json.loads(out)
+        assert result["token_stored"] is False
+        assert "also stored" not in out
+
+        # Guards the guard: with a token in that entry, there is one.
+        memory_store.entries[credstore.entry_name(SITE, 42)] = self.TOKEN
+        code, out, _ = _run(argv, capsys)
+        assert code == 1
+        assert json.loads(out)["token_stored"] is True
+        assert "also stored" in out
+
+    @pytest.mark.parametrize(
+        "argv",
+        [["--json", "logout"], ["--json", "purge", "--config", "--yes"]],
+        ids=["logout", "purge-config"],
+    )
     def test_a_token_written_in_a_file_pointing_to_an_empty_entry_is_still_its_own(
         self, memory_store, monkeypatch, capsys, argv,
     ):

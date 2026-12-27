@@ -1539,6 +1539,7 @@ class MoodleClient:
         self._userid: int | None = None
         self._enrolment_lock = threading.Lock()
         self._enrolled_ids: frozenset[int] | None = None
+        self._listed_codes: dict[int, str] = {}
 
     @property
     def base_url(self) -> str:
@@ -1668,6 +1669,15 @@ class MoodleClient:
             if self._enrolled_ids is None:
                 self._enrolled_ids = _course_id_set(self._fetch_courses())
             return self._enrolled_ids
+
+    def listed_course_code(self, course_id: int | str) -> str:
+        """Return the short code the last course list gave *course_id*, or "".
+
+        For wording a message about a course (:func:`worsaga.courses.
+        course_label`). From memory only: a message is no reason to ask
+        the site again.
+        """
+        return self._listed_codes.get(_as_course_id(course_id), "")
 
     def _require_enrolled(self, *course_ids: int | str) -> None:
         """Refuse a course-scoped read aimed outside the enrolment set.
@@ -2367,11 +2377,16 @@ class MoodleClient:
         # not 7 to them: the course was listed and then not found, and the
         # list was not taken as the whole enrolment. A course so spelt is
         # copied rather than changed, so the reply itself is left as sent.
-        return [
+        courses = [
             course if isinstance(course["id"], int)
             else {**course, "id": _listed_course_id(course["id"])}
             for course in result
         ]
+        self._listed_codes = {
+            course["id"]: str(course.get("shortname") or "")
+            for course in courses
+        }
+        return courses
 
     def get_assignments(self, course_id: int) -> dict:
         """Return assignments for a single course."""

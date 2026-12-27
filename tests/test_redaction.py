@@ -1373,7 +1373,8 @@ def test_a_token_read_from_stdin_arms_the_redactor(monkeypatch):
     redact.forget_secrets()
     monkeypatch.setattr("sys.stdin", io.StringIO(f"{SENTINEL}\n"))
     args = argparse.Namespace(token=None, token_stdin=True)
-    cli._apply_token_source(args, argparse.ArgumentParser())
+    cli._check_token_options(args, argparse.ArgumentParser())
+    cli._apply_token_source(args)
     assert args.token == SENTINEL
     assert SENTINEL in known_secrets()
 

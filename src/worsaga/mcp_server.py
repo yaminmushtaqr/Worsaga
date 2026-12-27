@@ -173,6 +173,7 @@ from worsaga.courses import (
     CourseAmbiguousError,
     CourseNotMatchedError,
     CourseResolutionError,
+    course_label,
     numeric_course_id,
     resolve_course_id,
     shown_course_code,
@@ -2148,7 +2149,8 @@ def get_week_materials(
         return _course_not_found(exc)
     if not sections_matching_week(sections, week):
         return _week_not_found(
-            week_not_found_message(week, resolved), section_names(sections),
+            week_not_found_message(week, course_label(client, resolved)),
+            section_names(sections),
         )
     return strip_file_urls(
         get_section_materials(sections, resolved, week, base_url=client.base_url)
@@ -2414,7 +2416,8 @@ def _select_week_material(
         return _course_not_found(exc)
     if not sections_matching_week(sections, week):
         return _week_not_found(
-            week_not_found_message(week, course_id), section_names(sections),
+            week_not_found_message(week, course_label(client, course_id)),
+            section_names(sections),
         )
     materials = get_section_materials(
         sections, course_id, week, base_url=client.base_url,

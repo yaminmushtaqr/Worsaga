@@ -12,9 +12,11 @@ from unittest.mock import MagicMock
 import pytest
 
 from worsaga.courses import (
+    course_label,
     CourseAmbiguousError,
     CourseResolutionError,
     resolve_course_id,
+    shown_course_code,
 )
 
 
@@ -364,3 +366,26 @@ def test_an_ambiguous_codes_candidates_are_listed_as_the_listings_list_them(
         ]
         assert len(expected) == 2
         assert answer["candidates"] == expected
+
+
+class TestCourseLabel:
+    """What a message calls a course that was asked for by its id."""
+
+    def _client(self, code):
+        client = MagicMock()
+        client.listed_course_code.return_value = code
+        return client
+
+    def test_the_code_as_a_listing_shows_it(self):
+        client = self._client("  ECON101\x1b[31m ")
+        assert course_label(client, 7) == shown_course_code("  ECON101\x1b[31m ")
+        assert course_label(client, 7).strip() == "ECON101"
+        client.listed_course_code.assert_called_with(7)
+
+    @pytest.mark.parametrize("code", ["", "   ", None, 12])
+    def test_the_id_when_there_is_no_code_to_show(self, code):
+        assert course_label(self._client(code), 7) == "7"
+
+    def test_the_id_from_a_client_that_keeps_no_codes(self):
+        assert course_label(object(), 7) == "7"
+        assert course_label(MagicMock(), "7") == "7"

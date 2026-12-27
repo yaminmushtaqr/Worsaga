@@ -21,7 +21,7 @@ from worsaga.client import (
     MoodleRequestError,
     MoodleResponseError,
 )
-from worsaga.demo import DEMO_BASE_URL, DEMO_USERID
+from worsaga.demo import DEMO_BASE_URL, DEMO_USERID, DemoMoodleClient
 from worsaga.principal import scope_key
 
 
@@ -230,6 +230,83 @@ def test_a_window_of_fewer_than_no_days_is_refused(command, capsys):
     code, _, err = _run(["--demo", command, "--days", "-3"], capsys)
     assert code == 2
     assert "zero or a positive integer" in err
+
+
+class TestACourseAskedForById:
+    """A message calls a course by its code, however it was asked for."""
+
+    @pytest.mark.parametrize("command", [
+        "contents", "materials", "summary", "download", "extract", "study-pack",
+    ])
+    def test_a_week_it_does_not_have(self, command, capsys):
+        for flags in ([], ["--json"]):
+            code, out, err = _run(
+                ["--demo", *flags, command, "101", "--week", "99"], capsys,
+            )
+            assert code == 1
+            assert "no section matching week '99' in course ECON101" in out + err
+
+    @pytest.mark.parametrize("tool", [
+        "get_week_materials", "get_weekly_summary", "download_material",
+        "extract_material", "export_study_pack",
+    ])
+    def test_a_week_it_does_not_have_through_mcp(self, tool, monkeypatch):
+        mcp_server = pytest.importorskip("worsaga.mcp_server")
+        monkeypatch.setattr(mcp_server, "_get_client", DemoMoodleClient)
+        answer = getattr(mcp_server, tool)(course_id=101, week="99")
+        assert answer["error"] == "no section matching week '99' in course ECON101"
+        assert answer["error_code"] == "week_not_found"
+
+
+class TestAFileWithNoName:
+    """Spaces are a name to Moodle, and nothing at all to a reader."""
+
+    def _client(self, *modules):
+        client = MagicMock()
+        client.base_url = "https://moodle.example.com"
+        client.get_courses.return_value = [
+            {"id": 1, "shortname": "ECON101", "fullname": "Economics"},
+        ]
+        client.get_course_contents.return_value = [
+            {"id": 5, "section": 3, "name": "Week 3", "modules": list(modules)},
+        ]
+        return client
+
+    def _module(self, number, name, file_name):
+        return {
+            "id": number, "name": name, "modname": "resource",
+            "contents": [{
+                "type": "file", "filename": file_name, "filesize": 2048,
+                "fileurl": "https://moodle.example.com/webservice/pluginfile.php"
+                           f"/{number}/mod_resource/content/1/f{number}",
+            }],
+        }
+
+    def test_the_materials_table_does_not_leave_the_cell_empty(self, capsys):
+        client = self._client(
+            self._module(11, "Handout", "   "),
+            {"id": 12, "name": "Further reading", "modname": "url",
+             "url": "https://moodle.example.com/mod/url/view.php?id=12"},
+        )
+        code, out, _ = _run(["materials", "ECON101"], capsys, client)
+        assert code == 0
+        rows = {line.split("  ")[1].strip() or line: line for line in out.splitlines()}
+        handout = next(line for line in rows.values() if "Handout" in line)
+        link = next(line for line in rows.values() if "Further reading" in line)
+        assert "(unnamed)" in handout
+        assert "(link)" in link
+
+    @pytest.mark.parametrize(
+        ("command", "called"), [("download", "download"), ("extract", "material")],
+    )
+    def test_a_choice_calls_it_what_the_command_will(self, command, called, capsys):
+        client = self._client(
+            self._module(11, "  ", " "), self._module(12, "Notes", "notes.pdf"),
+        )
+        code, _, err = _run([command, "ECON101", "--week", "3"], capsys, client)
+        assert code == 1
+        assert f"[0] {called}  (Week 3)" in err
+        assert "[1] notes.pdf  (Week 3)" in err
 
 
 class TestErrorsInJson:

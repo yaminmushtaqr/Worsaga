@@ -2170,6 +2170,25 @@ class TestDemoModeNeverTouchesRealCredentials:
         assert config_path.read_bytes() == before
         assert memory_store.calls == []
 
+    @pytest.mark.parametrize("argv", [
+        ["--demo", "setup", "--url", SITE, "--token-stdin"],
+        ["--demo", "--token-stdin", "setup", "--url", SITE],
+    ], ids=["setup-flag", "top-level-flag"])
+    def test_setup_leaves_standard_input_alone(
+        self, memory_store, config_path, monkeypatch, capsys, argv,
+    ):
+        """The token piped in was read, and then thrown away with the
+        refusal: a password manager had been asked for it for nothing."""
+        waiting = io.StringIO(f"{STORE_TOKEN}\n")
+        monkeypatch.setattr("sys.stdin", waiting)
+
+        code, _, err = _run(argv, capsys)
+
+        assert code == 1
+        assert "demo mode uses no credentials" in err
+        assert waiting.tell() == 0
+        assert not config_path.exists()
+
     def test_purge_of_the_stored_token(
         self, memory_store, no_env_token, config_path, capsys,
     ):
@@ -2556,6 +2575,28 @@ class TestAUserIdNoAccountHas:
         assert read == []
         assert moved == []
         assert json.loads(config_path.read_text())["token"] == FILE_TOKEN
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["setup", "--move-to-keyring", "--token", FILE_TOKEN],
+            ["--token", FILE_TOKEN, "setup", "--move-to-keyring"],
+            ["--demo", "setup", "--url", SITE, "--token", FILE_TOKEN],
+            ["setup", "--url", SITE, "--token", FILE_TOKEN, "--userid", "0_0"],
+        ],
+        ids=["move", "move-top-level", "demo", "bad-user-id"],
+    )
+    def test_a_token_typed_in_the_open_is_warned_about_even_when_refused(
+        self, memory_store, config_path, capsys, argv,
+    ):
+        """It is in the shell's history by then, whatever becomes of the
+        command, and the warning came only after every refusal."""
+        code, _, err = _run(argv, capsys)
+
+        assert code == 1
+        assert err.count("shell history and process listings can expose it") == 1
+        assert err.index("Warning: --token") < err.index("Error: ")
+        assert FILE_TOKEN not in err
 
     @pytest.mark.parametrize("before_setup", [False, True], ids=["setup-flag", "top-level-flag"])
     @pytest.mark.parametrize("given", ["7", "0"])

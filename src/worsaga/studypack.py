@@ -72,6 +72,7 @@ from worsaga.sections import (
     find_best_section,
     get_downloadable_files,
     section_names,
+    week_heading,
 )
 from worsaga.summaries import build_summary
 
@@ -414,7 +415,6 @@ def build_study_pack(
     # reduced to plain text first and escaped for Markdown second, so the
     # pack shows the name a student sees on the course page.
     course_label = clean_text(course_shortname) or str(course_id)
-    title_week = f"Week {week}" if str(week).isdigit() else str(week).title()
     site_url = str(getattr(client, "base_url", "") or "")
 
     lines: list[str] = provenance_header(
@@ -427,8 +427,8 @@ def build_study_pack(
     # Windows cp1252 terminal renders an em dash as a replacement
     # character.
     lines.append(
-        f"# {markdown_literal(course_label)}: {markdown_literal(title_week)}"
-        f" - {markdown_literal(section_name) or 'Untitled'}"
+        f"# {markdown_literal(course_label)}: "
+        f"{markdown_literal(week_heading(week, section_name))}"
     )
     lines.append("")
     fullname_text = markdown_literal(course_fullname)

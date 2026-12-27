@@ -911,7 +911,7 @@ def storage_locations(
     def _add(
         name: str, label: str, path_of: Any, *, env: str | None, holds: str,
         remove_with: str, files_of: Any, note: str = "", problem: str = "",
-        **extra: Any,
+        folder: str = "", **extra: Any,
     ) -> None:
         entry: dict[str, Any] = {
             "name": name,
@@ -940,6 +940,8 @@ def storage_locations(
             if any(answers):
                 entry["others_can_read"] = True
             problems = [item["error"] for item in files if item.get("error")]
+            if folder:
+                problems.extend(filter(None, [_not_a_folder(path, folder)]))
         except (OSError, ValueError) as exc:
             problems = [f"could not be worked out or looked at: {exc}"]
         if problem:
@@ -1071,6 +1073,7 @@ def storage_locations(
         holds="small records Worsaga's processes leave for each other",
         remove_with="worsaga purge --state",
         files_of=lambda path: _state_files(),
+        folder="state directory",
     )
     _add(
         "autosync", "Auto-sync record", autosync.autosync_record_path,
@@ -1172,6 +1175,10 @@ def _downloads_location(creds_path: str | Path | None) -> dict[str, Any]:
             entry["note"] = (
                 f"not measured. 'worsaga purge --downloads' answers: {unsafe}"
             )
+            return entry
+        other = _not_a_folder(downloads, "downloads directory")
+        if other is not None:
+            entry["error"] = other
             return entry
         tree = _scan_tree(downloads) if there else None
     except (OSError, ValueError) as exc:
@@ -2073,6 +2080,17 @@ def _store_target(
     return target
 
 
+def _not_a_folder(path: Path, what: str) -> str | None:
+    """Say that something else is where *what*, a folder, goes, or None.
+
+    A file there reads as a folder with nothing in it, to whatever only
+    asks for the files it knows by name.
+    """
+    if path.is_dir() or not os.path.lexists(path):
+        return None
+    return f"{path} exists and is not a directory, so it is not Worsaga's {what}"
+
+
 def _refused(target: dict[str, Any], why: str) -> dict[str, Any]:
     target.update(status="refused", error=why, actions=[], removal=None)
     return target
@@ -2210,13 +2228,13 @@ def _downloads_target(creds_path: str | Path | None = None) -> dict[str, Any]:
         if named is not None:
             target.update(path=str(named[0]), exists=True, measured=False)
             return _refused(target, _linked_downloads(*named, path))
+        other = _not_a_folder(path, "downloads directory")
+        if other is not None:
+            target["exists"] = True
+            target["measured"] = False
+            return _refused(target, f"{other}. Nothing was touched.")
         target["exists"] = path.is_dir()
         if not target["exists"]:
-            if os.path.lexists(path):
-                return _refused(target, (
-                    f"{path} exists and is not a directory, so it is not "
-                    "Worsaga's downloads directory. Nothing was touched."
-                ))
             target["status"] = "absent"
             return target
         # What can be told without walking the tree is told first, so a
@@ -2287,6 +2305,11 @@ def _state_target() -> dict[str, Any]:
             "Nothing was touched. Point WORSAGA_STATE_DIR at the directory "
             "itself."
         ))
+    other = _not_a_folder(directory, "state directory")
+    if other is not None:
+        target["exists"] = True
+        target["measured"] = False
+        return _refused(target, f"{other}. Nothing was touched.")
     try:
         files = [item for item in _state_files() if item["exists"]]
     except OSError as exc:
@@ -2918,6 +2941,8 @@ def _revocation_site(
         return _stored_for(behind, url)
     if found is not None:
         return _entry_site(found, behind, url)
+    if holds_nothing:
+        return _stored_for(stored, url)
     return named or _site_text(stored)
 
 
@@ -3052,11 +3077,12 @@ def _logout_decision(
         # unless the file in use keeps its token in that same entry,
         # which is then the token in use, said where that file is. So
         # is a pointer Worsaga's own file has to that entry: one token,
-        # not a second. A copy written in the file itself is still one.
+        # not a second. A copy written in the file itself is still one,
+        # and a pointer to an entry the store says is empty is none.
         shares_the_entry = _in_use_from_the_store(external, look["entry"])
         in_file = _holds_token(owned) and not (
             config.points_to_store(stored) and not stored.get("token")
-            and shares_the_entry
+            and (shares_the_entry or _holds_nothing(look))
         )
         in_store = (
             store_action["remove_token"]

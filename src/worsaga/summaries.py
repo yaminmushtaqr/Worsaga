@@ -24,6 +24,7 @@ import re
 from typing import Callable
 
 from worsaga.client import DownloadError
+from worsaga.courses import course_label
 from worsaga.extraction import (
     clean_text,
     extract_file_text,
@@ -283,7 +284,7 @@ def build_weekly_summary(
                 plain_text(name)
                 for name in section_names(sections)
             ],
-            course_label=course_id,
+            course_label=course_label(client, course_id),
         )
 
     file_texts: list[tuple[str, str]] = []

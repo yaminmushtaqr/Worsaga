@@ -167,6 +167,24 @@ class TestConfigListsEveryLocation:
         assert entry["exists"] is True
         assert entry["size_bytes"] == 2
 
+    @pytest.mark.parametrize(("name", "variable"), [
+        ("state", "WORSAGA_STATE_DIR"), ("downloads", "WORSAGA_DOWNLOADS_DIR"),
+    ])
+    def test_a_file_where_a_directory_goes_is_a_problem(
+        self, tmp_path, monkeypatch, capsys, name, variable,
+    ):
+        target = tmp_path / "not-a-directory"
+        target.write_text("a file\n")
+        monkeypatch.setenv(variable, str(target))
+
+        entry = _locations(capsys)[name]
+
+        assert entry["exists"] is False
+        assert "exists and is not a directory" in entry["error"]
+
+        monkeypatch.setenv(variable, str(tmp_path / "nothing-yet"))
+        assert "error" not in _locations(capsys)[name]
+
     def test_a_credentials_file_of_the_users_is_listed_as_theirs(
         self, tmp_path, monkeypatch, capsys,
     ):

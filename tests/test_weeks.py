@@ -5,7 +5,7 @@ import time
 import pytest
 
 from worsaga.materials import match_section, sections_matching_week
-from worsaga.sections import find_best_section
+from worsaga.sections import find_best_section, week_heading
 from worsaga.weeks import classify_section, section_weeks
 
 
@@ -204,3 +204,18 @@ class TestTheSectionForAWeek:
         for name in ("Seminar 2", "2. Supply", "Unit 2", "Week 1 and Week 2"):
             assert find_best_section([_files(name)], 2)[2] == name
             assert match_section(_files(name), 2)
+
+
+@pytest.mark.parametrize(("week", "name", "heading"), [
+    ("3", "Week 3 - Elasticity", "Week 3 - Elasticity"),
+    (3, "Elasticity (week 3)", "Elasticity (week 3)"),
+    ("4", "Weeks 3 - 5: Labs", "Weeks 3 - 5: Labs"),
+    # Found for the week, and not saying so: by its number, or its place.
+    ("3", "3. Elasticity", "Week 3 - 3. Elasticity"),
+    ("6", "Reading Week", "Week 6 - Reading Week"),
+    ("6", "", "Week 6"),
+    # Asked for by name: there is no week to put in front of it.
+    ("revision", "Revision and Exam Preparation", "Revision and Exam Preparation"),
+])
+def test_a_heading_says_the_week_once(week, name, heading):
+    assert week_heading(week, name) == heading

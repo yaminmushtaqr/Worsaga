@@ -719,6 +719,14 @@ class DemoMoodleClient:
         """Mirror :meth:`MoodleClient.enrolled_course_ids` (no network)."""
         return frozenset(int(c["id"]) for c in self._data["courses"])
 
+    def listed_course_code(self, course_id: int | str) -> str:
+        """Mirror :meth:`MoodleClient.listed_course_code` (no network)."""
+        return next(
+            (str(c["shortname"]) for c in self._data["courses"]
+             if str(c["id"]) == str(course_id)),
+            "",
+        )
+
     def _require_known_course(self, *course_ids: int) -> None:
         """Mirror the live client: a non-enrolled course id is a failure.
 
