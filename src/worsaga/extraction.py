@@ -25,7 +25,12 @@ from xml.etree import ElementTree as ET
 # Re-exported: this is where the stripper lived first, and callers import
 # it from here.
 from worsaga.controls import strip_control_sequences
-from worsaga.redact import cut_to_leave, fit_to_leave
+from worsaga.redact import (
+    DISCARDED_STREAM,
+    cut_to_leave,
+    discarding_prints,
+    fit_to_leave,
+)
 
 
 # ── Constants ────────────────────────────────────────────────────
@@ -604,18 +609,31 @@ def _pymupdf() -> ModuleType:
     """Return PyMuPDF, told to print nothing. ImportError without it.
 
     It prints to stdout, where a command's answer goes, and the MCP
-    protocol: a line for each fault in a damaged file, and in newer
-    versions one for being imported by its old name, ``fitz``. Either in
-    front of a JSON document leaves something that is not JSON. What is
-    wrong with a file is said by the readers' own warnings.
+    protocol: a line for each fault in a damaged file, and as it is
+    imported, one for some of its own settings and for its old name,
+    ``fitz``. Either in front of a JSON document leaves something that is
+    not JSON. What is wrong with a file is said by the readers' own
+    warnings.
+
+    What it has kept about the last document is cleared, because it
+    keeps it for as long as the process runs.
     """
-    try:
-        import pymupdf  # type: ignore[import-untyped]
-    except ImportError:
-        # The only name it had before 1.24.3.
-        import fitz as pymupdf  # type: ignore[import-untyped,no-redef]
-    pymupdf.TOOLS.mupdf_display_errors(False)
-    pymupdf.TOOLS.mupdf_display_warnings(False)
+    # Imported with nothing to print to, and it keeps the stdout it was
+    # imported with.
+    with discarding_prints():
+        try:
+            import pymupdf  # type: ignore[import-untyped]
+        except ImportError:
+            # The only name it had before 1.24.3.
+            import fitz as pymupdf  # type: ignore[import-untyped,no-redef]
+        # Newer versions, imported by something else before.
+        for name in ("set_messages", "set_log"):
+            send_to = getattr(pymupdf, name, None)
+            if send_to is not None:
+                send_to(stream=DISCARDED_STREAM)
+        pymupdf.TOOLS.mupdf_display_errors(False)
+        pymupdf.TOOLS.mupdf_display_warnings(False)
+        pymupdf.TOOLS.reset_mupdf_warnings()
     return pymupdf
 
 
@@ -1317,6 +1335,12 @@ def _pdf_structured_pages(data: bytes) -> tuple[list[dict], list[str]]:
         warnings.append(
             f"Only the first {MAX_PDF_PAGES} of {doc.page_count} pages "
             "were extracted."
+        )
+    if getattr(doc, "is_repaired", False):
+        # A file cut short opens, with whatever could be found in it.
+        warnings.append(
+            "The PDF is damaged and was repaired to be read, so some of its "
+            "pages or text may be missing."
         )
     pages: list[dict] = []
     for page_index, page in enumerate(doc):

@@ -76,7 +76,12 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from worsaga.redact import redact_server_text, remember_secret, withholding_records
+from worsaga.redact import (
+    discarding_prints,
+    redact_server_text,
+    remember_secret,
+    withholding_records,
+)
 
 #: Start of every service name Worsaga stores a token under.
 SERVICE_PREFIX = "worsaga:"
@@ -373,6 +378,7 @@ def _priority(backend: Any) -> float:
     return priority
 
 
+@discarding_prints()
 def _find_backend() -> Any:
     """Return the backend to use, or raise :class:`_Unavailable`.
 
@@ -491,15 +497,16 @@ def _check_entry(service: str, username: str) -> None:
 
 
 def _ask(call: Callable[..., Any], *args: Any) -> Any:
-    """Make one call to the backend, withholding what it logs meanwhile.
+    """Make one call to the backend, withholding what it says meanwhile.
 
     A backend may log what it was given or is about to hand back, or log
     it and then raise, and a token it is reading is one nothing has
     registered until the call is over. So every record made while it
     runs is withheld whole (:func:`worsaga.redact.withholding_records`),
-    whichever logger made it and wherever it was going.
+    whichever logger made it and wherever it was going, and what it
+    prints is dropped (:func:`worsaga.redact.discarding_prints`).
     """
-    with withholding_records():
+    with withholding_records(), discarding_prints():
         return call(*args)
 
 

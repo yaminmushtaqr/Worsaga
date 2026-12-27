@@ -311,6 +311,11 @@ def build_weekly_summary(
                 text = extract_file_text(data, finfo["filename"], clean=True)
                 if text:
                     file_texts.append((finfo["filename"], text))
+                else:
+                    warnings.append(plain_text(
+                        f"No text could be read from {shown}: a scanned "
+                        "file has none, and a damaged one may have lost it"
+                    ))
 
     result = build_summary(file_texts, section_type=section_type)
     result["section_name"] = plain_text(str(section_name or ""))

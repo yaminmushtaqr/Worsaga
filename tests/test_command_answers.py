@@ -178,14 +178,42 @@ class TestGradesWithNoneToShow:
         {"usergrades": None}, {}, [], None, {"usergrades": [None]},
         {"usergrades": [{"gradeitems": None}]}, {"usergrades": [{}]},
         {"usergrades": [{"gradeitems": [None]}]},
+        # An item that does not say which one it is.
+        {"usergrades": [{"gradeitems": [{}]}]},
+        {"usergrades": [{"gradeitems": [{"graderaw": 71, "itemname": " "}]}]},
+        {"usergrades": [{"gradeitems": [BLANK, {}]}]},
     ])
-    def test_a_gradebook_that_is_not_one_is_not_an_empty_one(self, capsys, reply):
+    def test_a_gradebook_that_is_not_one_is_not_an_empty_one(
+        self, capsys, monkeypatch, reply,
+    ):
         client = _gradebook()
         client.get_user_grade_items.side_effect = lambda cid: reply
         for command in (["grades"], ["grades", "--summary"]):
             code, out, _ = _run(["--json", *command], capsys, client)
             assert code == 1
             assert "no gradebook could be read" in json.loads(out)["error"]
+        # The same through MCP, which answered with an empty list.
+        mcp_server = pytest.importorskip("worsaga.mcp_server")
+        monkeypatch.setattr(mcp_server, "_get_client", lambda: client)
+        answer = mcp_server.get_grades()
+        assert answer["error_code"] == "moodle_error"
+        assert "no gradebook could be read" in answer["error"]
+
+    @pytest.mark.parametrize("item", [
+        {"id": 7}, {"id": "7"}, {"itemid": 7}, {"itemtype": "course"},
+        {"itemname": "Essay"},
+    ])
+    def test_an_item_that_says_which_it_is_is_one(self, capsys, item):
+        code, out, _ = _run(
+            ["--json", "grades", "--all"], capsys, _gradebook(item),
+        )
+        assert code == 0 and len(json.loads(out)) == 1
+
+    def test_a_course_that_can_be_read_is_still_answered_for(self, monkeypatch):
+        mcp_server = pytest.importorskip("worsaga.mcp_server")
+        client = _gradebook(BLANK, refused=(2,))
+        monkeypatch.setattr(mcp_server, "_get_client", lambda: client)
+        assert [grade["course_id"] for grade in mcp_server.get_grades()] == [1]
 
     def test_the_summary_says_what_it_leaves_out(self, capsys):
         _, out, err = _run(

@@ -55,6 +55,7 @@ from pathlib import Path
 from typing import Any, Callable, TextIO
 
 from worsaga.config import default_state_dir
+from worsaga.redact import DISCARDED_STREAM
 from worsaga.secureio import write_private_file
 from worsaga.synclock import SyncLock
 
@@ -190,33 +191,6 @@ def record_notice(
         # That is the harmless direction, and far better than a read-only
         # state directory turning 'worsaga updates' into a failed command.
         logger.debug("could not record the %s notice for %s: %s", notice, site, exc)
-
-
-class _DiscardedStream:
-    """Where the command line sends stderr text when there is no stderr.
-
-    A process can be started with stdout and no stderr. ``print`` given
-    ``file=None`` writes to stdout, which is the command's answer, so the
-    command line puts this in place of the missing stream instead: it
-    takes text and keeps none of it. The notice below treats it as no
-    stream at all, so a notice dropped here is still owed.
-    """
-
-    def write(self, text: str) -> int:
-        return len(text)
-
-    def flush(self) -> None:
-        return None
-
-    def isatty(self) -> bool:
-        return False
-
-    def writable(self) -> bool:
-        return True
-
-
-#: The one stand-in for a missing stderr (see :class:`_DiscardedStream`).
-DISCARDED_STREAM = _DiscardedStream()
 
 
 def give_once(

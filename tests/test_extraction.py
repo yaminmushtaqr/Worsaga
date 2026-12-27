@@ -1182,40 +1182,80 @@ class TestExtractDocx:
 # ── extract_file_text (router) ──────────────────────────────────
 
 
+def _needs_pymupdf():
+    """Skip without PyMuPDF, under whichever of its names it is installed."""
+    try:
+        return extraction._pymupdf()
+    except ImportError:
+        pytest.skip("PyMuPDF is not installed")
+
+
 class TestPdfReadingPrintsNothing:
-    def test_whatever_the_file_is_like(self):
+    @pytest.mark.parametrize("reader", [
+        "extract_pdf_text(data)", "extract_file_structured(data, 'notes.pdf')",
+    ])
+    @pytest.mark.parametrize("settings", [
+        {}, {"PYMUPDF_USE_EXTRA": "0", "PYMUPDF_EXCEPTIONS_VERBOSE": "0"},
+    ], ids=["as-installed", "with-settings-it-announces"])
+    def test_whatever_the_file_is_like(self, reader, settings):
         """What the library prints goes where a command's answer goes.
 
-        In a program of its own: it writes to the stdout there was when it
-        was imported, which is not the one a test here would look at.
+        In a program of its own, where nothing but the one reader has
+        touched the library: it is quiet once anything has told it to be,
+        and it writes to the stdout there was when it was imported.
         """
-        pytest.importorskip("pymupdf")
-        code = """if True:
-            from worsaga.extraction import (
-                _pymupdf, extract_file_structured, extract_pdf_text,
-            )
-            document = _pymupdf().open()
-            document.new_page().insert_text((72, 72), "Rent 1,250")
-            good = document.tobytes()
-            assert "1,250" in extract_pdf_text(good)
+        _needs_pymupdf()
+        code = f"""if True:
+            from worsaga.demo import _render_pdf
+            from worsaga.extraction import extract_file_structured, extract_pdf_text
+            good = _render_pdf([["Rent 1,250"], ["Longer line."]])
             for data in (
-                good, good[: len(good) // 2], b"%PDF-1.7 no more",
+                good[: len(good) // 2], b"%PDF-1.7 no more", good,
                 good.replace(b"endobj", b"endxxx"),
             ):
-                extract_pdf_text(data)
-                extract_file_structured(data, "notes.pdf", clean=True)
+                said = {reader}
+                if data is good:
+                    assert "1,250" in str(said), said
+            print("the answer")
         """
         done = subprocess.run(
             [sys.executable, "-c", code], capture_output=True, text=True,
-            env={**os.environ, "PYTHONPATH": str(Path(extraction.__file__).parents[1])},
+            env={**os.environ, **settings,
+                 "PYTHONPATH": str(Path(extraction.__file__).parents[1])},
             timeout=120, check=False,
         )
-        assert (done.returncode, done.stdout, done.stderr) == (0, "", "")
+        assert (done.returncode, done.stdout.split("\n"), done.stderr) == (
+            0, ["the answer", ""], "",
+        )
+
+    def test_a_damaged_file_says_so_and_a_sound_one_does_not(self):
+        _needs_pymupdf()
+        from worsaga.demo import _render_pdf
+
+        good = _render_pdf([["Rental income 1,250", "Longer line."], ["Page two"]])
+        assert extract_file_structured(good, "notes.pdf")["warnings"] == []
+        for damaged in (good[: len(good) // 2], good[: good.rindex(b"xref")]):
+            read = extract_file_structured(damaged, "notes.pdf")
+            assert "1,250" in read["pages"][0]["text"]
+            [warning] = read["warnings"]
+            assert "damaged" in warning and "may be missing" in warning
+
+    def test_what_the_library_keeps_about_files_does_not_pile_up(self):
+        library = _needs_pymupdf()
+        from worsaga.demo import _render_pdf
+
+        good = _render_pdf([["Rent 1,250"], ["Longer line."]])
+        kept = []
+        for _ in range(4):
+            extract_pdf_text(good[: len(good) // 2])
+            kept.append(len(library.TOOLS.mupdf_warnings(reset=0)))
+        assert kept[-1] == kept[0]
 
     def test_a_version_with_only_the_old_name_is_found(self, monkeypatch):
         shown = []
         old = SimpleNamespace(TOOLS=SimpleNamespace(
             mupdf_display_errors=shown.append, mupdf_display_warnings=shown.append,
+            reset_mupdf_warnings=lambda: None,
         ))
         monkeypatch.setitem(sys.modules, "pymupdf", None)
         monkeypatch.setitem(sys.modules, "fitz", old)
@@ -1229,7 +1269,7 @@ class TestPdfReadingPrintsNothing:
 
 class TestPdfPageCap:
     def test_pdf_extraction_stops_at_max_pages(self):
-        pytest.importorskip("pymupdf")
+        _needs_pymupdf()
         from worsaga.demo import _render_pdf
         from worsaga.extraction import MAX_PDF_PAGES, extract_pdf_text
 
@@ -1513,7 +1553,7 @@ class TestExtractFileStructured:
         assert "Ordinary paragraph text continues here." in md
 
     def test_pdf_pages_and_density(self):
-        pytest.importorskip("pymupdf")
+        _needs_pymupdf()
         from worsaga.demo import _render_pdf
 
         long_line = "Substantive lecture content about market equilibrium. "
@@ -1529,7 +1569,7 @@ class TestExtractFileStructured:
         assert result["pages"][0]["image_count"] == 0
 
     def test_pdf_page_cap_warns(self):
-        pytest.importorskip("pymupdf")
+        _needs_pymupdf()
         from worsaga.demo import _render_pdf
         from worsaga.extraction import MAX_PDF_PAGES
 
@@ -1540,7 +1580,7 @@ class TestExtractFileStructured:
                    for w in result["warnings"])
 
     def test_invalid_pdf_warns(self):
-        pytest.importorskip("pymupdf")
+        _needs_pymupdf()
         result = extract_file_structured(b"not a pdf", "bad.pdf")
         assert result["pages"] == []
         assert any("could not be parsed" in w for w in result["warnings"])

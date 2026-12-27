@@ -1149,8 +1149,10 @@ class TestWhoCanReadAFileOnPosix:
         # The accounts cannot be listed.
         (("alice", []), [], False),
         (("alice", []), None, False),
-        # And need not be, for a group that is plainly shared.
-        (("staff", []), None, False),
+        # And are not asked for, for a group that is plainly shared: on a
+        # large site that is a list of everybody there.
+        (("staff", []), "never", False),
+        (("alice", ["bob"]), "never", False),
     ])
     def test_whose_group_it_is(self, monkeypatch, group, accounts, alone):
         def _account(name, uid, gid):
@@ -1159,6 +1161,7 @@ class TestWhoCanReadAFileOnPosix:
         def _everybody():
             if accounts is None:
                 raise OSError("no listing")
+            assert accounts != "never", "every account was listed"
             return [_account(*account) for account in accounts]
 
         monkeypatch.setitem(sys.modules, "pwd", SimpleNamespace(

@@ -17,7 +17,7 @@ import pytest
 
 from worsaga import credstore
 from worsaga.credstore import CredentialStoreError
-from worsaga.redact import known_secrets, redact_text
+from worsaga.redact import DISCARDED_STREAM, discarding_prints, known_secrets, redact_text
 
 from conftest import MemoryCredentialStore, ReadOnlyStore
 
@@ -897,3 +897,66 @@ class TestABackendsErrorNeverCarriesTheToken:
 
     def test_it_is_a_value_error_so_every_caller_already_reports_it(self):
         assert issubclass(CredentialStoreError, ValueError)
+
+
+class TestABackendThatPrints:
+    """Stdout is a command's answer, and the MCP server's protocol."""
+
+    def _noisy(self, monkeypatch):
+        backend = _backend_class(5)()
+        kind = type(backend)
+        module = _fake_keyring(monkeypatch, backend)
+        chosen = module.get_keyring
+
+        def get_keyring():
+            print("choosing a store")
+            return chosen()
+
+        module.get_keyring = get_keyring
+        for name in ("get_password", "set_password", "delete_password"):
+            def said(self, *args, _real=getattr(kind, name), _name=name):
+                print(f"{_name} {TOKEN}")
+                return TOKEN if _name == "get_password" else _real(self, *args)
+
+            monkeypatch.setattr(kind, name, said)
+
+    def test_none_of_it_is_in_front_of_an_answer(self, monkeypatch, capsys):
+        self._noisy(monkeypatch)
+        assert credstore.status().ready
+        assert credstore.read_token(SERVICE, USER) == TOKEN
+        print("the answer")
+        assert capsys.readouterr() == ("the answer\n", "")
+
+
+class TestDiscardingPrints:
+    def test_the_stream_is_put_back_however_the_block_ends(self, capsys):
+        before = sys.stdout
+        with pytest.raises(RuntimeError), discarding_prints():
+            print("dropped")
+            raise RuntimeError("gone")
+        assert sys.stdout is before
+        with discarding_prints(), discarding_prints():
+            print("dropped")
+        print("kept")
+        assert capsys.readouterr().out == "kept\n"
+
+    def test_blocks_that_overlap_put_back_the_one_stream(self):
+        """The first to begin is not always the last to end: put back by
+        each for itself, the second would restore the first's nothing."""
+        before = sys.stdout
+        first, second = discarding_prints(), discarding_prints()
+        first.__enter__()
+        second.__enter__()
+        first.__exit__(None, None, None)
+        assert sys.stdout is DISCARDED_STREAM
+        second.__exit__(None, None, None)
+        assert sys.stdout is before
+
+    def test_a_stream_put_there_meanwhile_is_left(self, monkeypatch):
+        import io
+
+        monkeypatch.setattr(sys, "stdout", sys.stdout)
+        theirs = io.StringIO()
+        with discarding_prints():
+            sys.stdout = theirs
+        assert sys.stdout is theirs

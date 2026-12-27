@@ -199,18 +199,60 @@ _REFUSALS = (
 )
 
 
+def _is_a_grade_item(item: Any) -> bool:
+    """Whether *item* says which grade item it is, by its id or in words.
+
+    Moodle gives each one an id and a type. A grade with neither would be
+    listed as "Grade item", and stand in the cache for no grade there is.
+    """
+    return isinstance(item, dict) and bool(
+        as_int(item.get("id", item.get("itemid"))) or any(
+            isinstance(item.get(key), str) and item[key].strip()
+            for key in ("itemname", "name", "itemtype", "itemmodule")
+        )
+    )
+
+
 def _is_a_gradebook(payload: Any) -> bool:
     """Whether Moodle's reply has the lists a gradebook is read from.
 
     Empty ones are a gradebook with nothing in it. Without them there is
-    no telling, and "no grades" would be a guess.
+    no telling, and "no grades" would be a guess: one a sync acts on, by
+    forgetting the grades it holds for a course it takes to have none.
     """
     users = payload.get("usergrades") if isinstance(payload, dict) else None
     return isinstance(users, list) and all(
         isinstance(user, dict) and isinstance(user.get("gradeitems"), list)
-        and all(isinstance(item, dict) for item in user["gradeitems"])
+        and all(_is_a_grade_item(item) for item in user["gradeitems"])
         for user in users
     )
+
+
+def no_gradebook_read(result: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the error for a collection that read not one gradebook, or None.
+
+    *result* is from :func:`collect_grades`. An empty list of grades would
+    say that there are none. ``error`` and ``error_code``, for every
+    surface that would otherwise show that list.
+    """
+    warnings = result.get("warnings") or []
+    if not warnings or len(warnings) != result.get("courses"):
+        return None
+    # Of several reasons, one that trying again may cure.
+    first = min(warnings, key=lambda w: bool(w.get("refused")))
+    message = str(first.get("message") or "")
+    reason = first.get("failure_class")
+    if reason != "service_disabled":
+        # That one is a message of its own, and nothing is added to it.
+        message = (
+            "Moodle does not allow this account to view its gradebook in any "
+            f"course: {message}" if first.get("refused")
+            else f"no gradebook could be read: {message}"
+        )
+    return {
+        "error": message,
+        "error_code": "moodle_error" if reason == "other" else reason,
+    }
 
 
 def collect_grades(

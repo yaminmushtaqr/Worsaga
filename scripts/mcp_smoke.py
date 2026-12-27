@@ -135,6 +135,30 @@ def installed_server(name: str = "worsaga-mcp") -> Path:
     return launcher
 
 
+def has_a_page_of_text(answer: Any) -> bool:
+    """Whether *answer* to ``extract`` holds what the demo's slides say.
+
+    A page with nothing on it, and a warning that says why, is what a
+    PDF gives where it cannot be read.
+    """
+    pages = answer.get("pages") if isinstance(answer, dict) else None
+    return isinstance(pages, list) and "elastic" in " ".join(
+        str(page.get("text", "")) for page in pages if isinstance(page, dict)
+    )
+
+
+def has_notes_from_a_file(answer: Any) -> bool:
+    """Whether *answer* to ``summary`` is made from what was in the files.
+
+    With none read it still has notes in it: advice for any week.
+    """
+    return (
+        isinstance(answer, dict) and bool(answer.get("bullets"))
+        and answer.get("method") == "extractive"
+        and bool(answer.get("file_count"))
+    )
+
+
 def check_json_answers(
     command: list[str], root: Path, *, timeout: float = SERVE_TIMEOUT,
 ) -> None:
@@ -147,9 +171,9 @@ def check_json_answers(
     environment = {
         name: value for name, value in os.environ.items() if name != "PYTHONPATH"
     }
-    for asked in (
-        ["extract", "ECON101", "--week", "3", "--index", "0"],
-        ["summary", "ECON101", "--week", "3"],
+    for asked, has_read in (
+        (["extract", "ECON101", "--week", "3", "--index", "0"], has_a_page_of_text),
+        (["summary", "ECON101", "--week", "3"], has_notes_from_a_file),
     ):
         done = subprocess.run(
             [*command, "--demo", "--json", *asked],
@@ -157,15 +181,14 @@ def check_json_answers(
             stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout,
             check=False,
         )
-        printed = done.stdout.decode("utf-8", "replace")
         try:
-            answer = json.loads(printed)
+            answer = json.loads(done.stdout.decode("utf-8"))
         except ValueError:
             fail(
                 f"'{' '.join(asked)}' with --json did not print JSON "
-                f"(exit {done.returncode}): {printed[:200]!r}"
+                f"(exit {done.returncode}): {done.stdout[:200]!r}"
             )
-        if done.returncode or not (answer.get("pages") or answer.get("bullets")):
+        if done.returncode or not has_read(answer):
             fail(f"'{' '.join(asked)}' read nothing (exit {done.returncode})")
     print("command line: --json answers read out of PDFs are JSON")
 

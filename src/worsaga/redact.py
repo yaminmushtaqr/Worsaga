@@ -110,6 +110,7 @@ import contextlib
 import contextvars
 import logging
 import re
+import sys
 import threading
 import traceback
 import urllib.parse
@@ -1383,6 +1384,66 @@ _RECORD_FIELDS = frozenset(
 _withholding: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "worsaga_withholding_records", default=False,
 )
+
+
+class _DiscardedStream:
+    """A stream that takes text and keeps none of it.
+
+    The command line puts it in place of a missing stderr: ``print`` given
+    ``file=None`` writes to stdout, which is the command's answer. A
+    one-time notice treats it as no stream at all, so one dropped here is
+    still owed (:func:`worsaga.notices.give_once`).
+    """
+
+    def write(self, text: str) -> int:
+        return len(text)
+
+    def flush(self) -> None:
+        return None
+
+    def isatty(self) -> bool:
+        return False
+
+    def writable(self) -> bool:
+        return True
+
+
+#: The one there is.
+DISCARDED_STREAM = _DiscardedStream()
+
+_discarding_lock = threading.Lock()
+#: How many blocks are discarding prints now, and the stdout they hold.
+_discarding: list[Any] = [0, None]
+
+
+@contextlib.contextmanager
+def discarding_prints() -> Iterator[None]:
+    """Drop what is printed to stdout while the block runs.
+
+    For a call into a library that may print. Stdout is where a command's
+    answer goes, and the MCP server's protocol: one line of somebody
+    else's in front of a JSON document leaves something that is not JSON.
+    Dropped rather than sent to stderr, because a credential store may
+    print what it was asked for before anything has registered it.
+
+    ``sys.stdout`` belongs to the whole process, so blocks that overlap on
+    several threads share one replacement, and the last to end puts the
+    stream back.
+    """
+    with _discarding_lock:
+        if _discarding[0] == 0:
+            _discarding[1] = sys.stdout
+            sys.stdout = DISCARDED_STREAM  # type: ignore[assignment]
+        _discarding[0] += 1
+    try:
+        yield
+    finally:
+        with _discarding_lock:
+            _discarding[0] -= 1
+            if _discarding[0] == 0:
+                held, _discarding[1] = _discarding[1], None
+                if sys.stdout is DISCARDED_STREAM:
+                    sys.stdout = held
 
 
 @contextlib.contextmanager

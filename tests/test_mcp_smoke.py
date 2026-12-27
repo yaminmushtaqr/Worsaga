@@ -329,6 +329,8 @@ def test_answers_that_are_json_pass(smoke, from_the_tree, tmp_path, capsys):
     ("print('warning: something')", "did not print JSON"),
     ("sys.exit(3)", "did not print JSON (exit 3)"),
     ("sys.modules['pymupdf'] = sys.modules['fitz'] = None", "read nothing"),
+    # Not UTF-8, which was read with its broken bytes replaced.
+    ("sys.stdout.buffer.write(b'\\xff'); sys.stdout.flush()", "did not print JSON"),
 ])
 def test_an_answer_with_anything_else_in_it_fails(
     smoke, from_the_tree, tmp_path, capsys, before, said,
@@ -336,6 +338,25 @@ def test_an_answer_with_anything_else_in_it_fails(
     with pytest.raises(SystemExit):
         smoke.check_json_answers(from_the_tree(before), tmp_path)
     assert said in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("answer", [
+    None, [], {}, {"pages": []}, {"pages": [{"text": ""}]},
+    {"pages": [{"text": "", "warnings": ["Text extraction failed for this page."]}]},
+    {"pages": "elastic"}, {"bullets": ["Review the slides"]},
+])
+def test_an_extract_without_the_text_is_not_one(smoke, answer):
+    assert not smoke.has_a_page_of_text(answer)
+
+
+@pytest.mark.parametrize("answer", [
+    None, [], {}, {"pages": [{"text": "Demand is elastic"}]},
+    {"bullets": ["Review the slides"], "method": "fallback", "file_count": 0},
+    {"bullets": ["This section is introductory"], "method": "fallback", "file_count": 2},
+    {"bullets": [], "method": "extractive", "file_count": 2},
+])
+def test_a_summary_of_no_file_is_not_one(smoke, answer):
+    assert not smoke.has_notes_from_a_file(answer)
 
 
 def test_the_smoke_puts_the_installed_launcher_through_the_stdio_check(

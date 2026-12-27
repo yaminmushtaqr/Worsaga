@@ -1558,3 +1558,26 @@ def test_a_name_keeps_no_credential_that_stripping_would_have_hidden():
         build_weekly_summary(client, 1, 9)
     listed = redact_payload(exc_info.value.available_sections)
     assert listed and all("VISIBLE1234" not in entry for entry in listed)
+
+
+def test_a_file_that_gave_no_text_is_named():
+    """A scan, or a file damaged on the way, looked like a week without one."""
+    sections = [{
+        "id": 1, "section": 1, "name": "Week 1",
+        "modules": [{
+            "id": 9, "modname": "resource", "name": "Notes", "contents": [
+                {"type": "file", "filename": "scan.txt", "filesize": 3,
+                 "fileurl": "https://moodle.example.com/scan.txt"},
+            ],
+        }],
+    }]
+    empty = build_weekly_summary(
+        _StubClient(sections=sections, file_bytes=b" \n "), 42, 1,
+    )
+    assert [w for w in empty["warnings"] if "scan.txt" in w and "No text" in w]
+    read = build_weekly_summary(
+        _StubClient(sections=sections, file_bytes=_text_pdf_bytes(
+            "Demand is elastic when quantity changes by more than price does.",
+        )), 42, 1,
+    )
+    assert read["warnings"] == []

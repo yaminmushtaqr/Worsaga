@@ -109,6 +109,7 @@ from worsaga.forums import get_forum_discussions as get_forum_discussions_data
 from worsaga.forums import get_latest_updates as get_latest_updates_data
 from worsaga.grades import collect_grades as collect_grades_data
 from worsaga.grades import get_grade_summary as build_grade_summary
+from worsaga.grades import no_gradebook_read
 from worsaga.client import DownloadError
 from worsaga.extraction import MAX_TEXT_PER_FILE
 from worsaga import downloadpolicy
@@ -2374,24 +2375,9 @@ def _fail_without_gradebooks(args: argparse.Namespace, result: dict) -> None:
 
     An empty answer would say that there are no grades.
     """
-    warnings = result.get("warnings") or []
-    if not warnings or len(warnings) != result.get("courses"):
-        return
-    # Of several reasons, one that trying again may cure.
-    first = min(warnings, key=lambda w: bool(w.get("refused")))
-    message = str(first.get("message") or "")
-    reason = first.get("failure_class")
-    if reason != "service_disabled":
-        # That one is a message of its own, and nothing is added to it.
-        message = (
-            "Moodle does not allow this account to view its gradebook in any "
-            f"course: {message}" if first.get("refused")
-            else f"no gradebook could be read: {message}"
-        )
-    _end_failed(args, {
-        "error": message,
-        "error_code": "moodle_error" if reason == "other" else reason,
-    })
+    error = no_gradebook_read(result)
+    if error is not None:
+        _end_failed(args, error)
 
 
 def _note_missing_gradebooks(warnings: list) -> None:

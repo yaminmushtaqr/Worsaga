@@ -188,7 +188,8 @@ from worsaga.forums import get_course_forums as _get_course_forums
 from worsaga.forums import get_forum_discussions as _get_forum_discussions
 from worsaga.forums import get_latest_updates as _get_latest_updates
 from worsaga.grades import get_grade_summary as _get_grade_summary
-from worsaga.grades import get_grades as _get_grades
+from worsaga.grades import collect_grades as _collect_grades
+from worsaga.grades import no_gradebook_read
 from worsaga import downloadpolicy
 from worsaga.extraction import (
     MAX_TEXT_PER_FILE,
@@ -509,6 +510,10 @@ ERROR_CODES = (
     # decided that; no token, account, or retry changes it, and there is
     # nothing for an agent to try next.
     "service_disabled",
+    # get_grades: the site answered for every course and not one answer
+    # was a gradebook - it refused each, or sent something that cannot be
+    # read as one. The message quotes the first.
+    "moodle_error",
     # the site redirected a download somewhere Worsaga will not follow
     # (scheme downgrade, user-info, a non-routable address, a target that
     # would echo a credential, too many hops). The file was not fetched
@@ -1649,16 +1654,19 @@ def get_grades(
     An empty list can mean either "no grade items" or "gradebook access
     denied" for some enrollments (common for non-academic containers) —
     per-course access warnings are not part of this list; call
-    ``get_grade_summary()`` to see them alongside the status counts.
+    ``get_grade_summary()`` to see them alongside the status counts. When
+    not one course's gradebook could be read, the answer is ``{"error",
+    "error_code"}`` instead of a list with nothing in it.
     """
     client = _get_client()
     resolved, error = _resolve_course_arg(client, course_id)
     if error is not None:
         return error
     try:
-        return _get_grades(client, course_id=resolved)
+        collected = _collect_grades(client, course_id=resolved)
     except CourseNotFoundError as exc:
         return _course_not_found(exc)
+    return no_gradebook_read(collected) or collected["grades"]
 
 
 @tool(
