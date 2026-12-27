@@ -261,8 +261,8 @@ class TestTheSectionForAWeek:
         assert find_best_section(sections, 5)[2] == "Week 5: seminar"
 
     @pytest.mark.parametrize(("names", "week", "expected"), [
-        # In a course that says "week", a bare number is one only where one
-        # is missing in its place.
+        # In a course that says "week", what may be counted is one only where
+        # no other section is.
         (["Week 2", "Reading Week", "Week 4", "3 Quizzes"], 3, ["Reading Week"]),
         (["Week 1", "Week 2", "3 Markets", "Week 4"], 3, ["3 Markets"]),
         (["Week 1", "Week 2", "3 Markets", "4 Trade", "Week 5"], 4, ["4 Trade"]),
@@ -284,9 +284,8 @@ class TestTheSectionForAWeek:
         (["1 Intro", "2 Prices", "3 things due", "3 Demand"], 3, ["3 Demand"]),
         (["1 Intro", "2 Prices", "10 Tips for the Exam"], 10, []),
         (["Lecture 1", "Lecture 2", "3 readings due"], 3, []),
-        # A second one of a number, out of its turn, is something else, and
-        # so is a bare number in a course that numbers its sections any
-        # other way.
+        # What may be counted is something else out of its place, and where
+        # the course numbers its sections another way and has that one.
         (["1 Prices", "2 Trade", "3 Growth", "4 Money", "2 Assignments"], 2,
          ["2 Trade"]),
         (["6 problem sets", "4 Money", "5 Rents", "6 Taxes", "7 Trade"], 6,
@@ -294,8 +293,9 @@ class TestTheSectionForAWeek:
         (["Topic 3: Rents", "Topic 4: Taxes", "Topic 5: Trade", "4 Assignments"],
          4, ["Topic 4: Taxes"]),
         (["3. Rents", "4. Taxes", "5. Trade", "4 Assignments"], 4, ["4. Taxes"]),
+        # The second "2 Practice", the one in week 2.
         (["Week 1", "1 Theory", "2 Practice", "Week 2", "1 Theory", "2 Practice"],
-         2, ["Week 2"]),
+         2, ["Week 2", "2 Practice"]),
         # Two alike side by side, where the words do not tell them apart.
         (["5 Rents", "6 Taxes", "7 Growth", "7 Trade", "8 Money"], 7,
          ["7 Growth", "7 Trade"]),
@@ -333,10 +333,17 @@ class TestTheSectionForAWeek:
           "5 Seminar"], 3, ["Reading Week", "3 Seminar"]),
         (["Lecture 5", "Reading Week", "Lecture 7", "Seminar 5", "Reading Week",
           "Seminar 7"], 6, ["Reading Week", "Reading Week"]),
+        # Whatever is pinned to either end of the page.
+        (["Week 5: Exam", "Week 2", "Reading Week", "Week 4", "Week 1: Syllabus"],
+         3, ["Reading Week"]),
+        (["Week 0: Induction", "Week 4", "Reading Week", "Week 2",
+          "Week 5: Exam"], 3, ["Reading Week"]),
         # And no other week: not that of a number it is beside, nor one that
         # another section says it is, nor the fourth where the weeks go up.
         (["Week 2", "Reading Week", "Week 4", "3 Revision", "Week 6"], 5, []),
         (["Week 2", "Reading Week", "Week 4", "Week 5", "Week 3"], 3, ["Week 3"]),
+        (["Week 2", "Reading Week", "Week 4", "3. Revision"], 3,
+         ["Reading Week", "3. Revision"]),
         (["Week 1", "Week 2", "Week 3", "Week 5", "Reading Week",
           "Week 3: Recap"], 4, []),
         (["Week 1", "Week 2", "3 quizzes tomorrow", "Reading Week", "Week 4"], 3,
@@ -469,7 +476,25 @@ class TestTheSectionForAWeek:
         # Not a list of its own, but what every week has.
         (["Week 1", "1 Lecture", "2 Reading", "3 Notes", "Week 2", "1 Lecture",
           "2 Reading", "3 Notes", "Week 3", "1 Lecture", "2 Reading", "3 Notes"],
-         2, ["Week 2"]),
+         2, ["Week 2", "2 Reading"]),
+        # Only in those weeks, and only what goes on from 1.
+        (["1 Intro", "2 Supply", "3 Growth", "Week 4", "1 Theory", "2 Practice",
+          "Week 5", "1 Theory", "2 Practice"], 3, ["3 Growth"]),
+        (["1 Intro", "2 Supply", "3 Growth", "Week 4", "1 Theory", "2 Practice",
+          "Week 5", "1 Theory", "2 Practice"], 2, ["2 Supply"]),
+        (["Week 1", "1 Theory", "2 Practice", "Week 2", "1 Theory", "2 Practice",
+          "1 Seminar", "2 Seminar"], 2, ["Week 2", "2 Practice", "2 Seminar"]),
+        (["Week 1", "1 Theory", "Week 2", "1 Theory", "3 Growth", "4 Trade"], 3,
+         ["3 Growth"]),
+        # And not two lists of the course, or what goes with a week.
+        (["Week 0: Welcome", "1 Intro", "Week 1: Seminar", "1 Workshop",
+          "2 Supply", "3 Demand"], 3, ["3 Demand"]),
+        (["Week 0: Welcome", "1 Start", "Week 1: Supply", "1 Tutorial",
+          "Week 2: Demand", "2 Tutorial"], 1,
+         ["1 Start", "Week 1: Supply", "1 Tutorial"]),
+        (["Lecture 1", "Lecture 2", "Lecture 3", "1 Seminar", "2 Seminar",
+          "3 Seminar", "Lecture 4", "1 Lab", "2 Lab", "3 Lab"], 2,
+         ["Lecture 2", "2 Seminar", "2 Lab"]),
         # Also past a reading week that takes a number of its own.
         (["Topic 1", "Topic 2", "Topic 3", "Reading Week", "5 Rents", "6 Taxes"],
          5, ["5 Rents"]),
@@ -487,9 +512,14 @@ class TestTheSectionForAWeek:
         (["Topic 1", "Topic 2", "Topic 3", "4 March on Rome"], 4, []),
         (["1 Trade", "2 Growth", "3 March on Rome"], 3, ["3 March on Rome"]),
         (["3 Trade", "2 March on Rome", "1 Intro"], 2, ["2 March on Rome"]),
-        # Several of those in a row, and what may be counted after them.
-        (["Topic 3", "4 March on Rome", "5 May Fourth", "6 Trade"], 4,
-         ["4 March on Rome"]),
+        # Several of those in a row, and what may be counted after them. In a
+        # course that numbers its sections another way they are two dates.
+        (["2 Trade", "3 March on Rome", "4 May Fourth", "5 Growth"], 4,
+         ["4 May Fourth"]),
+        (["Week 2", "3 October lecture moved", "4 October lecture moved",
+          "Week 5"], 3, []),
+        (["1 Intro", "2 Trade", "3 October at 9am", "4 Money"], 3, []),
+        (["1 Intro", "2 Trade", "3 October from 9 to 11", "4 Money"], 3, []),
         (["1 Supply", "2 Trade", "3 March on Rome", "4 Projects", "5 Workshops"],
          5, ["5 Workshops"]),
         (["Lecture 1", "Lecture 2", "Reading Week", "4 Workshops"], 4,
@@ -535,10 +565,24 @@ class TestTheSectionForAWeek:
         (["1 Prices", "2 Trade", "3 hours per week", "4 Markets"], 3, []),
         (["1 Prices", "2 Trade", "3 essays due Friday", "4 Markets"], 3, []),
         (["Week 2", "3 students per group", "Week 4"], 3, []),
+        (["Week 2", "3 Students per group", "Week 4"], 3, []),
         (["Week 2", "3 quizzes due Friday evening", "Week 4"], 3, []),
         (["Week 2", "3 worksheets available for download", "Week 4"], 3, []),
         (["Week 2", "3 essays left to submit", "Week 4"], 3, []),
+        # In a course without capitals such words may be a title.
+        (["1 markets", "2 earnings per share", "3 growth"], 2,
+         ["2 earnings per share"]),
+        (["1 markets", "2 taxes due to the state", "3 growth"], 2,
+         ["2 taxes due to the state"]),
+        (["1 The New Left", "2 Conservatism", "3 Liberalism"], 1,
+         ["1 The New Left"]),
+        (["1 Intro", "2 Natural Resources Remaining", "3 Trade"], 2,
+         ["2 Natural Resources Remaining"]),
         # And what may be, one that nothing in the course leads to.
+        (["Week 1", "Week 2", "Week 4", "3 Quizzes", "Week 5", "Week 6"], 3, []),
+        (["Week 1", "Week 2", "Week 3", "5 Quizzes", "Week 4", "Week 6"], 5, []),
+        (["Topic 1", "Topic 2", "Topic 3", "4 October holiday", "5 Quizzes"], 5,
+         []),
         (["Week 1", "Week 2", "Week 3", "7 Tips for Essays"], 7, []),
         (["2 Quizzes", "Week 5", "Week 6", "Week 7"], 2, []),
         # The day after its month is no name of a week, seven days on or not.
@@ -552,6 +596,15 @@ class TestTheSectionForAWeek:
         # Weeks named for days, the newest first.
         (["Week 24 November", "Week 17 November", "Week 10 November"], 17, []),
         (["Week 7 November", "Week 31 October"], 7, []),
+        (["Week 24 juin", "Week 1 juillet"], 1, []),
+        (["Week 29 December", "Week 5 January"], 5, []),
+        (["Week 26 February", "Week 4 March"], 4, []),
+        (["Week 26 February", "Week 5 March"], 5, []),
+        (["Week 10 October", "Week 24 October"], 24, []),
+        # Three weeks by the figures, and five months by the names.
+        (["Week 1 September", "2 Supply", "3 Demand", "Week 22 February"], 3,
+         ["3 Demand"]),
+        (["Week 10 Jun", "Week 17 June"], 10, []),
         # Two numbers in no order do not make a course that numbers its
         # sections, and leave a course named by dates with no week 4.
         (["7 Tips for Essays", "4 Assignments", "Week 29 September",
@@ -563,6 +616,35 @@ class TestTheSectionForAWeek:
         assert listed == expected
         best = find_best_section(sections, week)[2] or None
         assert (best in expected) if expected else best is None
+
+    def test_a_part_is_for_the_week_it_is_in(self):
+        """And not the one of the same name in another."""
+        names = ["Week 1", "1 Theory", "2 Practice", "Week 2", "1 Theory",
+                 "2 Practice", "Week 3", "1 Theory"]
+        assert [
+            sorted(weeks.numbers) if weeks else [] for weeks in course_weeks(names)
+        ] == [[1], [1], [], [2], [], [2], [3], []]
+
+    @pytest.mark.parametrize("months", [
+        ("January", "Januar", "janvier", "enero", "gennaio", "januari"),
+        ("February", "Feb", "f\u00e9vrier", "Februar", "febrero", "febbraio"),
+        ("March", "Mar", "M\u00e4rz", "Maerz", "marzo", "maart"),
+        ("April", "Apr", "avril", "abril", "aprile"),
+        ("May", "Mai", "mayo", "maggio", "mei"),
+        ("June", "Jun", "juin", "Juni", "junio", "giugno"),
+        ("July", "Jul", "juillet", "Juli", "julio", "luglio"),
+        ("August", "Aug", "ao\u00fbt", "agosto", "augustus"),
+        ("September", "Sep", "Sept", "septembre", "septiembre", "settembre"),
+        ("October", "Oct", "octobre", "Oktober", "Okt", "ottobre"),
+        ("November", "Nov", "novembre", "noviembre"),
+        ("December", "Dec", "d\u00e9cembre", "Dezember", "Dez", "diciembre", "dicembre"),
+    ], ids=lambda months: months[0])
+    def test_a_month_is_known_in_each_language(self, months):
+        """By how it begins: two days a week apart name weeks for days."""
+        for month in months:
+            for other in months:
+                names = [f"Week 10 {month}", f"Week 17 {other}"]
+                assert course_weeks(names) == [None, None], names
 
     @pytest.mark.parametrize("course", [
         lambda n: [f"{i % 99 + 1} Markets" for i in range(n)],
