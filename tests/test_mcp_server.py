@@ -3702,10 +3702,10 @@ class TestWhatTheSdkIsHanded:
         first, second = "0f1e2d3c" * 4, "4b5a6978" * 4
         held = redact._current_owner.get(), logging.getLogRecordFactory()
 
-        def says(secret):
+        def says(value):
             with caplog.at_level(logging.INFO):
-                logging.getLogger("a.library").info("signed in with %s", secret)
-            assert "signed in with" in caplog.text and secret not in caplog.text
+                logging.getLogger("a.library").info("signed in with %s", value)
+            assert "signed in with" in caplog.text and value not in caplog.text
 
         def soon(is_so):
             until = time.monotonic() + 20
