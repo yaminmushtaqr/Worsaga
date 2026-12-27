@@ -158,10 +158,15 @@ _CLOSING_RE = re.compile(
 )
 
 
+def _is_a_row(line: str) -> bool:
+    """Whether *line* is a table's row as it is written: "| Sales |  | 100 |"."""
+    return line.startswith("| ") and line.endswith(" |") and " | " in line[2:-2]
+
+
 def _says_nothing(line: str) -> bool:
     """Whether a stripped, non-empty *line* carries no content at all."""
     # The cells of a table's row are set apart, and dashes in them say nil.
-    cells = "\t" in line or _ROW_RE.fullmatch(line) is not None
+    cells = "\t" in line or _is_a_row(line)
     if line in _LONE_BULLETS or (
         not cells and _DECORATION_RE.fullmatch(line)
     ):
@@ -392,21 +397,19 @@ def _is_poor_bullet(line: str) -> bool:
     return False
 
 
-#: How a verdict goes on to say why: "- see chapter 2", "because prices matter",
-#: or in a sentence of its own, "See chapter 2."
-_WHY = (
-    r"(?:\s*[:\u2013\u2014].*|\s+-.*|\s+(?:because|since|if|unless)\b.*"
-    r"|\s+(?-i:[A-Z]).*\s.*[.!?]\W*)"
-)
+#: How a verdict goes on to say why: "- see chapter 2", "because prices matter".
+_WHY = r"(?:\s*[:\u2013\u2014].*|\s+-.*|\s+(?:because|since|if|unless)\b.*)"
 #: What a table of statements says of each, and perhaps why. Not "Right. Let us
 #: begin", "False positive", or "F. Scott Fitzgerald".
 _VERDICT_RE = re.compile(
-    r"\W*(?:true|false|yes|no|correct|incorrect|wrong|agree|disagree)"
-    rf"(?:\W*|\s*[.,;()!].*|{_WHY})"
-    r"|\W*(?:right|valid|invalid|[tfyn])\W*"
-    rf"|\W*[tf]{_WHY}",
+    r"\W*(?:true|false|yes|no|correct|incorrect|wrong|valid|invalid|agree"
+    rf"|disagree)(?:\W*|\s*[.,;()!].*|{_WHY})"
+    rf"|\W*(?:right|[tfyn])\W*|\W*[tf]{_WHY}",
     re.IGNORECASE,
 )
+#: One only for the cell beside it: "F (see chapter 2)", "F. See chapter 2."
+#: By itself "F (force)" is a term.
+_VERDICT_BESIDE_RE = re.compile(r"\W*[tf]\s*[.(].{0,100}", re.IGNORECASE)
 
 _NUMERAL = r"(?:(?=[xvi])x{0,3}(?:ix|iv|v?i{0,3}))"
 #: What numbers a statement and names nothing: "2", "(ii)", "Q2", "Statement
@@ -415,7 +418,7 @@ _ENUMERATION_RE = re.compile(
     r"\W*(?:(?:question|statement|option|answer|choice|claim|item|exercise"
     r"|problem|part|example|case|step|number|no|q|ex)\b\W*"
     r"|(?:q|ex)(?=\d|[ivx]{2}))?"
-    rf"(?:\d+(?:\.\d+)*\W*(?:[a-z]|{_NUMERAL})?|[a-z]\d{{0,2}}|{_NUMERAL})\W*",
+    rf"(?:(?:\d+(?:\.\d+)*|{_NUMERAL})\W*(?:[a-z]|{_NUMERAL})?|[a-z]\d{{0,2}})\W*",
     re.IGNORECASE,
 )
 
@@ -431,16 +434,16 @@ def _definition(line: str) -> str:
     with the price" out of a row that ends in "False", or out of a numbered
     list of statements to judge, read as a fact.
     """
-    if _ROW_RE.fullmatch(line) is None:
+    if not _is_a_row(line):
         return line
     entries = line[2:-2].split(" | ")
     if len(entries) != 2:
         return line
     term, meaning = entries
     if (
-        sum(char.isalpha() for char in term) < 2 or _is_a_verdict(term)
-        or _ENUMERATION_RE.fullmatch(term)
-        or len(term) > 40 or len(meaning) <= max(len(term), 20)
+        len(term) > 40 or len(meaning) <= max(len(term), 20)
+        or sum(char.isalpha() for char in term) < 2
+        or _is_a_verdict(term) or _ENUMERATION_RE.fullmatch(term)
     ):
         return line
     return f"{term}: {meaning}"
@@ -609,7 +612,7 @@ def _without_running_lines(pages: list[str]) -> list[str]:
                         numbers.setdefault(number, []).append(index)
                 elif (
                     " " in line and "\t" not in line
-                    and _ROW_RE.fullmatch(line) is None
+                    and not _is_a_row(line)
                     and sum(c.isalpha() for c in line) >= _RUNNING_MIN_LETTERS
                     and _ANSWER_RE.search(line) is None
                 ):
@@ -812,9 +815,6 @@ _PASSAGE_CHARS = 200
 #: As many columns as Word lets a table have.
 _MAX_COLUMNS = 63
 
-#: A row of a table as it is written on a line: "| Sales |  | 100 |".
-_ROW_RE = re.compile(r"\| .*? \| .*? \|")
-
 #: How deep a paragraph's markup is followed before the rest of it is read
 #: as plain runs. Real documents nest a couple of dozen elements.
 _MAX_INLINE_DEPTH = 80
@@ -909,7 +909,9 @@ def _entries(row: ET.Element) -> list[str] | None:
         laid_out = laid_out or len(said) > 1 and (
             len(said) > _ENTRY_MAX_PARAGRAPHS or len(entry) > _ENTRY_MAX_CHARS
         )
-        judged = judged or any(map(_is_a_verdict, [entry, *said[:1]]))
+        judged = judged or any(map(_is_a_verdict, [entry, *said[:1]])) or (
+            _VERDICT_BESIDE_RE.fullmatch(entry) is not None
+        )
         entries.append(entry)
         entries.extend([""] * (_columns(cell, "tcPr", "gridSpan", 1) - 1))
     laid_out = laid_out or (
@@ -1457,7 +1459,7 @@ def _page_markdown(text: str) -> str:
         if not line:
             out.append("")
             continue
-        if "\t" in line or _ROW_RE.fullmatch(line):
+        if "\t" in line or _is_a_row(line):
             seen_content = True
             out.append(line)
             continue

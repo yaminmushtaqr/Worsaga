@@ -1536,7 +1536,8 @@ class TestTables:
         ("Question 1.1", CLAIM), ("Question 1(ii)", CLAIM), ("Q. 1a", CLAIM),
         ("Part A2", CLAIM), (CLAIM, "(False)"), ("(False)", CLAIM),
         ("False - see chapter 2", CLAIM), ("F: see chapter 2", CLAIM),
-        ("QII", CLAIM), ("QIV", CLAIM), ("ExIV", CLAIM),
+        ("QII", CLAIM), ("QIV", CLAIM), ("ExIV", CLAIM), ("QII(a)", CLAIM),
+        ("Invalid - see chapter 2", CLAIM), ("Invalid because of 2", CLAIM),
     ])
     def test_a_statement_is_not_taken_from_its_verdict(self, cells):
         """Apart from the cell that says it is false, it reads as a fact."""
@@ -1560,28 +1561,33 @@ class TestTables:
         ("False. Demand usually falls as the price rises.",),
         ("False - see chapter 2",), ("F - see chapter 2",), ("F: see chapter 2",),
         ("False because prices matter.",), ("F because prices matter",),
+        ("False", "see chapter 2"), ("F", "See chapter 2"), ("Invalid", "Page 3"),
+        ("F (see chapter 2)",), ("F. See chapter 2.",),
     ])
     def test_nor_when_the_verdict_says_why(self, verdict):
         body = _table([_cell(self.CLAIM, "Explain in your own words."),
                        _cell(*verdict)])
         [row] = _lines(body)
-        assert row.startswith("| Demand always") and "| F" in row
+        assert row.startswith("| Demand always") and f"| {verdict[0]}" in row
         answer = build_summary([("quiz.docx", row)])
         assert not any("always" in bullet for bullet in answer["bullets"])
 
-    def test_nor_when_the_verdict_comes_first_and_says_why(self):
-        """In two paragraphs, which is what makes one line of them."""
-        body = _table([_cell("False", "See chapter 2."), _cell(self.CLAIM)])
-        [row] = _lines(body)
-        assert row == f"| False See chapter 2. | {self.CLAIM} |"
-        answer = build_summary([("quiz.docx", row)])
-        assert not any("Demand" in bullet for bullet in answer["bullets"])
+    @pytest.mark.parametrize("cell", [
+        "No Country for Old Men " + "is a film. " * 20_000 + "and",
+        "False " + "." * 200_000 + "x", "1" + "!" * 200_000 + "ab",
+        "F. " + "Scott " * 40_000,
+    ], ids=["a passage", "dots", "marks", "a name"])
+    def test_a_long_cell_is_soon_told_from_a_verdict(self, cell):
+        started = time.perf_counter()
+        _lines(_table([_cell(cell.strip()), _cell("5")]), aggressive=True)
+        assert time.perf_counter() - started < 5
 
     @pytest.mark.parametrize("term", [
         "Option", "MC", "Part-time work", "Civil law", "QA", "QE",
         "Right-wing parties", "Correct price", "Correct-price policies",
         "False positive", "True Value", "No Free Lunch theorem", "F. Fitzgerald",
-        "T-bill", "Exit option", "QI",
+        "T-bill", "Exit option", "QI", "False Positive Rate.", "T Cell Receptor.",
+        "No Free Lunch theorem.", "F (force)", "Valid argument",
     ])
     def test_a_term_that_looks_a_little_like_a_number_is_one(self, term):
         meaning = "The right to buy or sell something at a price agreed on today."
@@ -1590,6 +1596,13 @@ class TestTables:
 
     def test_bars_around_one_thing_are_no_row(self):
         assert clean_text("| x + y |", aggressive=True) == "| x + y |"
+
+    def test_a_line_of_nothing_but_bars_is_soon_read(self):
+        """As a wide table is in a file of plain text, or half of one."""
+        line = "| " * 30_000 + "x"
+        started = time.perf_counter()
+        assert clean_text(line) == line
+        assert time.perf_counter() - started < 5
 
     def test_a_slides_table_is_read_the_same_way(self):
         def cell(text, props=""):
