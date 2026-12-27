@@ -170,6 +170,7 @@ class TestSectionWeeks:
         "Lecture 9.30 \u2013 10.30 Workshop", "10.00 - 11.00 Lecture",
         "Lecture 9.30 - 10.30am", "Lecture 9.20 - 10.20", "11.10 - 12.00 Lecture",
         "Lecture 9.20 to 10.20", "9.15 - 9.45 Lecture",
+        "Lecture 9.10 - 9.45am", "8.05 - 8.55 AM",
         "Past exam papers 2025/26", "Mock exam 2", "Introduction, part 2",
     ])
     def test_no_week(self, name):
@@ -325,6 +326,10 @@ class TestTheSectionForAWeek:
           "5 Trade"], 3, ["Week 3: Seminar"]),
         (["Week 1", "Week 2", "Week 3", "3 Quizzes Friday", "Week 4"], 3,
          ["Week 3"]),
+        # Out of order, any number gives way to a reading week.
+        (["Week 2", "Reading Week", "Week 4", "3 Past Exams"], 3,
+         ["Reading Week"]),
+        (["Week 2", "Reading Week", "Week 4", "3 Revision"], 3, ["Reading Week"]),
         # One after week 5 is not week 4, whatever is said again below it.
         (["Week 1", "Week 2", "Week 3", "Week 5", "Reading Week",
           "Week 3: Recap"], 4, []),
@@ -402,6 +407,28 @@ class TestTheSectionForAWeek:
           "Part 1: Syllabus", "Part 2: Assessment"], 4, ["4 Trade"]),
         (["Week 0: Welcome", "5 Rents", "4 March on Rome", "3 Growth", "2 Supply",
           "1 Intro", "Week 6: Exam"], 4, ["4 March on Rome"]),
+        (["Week 0: Induction", "Week 5", "Week 4", "Reading Week", "Week 2",
+          "Week 6: Exam"], 3, ["Reading Week"]),
+        (["Week 0: Welcome", "4 Markets", "3 Quizzes", "2 Workshops", "1 Intro"],
+         3, ["3 Quizzes"]),
+        # A list of its own, whatever stands around it.
+        (["1 Intro", "2 Trade", "Week 3", "Week 4", "1 Seminar", "2 Seminar",
+          "3 Seminar", "4 Seminar", "Overview (Weeks 1-4)"], 3,
+         ["Week 3", "3 Seminar", "Overview (Weeks 1-4)"]),
+        (["Week 0: Induction", "3 Seminar", "2 Seminar", "1 Seminar", "Lecture 3",
+          "Lecture 2", "Lecture 1"], 2, ["2 Seminar", "Lecture 2"]),
+        (["Lecture 1", "Lecture 2", "Lecture 3", "1 Seminar", "2 Seminar",
+          "3 Seminar", "Week 5: Exam"], 2, ["Lecture 2", "2 Seminar"]),
+        # An overview does not say where the list has got to.
+        (["1 Introduction", "Overview (Weeks 1-4)", "2 Projects", "3 Trade",
+          "4 Growth"], 2, ["Overview (Weeks 1-4)", "2 Projects"]),
+        # Beside its own week, with another above it.
+        (["Week 3", "3 Workshop", "2 Trade", "Week 1"], 3,
+         ["Week 3", "3 Workshop"]),
+        # Two claims to a week nobody has: the one in order, or both.
+        (["Week 1", "3 Trade", "Week 5", "Week 6", "3 Revision"], 3, ["3 Trade"]),
+        (["3 Trade", "Week 5", "Week 6", "3 Revision"], 3,
+         ["3 Trade"]),
         # One of several weeks has room for each of them.
         (["Module 1 (Weeks 1-4)", "Week 1", "2 Trade", "Week 3", "Week 4"], 2,
          ["Module 1 (Weeks 1-4)", "2 Trade"]),
