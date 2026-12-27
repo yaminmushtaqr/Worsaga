@@ -495,6 +495,14 @@ class TestTheSectionForAWeek:
         (["Lecture 1", "Lecture 2", "Lecture 3", "1 Seminar", "2 Seminar",
           "3 Seminar", "Lecture 4", "1 Lab", "2 Lab", "3 Lab"], 2,
          ["Lecture 2", "2 Seminar", "2 Lab"]),
+        # Nor in the parts of a course, which number their weeks.
+        (["Part 1: Lectures", "1 Supply", "2 Demand", "3 Markets",
+          "Part 2: Seminars", "1 Supply seminar", "2 Demand seminar",
+          "3 Markets seminar"], 3, ["3 Markets", "3 Markets seminar"]),
+        # The last of a list, with another that begins at its second.
+        (["1 Variables", "2 Functions", "3 Collections", "4 Exceptions",
+          "5 Unit Tests", "2 Lab: Functions", "3 Lab: Collections"], 5,
+         ["5 Unit Tests"]),
         # Also past a reading week that takes a number of its own.
         (["Topic 1", "Topic 2", "Topic 3", "Reading Week", "5 Rents", "6 Taxes"],
          5, ["5 Rents"]),
@@ -574,8 +582,10 @@ class TestTheSectionForAWeek:
          ["2 earnings per share"]),
         (["1 markets", "2 taxes due to the state", "3 growth"], 2,
          ["2 taxes due to the state"]),
-        (["1 The New Left", "2 Conservatism", "3 Liberalism"], 1,
-         ["1 The New Left"]),
+        (["1 The New Left", "2 The New Right"], 1, ["1 The New Left"]),
+        (["1 the new left", "2 conservatism", "3 liberalism"], 1,
+         ["1 the new left"]),
+        (["1 Intro", "3 Assignments Due", "Week 4"], 3, []),
         (["1 Intro", "2 Natural Resources Remaining", "3 Trade"], 2,
          ["2 Natural Resources Remaining"]),
         # And what may be, one that nothing in the course leads to.

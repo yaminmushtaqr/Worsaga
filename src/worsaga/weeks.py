@@ -456,12 +456,13 @@ def _is_a_count(number: int, rest: str) -> str | None:
         ):
             # One of something, or several of it.
             continue
-        if pattern is _WAITING_RE and (
-            found.start("things") or not found["how"].islower()
-        ):
-            # "1 The New Left", "2 Natural Resources Remaining".
-            return "likely"
-        if pattern is not _COUNTED_RE:
+        if pattern is _WAITING_RE:
+            alone, titled = not found.start("things"), not found["how"].islower()
+            if titled and not alone:
+                # "1 The New Left", "2 Natural Resources Remaining".
+                continue
+            return "plainly" if alone and not titled else "likely"
+        if pattern is _PER_RE:
             return "plainly"
         after = rest[found.end():]
         if _COUNT_GOES_ON_RE.match(after) or (
@@ -747,7 +748,10 @@ def _parts_of_weeks(read: Sequence[_Reading]) -> set[int]:
         if one.weeks is None or one.several:
             continue
         if one.bare is None:
-            going_on = len(one.weeks.numbers) == 1 and 0 not in one.weeks.numbers
+            # Not the parts of "Part 1", which may be its weeks.
+            going_on = one.weeks.weekly and (
+                len(one.weeks.numbers) == 1 and 0 not in one.weeks.numbers
+            )
             if going_on:
                 weeks.append((min(one.weeks.numbers), []))
         elif going_on:
@@ -931,8 +935,9 @@ def _is_in_its_place(
         # "3 Quizzes".
         if is_free and precedes and (comes_after or not before.numbers):
             return True
-        # The last of a list, or beside another third.
-        ends = not after.numbers or min(after.numbers) in (0, 1, number)
+        # The last of a list, or beside another third. In a course that numbers
+        # its sections so, whatever comes next.
+        ends = own or not after.numbers or min(after.numbers) in (0, 1, number)
         return (own or is_free) and comes_after and (comes_before or follows and ends)
     # "3 March on Rome", "3 things to know".
     if own and after.doubtful == number + 1:
