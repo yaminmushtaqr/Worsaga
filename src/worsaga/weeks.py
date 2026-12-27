@@ -548,12 +548,13 @@ class _Reading(NamedTuple):
     """What a name gives by itself, and what the others may change of it."""
 
     weeks: SectionWeeks | None
-    #: The number the name opens with, where no label gives one.
-    head: int | None = None
-    #: Whether only a space parts that number from the words after it, so
-    #: that it may be how many of them there are.
-    bare: bool = False
-    #: The day, in "Week 10 October": see :func:`course_weeks`.
+    #: The number the name opens with where nothing but a space parts it from
+    #: the words after it: how many of them there are, or the day of a month,
+    #: as well as the section's own.
+    bare: int | None = None
+    #: Whether that would be a date: "5 March on Rome".
+    dated: bool = False
+    #: The day, in "Week 10 October".
     day: int | None = None
 
 
@@ -582,14 +583,18 @@ def _read(name: str) -> _Reading:
                 day=numbers[0] if dated else None,
             )
     leading = _LEADING_NUMBER_RE.match(name)
-    if leading is None or _DATE_RE.match(name) or _is_a_span_of_days(name):
+    if leading is None or _is_a_span_of_days(name):
         return _Reading(None)
     number = int(leading.group(1))
     rest = leading["rest"]
+    if _DATE_RE.match(name):
+        # Of one day only: "5 to 11 March" numbers nothing.
+        one_day = rest and _DAY_AND_MONTH_RE.match(name)
+        return _Reading(None, bare=number if one_day else None, dated=True)
     weeks = SectionWeeks(frozenset({number}), _LEADING_SCORE, False)
     if rest and _is_a_count(number, rest):
         weeks = None
-    return _Reading(weeks, head=number, bare=bool(rest))
+    return _Reading(weeks, bare=number if rest else None)
 
 
 def section_weeks(name: str) -> SectionWeeks | None:
@@ -607,76 +612,162 @@ def section_weeks(name: str) -> SectionWeeks | None:
 _A_FEW_WEEKS = 4
 
 
+class _Neighbours(NamedTuple):
+    """What the numbered sections either side of one are numbered."""
+
+    before: int | None
+    after: int | None
+    #: Whether a reading or revision week without a number stands between them.
+    special: bool
+
+    def have_room_for(self, number: int) -> bool:
+        """Whether *number* is missing between them, and not a special week."""
+        return (
+            (self.before is None or self.before < number)
+            and (self.after is None or number < self.after)
+            and not (self.special and self.next_to(number) == 2)
+        )
+
+    def next_to(self, number: int) -> int:
+        """How many of them *number* comes right after or right before."""
+        return (self.before == number - 1) + (self.after == number + 1)
+
+
+def _neighbours(
+    names: Sequence[str], places: Sequence[frozenset[int]], at: int,
+) -> _Neighbours:
+    before = next((i for i in range(at - 1, -1, -1) if places[i]), None)
+    after = next((i for i in range(at + 1, len(places)) if places[i]), None)
+    return _Neighbours(
+        None if before is None else max(places[before]),
+        None if after is None else min(places[after]),
+        before is not None and after is not None and any(
+            classify_section(names[i]) in ("reading", "revision")
+            for i in range(before + 1, after) if i != at and not places[i]
+        ),
+    )
+
+
+def _rising(numbers: Sequence[int | None]) -> list[int]:
+    """Return where the numbers of a longest rising run stand.
+
+    Down a page, that is how a course is numbered, and a number out of its
+    turn is something else: the last of 1, 2, 3, 4, 2. Every place that is
+    in some run as long as any, so of two alike side by side, both.
+    """
+    at = [i for i, number in enumerate(numbers) if number is not None]
+    ending, starting = {}, {}
+    for i in at:
+        ending[i] = 1 + max(
+            (ending[k] for k in at if k < i and numbers[k] < numbers[i]), default=0,
+        )
+    for i in reversed(at):
+        starting[i] = 1 + max(
+            (starting[k] for k in at if k > i and numbers[k] > numbers[i]), default=0,
+        )
+    longest = max(ending.values(), default=0)
+    return [i for i in at if ending[i] + starting[i] - 1 == longest]
+
+
+def _named_for_days(read: Sequence[_Reading]) -> bool:
+    """Whether "Week 10 October" is the week of the 10th in this course.
+
+    It is where another one is seven days later.
+    """
+    days = [one.day for one in read if one.day is not None]
+    steps = [later - day for day, later in zip(days, days[1:])]
+    return 1 not in steps and any(
+        step == 7 or -24 <= step <= -21 for step in steps
+    )
+
+
 def course_weeks(names: Sequence[str]) -> list[SectionWeeks | None]:
     """Return the weeks each section of a course gives, read together.
 
     *names* are the course's, in its order. Each is read by itself
     (:func:`section_weeks`), and the others settle what that leaves open:
+    a number with only a space after it. "3 Quizzes" is the third section
+    of a course that numbers them "1 Prices", "2 Trade", and three quizzes
+    in one that numbers them "Week 1", "Topic 1" or "1.".
 
-    - A number with only a space after it may number the section or count
-      something. In a course that numbers its sections so, one that comes
-      after "2 Trade" or before "4 Growth" is the third, whatever it goes
-      on to say. In one that says "week" instead, it is a week only where
-      one is missing in its place: "3 Quizzes" after "Week 2", and not
-      after "Week 4".
-    - "Week 10 October" may be the tenth or the one that begins on the 10th.
-      Next to "Week 17 October" it is the latter, and neither gives a week.
+    - In the first, it is the section's number whatever the words go on to
+      say, where the third is missing in its place: "3 things to know"
+      after "2 Trade", "5 March on Rome" between 4 and 6. A second one of
+      the same number, out of its turn, is something else.
+    - In the second, it is a week only where one is missing in its place.
+    - A reading week that stands in that place comes first in both.
+
+    And "Week 10 October", which may be the tenth or the one that begins on
+    the 10th, gives no week next to "Week 17 October".
     """
     read = [_read(name) for name in names]
     given = [one.weeks for one in read]
-
-    days = [(at, one.day) for at, one in enumerate(read) if one.day is not None]
-    steps = [later - day for (_, day), (_, later) in zip(days, days[1:])]
-    if any(step == 7 or -24 <= step <= -21 for step in steps) and 1 not in steps:
-        for at, _ in days:
-            given[at] = None
-
-    says_week = [
-        weeks.numbers for weeks in given
-        if weeks and weeks.weekly and len(weeks.numbers) <= _A_FEW_WEEKS
+    by_days = _named_for_days(read)
+    if by_days:
+        given = [
+            weeks if one.day is None else None for one, weeks in zip(read, given)
+        ]
+    # The numbers that say where in the course a section is. One of many
+    # weeks says nothing of its place.
+    labelled = [
+        weeks.numbers if weeks and one.bare is None
+        and len(weeks.numbers) <= _A_FEW_WEEKS else frozenset()
+        for one, weeks in zip(read, given)
     ]
-    if len(says_week) > 1 and min(says_week[0]) > max(says_week[-1]):
+    in_order = [min(numbers) for numbers in labelled if numbers]
+    if len(in_order) > 1 and in_order[0] > in_order[-1]:
         # The newest first: what follows is about the usual order.
         return given
-    heads = {
-        one.head for one, weeks in zip(read, given)
-        if weeks is not None and one.head is not None
-    }
-    # One that says "week" as well has to have a first and a second.
-    numbered = {1, 2} <= heads if says_week else len(heads) > 1
-
-    def _place(at: int) -> frozenset[int]:
-        """The numbers that say where in the course the section at *at* is."""
-        weeks = given[at]
-        if weeks is None or len(weeks.numbers) > _A_FEW_WEEKS:
-            return frozenset()
-        if read[at].head is None and (numbered or not weeks.weekly):
-            return frozenset()
-        return weeks.numbers
-
-    for at, one in enumerate(read):
-        number, counts = one.head, given[at] is None
-        if number is None or not one.bare or counts != numbered or not (
-            numbered or says_week
-        ):
-            # Its words, or its own punctuation, have settled it.
+    bare = [one.bare if weeks else None for one, weeks in zip(read, given)]
+    rising = _rising(bare)
+    length = len({bare[at] for at in rising})
+    if length > max(1, len(in_order)):
+        return _by_its_own_numbers(names, read, given, labelled, rising)
+    if not in_order and not by_days:
+        # Nothing to go by but the words.
+        return given
+    for at, number in enumerate(bare):
+        if number is None:
             continue
-        given[at] = None
-        before = next(
-            (max(_place(i)) for i in range(at - 1, -1, -1) if _place(i)), None,
-        )
-        after = next(
-            (min(_place(i)) for i in range(at + 1, len(read)) if _place(i)), None,
-        )
-        taken = any(number in _place(i) for i in range(len(read)))
-        in_order = (before is None or before < number) and (
-            after is None or number < after
-        )
-        fits = before == number - 1 or after == number + 1 or (
-            not numbered and before is not None and after is not None
-        )
-        if in_order and fits and not taken:
-            given[at] = SectionWeeks(frozenset({number}), _LEADING_SCORE, False)
+        around = _neighbours(names, labelled, at)
+        if (
+            around.have_room_for(number)
+            and (around.next_to(number) or None not in around[:2])
+            and not any(number in numbers for numbers in labelled)
+        ):
+            labelled[at] = frozenset({number})
+        else:
+            given[at] = None
+    return given
+
+
+def _by_its_own_numbers(
+    names: Sequence[str], read: Sequence[_Reading],
+    given: list[SectionWeeks | None], labelled: Sequence[frozenset[int]],
+    rising: Sequence[int],
+) -> list[SectionWeeks | None]:
+    """:func:`course_weeks` for a course that numbers its sections "1 Prices"."""
+    places = [
+        given[at].numbers if at in rising else frozenset()
+        for at in range(len(names))
+    ]
+    for at, one in enumerate(read):
+        if one.bare is None or given[at] is not None:
+            continue
+        around = _neighbours(names, places, at)
+        if (
+            around.have_room_for(one.bare) and around.next_to(one.bare)
+            # A date may well come last, after the sections.
+            and not (one.dated and around.after is None)
+            and not any(one.bare in n for n in (*places, *labelled))
+        ):
+            places[at] = frozenset({one.bare})
+            given[at] = SectionWeeks(places[at], _LEADING_SCORE, False)
+    for at, one in enumerate(read):
+        if one.bare is not None and not places[at] and any(
+            one.bare in numbers for numbers in places
+        ):
+            given[at] = None
     return given
 
 
@@ -731,7 +822,10 @@ def week_between(names: Sequence[str], week: int) -> int | None:
     sections side by side, which week it is would be a guess. Only a
     reading or revision week: information about the exam is not a week.
     """
-    given = course_weeks(names)
+    given = [
+        weeks if weeks and len(weeks.numbers) <= _A_FEW_WEEKS else None
+        for weeks in course_weeks(names)
+    ]
     found: list[int] = []
     before: int | None = None
     for place, name in enumerate(names):

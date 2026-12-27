@@ -255,6 +255,37 @@ class TestTheSectionForAWeek:
         (["1 Intro", "2 Prices", "3 things due", "3 Demand"], 3, ["3 Demand"]),
         (["1 Intro", "2 Prices", "10 Tips for the Exam"], 10, []),
         (["Lecture 1", "Lecture 2", "3 readings due"], 3, []),
+        # A second one of a number, out of its turn, is something else, and
+        # so is a bare number in a course that numbers its sections any
+        # other way.
+        (["1 Prices", "2 Trade", "3 Growth", "4 Money", "2 Assignments"], 2,
+         ["2 Trade"]),
+        (["6 problem sets", "4 Money", "5 Rents", "6 Taxes", "7 Trade"], 6,
+         ["6 Taxes"]),
+        (["Topic 3: Rents", "Topic 4: Taxes", "Topic 5: Trade", "4 Assignments"],
+         4, ["Topic 4: Taxes"]),
+        (["3. Rents", "4. Taxes", "5. Trade", "4 Assignments"], 4, ["4. Taxes"]),
+        (["Week 1", "1 Theory", "2 Practice", "Week 2", "1 Theory", "2 Practice"],
+         2, ["Week 2"]),
+        # Two alike side by side cannot be told apart.
+        (["5 Rents", "6 Taxes", "7 Tips for Essays", "7 Trade", "8 Money"], 7,
+         ["7 Tips for Essays", "7 Trade"]),
+        # What reads as a date may be a subject between two others. Last of
+        # all it may well be a date.
+        (["1 Prices", "2 Trade", "3 March on Rome", "4 Money"], 3,
+         ["3 March on Rome"]),
+        (["1 Prices", "2 Trade", "3 Growth", "4 March"], 4, []),
+        (["4 October - 10 October", "11 October - 17 October"], 4, []),
+        # A reading week in the place of a week comes before a bare number.
+        (["Week 3", "4 Assignments", "Reading Week", "Week 5"], 4,
+         ["Reading Week"]),
+        (["2 Trade", "3 things due", "Reading Week", "4 Money", "5 Rents"], 3,
+         ["Reading Week"]),
+        (["Week 2", "3 Markets", "Reading Week", "Week 5"], 3, ["3 Markets"]),
+        (["Week 2", "3 Markets", "Reading Week", "Week 5"], 4, ["Reading Week"]),
+        # A section of many weeks says nothing of where in the course it is.
+        (["Week 4", "Revision for the exam: weeks 1-10", "Reading Week", "Week 6"],
+         5, ["Revision for the exam: weeks 1-10", "Reading Week"]),
         # The newest first is another order, and is left as it reads.
         (["Week 4", "Week 3", "Week 2", "5 Markets"], 5, ["5 Markets"]),
         # Weeks named for the day they begin on.
@@ -269,10 +300,8 @@ class TestTheSectionForAWeek:
         sections = [_files(name, "a.pdf") for name in names]
         listed = [s["name"] for s in sections_matching_week(sections, week)]
         assert listed == expected
-        assert (find_best_section(sections, week)[2] or None) == (
-            next(iter(expected), None) if len(expected) < 2
-            else find_best_section([_files(n) for n in expected], week)[2]
-        )
+        best = find_best_section(sections, week)[2] or None
+        assert (best in expected) if expected else best is None
 
     def test_a_long_course_is_read_at_once(self):
         names = [f"{n} Quizzes this week" for n in range(1, 100)] * 5
