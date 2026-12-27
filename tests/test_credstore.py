@@ -8,10 +8,16 @@ package set its backend to one of its own do-nothing ones for the length
 of the test.
 """
 
+import contextlib
 import importlib.abc
 import importlib.util
+import io
+import os
+import subprocess
 import sys
+import threading
 import types
+from pathlib import Path
 
 import pytest
 
@@ -903,29 +909,147 @@ class TestABackendThatPrints:
     """Stdout is a command's answer, and the MCP server's protocol."""
 
     def _noisy(self, monkeypatch):
-        backend = _backend_class(5)()
-        kind = type(backend)
-        module = _fake_keyring(monkeypatch, backend)
+        """A backend that says all it does, on both streams, and the list
+        of what it was asked. Its properties speak too."""
+        entries, asked = {}, []
+
+        def said(what):
+            asked.append(what)
+            print(f"{what} {TOKEN}")
+            print(f"{what} {TOKEN}", file=sys.stderr)
+
+        class Kind(type):
+            @property
+            def name(cls):
+                said("name")
+                return "Noisy"
+
+        class Noisy(metaclass=Kind):
+            priority = 5
+
+            @property
+            def persist(self):
+                said("persist")
+                return "local machine"
+
+            @persist.setter
+            def persist(self, value):
+                said("persist to")
+
+            def __getattribute__(self, name):
+                if name.endswith("_password"):
+                    said(f"look up {name}")
+                return object.__getattribute__(self, name)
+
+            def get_password(self, service, username):
+                said("get")
+                return entries.get((service, username))
+
+            def set_password(self, service, username, password):
+                said("set")
+                entries[service, username] = password
+
+            def delete_password(self, service, username):
+                said("delete")
+                del entries[service, username]
+
+        module = _fake_keyring(monkeypatch, Noisy())
         chosen = module.get_keyring
 
         def get_keyring():
-            print("choosing a store")
+            said("choose")
             return chosen()
 
         module.get_keyring = get_keyring
-        for name in ("get_password", "set_password", "delete_password"):
-            def said(self, *args, _real=getattr(kind, name), _name=name):
-                print(f"{_name} {TOKEN}")
-                return TOKEN if _name == "get_password" else _real(self, *args)
-
-            monkeypatch.setattr(kind, name, said)
+        return asked
 
     def test_none_of_it_is_in_front_of_an_answer(self, monkeypatch, capsys):
-        self._noisy(monkeypatch)
+        asked = self._noisy(monkeypatch)
         assert credstore.status().ready
+        credstore.save_token(SERVICE, USER, TOKEN)
         assert credstore.read_token(SERVICE, USER) == TOKEN
+        credstore.delete_token(SERVICE, USER)
+        assert credstore.read_token(SERVICE, USER) is None
         print("the answer")
         assert capsys.readouterr() == ("the answer\n", "")
+        assert {
+            "choose", "name", "persist", "get", "set", "delete",
+            "look up get_password", "look up set_password",
+        } <= set(asked)
+
+    def test_one_that_asks_where_nobody_can_answer_fails(self, monkeypatch):
+        """Rather than waiting, or reading a line of what the program was
+        given: a token on the way in, or the MCP protocol."""
+        backend = _backend_class(5)()
+        _fake_keyring(monkeypatch, backend)
+        monkeypatch.setattr(
+            type(backend), "get_password",
+            lambda self, *entry: input("Unlock the store? "),
+        )
+        given = io.StringIO("a line that was not for it\n")
+        monkeypatch.setattr(sys, "stdin", given)
+
+        with pytest.raises(CredentialStoreError, match="could not read"):
+            credstore.read_token(SERVICE, USER)
+
+        assert sys.stdin is given
+        assert given.readline() == "a line that was not for it\n"
+
+
+#: Asks two ways inside a block, types the answers into its own console,
+#: and writes down what it was told and what the console showed.
+_ASKS_AT_A_CONSOLE = '''
+import ctypes, getpass, sys
+from ctypes import wintypes
+from worsaga.redact import discarding_prints
+
+kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+kernel.GetStdHandle.restype = wintypes.HANDLE
+
+
+def failed(*what):
+    import traceback
+
+    with open(sys.argv[1], "w", encoding="utf-8") as said:
+        traceback.print_exception(*what, file=said)
+
+
+sys.excepthook = failed
+
+
+class Key(ctypes.Structure):
+    _fields_ = [
+        ("kind", wintypes.WORD), ("down", wintypes.BOOL),
+        ("count", wintypes.WORD), ("key", wintypes.WORD),
+        ("scan", wintypes.WORD), ("char", wintypes.WCHAR),
+        ("state", wintypes.DWORD),
+    ]
+
+
+def typed(text):
+    keys = (Key * len(text))(*(Key(1, True, 1, 0, 0, char, 0) for char in text))
+    written = wintypes.DWORD()
+    kernel.WriteConsoleInputW(
+        wintypes.HANDLE(kernel.GetStdHandle(-10)), keys, len(text),
+        ctypes.byref(written),
+    )
+
+
+with discarding_prints():
+    print("dropped")
+    typed("yes\\r")
+    first = input("Unlock with input?")
+    typed("yes\\r")
+    second = getpass.getpass("Unlock with getpass?")
+
+shown, read = ctypes.create_unicode_buffer(4000), wintypes.DWORD()
+kernel.ReadConsoleOutputCharacterW(
+    wintypes.HANDLE(kernel.GetStdHandle(-11)), shown, 3999, wintypes.DWORD(0),
+    ctypes.byref(read),
+)
+with open(sys.argv[1], "w", encoding="utf-8") as said:
+    said.write(f"{first} {second}|{shown.value}")
+'''
 
 
 class TestDiscardingPrints:
@@ -937,10 +1061,13 @@ class TestDiscardingPrints:
         assert sys.stdout is before
         with discarding_prints(), discarding_prints():
             print("dropped")
+            print("dropped", file=sys.stderr)
+            sys.stdout.buffer.write(b"dropped")
+            sys.stdout.writelines(["dropped"])
         print("kept")
-        assert capsys.readouterr().out == "kept\n"
+        assert capsys.readouterr() == ("kept\n", "")
 
-    def test_blocks_that_overlap_put_back_the_one_stream(self):
+    def test_blocks_that_overlap_put_back_the_one_stream(self, capsys):
         """The first to begin is not always the last to end: put back by
         each for itself, the second would restore the first's nothing."""
         before = sys.stdout
@@ -948,9 +1075,85 @@ class TestDiscardingPrints:
         first.__enter__()
         second.__enter__()
         first.__exit__(None, None, None)
-        assert sys.stdout is DISCARDED_STREAM
+        assert sys.stdout is not before
         second.__exit__(None, None, None)
         assert sys.stdout is before
+        print("and nothing is dropped any more")
+        assert "any more" in capsys.readouterr().out
+
+    def test_only_its_own_prints_are_dropped(self, capsys):
+        """The stream is the whole process's. What another thread printed
+        while one was reading a PDF was lost."""
+        inside, printed = threading.Event(), threading.Event()
+
+        def another():
+            inside.wait(10)
+            print("theirs")
+            printed.set()
+
+        thread = threading.Thread(target=another)
+        thread.start()
+        with discarding_prints():
+            print("dropped")
+            inside.set()
+            assert printed.wait(10)
+            print("dropped")
+        thread.join()
+        assert capsys.readouterr().out == "theirs\n"
+
+    def test_a_stream_put_there_inside_a_block_is_shut_too(self):
+        theirs = io.StringIO()
+        with discarding_prints(), contextlib.redirect_stdout(theirs):
+            print("whoever put it there wants this")
+            with discarding_prints():
+                print("dropped")
+        assert theirs.getvalue() == "whoever put it there wants this\n"
+
+    def test_the_stream_of_a_block_that_began_and_ended_elsewhere(self):
+        """One that overlaps another's redirection leaves a stream that
+        works, and not one that takes everything for ever."""
+        real, theirs = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(real):
+            block, redirected = discarding_prints(), contextlib.redirect_stdout(theirs)
+            block.__enter__()
+            redirected.__enter__()
+            block.__exit__(None, None, None)
+            redirected.__exit__(None, None, None)
+            print("kept")
+            with discarding_prints():
+                print("dropped")
+            print("kept")
+        assert real.getvalue() == "kept\nkept\n"
+
+    def test_a_library_that_looks_at_the_stream_finds_one(self):
+        with discarding_prints():
+            assert sys.stdout.encoding and not sys.stdout.closed
+            assert sys.stdout.fileno is not None
+        for name in ("write", "writelines", "flush", "isatty", "encoding", "closed"):
+            assert hasattr(DISCARDED_STREAM, name)
+
+    @pytest.mark.skipif(os.name != "nt", reason="opens a console of its own")
+    def test_a_question_at_a_terminal_is_shown_there(self, tmp_path):
+        """A store that has to be unlocked asks at the terminal, and there
+        the question is seen: in a console of its own, whose screen the
+        program reads back."""
+        said = tmp_path / "said.txt"
+        program = tmp_path / "ask.py"
+        program.write_text(_ASKS_AT_A_CONSOLE, encoding="utf-8")
+        startup = subprocess.STARTUPINFO(
+            dwFlags=subprocess.STARTF_USESHOWWINDOW, wShowWindow=subprocess.SW_HIDE,
+        )
+        done = subprocess.run(
+            [sys.executable, str(program), str(said)], timeout=60,
+            creationflags=subprocess.CREATE_NEW_CONSOLE, startupinfo=startup,
+            env={**os.environ, "PYTHONPATH": str(Path(credstore.__file__).parents[1])},
+        )
+        assert done.returncode == 0, said.read_text(encoding="utf-8")
+        answered, _, screen = said.read_text(encoding="utf-8").partition("|")
+        assert answered == "yes yes"
+        assert "Unlock with input?" in screen
+        assert "Unlock with getpass?" in screen
+        assert "dropped" not in screen
 
     def test_a_stream_put_there_meanwhile_is_left(self, monkeypatch):
         import io

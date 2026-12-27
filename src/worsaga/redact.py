@@ -108,6 +108,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import io
 import logging
 import re
 import sys
@@ -117,7 +118,12 @@ import urllib.parse
 from collections.abc import Callable, Mapping
 from typing import Any, Iterable, Iterator, Sequence
 
-from worsaga.controls import cut_point, split_unfinished, strip_control_sequences
+from worsaga.controls import (
+    cut_point,
+    encodable_text,
+    split_unfinished,
+    strip_control_sequences,
+)
 
 #: What a redacted value is replaced with. Says nothing about the
 #: original — not its length, not a prefix — so a captured transcript
@@ -676,6 +682,9 @@ def redact_payload(
     sequences (:func:`fit_to_leave`): this is the output boundary for
     structured data, where a string inside JSON reaches its reader with
     the escapes decoded and no stream wrapper ever saw the characters.
+    Half of a surrogate pair is written out as an escape
+    (:func:`~worsaga.controls.encodable_text`): a PDF's broken font gives
+    them, UTF-8 cannot hold one, and one in one name failed a whole answer.
 
     ``redact_keys`` also rewrites mapping *keys*. It is off by default,
     because at the storage boundary a key that names a secret is *dropped*
@@ -690,11 +699,11 @@ def redact_payload(
     is the recoverable direction.
     """
     if isinstance(payload, str):
-        return fit_to_leave(payload, secrets=secrets)
+        return encodable_text(fit_to_leave(payload, secrets=secrets))
     if isinstance(payload, dict):
         return {
             (
-                fit_to_leave(key, secrets=secrets)
+                encodable_text(fit_to_leave(key, secrets=secrets))
                 if redact_keys and isinstance(key, str) else key
             ): redact_payload(
                 value, secrets=secrets, redact_keys=redact_keys,
@@ -1386,7 +1395,7 @@ _withholding: contextvars.ContextVar[bool] = contextvars.ContextVar(
 )
 
 
-class _DiscardedStream:
+class _DiscardedStream(io.TextIOBase):
     """A stream that takes text and keeps none of it.
 
     The command line puts it in place of a missing stderr: ``print`` given
@@ -1395,14 +1404,11 @@ class _DiscardedStream:
     still owed (:func:`worsaga.notices.give_once`).
     """
 
+    encoding = "utf-8"
+    errors = "replace"
+
     def write(self, text: str) -> int:
         return len(text)
-
-    def flush(self) -> None:
-        return None
-
-    def isatty(self) -> bool:
-        return False
 
     def writable(self) -> bool:
         return True
@@ -1411,39 +1417,110 @@ class _DiscardedStream:
 #: The one there is.
 DISCARDED_STREAM = _DiscardedStream()
 
-_discarding_lock = threading.Lock()
-#: How many blocks are discarding prints now, and the stdout they hold.
-_discarding: list[Any] = [0, None]
+#: How many blocks of :func:`discarding_prints` this context is inside.
+#: Counted, and not set and put back: two that end in the order they began
+#: in would put back "inside one", for good.
+_discarding: contextvars.ContextVar[int] = contextvars.ContextVar(
+    "worsaga_discarding", default=0,
+)
+
+
+class _Gate:
+    """A standard stream, shut to a caller whose prints are discarded.
+
+    What anybody else writes to it, on another thread meanwhile or after,
+    goes through to the stream behind it. Shut, it also holds nothing to
+    read: a library that asks a question where nobody will see it gets no
+    answer rather than waiting for one, or taking a line of the MCP
+    protocol for it. ``input`` at a real terminal does not come this way,
+    and shows its question there.
+    """
+
+    def __init__(self, stream: Any) -> None:
+        self.stream = stream
+        self.users = 0
+
+    def write(self, text: Any) -> int:
+        return len(text) if _discarding.get() else self.stream.write(text)
+
+    def writelines(self, lines: Iterable[Any]) -> None:
+        for line in lines:
+            self.write(line)
+
+    def flush(self) -> None:
+        if not _discarding.get():
+            self.stream.flush()
+
+    @property
+    def buffer(self) -> Any:
+        return _Gate(self.stream.buffer) if _discarding.get() else self.stream.buffer
+
+    def _to_read(self, how: str, *size: int) -> Any:
+        if _discarding.get():
+            raise EOFError("nothing can be asked for here")
+        return getattr(self.stream, how)(*size)
+
+    def read(self, *size: int) -> Any:
+        return self._to_read("read", *size)
+
+    def readline(self, *size: int) -> Any:
+        return self._to_read("readline", *size)
+
+    def readlines(self, *size: int) -> Any:
+        return self._to_read("readlines", *size)
+
+    def __iter__(self) -> Any:
+        return iter(() if _discarding.get() else self.stream)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.__dict__["stream"], name)
+
+
+_gates_lock = threading.Lock()
 
 
 @contextlib.contextmanager
 def discarding_prints() -> Iterator[None]:
-    """Drop what is printed to stdout while the block runs.
+    """Drop what this context prints while the block runs.
 
     For a call into a library that may print. Stdout is where a command's
     answer goes, and the MCP server's protocol: one line of somebody
     else's in front of a JSON document leaves something that is not JSON.
-    Dropped rather than sent to stderr, because a credential store may
-    print what it was asked for before anything has registered it.
+    Dropped rather than sent to stderr, and stderr is shut as well,
+    because a credential store may print what it was asked for before
+    anything has registered it.
 
-    ``sys.stdout`` belongs to the whole process, so blocks that overlap on
-    several threads share one replacement, and the last to end puts the
-    stream back.
+    ``sys.stdout`` belongs to the whole process, and only this context's
+    use of it is stopped (:class:`_Gate`). The gates go up with the first
+    block that needs them and come down with the last.
     """
-    with _discarding_lock:
-        if _discarding[0] == 0:
-            _discarding[1] = sys.stdout
-            sys.stdout = DISCARDED_STREAM  # type: ignore[assignment]
-        _discarding[0] += 1
+    _discarding.set(_discarding.get() + 1)
+    passed: list[tuple[str, _Gate]] = []
+    with _gates_lock:
+        for name in ("stdout", "stderr", "stdin"):
+            stream = getattr(sys, name)
+            if stream is None:
+                continue
+            gate = stream if isinstance(stream, _Gate) else _Gate(stream)
+            setattr(sys, name, gate)
+            if name == "stdin" and sys.__stdin__ is stream:
+                # getpass asks at the terminal only while these are the same.
+                sys.__stdin__ = gate  # type: ignore[assignment,misc]
+            gate.users += 1
+            passed.append((name, gate))
     try:
         yield
     finally:
-        with _discarding_lock:
-            _discarding[0] -= 1
-            if _discarding[0] == 0:
-                held, _discarding[1] = _discarding[1], None
-                if sys.stdout is DISCARDED_STREAM:
-                    sys.stdout = held
+        _discarding.set(max(0, _discarding.get() - 1))
+        with _gates_lock:
+            for name, gate in passed:
+                gate.users -= 1
+                if gate.users:
+                    continue
+                if getattr(sys, name) is gate:
+                    setattr(sys, name, gate.stream)
+                if name == "stdin" and sys.__stdin__ is gate:
+                    sys.__stdin__ = gate.stream  # type: ignore[misc]
 
 
 @contextlib.contextmanager

@@ -269,13 +269,12 @@ def refuse_and_record_real_credential_stores():
     """
     asked = credstore_module._ask
 
-    def guarded(call, *args):
-        backend = getattr(call, "__self__", None)
-        if backend is not None and not _a_test_double(backend):
+    def guarded(backend, name, *args):
+        if not _a_test_double(backend):
             kind = type(backend)
             REAL_STORE_CALLS.append(f"{kind.__module__}.{kind.__qualname__}")
             raise AssertionError("a test reached a real credential store")
-        return asked(call, *args)
+        return asked(backend, name, *args)
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(credstore_module, "_ask", guarded)

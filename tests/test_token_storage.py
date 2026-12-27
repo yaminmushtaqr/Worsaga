@@ -2292,7 +2292,7 @@ def test_a_store_no_test_made_is_refused_and_recorded():
 
     before = len(REAL_STORE_CALLS)
     with pytest.raises(AssertionError, match="real credential store"):
-        credstore._ask(null.Keyring().get_password, SERVICE, USER)
+        credstore._ask(null.Keyring(), "get_password", SERVICE, USER)
     assert REAL_STORE_CALLS[before:] == ["keyring.backends.null.Keyring"]
     del REAL_STORE_CALLS[before:]
 
@@ -2332,7 +2332,7 @@ class TestTheGuardKnowsTheTestsOwnStores:
         before = len(REAL_STORE_CALLS)
         try:
             with pytest.raises(AssertionError, match="real credential store"):
-                credstore._ask(backend().get_password, SERVICE, USER)
+                credstore._ask(backend(), "get_password", SERVICE, USER)
             assert REAL_STORE_CALLS[before:] == [f"{module_name}.VaultKeyring"]
         finally:
             del REAL_STORE_CALLS[before:]
@@ -2344,7 +2344,7 @@ class TestTheGuardKnowsTheTestsOwnStores:
         from conftest import REAL_STORE_CALLS
 
         backend = memory_vault.backend(monkeypatch)
-        assert credstore._ask(backend.get_password, SERVICE, USER) is None
+        assert credstore._ask(backend, "get_password", SERVICE, USER) is None
 
         windows = sys.modules[type(backend).__module__]
         api, module_name = _class_from_elsewhere(tmp_path, (
@@ -2357,7 +2357,7 @@ class TestTheGuardKnowsTheTestsOwnStores:
         before = len(REAL_STORE_CALLS)
         try:
             with pytest.raises(AssertionError, match="real credential store"):
-                credstore._ask(backend.get_password, SERVICE, USER)
+                credstore._ask(backend, "get_password", SERVICE, USER)
             assert REAL_STORE_CALLS[before:] == [
                 "keyring.backends.Windows.WinVaultKeyring",
             ]
@@ -2379,7 +2379,7 @@ class TestTheGuardKnowsTheTestsOwnStores:
             "\n"
             "def test_handles_the_refusal():\n"
             "    try:\n"
-            "        credstore._ask(null.Keyring().get_password, 'svc', 'user')\n"
+            "        credstore._ask(null.Keyring(), 'get_password', 'svc', 'user')\n"
             "    except AssertionError:\n"
             "        pass\n",
             encoding="utf-8",
@@ -2597,6 +2597,25 @@ class TestAUserIdNoAccountHas:
         assert err.count("shell history and process listings can expose it") == 1
         assert err.index("Warning: --token") < err.index("Error: ")
         assert FILE_TOKEN not in err
+
+    @pytest.mark.parametrize("argv", [
+        ["setup", "--token", FILE_TOKEN, "--token-stdin"],
+        ["setup", f"--token={FILE_TOKEN}", "--userid"],
+        ["--token", FILE_TOKEN, "no-such-command"],
+        ["--token", FILE_TOKEN, "--json", "--yaml", "courses"],
+        ["--tok", FILE_TOKEN, "courses"],
+    ], ids=["both", "no value", "no command", "two formats", "cut short"])
+    def test_nor_by_a_line_that_cannot_be_read(self, config_path, capsys, argv):
+        code, _, err = _run(argv, capsys)
+
+        assert code == 2
+        assert err.count("shell history and process listings can expose it") == 1
+        assert err.startswith("Warning: --token")
+        assert FILE_TOKEN not in err
+
+    def test_a_token_that_was_not_typed_is_not_warned_about(self, capsys):
+        code, _, err = _run(["--token-stdin", "no-such-command"], capsys)
+        assert code == 2 and "can expose it" not in err
 
     @pytest.mark.parametrize("before_setup", [False, True], ids=["setup-flag", "top-level-flag"])
     @pytest.mark.parametrize("given", ["7", "0"])

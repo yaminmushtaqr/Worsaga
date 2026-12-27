@@ -72,7 +72,6 @@ import hashlib
 import os
 import re
 import sys
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -290,6 +289,7 @@ def _kind(exc: BaseException) -> str:
     return name
 
 
+@discarding_prints()
 def _backend_name(backend: Any) -> str:
     """A display name for *backend*, e.g. ``Windows WinVaultKeyring``."""
     try:
@@ -326,6 +326,7 @@ def _plain_text(backend: Any) -> bool:
     )
 
 
+@discarding_prints()
 def _persistence(writer: Any) -> str:
     """How long *writer* keeps an entry, or "" for a store with no such setting."""
     if not hasattr(type(writer), "persist"):
@@ -496,18 +497,20 @@ def _check_entry(service: str, username: str) -> None:
         )
 
 
-def _ask(call: Callable[..., Any], *args: Any) -> Any:
-    """Make one call to the backend, withholding what it says meanwhile.
+def _ask(backend: Any, name: str, *args: Any) -> Any:
+    """Call *name* of the backend, withholding what it says meanwhile.
 
     A backend may log what it was given or is about to hand back, or log
     it and then raise, and a token it is reading is one nothing has
     registered until the call is over. So every record made while it
     runs is withheld whole (:func:`worsaga.redact.withholding_records`),
     whichever logger made it and wherever it was going, and what it
-    prints is dropped (:func:`worsaga.redact.discarding_prints`).
+    prints, on stderr too, is dropped (:func:`worsaga.redact.
+    discarding_prints`). One that asks for something where there is no
+    terminal to ask at is told there is nothing to read, and fails.
     """
     with withholding_records(), discarding_prints():
-        return call(*args)
+        return getattr(backend, name)(*args)
 
 
 def _read(
@@ -517,7 +520,7 @@ def _read(
     failure = None
     value = None
     try:
-        value = _ask(backend.get_password, service, username)
+        value = _ask(backend, "get_password", service, username)
     except Exception as exc:  # noqa: BLE001 - restated below, without a chain
         failure = _kind(exc)
     if failure is not None:
@@ -554,6 +557,7 @@ def _number(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
+@discarding_prints()
 def _persist_setting(backend: Any) -> int | None:
     """The persistence *backend* writes with, in Windows' own numbers.
 
@@ -594,11 +598,10 @@ def _entry_persistence(
     """
     if _persist_setting(backend) is None:
         return None
-    resolve = getattr(backend, "_resolve_credential", None)
-    if not callable(resolve):
+    if not callable(getattr(type(backend), "_resolve_credential", None)):
         return _UNREAD
     try:
-        found = _ask(resolve, service, username)
+        found = _ask(backend, "_resolve_credential", service, username)
     except Exception:  # noqa: BLE001 - unknown, and said to be
         return _UNREAD
     if found is None:
@@ -616,18 +619,19 @@ def _persistence_kept(
     return _entry_persistence(backend, service, username, held=True) in (None, wanted)
 
 
+@discarding_prints()
 def _write(
     backend: Any, service: str, username: str, value: str,
     *, persistence: int | None = None,
 ) -> None:
     """Write one entry; with *persistence*, for this write only."""
     if persistence is None or _persist_setting(backend) is None:
-        _ask(backend.set_password, service, username, value)
+        _ask(backend, "set_password", service, username, value)
         return
     setting = backend.persist
     backend.persist = persistence
     try:
-        _ask(backend.set_password, service, username, value)
+        _ask(backend, "set_password", service, username, value)
     finally:
         backend.persist = setting
 
@@ -651,14 +655,14 @@ def _drop_displaced(
         return None
     target = compound(username, service)
     try:
-        held = _ask(backend.get_password, target, username)
+        held = _ask(backend, "get_password", target, username)
         if held is None:
             return None
         remember_secret(held)
         if held != value:
             return None
-        _ask(backend.delete_password, target, username)
-        if _ask(backend.get_password, target, username) is None:
+        _ask(backend, "delete_password", target, username)
+        if _ask(backend, "get_password", target, username) is None:
             return None
     except Exception:  # noqa: BLE001 - said below, without the backend's words
         pass
@@ -721,7 +725,7 @@ def _put_back(
         ))
     try:
         if previous is None:
-            _ask(backend.delete_password, service, username)
+            _ask(backend, "delete_password", service, username)
         else:
             _write(backend, service, username, previous, persistence=persistence)
         after = _read(backend, service, username, what=label)
@@ -774,7 +778,7 @@ def _store_and_check(
     """Write *token* and read it back: None when the entry holds it, else why not."""
     name = _backend_name(backend)
     try:
-        _ask(backend.set_password, service, username, token)
+        _ask(backend, "set_password", service, username, token)
     except NotImplementedError:
         # How a store that only reads refuses; a chain would pass the
         # write on to the next store, which nothing here has checked.
@@ -933,7 +937,7 @@ def delete_token(
         return False
     failure = None
     try:
-        _ask(backend.delete_password, service, username)
+        _ask(backend, "delete_password", service, username)
     except NotImplementedError:
         failure = "it only reads entries and removes none"
     except Exception as exc:  # noqa: BLE001 - restated below, without a chain

@@ -1209,17 +1209,27 @@ def _read_token_from_stdin() -> str:
     return token
 
 
+def _warn_of_a_typed_token(argv: list[str]) -> None:
+    """Say what ``--token VALUE`` on the command line costs.
+
+    It still works, but an argument is visible in shell history and in any
+    process listing on the machine, which a secret should never be. Said
+    before the line is parsed, because the token has been typed by then,
+    whatever becomes of the command.
+    """
+    if any(_abbreviates_a_token_flag(given.partition("=")[0]) for given in argv):
+        print(
+            "Warning: --token puts your Moodle token in the command line, "
+            "where shell history and process listings can expose it. Use "
+            "WORSAGA_TOKEN, a credentials file, or --token-stdin instead.",
+            file=sys.stderr,
+        )
+
+
 def _check_token_options(
     args: argparse.Namespace, parser: argparse.ArgumentParser,
 ) -> None:
-    """Refuse a token given twice, and warn about one typed in the open.
-
-    A token passed as ``--token VALUE`` still works, but earns a
-    deprecation warning on stderr: an argument is visible in shell
-    history and in any process listing on the machine, which a secret
-    should never be. Said before anything can refuse the command: the
-    token has been typed by then, whatever becomes of it.
-    """
+    """Refuse a token given twice, before anything is read or done."""
     from_stdin = (
         getattr(args, "token_stdin", False)
         or getattr(args, "setup_token_stdin", False)
@@ -1234,13 +1244,6 @@ def _check_token_options(
     if from_stdin and in_argv:
         parser.error("--token and --token-stdin cannot be used together")
     args.token_from_stdin = bool(from_stdin)
-    if in_argv:
-        print(
-            "Warning: --token puts your Moodle token in the command line, "
-            "where shell history and process listings can expose it. Use "
-            "WORSAGA_TOKEN, a credentials file, or --token-stdin instead.",
-            file=sys.stderr,
-        )
 
 
 def _apply_token_source(args: argparse.Namespace) -> None:
@@ -6188,6 +6191,7 @@ def main(argv: list[str] | None = None) -> None:
 
 def _main(argv: list[str] | None = None) -> None:
     parser = _build_parser()
+    _warn_of_a_typed_token(sys.argv[1:] if argv is None else argv)
     args, unknown = parser.parse_known_args(argv)
     if unknown:
         # As parse_args says it, and what to do about the likeliest cause.
