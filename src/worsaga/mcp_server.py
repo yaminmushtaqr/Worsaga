@@ -137,9 +137,11 @@ import re
 import sqlite3
 import sys
 import threading
+import warnings
 from typing import Any, Callable, get_origin
 
 import anyio
+import anyio.lowlevel
 import anyio.to_thread
 from mcp.types import ToolAnnotations
 
@@ -921,8 +923,14 @@ def _returns_a_list(fn: Callable[..., Any]) -> bool:
     return get_origin(annotation) is list
 
 
-#: Held while a tool runs: see :func:`_served`.
+#: Held by the call whose tool runs, and by the thread it runs in: see
+#: :func:`_served`.
 _turn = anyio.Lock()
+_at_work = threading.Lock()
+
+#: How many seconds a session that is over waits for the tool under way. Only
+#: one that was broken off, with Ctrl-C twice, has any.
+_LAST_TOOL_SECONDS = 10
 
 
 def _served(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -939,25 +947,35 @@ def _served(fn: Callable[..., Any]) -> Callable[..., Any]:
       the 2.x line gives every call a thread at once. So a call waits here
       for its turn and then has a thread, and the server goes on answering.
     - **Not for nobody.** A call that is cancelled while it waits, or whose
-      host has gone, never starts. One that has started is finished.
+      host has gone, never starts. One that has started is finished, and
+      nobody is told what it came to.
 
     In-process callers keep *fn* itself, and the exceptions it raises.
     """
 
     def call(*args: Any, **kwargs: Any) -> Any:
-        try:
-            return fn(*args, **kwargs)
-        except ToolError:
-            raise
-        except Exception as exc:
-            raise ToolError(str(exc)) from None
+        # The thread holds its own lock as well: whoever cancels the task
+        # itself, and not a scope it is in, takes only the task away.
+        with _at_work:
+            try:
+                return fn(*args, **kwargs)
+            except ToolError:
+                raise
+            except Exception as exc:
+                raise ToolError(str(exc)) from None
 
     @functools.wraps(fn)
     async def served(*args: Any, **kwargs: Any) -> Any:
         async with _turn:
-            return await anyio.to_thread.run_sync(
-                functools.partial(call, *args, **kwargs),
-            )
+            try:
+                return await anyio.to_thread.run_sync(
+                    functools.partial(call, *args, **kwargs),
+                )
+            finally:
+                # A thread's work is waited for, and comes back as if nobody
+                # had cancelled the call. The 1.x line has answered for it by
+                # then, and a second answer ended the whole session.
+                await anyio.lowlevel.checkpoint_if_cancelled()
 
     return served
 
@@ -3963,11 +3981,18 @@ def main() -> None:
                     # line is for a person reading a log, and the server
                     # serves without it.
                     pass
-            mcp.run()
+            # The 1.x line notes the warnings of each request, and with two
+            # at once does not leave them as they were.
+            with warnings.catch_warnings():
+                mcp.run()
         except BaseException as exc:
             ending = _safe_ending(exc)
     finally:
         try:
+            # What it logs, and how it words a failure, needs the secrets
+            # this session is about to give back.
+            if _at_work.acquire(timeout=_LAST_TOOL_SECONDS):
+                _at_work.release()
             if wrapper is not None:
                 try:
                     wrapper.flush()

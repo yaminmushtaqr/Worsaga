@@ -60,6 +60,53 @@ def call_through_a_client(server, name, arguments=None, *, protocol="legacy"):
     return _named_as_the_protocol_does(anyio.run(_call))
 
 
+def send_as_it_is(server, talk):
+    """Run *talk* against *server*, message by message as they are on the wire.
+
+    For what a client of the SDK would never send, or not say it had: *talk*
+    is an ``async`` function, given ``send(dict)`` and ``receive() -> dict``
+    after the handshake. The server is let go of when it returns.
+    """
+    from mcp.shared.memory import create_client_server_memory_streams
+    from mcp.shared.message import SessionMessage
+
+    if SDK_LINE == 1:
+        from mcp.types import JSONRPCMessage
+
+        low_level, read = server.mcp._mcp_server, JSONRPCMessage.model_validate
+    else:
+        from mcp.types import jsonrpc_message_adapter
+
+        low_level = server.mcp._lowlevel_server
+        read = jsonrpc_message_adapter.validate_python
+
+    async def _session():
+        async with create_client_server_memory_streams() as (ours, theirs):
+            async def send(**message):
+                await ours[1].send(SessionMessage(read({"jsonrpc": "2.0", **message})))
+
+            async def receive():
+                got = (await ours[0].receive()).message
+                return got.model_dump(by_alias=True, mode="json", exclude_none=True)
+
+            async with anyio.create_task_group() as group:
+                group.start_soon(
+                    low_level.run, *theirs, low_level.create_initialization_options(),
+                )
+                await send(id=0, method="initialize", params={
+                    "protocolVersion": "2025-06-18", "capabilities": {},
+                    "clientInfo": {"name": "test", "version": "1"},
+                })
+                await receive()
+                await send(method="notifications/initialized")
+                try:
+                    return await talk(send, receive)
+                finally:
+                    group.cancel_scope.cancel()
+
+    return anyio.run(_session)
+
+
 def introduced(server):
     """Return the name and version *server* gives in a real handshake."""
     async def _handshake():

@@ -22,6 +22,7 @@ from mcp_client import (  # noqa: E402
     SDK_LINE,
     call_through_a_client,
     introduced,
+    send_as_it_is,
 )
 from worsaga.cache import cache_path_for  # noqa: E402
 from worsaga.materials import MaterialSelectionError  # noqa: E402
@@ -3533,6 +3534,133 @@ class TestWhatTheSdkIsHanded:
             return await served(5)
 
         assert anyio.run(_the_next_one) == 5
+
+    def test_a_call_cancelled_while_it_runs_costs_nothing_else(self, probe):
+        """The host is told at once. The work is finished, and the 1.x line
+        then answered a second time, which ended the whole session."""
+        import threading
+
+        import anyio
+
+        begun, let_go = threading.Event(), threading.Event()
+        ran = []
+
+        def slow(number: int) -> dict:
+            ran.append(number)
+            begun.set()
+            let_go.wait(20)
+            return {"number": number}
+
+        probe(slow)
+
+        async def _talk(send, receive):
+            def call(number):
+                return send(id=number, method="tools/call", params={
+                    "name": "slow", "arguments": {"number": number},
+                })
+
+            await call(1)
+            while not begun.is_set():
+                await anyio.sleep(0.01)
+            await send(method="notifications/cancelled", params={"requestId": 1})
+            await anyio.sleep(0.05)
+            let_go.set()
+            await anyio.sleep(0.2)
+            await send(id=2, method="ping")
+            await call(3)
+            answered = {}
+            with anyio.fail_after(20):
+                while not {2, 3} <= set(answered):
+                    message = await receive()
+                    answered[message.get("id")] = "error" not in message
+            return answered
+
+        answered = send_as_it_is(mcp_server, _talk)
+        assert answered[2] and answered[3] and not answered.get(1)
+        assert ran == [1, 3]
+
+    def test_a_task_that_is_cancelled_outright_leaves_the_tool_its_turn(self):
+        """As ``asyncio`` does it, past every scope: the task is gone while
+        its thread works, and the next tool waits for the thread."""
+        import asyncio
+        import threading
+
+        running, most = [], []
+        begun, let_go = threading.Event(), threading.Event()
+
+        def busy():
+            running.append(1)
+            most.append(len(running))
+            begun.set()
+            let_go.wait(20)
+            running.pop()
+
+        served = mcp_server._served(busy)
+
+        async def _a_host():
+            first = asyncio.create_task(served())
+            while not begun.is_set():
+                await asyncio.sleep(0.01)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            second = asyncio.create_task(served())
+            await asyncio.sleep(0.1)
+            let_go.set()
+            await second
+
+        asyncio.run(_a_host())
+        assert most == [1, 1]
+
+    def test_a_session_leaves_pythons_warnings_as_they_were(self, monkeypatch):
+        """The 1.x line notes the warnings of each request, and two at once
+        do not put them back in order."""
+        import warnings
+
+        def run():
+            warnings.showwarning = lambda *_: None
+            warnings.simplefilter("ignore")
+
+        before = warnings.showwarning, list(warnings.filters)
+        monkeypatch.setenv("WORSAGA_DEMO", "1")
+        monkeypatch.setattr(mcp_server.mcp, "run", run)
+        mcp_server.main()
+        assert (warnings.showwarning, list(warnings.filters)) == before
+
+    def test_a_session_waits_for_its_last_tool_before_it_forgets(
+        self, monkeypatch,
+    ):
+        """What a tool logs is cleaned of the session's secrets, so they are
+        kept until it is done; but not for ever."""
+        import threading
+
+        from worsaga.redact import known_secrets, remember_secret
+
+        secret = "0f1e2d3c" * 4
+        kept = []
+
+        def finish():
+            kept.append(secret in known_secrets())
+            mcp_server._at_work.release()
+
+        def run():
+            remember_secret(secret)
+            mcp_server._at_work.acquire()
+            threading.Timer(0.3, finish).start()
+
+        monkeypatch.setenv("WORSAGA_DEMO", "1")
+        monkeypatch.setattr(mcp_server.mcp, "run", run)
+        mcp_server.main()
+        assert kept == [True] and secret not in known_secrets()
+
+        monkeypatch.setattr(mcp_server, "_LAST_TOOL_SECONDS", 0.05)
+        monkeypatch.setattr(mcp_server.mcp, "run", mcp_server._at_work.acquire)
+        started = time.perf_counter()
+        try:
+            mcp_server.main()
+        finally:
+            mcp_server._at_work.release()
+        assert time.perf_counter() - started < 5
 
     @pytest.mark.parametrize("protocol", ["legacy", MODERN])
     def test_a_failure_of_the_sdks_own_is_said_and_not_traced(

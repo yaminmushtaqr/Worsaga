@@ -31,6 +31,7 @@ from worsaga.extraction import (
     routing_extension,
 )
 from worsaga.models import (
+    as_int,
     clean_text,
     course_module_file_record,
     course_module_record,
@@ -1382,7 +1383,7 @@ def extract_material_content(
     result["section_name"] = material.get("section_name", "")
     result["module_name"] = material.get("module_name", "")
     result["mime_type"] = material.get("mime_type", "")
-    result["file_size"] = material.get("file_size", 0)
+    result["file_size"] = as_int(material.get("file_size"), 0)
     result["page_count"] = len(result["pages"])
     if material.get("view_url"):
         result["view_url"] = material["view_url"]

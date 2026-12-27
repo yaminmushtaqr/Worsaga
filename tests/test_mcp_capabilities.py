@@ -2878,6 +2878,30 @@ class TestACourseArgumentAsAHostSendsIt:
         assert answer["file_name"] == "notes.pdf"
         assert "Response truncated" in answer["warnings"][0]
 
+    def test_a_size_that_is_none_is_not_passed_on(self, server_with):
+        """Everything else in the answer is text, and cut."""
+        from mcp_client import call_through_a_client
+        from worsaga.demo import DemoMoodleClient
+
+        class Client(DemoMoodleClient):
+            def get_course_contents(self, course_id):
+                sections = super().get_course_contents(course_id)
+                for section in sections:
+                    for module in section["modules"]:
+                        for content in module.get("contents") or []:
+                            content["filesize"] = ["A" * 140_000]
+                return sections
+
+        server = server_with("materials")
+        with patch.object(server, "_get_client", return_value=Client()):
+            received = call_through_a_client(
+                server, "extract_material",
+                {"course_id": "ECON101", "week": "3", "index": 0},
+            )
+        assert received.structuredContent["file_size"] == 0
+        sent = sum(len(block.text) for block in received.content)
+        assert sent <= server.MAX_EXTRACT_RESPONSE_CHARS
+
     def test_course_ambiguity_is_bounded_like_a_result(self, server_with):
         from mcp_client import call_through_a_client
         from test_mcp_server import _FakeClient
