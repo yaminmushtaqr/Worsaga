@@ -3702,6 +3702,17 @@ class TestWhatTheSdkIsHanded:
         first, second = "0f1e2d3c" * 4, "4b5a6978" * 4
         held = redact._current_owner.get(), logging.getLogRecordFactory()
 
+        def says(secret):
+            with caplog.at_level(logging.INFO):
+                logging.getLogger("a.library").info("signed in with %s", secret)
+            assert "signed in with" in caplog.text and secret not in caplog.text
+
+        def soon(is_so):
+            until = time.monotonic() + 20
+            while not is_so():
+                assert time.monotonic() < until
+                time.sleep(0.01)
+
         def in_a_session(*steps):
             monkeypatch.setattr(
                 mcp_server.mcp, "run", lambda: [step() for step in steps],
@@ -3718,22 +3729,55 @@ class TestWhatTheSdkIsHanded:
                 lambda: remember_secret(first), mcp_server._at_work.acquire,
             )
             assert first in known_secrets()
-            with caplog.at_level(logging.INFO):
-                logging.getLogger("a.library").info("signed in with %s", first)
-            assert "signed in with" in caplog.text and first not in caplog.text
-            in_a_session(lambda: remember_secret(second))
+            says(first)
+            # The tool is done while another session is on.
+            in_a_session(
+                lambda: remember_secret(second), mcp_server._at_work.release,
+                lambda: soon(lambda: first not in known_secrets()),
+                lambda: says(second),
+            )
         finally:
-            mcp_server._at_work.release()
-
-        until = time.monotonic() + 20
-        while time.monotonic() < until and (
-            {first, second} & set(known_secrets())
-            or logging.getLogRecordFactory() is not held[1]
-        ):
-            time.sleep(0.01)
+            if mcp_server._at_work.locked():
+                mcp_server._at_work.release()
         assert not {first, second} & set(known_secrets())
         assert logging.getLogRecordFactory() is held[1]
-        assert not mcp_server._at_work.locked()
+
+    def test_a_tool_that_outlives_its_session_leaves_the_next_no_client(
+        self, monkeypatch,
+    ):
+        """Its own, signed in with the credentials of the one before."""
+        import threading
+
+        made, begun, let_go = [], threading.Event(), threading.Event()
+
+        def sign_in():
+            client = object()
+            made.append(client)
+            if len(made) == 1:
+                begun.set()
+                let_go.wait(20)
+            return client
+
+        tool = threading.Thread(target=mcp_server._get_client)
+
+        def first():
+            tool.start()
+            assert begun.wait(20)
+
+        def second():
+            let_go.set()
+            tool.join(20)
+            assert mcp_server._get_client() is made[1]
+            assert mcp_server._get_client() is made[1]
+
+        monkeypatch.setenv("WORSAGA_DEMO", "1")
+        monkeypatch.setattr(mcp_server, "DemoMoodleClient", sign_in)
+        before = mcp_server._client
+        for run in (first, second):
+            monkeypatch.setattr(mcp_server.mcp, "run", run)
+            mcp_server.main()
+            assert mcp_server._client is before
+        assert len(made) == 2
 
     @pytest.mark.parametrize("protocol", ["legacy", MODERN])
     def test_a_failure_of_the_sdks_own_is_said_and_not_traced(

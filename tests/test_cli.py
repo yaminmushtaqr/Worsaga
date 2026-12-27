@@ -1852,6 +1852,7 @@ class TestCommandOutput:
 
     @pytest.mark.parametrize(("size", "shown"), [
         (2097152, "2.0 MB"), ("2097152", "2.0 MB"), (None, "slides.pdf"),
+        (["example"], "slides.pdf"),
     ])
     @patch("worsaga.cli._client")
     def test_materials_table(self, mock_client_fn, capsys, size, shown):
@@ -1875,7 +1876,10 @@ class TestCommandOutput:
         main(["materials", "1"])
         out = capsys.readouterr().out
         assert "slides.pdf" in out
-        assert shown in out
+        # The last column, or nothing after the name where there is no size.
+        assert next(
+            line for line in out.splitlines() if "slides.pdf" in line
+        ).rstrip().endswith(shown)
 
     @patch("worsaga.cli._client")
     def test_materials_with_week_filter(self, mock_client_fn, capsys):

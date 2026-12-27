@@ -310,8 +310,8 @@ class TestExtractMaterials:
 
     @pytest.mark.parametrize("size", ["42", None])
     def test_a_size_is_recorded_as_the_site_words_it(self, size):
-        """What a sync and the index hold was recorded so. Worded another
-        way, every such file would be news, and fetched again."""
+        """What a sync holds was recorded so. Worded another way, every such
+        file would be news."""
         content = {**_make_file("notes.pdf"), "filesize": size}
         [record] = extract_materials([{
             "id": 1, "name": "Week 1", "section": 1, "modules": [

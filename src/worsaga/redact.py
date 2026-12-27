@@ -400,7 +400,7 @@ class SecretOwner:
         self._parent = _current_owner.get()
         self._armed: set[str] = set()
         self._open = True
-        self._token = _current_owner.set(self)
+        _current_owner.set(self)
 
     def release(self) -> None:
         """Give back every secret this owner holds; end it in this context."""
@@ -425,16 +425,13 @@ class SecretOwner:
         # Only while this context names this owner: one released before an
         # owner opened inside it must leave that one in charge here, or
         # what is registered next would be credited to no owner at all.
-        if _current_owner.get() is not self:
-            return
-        try:
-            _current_owner.reset(self._token)
-        except ValueError:
-            # Released from a context other than the one that opened it.
-            # That context still names this owner, which is harmless: a
-            # released owner is passed over, and what it would have been
-            # credited with goes to the owners around it, or is kept.
-            pass
+        #
+        # A context copied from this one goes on naming it. Once it is
+        # released that is harmless: a released owner is passed over, and
+        # what it would have been credited with goes to the owners around
+        # it, or is kept.
+        if _current_owner.get() is self:
+            _current_owner.set(self._parent)
 
     def __enter__(self) -> SecretOwner:
         return self

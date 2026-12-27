@@ -2903,7 +2903,8 @@ class TestACourseArgumentAsAHostSendsIt:
                 server, "extract_material",
                 {"course_id": "ECON101", "week": "3", "index": 0},
             )
-        assert received.structuredContent[name] == expected
+            [listed, *_] = server.get_week_materials("ECON101", "3")
+        assert received.structuredContent[name] == listed[name] == expected
         assert received.structuredContent["pages"]
         sent = sum(len(block.text) for block in received.content)
         assert sent <= server.MAX_EXTRACT_RESPONSE_CHARS

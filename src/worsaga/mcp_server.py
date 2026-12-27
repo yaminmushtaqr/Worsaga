@@ -408,6 +408,9 @@ mcp = _new_server("worsaga")
 # credentials (e.g. for tests or tooling introspection).
 _client: MoodleClient | None = None
 
+#: Whose client that is. Another one for each session (:func:`main`).
+_session = object()
+
 
 #: What a tool says when the credentials file is there and cannot be
 #: read. Fixed wording: the operating system's own names the file.
@@ -421,11 +424,12 @@ _CREDENTIALS_UNREADABLE = (
 
 def _get_client() -> MoodleClient:
     global _client
-    if _client is None:
+    client, session = _client, _session
+    if client is None:
         if demo_mode_enabled():
             # WORSAGA_DEMO=1: serve built-in fake data with no
             # credentials and no network access.
-            _client = DemoMoodleClient()
+            client = DemoMoodleClient()
         else:
             try:
                 config = MoodleConfig.load()
@@ -445,8 +449,11 @@ def _get_client() -> MoodleClient:
                 if shown == message:
                     raise
                 raise ValueError(shown) from None
-            _client = MoodleClient(config)
-    return _client
+            client = MoodleClient(config)
+        if session is _session:
+            # Not for the session after, where a tool has outlived its own.
+            _client = client
+    return client
 
 
 def _config_locations() -> list[tuple[str, str]]:
@@ -2297,9 +2304,14 @@ def get_week_materials(
             week_not_found_message(week, course_label(client, resolved)),
             section_names(sections),
         )
-    return strip_file_urls(
-        get_section_materials(sections, resolved, week, base_url=client.base_url)
-    )
+    return [
+        {**material, "file_size": as_int(material["file_size"], 0)}
+        for material in strip_file_urls(
+            get_section_materials(
+                sections, resolved, week, base_url=client.base_url,
+            ),
+        )
+    ]
 
 
 @tool(
@@ -3970,7 +3982,7 @@ def main() -> None:
     redactor has not seen. A Ctrl-C is still an interrupt and an exit
     still an exit with its status.
     """
-    global _client, _served_spellings
+    global _client, _served_spellings, _session
     secrets = own_secrets()
     # Where the stores are is worked out once, quietly, before anything
     # is logged: what Worsaga's modules log names no place on this
@@ -3987,6 +3999,7 @@ def main() -> None:
     original_stderr = sys.stderr
     wrapper = None
     held_before, _client = _client, None
+    session_before, _session = _session, object()
     ending: BaseException | None = None
     try:
         try:
@@ -4035,7 +4048,7 @@ def main() -> None:
             try:
                 if wrapper is not None and sys.stderr is wrapper:
                     sys.stderr = original_stderr
-                _client = held_before
+                _client, _session = held_before, session_before
             finally:
                 try:
                     try:
@@ -4048,7 +4061,8 @@ def main() -> None:
                     if idle:
                         secrets.release()
                     else:
-                        # Kept for a tool that is still at it, and no longer.
+                        # Kept for a tool that is still at it, and no longer;
+                        # or for good, if no thread is to be had.
                         secrets.step_down()
                         with contextlib.suppress(RuntimeError):
                             threading.Thread(
