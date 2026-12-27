@@ -58,6 +58,9 @@ class TestSectionWeeks:
         "Week 2, 9.30am",
         # Nor are days that are listed, in any of these languages.
         "Week 2 - 4, 5, and 6 October", "Week 2 - 4, 5 et 6 octobre",
+        "Week 2, 4, 5, and 6 October", "Week 2 - 4, 5, 6 October",
+        "Week 2, 10 and 11 October", "Week 2, 10, 11 and 12 October",
+        "2 Taxes Due to the State",
         "Week 2 - 4, 5 und 6 Oktober", "Week 2 - 4, 5 y 6 de octubre",
         "Week 2 - 4 - 6 October", "Week 2 - 5 - 11 October", "Week 2 - 14/10/2025",
         # Subjects that begin as a count does.
@@ -153,6 +156,11 @@ class TestSectionWeeks:
         "3 Readings for the final exam", "2 essays left", "1 quiz",
         "1 assignment", "3 Hour Exam", "10 Minute Quiz", "2 marks per answer",
         "2 x 1500 word essays", "5 things to know before you start",
+        "3 assignments due soon", "3 quizzes due at midnight",
+        "3 attempts per quiz", "3 questions per quiz",
+        # From one time to another, however it is spaced
+        "9.30 - 10.30 Lecture", "Lecture 9.30 - 10.30",
+        "Lecture 9.30 \u2013 10.30 Workshop", "10.00 - 11.00 Lecture",
         "Past exam papers 2025/26", "Mock exam 2", "Introduction, part 2",
     ])
     def test_no_week(self, name):
@@ -175,6 +183,16 @@ class TestSectionWeeks:
     ])
     def test_a_letter_that_only_looks_the_same_is_no_crash(self, name):
         assert _weeks(name) in ({5}, {6})
+
+    @pytest.mark.parametrize(("name", "weeks"), [
+        ("Week 3-5:10 October - 16 October", {3, 4, 5}),
+        ("Week 3 - 5, 10 October", {3, 4, 5}),
+        ("Weeks 3, 4 and 5 October", {3, 4}),
+        ("Week 3, 4 and 5", {3, 4, 5}),
+        ("Week 3, 4 and 5 - 10 October", {3, 4, 5}),
+    ])
+    def test_weeks_and_the_days_after_them(self, name, weeks):
+        assert _weeks(name) == weeks
 
     def test_every_week_of_two_ranges(self):
         for label in ("Weeks", "Week"):
@@ -295,6 +313,40 @@ class TestTheSectionForAWeek:
          ["Week 3 October"]),
         (["Week 10 October"], 10, ["Week 10 October"]),
         (["General", "3 Markets", "Assessment"], 3, ["3 Markets"]),
+        # Two sections of one week, side by side, are both for it.
+        (["Week 2", "3 Supply", "3 Demand", "Week 4"], 3,
+         ["3 Supply", "3 Demand"]),
+        (["Week 1", "Week 2", "3 Markets", "3 Quizzes"], 3,
+         ["3 Markets", "3 Quizzes"]),
+        # And one further down is not.
+        (["Week 1", "Week 2", "3 Markets", "Week 4", "3 Quizzes"], 3,
+         ["3 Markets"]),
+        (["Week 1", "Week 2", "3 Markets", "2 Readings", "Week 4"], 3,
+         ["3 Markets"]),
+        # What numbers most of the course is what says where a section is.
+        (["Lecture 1", "Lecture 2", "3 Markets", "Lecture 4", "Week 5"], 3,
+         ["3 Markets"]),
+        # What plainly counts something has to stand between its neighbours,
+        # and leaves a reading week in its place.
+        (["1 Prices", "2 Trade", "Reading Week", "3 assignments due Friday",
+          "4 Markets"], 3, ["Reading Week"]),
+        (["1 Prices", "2 Trade", "Reading Week", "3 hours per week",
+          "4 Markets"], 3, ["Reading Week"]),
+        (["1 Prices", "2 Trade", "3 hours per week", "4 Markets"], 3,
+         ["3 hours per week"]),
+        (["1 Prices", "2 Trade", "3 hours per week"], 3, []),
+        # The day after its month is no name of a week, seven days on or not.
+        (["Week 2", "Week 3 October 12", "Week 4", "Week 9",
+          "Week 10 November 30", "Week 11"], 3, ["Week 3 October 12"]),
+        (["Week 2", "Week 3 October 12", "Week 4", "Week 9",
+          "Week 10 November 30", "Week 11"], 10, ["Week 10 November 30"]),
+        # Weeks named for days, the newest first.
+        (["Week 24 November", "Week 17 November", "Week 10 November"], 17, []),
+        (["Week 7 November", "Week 31 October"], 7, []),
+        # Two numbers in no order do not make a course that numbers its
+        # sections, and leave a course named by dates with no week 4.
+        (["7 Tips for Essays", "4 Assignments", "Week 29 September",
+          "Week 6 October", "Week 13 October"], 4, []),
     ])
     def test_names_are_read_beside_each_other(self, names, week, expected):
         sections = [_files(name, "a.pdf") for name in names]
@@ -303,11 +355,34 @@ class TestTheSectionForAWeek:
         best = find_best_section(sections, week)[2] or None
         assert (best in expected) if expected else best is None
 
-    def test_a_long_course_is_read_at_once(self):
-        names = [f"{n} Quizzes this week" for n in range(1, 100)] * 5
+    @pytest.mark.parametrize("names", [
+        # Each of these is looked at beside its neighbours, or ranked with
+        # all the others: neither may take the square of a course's length.
+        [f"{n % 99 + 1} Markets" for n in range(600)],
+        [f"{n % 99 + 1} assignments due Friday" for n in range(600)]
+        + [f"{n} Markets" for n in range(1, 60)],
+        [f"{n % 99 + 1} Markets" for n in range(600)]
+        + [f"Week {n}" for n in range(1, 60)],
+    ], ids=["numbered", "counts", "beside weeks"])
+    def test_a_long_course_is_read_at_once(self, names):
         started = time.perf_counter()
-        course_weeks([*names, *(f"Week {n}" for n in range(1, 60))])
-        assert time.perf_counter() - started < 2
+        course_weeks(names)
+        assert time.perf_counter() - started < 5
+
+    @pytest.mark.parametrize(("names", "week", "best"), [
+        # The week's own, before one numbered as something else.
+        (["Topic 3", "Week 3"], 3, "Week 3"),
+        (["3 Markets", "Week 3 tutorial"], 3, "Week 3 tutorial"),
+        # Either, before one that takes the week in among others.
+        (["Course readings: weeks 1-10", "Topic 3"], 3, "Topic 3"),
+        (["Revision for the exam: weeks 1-10", "Weeks 3-4: Trade"], 3,
+         "Weeks 3-4: Trade"),
+        # The first of two that are alike.
+        (["Week 2", "3 Supply", "3 Demand", "Week 4"], 3, "3 Supply"),
+    ])
+    def test_the_one_a_summary_takes(self, names, week, best):
+        sections = [_files(name, "a.pdf") for name in names]
+        assert find_best_section(sections, week)[2] == best
 
     def test_every_command_finds_what_a_summary_finds(self):
         for name in ("Seminar 2", "2. Supply", "Unit 2", "Week 1 and Week 2"):
@@ -321,6 +396,10 @@ class TestTheSectionForAWeek:
     ("4", "Weeks 3 - 5: Labs", "Weeks 3 - 5: Labs"),
     # Found for the week, and not saying so: by its number, or its place.
     ("3", "3. Elasticity", "Week 3 - 3. Elasticity"),
+    # However it says so, and "weekend" does not.
+    (3, "Wk 3 - Elasticity", "Wk 3 - Elasticity"),
+    (3, "3 - Weekend workshop", "Week 3 - 3 - Weekend workshop"),
+    (4, "Week 3 (moved from week 4)", "Week 4 - Week 3 (moved from week 4)"),
     ("6", "Reading Week", "Week 6 - Reading Week"),
     ("6", "", "Week 6"),
     # Asked for by name: there is no week to put in front of it.

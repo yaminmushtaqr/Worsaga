@@ -91,11 +91,19 @@ _LISTED_DAYS = (
 )
 _NUMERIC_DATE = r"\d{1,2}(?:\.\d{1,2}\.|/\d{1,2}/|-\d{1,2}-)\d{2,4}\b"
 
+#: "10:00", and not the colon of "Week 3:10 October - 16 October".
+_HOUR_AND_MINUTES = (
+    rf"\d{{1,2}}:(?!(?:0?[1-9]|[12]\d|3[01]){_ORDINAL}?\s+(?:{_MONTHS})\b"
+    rf"(?!\s+\d{{1,2}}{_ORDINAL}?\b))[0-5]\d(?!\d)"
+)
+
 #: A time of day: "9am", "9.30 pm", "3 o'clock", "10:00", "10.00".
 _CLOCK = r"\d{1,2}(?:[:.][0-5]\d)?"
 _HALF_OF_THE_DAY = r"\s*(?:[ap]\.?m\b|o['\u2019]?\s?clock\b)"
 _TIME = (
-    rf"(?:{_CLOCK}{_HALF_OF_THE_DAY}|\d{{1,2}}:[0-5]\d(?!\d)|\d{{1,2}}\.00\b)"
+    rf"(?:{_CLOCK}{_HALF_OF_THE_DAY}|{_HOUR_AND_MINUTES}|\d{{1,2}}\.00\b"
+    # From one to another, with the minutes of both: however it is spaced.
+    rf"|\d{{1,2}}(?:\.(?:15|30|45)|:[0-5]\d)\s*{_DASH}\s*\d{{1,2}}[.:][0-5]\d\b)"
 )
 
 
@@ -288,11 +296,6 @@ _TWO_DAYS_RE = re.compile(
     r"(\d{1,2})\.(\d{1,2})\.?\s*[-\u2013\u2014]\s*(\d{1,2})\.(\d{1,2})\b",
 )
 
-#: "10:00", and not "Week 3:10 October - 16 October".
-_HOUR_AND_MINUTES = (
-    rf"\d{{1,2}}:(?!(?:0?[1-9]|[12]\d|3[01]){_ORDINAL}?\s+(?:{_MONTHS})\b"
-    rf"(?!\s+\d{{1,2}}{_ORDINAL}?\b))\d{{2}}(?!\d)"
-)
 _DAYS_AFTER_A_LABEL = (
     rf"{_NUMERIC_DATE}|{_DAY}(?:{_DASH}|{_TO_A_DAY}){_DAY}{_OF_A_MONTH}"
 )
@@ -308,14 +311,30 @@ _DATE_AFTER_WEEK_RE = re.compile(
 #: "Seminar 2-4pm", "Lecture 9.30am". Not "Lecture 2 - 4pm", which numbers
 #: the lecture first.
 _DATE_AFTER_LABEL_RE = re.compile(
-    rf"{_HOUR_AND_MINUTES}|{_DAYS_AFTER_A_LABEL}|{_CLOCK}{_HALF_OF_THE_DAY}"
-    rf"|\d{{1,2}}\.00\b|{_from_one_to_another(_CLOSE_UNTIL)}",
+    rf"{_TIME}|{_DAYS_AFTER_A_LABEL}|{_from_one_to_another(_CLOSE_UNTIL)}",
     re.IGNORECASE,
 )
 
 #: What a list of weeks stops at: "Weeks 3 - 14 October".
 _DATE_OR_TIME_RE = re.compile(_DATE_OR_TIME, re.IGNORECASE)
 _DATE_OR_TIME_BY_ITSELF_RE = re.compile(_DATE_OR_TIME_BY_ITSELF, re.IGNORECASE)
+_DAYS_AND_COMMAS_RE = re.compile(
+    rf"{_DAY}(?:\s*,\s*{_DAY}){{2,}}{_OF_A_MONTH}", re.IGNORECASE,
+)
+
+
+def _is_a_date_or_time(name: str, at: int) -> bool:
+    """Whether what stands at *at*, where a title may begin, is one whole.
+
+    "4, 5, 6 October" as well, being three days in a row. "5, 10 October"
+    may be a week and a day.
+    """
+    if _DATE_OR_TIME_BY_ITSELF_RE.match(name, at):
+        return True
+    found = _DAYS_AND_COMMAS_RE.match(name, at)
+    days = [int(day) for day in re.findall(r"\d+", found.group())] if found else []
+    return bool(days) and all(b - a == 1 for a, b in zip(days, days[1:]))
+
 
 # ── Counts ───────────────────────────────────────────────────────
 
@@ -334,22 +353,26 @@ _OCCASION = (
 
 #: What a number at the head of a name counts, rather than numbers, with
 #: what follows saying so: "3 projects due", "2 problem sets left this week".
-#: Not "3 Moving Left and Right" or "3 Resources Available to Firms".
+#: Not "3 Moving Left and Right", "3 Resources Available to Firms" or "3
+#: Taxes Due to the State".
 _WAITING_RE = re.compile(
     r"(?:[^\W\d_]+\s+){0,3}?(?P<things>[^\W\d_]+)\s+(?:(?:is|are)\s+)?"
     r"(?:(?:over)?due|remaining|available|left)\b"
     r"(?=\W*$|\s*[,.:;()\u2013\u2014-]"
-    rf"|\s+(?:(?:on|by|in|at|before|until)\s+)?{_OCCASION})",
+    rf"|\s+(?:(?:on|by|in|at|before|until|after)\s+)?(?:{_OCCASION}"
+    r"|(?:soon|now|later|tonight|midnight|noon|midday)\b))",
     re.IGNORECASE,
 )
 #: "1 point per question", and not "3 GDP per capita".
 _PER_RE = re.compile(
     r"(?P<things>(?:point|mark|question|credit|hour|minute|page|word|essay|quiz"
     r"|test|class|lecture|seminar|session|reading|article|exercise|problem"
-    r"|assignment|slide)(?:z?es|s)?)\s+per\s+"
-    r"(?:question|answer|week|day|hour|term|semester|class|lecture|seminar"
-    r"|session|topic|module|section|part|chapter|page|slide|essay|exam"
-    r"|assignment|person|student|group)\b",
+    r"|assignment|slide|attempt|submission|post|video|chapter|task|file)"
+    r"(?:z?es|s)?)\s+per\s+"
+    r"(?:question|answer|week|day|hour|minute|month|term|semester|year|class"
+    r"|lecture|seminar|session|topic|module|section|part|chapter|page|slide"
+    r"|essay|exam|test|quiz|problem|exercise|reading|article|project|attempt"
+    r"|submission|assignment|person|student|group)\b",
     re.IGNORECASE,
 )
 #: A measure: "3 hour exam", "2 x 1500 words", "10 Minute Quiz".
@@ -377,14 +400,16 @@ _COUNT_GOES_ON_IN_LOWER_CASE_RE = re.compile(
 )
 
 
-def _is_a_count(number: int, rest: str) -> bool:
+def _is_a_count(number: int, rest: str) -> str | None:
     """Whether *number* counts what *rest* of the name says after it.
 
-    Only where the words say so plainly: a topic taken for a count is a
-    week nobody can find.
+    Only where the words say so: a topic taken for a count is a week nobody
+    can find. "plainly" for a deadline, a rate or a measure, and "likely"
+    for a thing a course has several of, which the course may still have
+    given that number.
     """
     if _MEASURE_RE.match(rest):
-        return True
+        return "plainly"
     for pattern in (_WAITING_RE, _PER_RE, _COUNTED_RE):
         found = pattern.match(rest)
         if found is None or not (
@@ -393,13 +418,13 @@ def _is_a_count(number: int, rest: str) -> bool:
             # One of something, or several of it.
             continue
         if pattern is not _COUNTED_RE:
-            return True
+            return "plainly"
         after = rest[found.end():]
-        return _COUNT_GOES_ON_RE.match(after) is not None or (
-            rest[0].islower()
-            and _COUNT_GOES_ON_IN_LOWER_CASE_RE.match(after) is not None
-        )
-    return False
+        if _COUNT_GOES_ON_RE.match(after) or (
+            rest[0].islower() and _COUNT_GOES_ON_IN_LOWER_CASE_RE.match(after)
+        ):
+            return "likely"
+    return None
 
 
 #: A section numbered at the head of its name: "7. Topic", "7 - Topic", "7
@@ -425,7 +450,10 @@ class SectionWeeks(NamedTuple):
 
 
 #: A day and its month right after "week", which the week may be named for.
-_DAY_AND_MONTH_RE = re.compile(rf"{_DAY}{_OF_A_MONTH}", re.IGNORECASE)
+#: Not "Week 3 October 12", which gives the day after the month.
+_DAY_AND_MONTH_RE = re.compile(
+    rf"{_DAY}{_OF_A_MONTH}(?!\s+\d{{1,2}}{_ORDINAL}?\b)", re.IGNORECASE,
+)
 
 #: Three or more after the singular, set out as a list.
 _LIST_GOES_ON_RE = re.compile(
@@ -457,8 +485,8 @@ def _numbers_after(name: str, label: _Label, found: re.Match[str]) -> list[int]:
     more = onward.match(name, found.end())
     # "Weeks" is of more than one, so what comes first after it belongs to
     # it however it is joined. From there on a comma may begin the title.
-    expected = onward is label.onward_plural
-    if expected:
+    expected = found["label"].lower() not in label.singular
+    if onward is label.onward_plural:
         onward = label.onward_list
     ranged = False
     while more is not None:
@@ -466,10 +494,13 @@ def _numbers_after(name: str, label: _Label, found: re.Match[str]) -> list[int]:
         between = _RANGE_JOIN_RE.fullmatch(
             (more["join"] or more["join2"]).strip(),
         ) is not None
-        not_a_week = _DATE_OR_TIME_RE if (
-            expected or _MAY_SET_OFF_RE.fullmatch(more["join"] or "") is None
-        ) else _DATE_OR_TIME_BY_ITSELF_RE
-        if (ranged and between) or not_a_week.match(name, more.start(which)):
+        at = more.start(which)
+        if (
+            (ranged and between) or _DATE_OR_TIME_RE.match(name, at)
+            or not expected
+            and _MAY_SET_OFF_RE.fullmatch(more["join"] or "") is not None
+            and _is_a_date_or_time(name, at)
+        ):
             # The end of a range opens no other, and a date is no part of it.
             break
         expected = False
@@ -554,6 +585,8 @@ class _Reading(NamedTuple):
     bare: int | None = None
     #: Whether that would be a date: "5 March on Rome".
     dated: bool = False
+    #: Whether it plainly counts something: "3 assignments due Friday".
+    counted: bool = False
     #: The day, in "Week 10 October".
     day: int | None = None
 
@@ -591,10 +624,11 @@ def _read(name: str) -> _Reading:
         # Of one day only: "5 to 11 March" numbers nothing.
         one_day = rest and _DAY_AND_MONTH_RE.match(name)
         return _Reading(None, bare=number if one_day else None, dated=True)
-    weeks = SectionWeeks(frozenset({number}), _LEADING_SCORE, False)
-    if rest and _is_a_count(number, rest):
-        weeks = None
-    return _Reading(weeks, bare=number if rest else None)
+    counts = _is_a_count(number, rest) if rest else None
+    return _Reading(
+        None if counts else SectionWeeks(frozenset({number}), _LEADING_SCORE, False),
+        bare=number if rest else None, counted=counts == "plainly",
+    )
 
 
 def section_weeks(name: str) -> SectionWeeks | None:
@@ -635,9 +669,14 @@ class _Neighbours(NamedTuple):
 
 def _neighbours(
     names: Sequence[str], places: Sequence[frozenset[int]], at: int,
+    alike: Sequence[int] = (),
 ) -> _Neighbours:
-    before = next((i for i in range(at - 1, -1, -1) if places[i]), None)
-    after = next((i for i in range(at + 1, len(places)) if places[i]), None)
+    """Return what stands around the section at *at*, passing over *alike*."""
+    def numbered(i: int) -> bool:
+        return bool(places[i]) and i not in alike
+
+    before = next((i for i in range(at - 1, -1, -1) if numbered(i)), None)
+    after = next((i for i in range(at + 1, len(places)) if numbered(i)), None)
     return _Neighbours(
         None if before is None else max(places[before]),
         None if after is None else min(places[after]),
@@ -648,12 +687,12 @@ def _neighbours(
     )
 
 
-def _rising(numbers: Sequence[int | None]) -> list[int]:
-    """Return where the numbers of a longest rising run stand.
+def _rising(numbers: Sequence[int | None]) -> tuple[int, list[int]]:
+    """Return how long the longest rising run is, and where its numbers stand.
 
     Down a page, that is how a course is numbered, and a number out of its
-    turn is something else: the last of 1, 2, 3, 4, 2. Every place that is
-    in some run as long as any, so of two alike side by side, both.
+    turn is something else: the last of 1, 2, 3, 4, 2. The places are all
+    those in some run as long as any, so of two alike side by side, both.
     """
     at = [i for i, number in enumerate(numbers) if number is not None]
     ending, starting = {}, {}
@@ -666,19 +705,18 @@ def _rising(numbers: Sequence[int | None]) -> list[int]:
             (starting[k] for k in at if k > i and numbers[k] > numbers[i]), default=0,
         )
     longest = max(ending.values(), default=0)
-    return [i for i in at if ending[i] + starting[i] - 1 == longest]
+    return longest, [i for i in at if ending[i] + starting[i] - 1 == longest]
 
 
 def _named_for_days(read: Sequence[_Reading]) -> bool:
     """Whether "Week 10 October" is the week of the 10th in this course.
 
-    It is where another one is seven days later.
+    It is where the next one is seven days later, or earlier in a course
+    with the newest first.
     """
     days = [one.day for one in read if one.day is not None]
-    steps = [later - day for day, later in zip(days, days[1:])]
-    return 1 not in steps and any(
-        step == 7 or -24 <= step <= -21 for step in steps
-    )
+    steps = {abs(later - day) for day, later in zip(days, days[1:])}
+    return 1 not in steps and not steps.isdisjoint({7, 21, 22, 23, 24})
 
 
 def course_weeks(names: Sequence[str]) -> list[SectionWeeks | None]:
@@ -719,23 +757,26 @@ def course_weeks(names: Sequence[str]) -> list[SectionWeeks | None]:
         # The newest first: what follows is about the usual order.
         return given
     bare = [one.bare if weeks else None for one, weeks in zip(read, given)]
-    rising = _rising(bare)
-    length = len({bare[at] for at in rising})
+    length, rising = _rising(bare)
     if length > max(1, len(in_order)):
         return _by_its_own_numbers(names, read, given, labelled, rising)
     if not in_order and not by_days:
         # Nothing to go by but the words.
         return given
+    places = list(labelled)
+    settled: dict[int, list[int]] = {}
     for at, number in enumerate(bare):
         if number is None:
             continue
-        around = _neighbours(names, labelled, at)
+        # "3 Supply" and "3 Demand" side by side are both for week 3.
+        around = _neighbours(names, places, at, settled.get(number, ()))
         if (
             around.have_room_for(number)
             and (around.next_to(number) or None not in around[:2])
             and not any(number in numbers for numbers in labelled)
         ):
-            labelled[at] = frozenset({number})
+            places[at] = frozenset({number})
+            settled.setdefault(number, []).append(at)
         else:
             given[at] = None
     return given
@@ -756,7 +797,8 @@ def _by_its_own_numbers(
             continue
         around = _neighbours(names, places, at)
         if (
-            around.have_room_for(one.bare) and around.next_to(one.bare)
+            around.have_room_for(one.bare)
+            and around.next_to(one.bare) >= (2 if one.counted else 1)
             # A date may well come last, after the sections.
             and not (one.dated and around.after is None)
             and not any(one.bare in n for n in (*places, *labelled))

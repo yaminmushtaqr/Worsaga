@@ -26,8 +26,8 @@ from worsaga.redact import cut_to_leave
 from worsaga.weeks import (
     classify_section,
     closeness,
-    names_week,
     score_section_match,
+    section_weeks,
 )
 
 
@@ -58,7 +58,8 @@ def week_heading(week: int | str, section_name: str) -> str:
         return section_name or str(week).strip()
     if not section_name:
         return f"Week {number}"
-    if "week" in section_name.lower() and names_week(section_name, number):
+    given = section_weeks(section_name)
+    if given is not None and given.weekly and number in given.numbers:
         return section_name
     return f"Week {number} - {section_name}"
 
