@@ -103,7 +103,10 @@ def _read_xml_member(zf: zipfile.ZipFile, name: str, state: dict) -> bytes:
 
 def strip_html(text: str) -> str:
     """Remove HTML tags and decode entities."""
-    text = re.sub(r"<[^>]+>", " ", text)
+    # No tag begins after the last ">", and looking for the end of one from
+    # every "<" there would take the square of their number.
+    tagged, close, rest = text.rpartition(">")
+    text = re.sub(r"<[^>]+>", " ", tagged + close) + rest
     text = _html_mod.unescape(text)
     return re.sub(r"\s+", " ", text).strip()
 
@@ -378,7 +381,7 @@ def _is_poor_bullet(line: str) -> bool:
 
     # Academic bibliography/reference entry (APA, Harvard style)
     # "Author, A. B., ... (YYYY). Title..."
-    if (re.search(r'[A-Z]\w+,\s+[A-Z]\.', line) and
+    if (re.search(r'[A-Z]\w{1,60},\s+[A-Z]\.', line) and
             re.search(r'\((?:19|20)\d{2}\w?\)', line) and
             len(re.findall(r'\b[A-Z]\.', line)) >= 2):
         return True
@@ -418,7 +421,8 @@ _ENUMERATION_RE = re.compile(
     r"\W*(?:(?:question|statement|option|answer|choice|claim|item|exercise"
     r"|problem|part|example|case|step|number|no|q|ex)\b\W*"
     r"|(?:q|ex)(?=\d|[ivx]{2}))?"
-    rf"(?:(?:\d+(?:\.\d+)*|{_NUMERAL})\W*(?:[a-z]|{_NUMERAL})?|[a-z]\d{{0,2}})\W*",
+    rf"(?:\d+(?:\.\d+)*\W*(?:[a-z]|{_NUMERAL})?|[a-z]\d{{0,2}}"
+    rf"|{_NUMERAL}(?:\s*\([a-z]\))?)\W*",
     re.IGNORECASE,
 )
 
@@ -909,7 +913,9 @@ def _entries(row: ET.Element) -> list[str] | None:
         laid_out = laid_out or len(said) > 1 and (
             len(said) > _ENTRY_MAX_PARAGRAPHS or len(entry) > _ENTRY_MAX_CHARS
         )
-        judged = judged or any(map(_is_a_verdict, [entry, *said[:1]])) or (
+        # A verdict may have a line of its own, whatever ends that.
+        first = re.split(r"[\t\n]", said[0].strip(), maxsplit=1)[0] if said else ""
+        judged = judged or any(map(_is_a_verdict, (entry, first))) or (
             _VERDICT_BESIDE_RE.fullmatch(entry) is not None
         )
         entries.append(entry)

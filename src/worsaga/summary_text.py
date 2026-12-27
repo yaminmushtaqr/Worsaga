@@ -96,7 +96,7 @@ def _looks_like_reference(line: str) -> bool:
     if not lower:
         return False
 
-    if (re.search(r'[A-Z]\w+,\s+[A-Z]\.', line) and
+    if (re.search(r'[A-Z]\w{1,60},\s+[A-Z]\.', line) and
             re.search(r'(?:\((?:19|20)\d{2}\w?\)|\b(?:19|20)\d{2}\b)', line)):
         return True
 
@@ -132,6 +132,10 @@ def _ends_mid_thought(line: str) -> bool:
         return False
     last_word = line.rstrip(".,;: ").rsplit(None, 1)[-1].lower()
     return last_word in _TRAILING_CONNECTORS
+
+
+#: How much of a sentence is looked at. A bullet is ten times shorter.
+_MAX_SENTENCE_CHARS = 2_000
 
 
 def _merge_fragments(text: str) -> list[str]:
@@ -177,8 +181,9 @@ def _merge_fragments(text: str) -> list[str]:
         else:
             final.append(line)
 
-    # Drop very short fragments (isolated labels/keywords).
-    return [line for line in final if len(line) >= 15]
+    # Drop very short fragments (isolated labels/keywords), and look at no more
+    # of a very long one: a gene in one line is no sentence.
+    return [line[:_MAX_SENTENCE_CHARS] for line in final if len(line) >= 15]
 
 
 def _deduplicate_lines(lines: list[str]) -> list[str]:

@@ -1562,24 +1562,29 @@ class TestTables:
         ("False - see chapter 2",), ("F - see chapter 2",), ("F: see chapter 2",),
         ("False because prices matter.",), ("F because prices matter",),
         ("False", "see chapter 2"), ("F", "See chapter 2"), ("Invalid", "Page 3"),
+        ("False\nSee chapter 2.",), ("False\tSee chapter 2.",),
         ("F (see chapter 2)",), ("F. See chapter 2.",),
     ])
     def test_nor_when_the_verdict_says_why(self, verdict):
         body = _table([_cell(self.CLAIM, "Explain in your own words."),
                        _cell(*verdict)])
         [row] = _lines(body)
-        assert row.startswith("| Demand always") and f"| {verdict[0]}" in row
+        assert row.startswith("| Demand always")
+        assert f"| {' '.join(verdict[0].split())}" in row
         answer = build_summary([("quiz.docx", row)])
         assert not any("always" in bullet for bullet in answer["bullets"])
 
     @pytest.mark.parametrize("cell", [
         "No Country for Old Men " + "is a film. " * 20_000 + "and",
         "False " + "." * 200_000 + "x", "1" + "!" * 200_000 + "ab",
-        "F. " + "Scott " * 40_000,
-    ], ids=["a passage", "dots", "marks", "a name"])
+        "F. " + "Scott " * 40_000, "ACGT" * 50_000,
+    ], ids=["a passage", "dots", "marks", "a name", "letters"])
     def test_a_long_cell_is_soon_told_from_a_verdict(self, cell):
+        """On either side: beside a term it is looked at as its meaning."""
+        cell = cell.strip()
         started = time.perf_counter()
-        _lines(_table([_cell(cell.strip()), _cell("5")]), aggressive=True)
+        _lines(_table([_cell(cell), _cell("5")]), aggressive=True)
+        _lines(_table([_cell("Elasticity"), _cell(cell)]), aggressive=True)
         assert time.perf_counter() - started < 5
 
     @pytest.mark.parametrize("term", [
@@ -1587,7 +1592,8 @@ class TestTables:
         "Right-wing parties", "Correct price", "Correct-price policies",
         "False positive", "True Value", "No Free Lunch theorem", "F. Fitzgerald",
         "T-bill", "Exit option", "QI", "False Positive Rate.", "T Cell Receptor.",
-        "No Free Lunch theorem.", "F (force)", "Valid argument",
+        "No Free Lunch theorem.", "F (force)", "Valid argument", "IQ", "IVF", "VC",
+        "I/O", "IT",
     ])
     def test_a_term_that_looks_a_little_like_a_number_is_one(self, term):
         meaning = "The right to buy or sell something at a price agreed on today."

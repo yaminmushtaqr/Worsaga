@@ -1,8 +1,11 @@
 """Tests for study summary generation: section scoring, fallback logic,
 deterministic bullet building, and the high-level summary builder."""
 
+import time
+
 import pytest
 
+from worsaga.extraction import strip_html
 from worsaga.sections import (
     WeekNotFoundError,
     classify_section,
@@ -1581,3 +1584,24 @@ def test_a_file_that_gave_no_text_is_named():
         )), 42, 1,
     )
     assert read["warnings"] == []
+
+
+class TestVeryLongLines:
+    """Text that is no prose: data, a sequence, what is left of a table."""
+
+    @pytest.mark.parametrize("line", [
+        "ACGT" * 30_000, "The gene " + "ACGT" * 30_000 + ", and what it does",
+        "1" * 120_000, "Quoted " + '"' * 100_000 + "x", "A" + " and" * 25_000,
+        "x " + "a." * 50_000,
+    ], ids=["a gene", "in a sentence", "digits", "quotes", "words", "dots"])
+    def test_a_line_without_an_end_does_not_hold_it_up(self, line):
+        note = "Demand falls as the price of a product rises, other things equal."
+        started = time.perf_counter()
+        bullets = build_summary([("notes.txt", f"{line}\n\n{note}")])["bullets"]
+        assert time.perf_counter() - started < 10
+        assert note in bullets
+
+    def test_nor_do_the_beginnings_of_tags(self):
+        started = time.perf_counter()
+        assert strip_html("<b>Trade</b> " + "< " * 100_000 + "x").startswith("Trade <")
+        assert time.perf_counter() - started < 10
