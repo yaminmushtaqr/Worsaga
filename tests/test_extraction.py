@@ -1267,6 +1267,158 @@ class TestPdfReadingPrintsNothing:
         assert "PyMuPDF is not installed" in warning
 
 
+def _docx(body):
+    """A Word file with *body*, WordprocessingML, as its document."""
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as zf:
+        zf.writestr("word/document.xml", (
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/'
+            f'wordprocessingml/2006/main"><w:body>{body}</w:body></w:document>'
+        ))
+    return out.getvalue()
+
+
+def _paragraph(text):
+    return f"<w:p><w:r><w:t xml:space='preserve'>{text}</w:t></w:r></w:p>"
+
+
+def _cell(*paragraphs, props=""):
+    inside = "".join(map(_paragraph, paragraphs)) or "<w:p/>"
+    return f"<w:tc>{props}{inside}</w:tc>"
+
+
+def _table(*rows):
+    return "<w:tbl><w:tblPr/>" + "".join(
+        row if isinstance(row, str) else f"<w:tr>{''.join(row)}</w:tr>"
+        for row in rows
+    ) + "</w:tbl>"
+
+
+def _lines(body, **how):
+    how.setdefault("clean", True)
+    return extract_file_text(_docx(body), "notes.docx", **how).split("\n")
+
+
+class TestTables:
+    """A cell with nothing in it is a column with nothing in it."""
+
+    ACCOUNTS = _table(
+        [_cell("Item"), _cell("2023"), _cell("2024")],
+        [_cell("Sales"), _cell(), _cell("100")],
+        [_cell("Cost"), _cell("50"), _cell()],
+    )
+
+    @pytest.mark.parametrize("clean", [True, False])
+    def test_a_figure_stays_under_its_heading(self, clean):
+        assert _lines(_paragraph("Accounts") + self.ACCOUNTS, clean=clean) == [
+            "Accounts", "| Item | 2023 | 2024 |", "| Sales |  | 100 |",
+            "| Cost | 50 |  |",
+        ]
+
+    def test_so_do_words_in_the_second_of_two_columns(self):
+        """A tab in front of them would be an indent, and be dropped."""
+        assert _lines(_table(
+            [_cell("For"), _cell("Against")], [_cell(), _cell("slow")],
+        )) == ["| For | Against |", "|  | slow |"]
+
+    def test_the_markdown_has_them_too_and_no_heading_made_of_one(self):
+        [page] = extract_file_structured(
+            _docx(self.ACCOUNTS), "notes.docx",
+        )["pages"]
+        assert page["markdown"].split("\n")[:2] == [
+            "| Item | 2023 | 2024 |", "| Sales |  | 100 |",
+        ]
+
+    def test_a_row_of_nils_says_something_and_an_empty_one_does_not(self):
+        assert _lines(_table(
+            [_cell("Tax"), _cell("5")], [_cell("-"), _cell("-")],
+            [_cell(), _cell()], [_cell("Net"), _cell("7")],
+        )) == ["| Tax | 5 |", "| - | - |", "| Net | 7 |"]
+
+    def test_merged_cells_and_rows_that_start_late(self):
+        spans = '<w:tcPr><w:gridSpan w:val="{}"/></w:tcPr>'
+        assert _lines(_table(
+            [_cell(), _cell("2024", "GBP m", props=spans.format(2)), _cell("Change")],
+            '<w:tr><w:trPr><w:gridBefore w:val="2"/></w:trPr>'
+            + _cell("North") + _cell("5") + "</w:tr>",
+            [_cell("Total", props=spans.format("x")), _cell("9")],
+        )) == [
+            "|  | 2024 GBP m |  | Change |", "|  |  | North | 5 |", "| Total | 9 |",
+        ]
+        # No number a file gives makes a line without end.
+        [line] = _lines(_table([
+            _cell("a", props=spans.format("9" * 30)), _cell("b"),
+        ]))
+        assert line.count("|") < 70
+
+    def test_rows_and_cells_inside_other_markup(self):
+        held = "<w:sdt><w:sdtPr/><w:sdtContent>{}</w:sdtContent></w:sdt>"
+        row = f"<w:tr>{held.format(_cell('Rate'))}{_cell()}{_cell('5%')}</w:tr>"
+        assert _lines(_table(
+            [_cell("Item"), _cell("Old"), _cell("New")], held.format(row),
+            "<w:tr><w:trPr><w:del/></w:trPr>" + _cell("Gone") + _cell("7%") + "</w:tr>",
+        )) == ["| Item | Old | New |", "| Rate |  | 5% |"]
+
+    def test_what_only_lays_out_the_page_reads_as_before(self):
+        passage = [f"Paragraph {n} of the left-hand column." for n in range(5)]
+        for body, expected in (
+            # A box, however many paragraphs are in it.
+            (_table([_cell("Bring a pen.", "And a ruler.")]),
+             ["Bring a pen.", "And a ruler."]),
+            # One column of text beside an empty one.
+            (_table([_cell(), _cell("Trade")], [_cell(), _cell("Growth")]),
+             ["Trade", "Growth"]),
+            # Whole passages side by side.
+            (_table([_cell(*passage), _cell("On the right.")]),
+             [*passage, "On the right."]),
+        ):
+            assert _lines(body) == expected
+
+    def test_a_table_in_a_table(self):
+        inner = "<w:tc>" + _table(
+            [_cell("a"), _cell("b")], [_cell(), _cell("d")],
+        ) + _paragraph("after it") + "</w:tc>"
+        assert _lines(_table(
+            f"<w:tr>{_cell('Outside')}{inner}</w:tr>", [_cell("x"), _cell("y")],
+        )) == ["Outside", "| a | b |", "|  | d |", "after it", "| x | y |"]
+        deep = _paragraph("deepest")
+        for _ in range(1200):
+            deep = _table(f"<w:tr>{_cell('a')}<w:tc>{deep}</w:tc></w:tr>")
+        assert _lines(deep)[-1] == "| a | deepest |"
+
+    def test_an_entry_is_never_taken_for_two(self):
+        assert _lines(_table(
+            [_cell("P(A | B)"), _cell("0.3")], [_cell("one\ttwo"), _cell("4")],
+        )) == ["| P(A|B) | 0.3 |", "| one two | 4 |"]
+
+    def test_a_summary_may_still_pick_a_definition(self):
+        meaning = "Elasticity measures how far demand moves when the price changes."
+        body = _table([_cell("Elasticity"), _cell(meaning)], [_cell("5"), _cell("7")])
+        assert meaning in _lines(body, aggressive=True)
+        assert not any("|" in line for line in _lines(body, aggressive=True))
+
+    def test_a_slides_table_is_read_the_same_way(self):
+        def cell(text, props=""):
+            run = f"<a:r><a:t>{text}</a:t></a:r>" if text else ""
+            return f"<a:tc {props}><a:txBody><a:p>{run}</a:p></a:txBody></a:tc>"
+
+        rows = "".join(f"<a:tr>{''.join(row)}</a:tr>" for row in (
+            [cell("Item"), cell("2023"), cell("2024")],
+            [cell("Sales"), cell(""), cell("100")],
+        ))
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w") as zf:
+            zf.writestr("ppt/slides/slide1.xml", (
+                '<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/'
+                '2006/main" xmlns:p="http://schemas.openxmlformats.org/'
+                'presentationml/2006/main"><p:graphicFrame>'
+                f"<a:tbl>{rows}</a:tbl></p:graphicFrame></p:sld>"
+            ))
+        assert extract_file_text(out.getvalue(), "deck.pptx", clean=True) == (
+            "| Item | 2023 | 2024 |\n| Sales |  | 100 |"
+        )
+
+
 class TestPdfPageCap:
     def test_pdf_extraction_stops_at_max_pages(self):
         _needs_pymupdf()

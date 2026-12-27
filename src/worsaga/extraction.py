@@ -41,7 +41,9 @@ MAX_PDF_PAGES = 150  # pages beyond this are not extracted
 #: Which reading of a file this is. Raised when the same bytes come to give
 #: different text in a way worth fetching an indexed file again for. 2: the
 #: cleaning stopped removing figures, short words, table rows and repeated
-#: lines, and Word's tabs, minus signs and equations are read.
+#: lines, and Word's tabs, minus signs and equations are read. Not raised
+#: for the rows of tables, whose words were all there before: only a search
+#: reads the index, and it finds the same.
 TEXT_VERSION = 2
 
 # Supported extensions in download priority order (lower = preferred).
@@ -157,9 +159,8 @@ _CLOSING_RE = re.compile(
 
 def _says_nothing(line: str) -> bool:
     """Whether a stripped, non-empty *line* carries no content at all."""
-    # The cells of a table's row are set apart by tabs, and dashes in them
-    # say nil.
-    cells = "\t" in line
+    # The cells of a table's row are set apart, and dashes in them say nil.
+    cells = "\t" in line or _ROW_RE.fullmatch(line) is not None
     if line in _LONE_BULLETS or (
         not cells and _DECORATION_RE.fullmatch(line)
     ):
@@ -422,6 +423,13 @@ def clean_text(
     :func:`worsaga.redact.fit_to_leave` gives.
     """
     lines = [_trimmed(line) for line in fit_to_leave(text).split("\n")]
+    if aggressive:
+        # A definition in a table may make a bullet, and its row does not.
+        lines = [
+            entry for line in lines for entry in (
+                line[2:-2].split(" | ") if _ROW_RE.fullmatch(line) else [line]
+            )
+        ]
 
     freq: dict[str, int] = {}
     if aggressive:
@@ -736,6 +744,22 @@ _WINGDINGS = {
     0xFB: "\u2717", 0xFC: "\u2713", 0xFD: "\u2612", 0xFE: "\u2611",
 }
 
+_TABLES = frozenset({f"{_WML_NS}tbl", f"{_DML_NS}tbl"})
+_ROWS = frozenset({f"{_WML_NS}tr", f"{_DML_NS}tr"})
+_CELLS = frozenset({f"{_WML_NS}tc", f"{_DML_NS}tc"})
+
+#: What one entry of a table holds at most, where it is of more than one
+#: paragraph: "2024" over "GBP m". A cell with more in it is a piece of the
+#: page, laid out with a table.
+_ENTRY_MAX_PARAGRAPHS = 3
+_ENTRY_MAX_CHARS = 100
+
+#: As many columns as Word lets a table have.
+_MAX_COLUMNS = 63
+
+#: A row of a table as it is written on a line: "| Sales |  | 100 |".
+_ROW_RE = re.compile(r"\| .*? \|")
+
 #: How deep a paragraph's markup is followed before the rest of it is read
 #: as plain runs. Real documents nest a couple of dozen elements.
 _MAX_INLINE_DEPTH = 80
@@ -745,20 +769,100 @@ def _office_paragraphs(root: ET.Element) -> list[str]:
     """Return the text of each non-empty paragraph under *root*, in order.
 
     A paragraph inside another one (a text box) is a paragraph of its own
-    and not part of the one it is anchored in.
+    and not part of the one it is anchored in. A row of a table is one line
+    (:func:`_rows`).
     """
     found: list[str] = []
-    waiting = [root]
+    waiting: list[ET.Element | str] = [root]
     while waiting:
         element = waiting.pop()
+        if isinstance(element, str):
+            found.append(element)
+            continue
         if element.tag in _NOT_TEXT or _is_deleted_cell(element):
             continue
+        if element.tag in _TABLES:
+            rows = _rows(element)
+            if rows is not None:
+                waiting.extend(reversed(rows))
+                continue
         if element.tag in _PARAGRAPHS:
             text = _settled("".join(_inline(child) for child in element))
             if text:
                 found.append(text)
         waiting.extend(reversed(element))
     return found
+
+
+def _rows(table: ET.Element) -> list[ET.Element | str] | None:
+    """Return a table's rows as lines, or None for one that is only layout.
+
+    With each cell a line of its own, one with nothing in it left no trace,
+    and the figure after it stood under the heading of another column. So a
+    row is written "| Sales |  | 100 |", as Markdown writes one: tabs would
+    not do, because one tab in front of words is an indent
+    (:func:`_trimmed`).
+
+    A table none of whose rows says two things is a box, or a way to place
+    text on the page. So is a row with whole passages in it, or a table: it
+    comes back as the element it is, for its paragraphs to be read.
+    """
+    rows = [(row, _entries(row)) for row in _parts(table, _ROWS)]
+    if not any(entries and len(list(filter(None, entries))) > 1 for _, entries in rows):
+        return None
+    return [
+        row if entries is None else f"| {' | '.join(entries)} |"
+        for row, entries in rows if entries is None or any(entries)
+    ]
+
+
+def _parts(element: ET.Element, wanted: frozenset[str]) -> list[ET.Element]:
+    """Return the rows of a table, or the cells of a row, in order.
+
+    Through whatever stands around them, a content control for one, and
+    not from a table inside a cell.
+    """
+    found: list[ET.Element] = []
+    waiting = list(reversed(element))
+    while waiting:
+        inner = waiting.pop()
+        if inner.tag in _NOT_TEXT or _is_deleted_cell(inner):
+            continue
+        if inner.tag in wanted:
+            found.append(inner)
+        elif inner.tag not in _TABLES:
+            waiting.extend(reversed(inner))
+    return found
+
+
+def _entries(row: ET.Element) -> list[str] | None:
+    """Return what each column of a table's row says, or None for layout.
+
+    A cell that spans columns has its words in the first of them.
+    """
+    entries = [""] * _columns(row, "trPr", "gridBefore", 0)
+    for cell in _parts(row, _CELLS):
+        if any(next(cell.iter(table), None) is not None for table in _TABLES):
+            return None
+        said = _office_paragraphs(cell)
+        # Nothing but the row itself sets " | " between two words.
+        entry = re.sub(r"\s*\|\s*", "|", " ".join(" ".join(said).split()))
+        if len(said) > 1 and (
+            len(said) > _ENTRY_MAX_PARAGRAPHS or len(entry) > _ENTRY_MAX_CHARS
+        ):
+            return None
+        entries.append(entry)
+        entries.extend([""] * (_columns(cell, "tcPr", "gridSpan", 1) - 1))
+    return entries
+
+
+def _columns(element: ET.Element, properties: str, name: str, default: int) -> int:
+    """Return how many columns a property of a Word row or cell gives."""
+    found = element.find(f"{_WML_NS}{properties}/{_WML_NS}{name}")
+    given = "" if found is None else found.get(f"{_WML_NS}val") or ""
+    if not (given.isascii() and given.isdigit()):
+        return default
+    return max(default, min(int(given[:4]), _MAX_COLUMNS))
 
 
 def _is_deleted_cell(element: ET.Element) -> bool:
@@ -1281,7 +1385,8 @@ def _page_markdown(text: str) -> str:
     The first short heading-like line becomes an ``##`` heading and
     bullet-marker lines become Markdown list items. Everything else
     passes through unchanged — no structure is invented, and a row set out
-    with tabs keeps them, the ones around it included.
+    with tabs keeps them, the ones around it included. So does the row of a
+    table, which is written as Markdown writes one.
     """
     out: list[str] = []
     seen_content = False
@@ -1290,7 +1395,7 @@ def _page_markdown(text: str) -> str:
         if not line:
             out.append("")
             continue
-        if "\t" in line:
+        if "\t" in line or _ROW_RE.fullmatch(line):
             seen_content = True
             out.append(line)
             continue
