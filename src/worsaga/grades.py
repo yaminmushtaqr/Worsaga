@@ -206,11 +206,13 @@ def _item_id(item: dict[str, Any]) -> int | None:
     of the grade that had that id.
     """
     given = item.get("id") or item.get("itemid")
-    if isinstance(given, str) and given.isascii() and given.isdigit():
-        given = as_int(given)
-    if isinstance(given, bool) or not isinstance(given, int) or given <= 0:
+    if isinstance(given, str) and len(given) < 19 and given.isascii() and (
+        given.isdigit()
+    ):
+        given = int(given)
+    if isinstance(given, bool) or not isinstance(given, int):
         return None
-    return given
+    return given if 0 < given < 10**18 else None
 
 
 def _is_a_grade_item(item: Any) -> bool:
@@ -287,7 +289,8 @@ def collect_grades(
     permission failures stay non-fatal warnings attributed to their own
     course when *course_id* is not given; for a single named course the
     fetch error still propagates, unless *raise_failure* is False, and then
-    it is a warning like any other (see :func:`no_gradebook_read`).
+    it is a warning like any other (see :func:`no_gradebook_read`), but for
+    the course not being there at all.
     ``on_progress`` (default silent) reports one completed course at a time.
 
     *courses* reuses an enrolled-course list the caller already fetched
@@ -306,10 +309,15 @@ def collect_grades(
                 raise MoodleResponseError(
                     "Moodle sent a gradebook Worsaga cannot read.",
                 )
+            return {"records": normalize_grade_items(
+                payload, course_id=cid, course_shortname=shortname,
+            )}
         except MoodleWriteAttemptError:
             raise
         except Exception as exc:
-            if course_id is not None and raise_failure:
+            if course_id is not None and (
+                raise_failure or isinstance(exc, CourseNotFoundError)
+            ):
                 raise
             return {"warning": {
                 "course_id": cid,
@@ -326,11 +334,6 @@ def collect_grades(
                     exc.errorcode or "",
                 ).lower().startswith(_REFUSALS),
             }}
-        return {"records": normalize_grade_items(
-            payload if isinstance(payload, dict) else {},
-            course_id=cid,
-            course_shortname=shortname,
-        )}
 
     for outcome in run_parallel(
         targets,

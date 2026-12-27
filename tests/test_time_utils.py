@@ -70,3 +70,10 @@ def test_parse_since_absolute_date():
 def test_parse_since_rejects_bad_value():
     with pytest.raises(ValueError, match="--since"):
         parse_since("last week", now=1000)
+
+
+@pytest.mark.parametrize("given", [1_700_000_000_000, 10**18, 10**30, -(10**13)])
+def test_a_number_that_is_no_date_is_given_as_it_is(given):
+    """Milliseconds for one: read as seconds, the year 55,000."""
+    assert timestamp_to_iso(given) == ""
+    assert timestamp_to_display(given) == str(given)

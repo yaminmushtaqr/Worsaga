@@ -412,7 +412,11 @@ class TestFilesAreNotCollectedEveryTime:
         assert files["waits_until"] == NOW + self.PERIOD - 300
         assert "waits_until" not in failed["categories"]["grades"]
 
-    @pytest.mark.parametrize("stored", ["bad", "", float("inf"), b"\x00\xff"])
+    @pytest.mark.parametrize("stored", [
+        "'bad'", "''", "9e999", "X'00FF'",
+        # Text that is not UTF-8: SQLite fails the whole row over it.
+        "CAST(X'80' AS TEXT)",
+    ])
     def test_a_time_that_cannot_be_read_is_no_time(self, cache_path, stored):
         """In a cache something damaged. They are collected, against the
         baseline there is, and the run ends as any other does."""
@@ -421,8 +425,8 @@ class TestFilesAreNotCollectedEveryTime:
         self._files_read(client)
         with contextlib.closing(sqlite3.connect(cache_path)) as conn, conn:
             conn.execute(
-                "UPDATE category_syncs SET last_synced_at = ?"
-                " WHERE category = 'files'", (stored,),
+                f"UPDATE category_syncs SET last_synced_at = {stored}"
+                " WHERE category = 'files'",
             )
         assert read_category_synced_at(
             SITE, "files", cache_path, principal=USERID,

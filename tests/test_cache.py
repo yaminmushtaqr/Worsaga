@@ -2455,7 +2455,7 @@ class TestReadersSurviveRowsTheyCannotUse:
         # members, and these either cannot go in one or are not ids.
         "[{}]", "[[]]", "[1, {}]", "[null]", "[true]", "[1.5]",
         # Not SQL NULL and not JSON null, so not "everything was covered".
-        "", " ",
+        "", " ", b"\x80[1]",
     ])
     def test_a_coverage_that_is_not_a_list_covers_nothing(
         self, tmp_path, coverage,

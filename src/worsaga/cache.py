@@ -3293,9 +3293,11 @@ class CacheStore:
         "cannot tell" in the diff already takes, and the run rewrites the
         value on its way out. See :func:`_stored_coverage`.
         """
+        # As the bytes they are: SQLite fails the row over text that is not
+        # UTF-8, which is one more thing a damaged file can hold.
         row = self._conn.execute(
-            "SELECT last_synced_at, scope FROM category_syncs"
-            " WHERE site = ? AND category = ?",
+            "SELECT CAST(last_synced_at AS BLOB), CAST(scope AS BLOB)"
+            " FROM category_syncs WHERE site = ? AND category = ?",
             (scope, category),
         ).fetchone()
         if row is None:

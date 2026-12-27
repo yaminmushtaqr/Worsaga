@@ -1483,15 +1483,17 @@ class TestStatus:
     )
 
     @pytest.mark.parametrize("sentence", _NO_SUCH_FILE)
+    @pytest.mark.parametrize("label", ["ERROR: ", "", "FEHLER: ", "ERREUR : ",
+                                       "\u9519\u8bef\uff1a"])
     def test_windows_own_words_for_no_such_task_are_an_answer(
-        self, windows, monkeypatch, sentence,
+        self, windows, monkeypatch, sentence, label,
     ):
         monkeypatch.setattr(
             autosync, "_windows_error_text",
             lambda code: sentence if code == 2 else None,
         )
         with patch.object(
-            autosync, "_run", return_value=_fail(f"ERROR: {sentence}\r\r\n"),
+            autosync, "_run", return_value=_fail(f"{label}{sentence}\r\r\n"),
         ) as run:
             result = autosync_status()
         assert result["state"] == "absent"
@@ -1526,7 +1528,12 @@ class TestStatus:
         _fail(f"ERROR: {_NO_SUCH_FILE[0]}\r\n", stdout=_TASK_ROW + "\n"),
         _fail(f"ERROR: {_NO_SUCH_FILE[0]}\r\nERROR: Access is denied.\r\n"),
         _fail(f"WARNING: a trigger is damaged.\r\nERROR: {_NO_SUCH_FILE[0]}\r\n"),
-    ], ids=["with the task", "with another after it", "with another before it"])
+        # A row with not one space in it.
+        _fail(f"ERROR: {_NO_SUCH_FILE[0]}\r\n",
+              stdout='"\\WorsagaAutoSync","N/A","Disabled"\r\n'),
+        _fail(f"{_NO_SUCH_FILE[0]}\r\n", stdout='"\\Other","N/A","Ready"\r\n'),
+    ], ids=["with the task", "with another after it", "with another before it",
+            "with the task in one word", "with another task"])
     def test_those_words_beside_others_prove_nothing(
         self, windows, monkeypatch, answer,
     ):
@@ -2404,6 +2411,31 @@ class TestLastSyncReporting:
                 out.split("scheduled): ")[1].split("\n")[0]
                 == out.split("collected: ")[1].split("\n")[0]
             ) is (later == 0)
+
+    @pytest.mark.parametrize(("sync", "files"), [
+        (1_790_000_000, 10**18), (None, 1_790_000_000), (1_790_000_000, None),
+    ])
+    def test_status_says_what_it_knows_of_a_damaged_cache(
+        self, windows, monkeypatch, capsys, sync, files,
+    ):
+        """One time does not depend on the other, and a number that is no
+        date is shown as the number it is."""
+        monkeypatch.setenv("WORSAGA_DEMO", "1")
+        monkeypatch.setattr(
+            "worsaga.cache.read_last_sync_at", lambda *_, **__: sync,
+        )
+        monkeypatch.setattr(
+            "worsaga.cache.read_category_synced_at", lambda *_, **__: files,
+        )
+        status = autosync_status()
+        assert (status.get("last_sync_at"), status.get("files_synced_at")) == (
+            sync, files,
+        )
+        main(["auto-sync", "status"])
+        out = capsys.readouterr().out
+        assert ("last sync (manual" in out) is (sync is not None)
+        assert ("files last collected: " in out) is (files is not None)
+        assert ("1000000000000000000" in out) is (files == 10**18)
 
     def test_status_without_site_omits_last_sync(self, windows, monkeypatch):
         monkeypatch.delenv("WORSAGA_DEMO", raising=False)

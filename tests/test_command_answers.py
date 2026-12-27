@@ -18,6 +18,7 @@ from worsaga.cache import CacheStore
 from worsaga.cli import main
 from worsaga.client import (
     SERVICE_DISABLED_MESSAGE,
+    CourseNotFoundError,
     MoodleRateLimitedError,
     MoodleRequestError,
     MoodleResponseError,
@@ -185,7 +186,7 @@ class TestGradesWithNoneToShow:
         {"usergrades": [{"gradeitems": [{"graderaw": 71, "itemname": " "}]}]},
         *({"usergrades": [{"gradeitems": [item]}]} for item in (
             {"id": True}, {"id": 1.8}, {"id": -1}, {"id": 0}, {"id": "x"},
-            {"id": "\u00b2"}, {"id": "7" * 5000}, {"itemtype": 3},
+            {"id": "\u00b2"}, {"id": "7" * 19}, {"id": 10**18}, {"itemtype": 3},
             {"itemname": "<p>&nbsp;</p>"},
         )),
         {"usergrades": [{"gradeitems": [BLANK, {}]}]},
@@ -296,6 +297,34 @@ class TestGradesWithNoneToShow:
             answer = tool(1)
             assert answer["error_code"] == error_code
             assert said in answer["error"]
+
+    def test_a_course_that_is_gone_is_said_to_be(self, monkeypatch):
+        """Withdrawn since the list of courses was read."""
+        mcp_server = pytest.importorskip("worsaga.mcp_server")
+        client = _gradebook(BLANK)
+        client.get_user_grade_items.side_effect = CourseNotFoundError(1)
+        monkeypatch.setattr(mcp_server, "_get_client", lambda: client)
+        for tool in (mcp_server.get_grades, mcp_server.get_grade_summary):
+            assert tool(1)["error_code"] == "course_not_found"
+
+    @pytest.mark.parametrize("given", [
+        1_700_000_000_000, 10**18, 10**30, 1e999, -10**13,
+    ])
+    def test_a_grade_with_no_date_for_its_date_is_still_a_grade(
+        self, capsys, given,
+    ):
+        """In milliseconds, say. It ended the command, and every course's
+        grades with it."""
+        client = _gradebook({
+            "id": 7, "itemname": "Essay", "gradeformatted": "71",
+            "gradedategraded": given,
+        })
+        for command in (["--json", "grades"], ["grades"], ["grades", "--summary"]):
+            code, out, err = _run(command, capsys, client)
+            assert code == 0, err
+        code, out, _ = _run(["--json", "grades"], capsys, client)
+        [grade] = json.loads(out)
+        assert (grade["item_name"], grade["graded_iso"]) == ("Essay", "")
 
     def test_a_course_that_can_be_read_is_still_answered_for(self, monkeypatch):
         mcp_server = pytest.importorskip("worsaga.mcp_server")

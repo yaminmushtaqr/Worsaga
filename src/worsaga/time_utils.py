@@ -13,10 +13,17 @@ def now_ts() -> int:
 
 
 def timestamp_to_iso(ts: int | float | None) -> str:
-    """Return a stable UTC ISO-8601 string for a Unix timestamp."""
+    """Return a stable UTC ISO-8601 string for a Unix timestamp.
+
+    An empty one for a number that is no date: milliseconds, for one, which
+    read as seconds are the year 55,000.
+    """
     if not ts:
         return ""
-    return datetime.fromtimestamp(int(ts), tz=timezone.utc).isoformat()
+    try:
+        return datetime.fromtimestamp(int(ts), tz=timezone.utc).isoformat()
+    except (OSError, OverflowError, ValueError):
+        return ""
 
 
 def timestamp_to_display(
@@ -35,12 +42,15 @@ def timestamp_to_display(
 
     The year is given when it is not this year, as it is for *now* in
     that zone: a deadline of last October otherwise reads as one of this
-    October.
+    October. A number that is no date is given as it is.
     """
     if not ts:
         return ""
-    dt = datetime.fromtimestamp(int(ts), tz=timezone.utc)
-    dt = dt.astimezone(tz) if tz is not None else dt.astimezone()
+    try:
+        dt = datetime.fromtimestamp(int(ts), tz=timezone.utc)
+        dt = dt.astimezone(tz) if tz is not None else dt.astimezone()
+    except (OSError, OverflowError, ValueError):
+        return str(ts)
     offset = dt.utcoffset()
     if not offset:
         label = "UTC"

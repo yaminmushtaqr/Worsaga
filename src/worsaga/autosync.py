@@ -1328,7 +1328,9 @@ def _says_no_such_task(proc: subprocess.CompletedProcess) -> bool:
         return False
     said = " ".join(f"{proc.stdout or ''} {proc.stderr or ''}".split()).casefold()
     before, found, after = said.partition(sentence.casefold())
-    return bool(found) and not after and len(before.split()) <= 2
+    return bool(found) and not after and (
+        re.fullmatch(r"(?:[^\W\d_]+ ?[:\uff1a] ?)?", before) is not None
+    )
 
 
 def _windows_state() -> tuple[str, str | None, dict[str, Any]]:
@@ -1580,13 +1582,13 @@ def _attach_last_sync(result: dict[str, Any], *, demo: bool = False) -> None:
         )
         if ts is not None:
             result["last_sync_at"] = ts
-            # A scheduled run does not collect files every time, so the
-            # last sync does not say how old they are.
-            files = read_category_synced_at(
-                client.base_url, "files", principal=known_principal(client),
-            )
-            if files is not None:
-                result["files_synced_at"] = files
+        # A scheduled run does not collect files every time, so the last
+        # sync does not say how old they are.
+        files = read_category_synced_at(
+            client.base_url, "files", principal=known_principal(client),
+        )
+        if files is not None:
+            result["files_synced_at"] = files
         if demo:
             return
         state = read_site_state(canonical_origin(client.base_url))
