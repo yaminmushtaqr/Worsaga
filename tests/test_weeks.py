@@ -10,7 +10,6 @@ from worsaga.weeks import (
     classify_section,
     course_weeks,
     section_weeks,
-    week_between,
 )
 
 
@@ -301,19 +300,17 @@ class TestTheSectionForAWeek:
         (["5 Rents", "6 Taxes", "7 Growth", "7 Trade", "8 Money"], 7,
          ["7 Growth", "7 Trade"]),
         (["5 Rents", "6 Taxes", "7 Tips for Essays", "7 Trade", "8 Money"], 7,
-         ["7 Trade"]),
-        # What reads as a date may be a subject between two others. Last of
-        # all it may well be a date.
+         ["7 Tips for Essays", "7 Trade"]),
+        # What reads as a date may be a subject next to another.
         (["1 Prices", "2 Trade", "3 March on Rome", "4 Money"], 3,
          ["3 March on Rome"]),
         (["1 Prices", "2 Trade", "3 Growth", "4 March"], 4, []),
         (["4 October - 10 October", "11 October - 17 October"], 4, []),
-        # A reading week in the place of a week comes before what may only
-        # count something, in its turn or not.
+        # A reading week in the place of a week is it, whatever else may be.
         (["Week 3", "4 Assignments", "Reading Week", "Week 5"], 4,
          ["Reading Week"]),
         (["1 Intro", "2 Supply", "3 Quizzes", "Reading Week", "4 Demand"], 3,
-         ["Reading Week"]),
+         ["3 Quizzes", "Reading Week"]),
         (["1 Intro", "2 Supply", "Reading Week", "4 Demand", "5 Trade",
           "3 Quizzes"], 3, ["Reading Week"]),
         (["Week 2", "3 Markets", "4 Assignments", "Reading Week", "Week 5"], 4,
@@ -321,21 +318,31 @@ class TestTheSectionForAWeek:
         (["1 Intro", "2 Trade", "Reading Week", "Week 4", "5 Prices", "3 Quizzes"],
          3, ["Reading Week"]),
         (["1 Intro", "2 Supply", "3. Demand", "Reading Week", "4 Quizzes",
-          "5 Trade", "6 Money"], 4, ["Reading Week"]),
+          "5 Trade", "6 Money"], 4, ["Reading Week", "4 Quizzes"]),
         (["1 Intro", "2 Supply", "Week 3: Seminar", "3 Quizzes", "4 Demand",
           "5 Trade"], 3, ["Week 3: Seminar"]),
         (["Week 1", "Week 2", "Week 3", "3 Quizzes Friday", "Week 4"], 3,
          ["Week 3"]),
-        # Out of order, any number gives way to a reading week.
         (["Week 2", "Reading Week", "Week 4", "3 Past Exams"], 3,
-         ["Reading Week"]),
-        (["Week 2", "Reading Week", "Week 4", "3 Revision"], 3, ["Reading Week"]),
-        # One after week 5 is not week 4, whatever is said again below it.
+         ["Reading Week", "3 Past Exams"]),
+        (["Week 2", "Reading Week", "Week 4", "3 Revision"], 3,
+         ["Reading Week", "3 Revision"]),
+        (["3 Revision", "Week 4", "Reading Week", "Week 2"], 3,
+         ["3 Revision", "Reading Week"]),
+        (["Week 2", "Reading Week", "Week 4", "Week 5", "1 Seminar", "3 Seminar",
+          "5 Seminar"], 3, ["Reading Week", "3 Seminar"]),
+        (["Lecture 5", "Reading Week", "Lecture 7", "Seminar 5", "Reading Week",
+          "Seminar 7"], 6, ["Reading Week", "Reading Week"]),
+        # And no other week: not that of a number it is beside, nor one that
+        # another section says it is, nor the fourth where the weeks go up.
+        (["Week 2", "Reading Week", "Week 4", "3 Revision", "Week 6"], 5, []),
+        (["Week 2", "Reading Week", "Week 4", "Week 5", "Week 3"], 3, ["Week 3"]),
         (["Week 1", "Week 2", "Week 3", "Week 5", "Reading Week",
           "Week 3: Recap"], 4, []),
         (["Week 1", "Week 2", "3 quizzes tomorrow", "Reading Week", "Week 4"], 3,
          ["Reading Week"]),
-        # And not before a subject: some count the reading week and some do not.
+        # Where a subject is there first it is not: some courses count their
+        # reading week and some do not.
         (["Week 3", "4 Trade", "Reading Week", "Week 5"], 4, ["4 Trade"]),
         (["1 Intro", "2 Supply", "3 Trade", "Reading Week", "4 Demand"], 3,
          ["3 Trade"]),
@@ -344,7 +351,8 @@ class TestTheSectionForAWeek:
         (["10 Quizzes", "1 Prices", "2 Trade", "3 Growth", "4 Money"], 10, []),
         # With one of them numbered another way.
         (["1 Intro", "2 Supply", "3. Demand", "Reading Week",
-          "4 things to know", "5 Trade", "6 Money"], 4, ["Reading Week"]),
+          "4 things to know", "5 Trade", "6 Money"], 4,
+         ["Reading Week", "4 things to know"]),
         (["1 Intro", "2 Supply", "3 Demand", "Part 2", "4 things to know",
           "5 Trade", "6 Money"], 4, ["4 things to know"]),
         (["Week 0: Welcome", "4 Money", "3 Growth", "2 Supply", "1 Intro"], 3,
@@ -359,6 +367,9 @@ class TestTheSectionForAWeek:
         # A section of many weeks says nothing of where in the course it is.
         (["Week 4", "Revision for the exam: weeks 1-10", "Reading Week", "Week 6"],
          5, ["Revision for the exam: weeks 1-10", "Reading Week"]),
+        (["Week 4", "Revision: weeks 1-10", "Week 6"], 1, ["Revision: weeks 1-10"]),
+        (["Week 4", "Revision: weeks 1-10", "Reading Week", "Week 6"], 5,
+         ["Revision: weeks 1-10", "Reading Week"]),
         # The newest first is another order, and the same is asked of it.
         (["Week 4", "Week 3", "Week 2", "5 Markets"], 5, ["5 Markets"]),
         (["Week 4", "Week 3", "Week 2", "5 Quizzes"], 5, []),
@@ -397,7 +408,14 @@ class TestTheSectionForAWeek:
           "3 Seminar"], 2, ["Lecture 2", "2 Seminar"]),
         (["1 Prices", "2 Trade", "3 March on Rome", "4 Projects", "1 Class",
           "2 Class", "3 Class", "4 Class"], 4, ["4 Projects", "4 Class"]),
-        (["Week 2", "Week 1", "2 Class", "1 Class"], 2, ["Week 2"]),
+        (["Week 2", "Week 1", "2 Class", "1 Class"], 2, ["Week 2", "2 Class"]),
+        (["Lecture 1", "Lecture 2", "Lecture 3", "1 Seminar", "2 Seminar",
+          "3 Seminar", "Week 4: Exam"], 2, ["Lecture 2", "2 Seminar"]),
+        (["Week 0: Welcome", "1 Seminar", "2 Seminar", "3 Seminar", "Lecture 1",
+          "Lecture 2", "Lecture 3"], 2, ["2 Seminar", "Lecture 2"]),
+        (["Lecture 1", "Lecture 2", "Lecture 3", "Lecture 4", "1 Seminar",
+          "2 Seminar", "Overview (Weeks 1-4)", "3 Seminar", "4 Seminar"], 3,
+         ["Lecture 3", "Overview (Weeks 1-4)", "3 Seminar"]),
         (["1 Prices", "Reading Week (2)", "3 Trade", "4 Money", "1 Class", "3 Class",
           "4 Class"], 1, ["1 Prices", "1 Class"]),
         (["1 Lectures", "2 Trade", "3 Money", "1 Class", "2 Class", "3 Class"], 1,
@@ -411,6 +429,8 @@ class TestTheSectionForAWeek:
           "Week 6: Exam"], 3, ["Reading Week"]),
         (["Week 0: Welcome", "4 Markets", "3 Quizzes", "2 Workshops", "1 Intro"],
          3, ["3 Quizzes"]),
+        (["Week 0: Welcome", "4 Markets", "3 Quizzes", "2 Workshops", "1 Intro",
+          "Week 5: Exam"], 2, ["2 Workshops"]),
         # A list of its own, whatever stands around it.
         (["1 Intro", "2 Trade", "Week 3", "Week 4", "1 Seminar", "2 Seminar",
           "3 Seminar", "4 Seminar", "Overview (Weeks 1-4)"], 3,
@@ -422,13 +442,25 @@ class TestTheSectionForAWeek:
         # An overview does not say where the list has got to.
         (["1 Introduction", "Overview (Weeks 1-4)", "2 Projects", "3 Trade",
           "4 Growth"], 2, ["Overview (Weeks 1-4)", "2 Projects"]),
+        (["1 Introduction", "2 Projects", "Overview (Weeks 1-4)", "3 Trade",
+          "4 Growth"], 2, ["2 Projects", "Overview (Weeks 1-4)"]),
+        (["Overview (Weeks 2-4)", "1 Intro", "2 Quizzes", "3 Projects",
+          "4 Trade"], 3, ["Overview (Weeks 2-4)", "3 Projects"]),
+        (["Module 1 (Weeks 1-4)", "1 March on Rome", "2 Trade", "3 Supply",
+          "4 Markets"], 1, ["Module 1 (Weeks 1-4)", "1 March on Rome"]),
+        # One of weeks that have no other section does.
+        (["Weeks 1-2: Intro", "Reading Week", "Week 4"], 3, ["Reading Week"]),
         # Beside its own week, with another above it.
         (["Week 3", "3 Workshop", "2 Trade", "Week 1"], 3,
          ["Week 3", "3 Workshop"]),
-        # Two claims to a week nobody has: the one in order, or both.
-        (["Week 1", "3 Trade", "Week 5", "Week 6", "3 Revision"], 3, ["3 Trade"]),
-        (["3 Trade", "Week 5", "Week 6", "3 Revision"], 3,
-         ["3 Trade"]),
+        (["Week 1", "2 Workshop", "Week 2", "2 Tutorial", "Week 3"], 2,
+         ["2 Workshop", "Week 2", "2 Tutorial"]),
+        # A subject is for the week its number gives, also a second one, and
+        # wherever it stands.
+        (["Week 1", "3 Trade", "Week 5", "Week 6", "3 Revision"], 3,
+         ["3 Trade", "3 Revision"]),
+        (["Week 1", "Week 2", "3 Workshop", "Week 3", "Week 4", "3 Revision"], 3,
+         ["3 Workshop", "Week 3", "3 Revision"]),
         # One of several weeks has room for each of them.
         (["Module 1 (Weeks 1-4)", "Week 1", "2 Trade", "Week 3", "Week 4"], 2,
          ["Module 1 (Weeks 1-4)", "2 Trade"]),
@@ -453,6 +485,15 @@ class TestTheSectionForAWeek:
         (["1 Supply", "2 March on Rome", "Lecture 3", "Lecture 4"], 2,
          ["2 March on Rome"]),
         (["Topic 1", "Topic 2", "Topic 3", "4 March on Rome"], 4, []),
+        (["1 Trade", "2 Growth", "3 March on Rome"], 3, ["3 March on Rome"]),
+        (["3 Trade", "2 March on Rome", "1 Intro"], 2, ["2 March on Rome"]),
+        # Several of those in a row, and what may be counted after them.
+        (["Topic 3", "4 March on Rome", "5 May Fourth", "6 Trade"], 4,
+         ["4 March on Rome"]),
+        (["1 Supply", "2 Trade", "3 March on Rome", "4 Projects", "5 Workshops"],
+         5, ["5 Workshops"]),
+        (["Lecture 1", "Lecture 2", "Reading Week", "4 Workshops"], 4,
+         ["4 Workshops"]),
         # Right below the section it goes with, numbered another way.
         (["Lecture 1: Intro", "Lecture 2: Supply", "2 Workshop",
           "Lecture 3: Trade"], 2, ["Lecture 2: Supply", "2 Workshop"]),
@@ -476,6 +517,8 @@ class TestTheSectionForAWeek:
         (["1 Intro", "2 Trade", "3 October - October 9", "4 Money"], 3, []),
         (["Week 2", "3 Oct. - 9 Oct.", "Reading Week", "Week 4"], 3,
          ["Reading Week"]),
+        (["1 Intro", "2 Trade", "3 October (2026)", "4 Money"], 3, []),
+        (["1 Intro", "2 Trade", "3 October: no lecture", "4 Money"], 3, []),
         # And one further down is not.
         (["Week 1", "Week 2", "3 Markets", "Week 4", "3 Quizzes"], 3,
          ["3 Markets"]),
@@ -484,20 +527,28 @@ class TestTheSectionForAWeek:
         # What numbers most of the course is what says where a section is.
         (["Lecture 1", "Lecture 2", "3 Markets", "Lecture 4", "Week 5"], 3,
          ["3 Markets"]),
-        # What plainly counts something has to stand between its neighbours,
-        # and leaves a reading week in its place.
+        # What plainly counts something is no week in any place.
         (["1 Prices", "2 Trade", "Reading Week", "3 assignments due Friday",
           "4 Markets"], 3, ["Reading Week"]),
         (["1 Prices", "2 Trade", "Reading Week", "3 hours per week",
           "4 Markets"], 3, ["Reading Week"]),
-        (["1 Prices", "2 Trade", "3 hours per week", "4 Markets"], 3,
-         ["3 hours per week"]),
-        (["1 Prices", "2 Trade", "3 hours per week"], 3, []),
+        (["1 Prices", "2 Trade", "3 hours per week", "4 Markets"], 3, []),
+        (["1 Prices", "2 Trade", "3 essays due Friday", "4 Markets"], 3, []),
+        (["Week 2", "3 students per group", "Week 4"], 3, []),
+        (["Week 2", "3 quizzes due Friday evening", "Week 4"], 3, []),
+        (["Week 2", "3 worksheets available for download", "Week 4"], 3, []),
+        (["Week 2", "3 essays left to submit", "Week 4"], 3, []),
+        # And what may be, one that nothing in the course leads to.
+        (["Week 1", "Week 2", "Week 3", "7 Tips for Essays"], 7, []),
+        (["2 Quizzes", "Week 5", "Week 6", "Week 7"], 2, []),
         # The day after its month is no name of a week, seven days on or not.
         (["Week 2", "Week 3 October 12", "Week 4", "Week 9",
           "Week 10 November 30", "Week 11"], 3, ["Week 3 October 12"]),
         (["Week 2", "Week 3 October 12", "Week 4", "Week 9",
           "Week 10 November 30", "Week 11"], 10, ["Week 10 November 30"]),
+        # Nor are two days a week apart that are in two months.
+        (["1 Intro", "Week 2 October", "3 Trade", "4 Demand", "Week 9 December",
+          "10 Revision"], 4, ["4 Demand"]),
         # Weeks named for days, the newest first.
         (["Week 24 November", "Week 17 November", "Week 10 November"], 17, []),
         (["Week 7 November", "Week 31 October"], 7, []),
@@ -535,7 +586,6 @@ class TestTheSectionForAWeek:
             for _ in range(2):
                 started = time.process_time()
                 course_weeks(names)
-                week_between(names, 2)
                 times.append(time.process_time() - started)
             return min(times)
 

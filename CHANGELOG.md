@@ -44,15 +44,16 @@ tables, and the MCP server on the current line of the MCP SDK.
   gave no week at all, "Weeks 3-5 - 9am workshops" lost weeks 4 and 5,
   "Week 2 - 4, 5, and 6 October" took in weeks 3 to 5, and "Week 3-5, 7:30pm"
   took in week 7. "Lecture 9.30am" and "Lecture 9.30 - 10.30" were lecture 9.
-- **Numbers in front of a name are read beside the course's other sections.**
-  "3 Quizzes" is the third section of a course that numbers them, and not the
-  third week of one that has "Week 2", a reading week and "Week 4": it took
-  the reading week's place. A section keeps the week its number gives unless
-  another one has the better claim to it, whichever way the course numbers
-  them or puts them in order. "3 GDP per capita" and "3 Moving Left and Right"
-  are found as week 3 again. Sections named for the day a week begins on
-  ("Week 10 October", "Week 17 October") are no longer offered as weeks 10
-  and 17.
+- **What a number in front of a name means is settled by the course's other
+  sections.** "3 Quizzes" is the third section of a course that numbers them,
+  and three quizzes in one that says "Week 1", "Week 2". There it could take
+  the place of the reading week. A reading week between weeks 2 and 4 is now
+  week 3 also where another section has a 3 in front, and in a course with its
+  newest section first. "3 March on Rome" and "3 things to know" are week 3
+  where they stand next to the second or the fourth, and "3 GDP per capita" and
+  "3 Moving Left and Right" are found again. Sections named for the day a week
+  begins on ("Week 10 October", "Week 17 October") are no longer offered as
+  weeks 10 and 17.
 - **`worsaga auto-sync status`, `install` and `remove` on a Windows PC with
   many scheduled tasks.** Windows could take longer to list them all than
   Worsaga waits, and then the status was "unknown" and nothing could be
