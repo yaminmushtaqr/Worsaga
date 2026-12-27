@@ -329,8 +329,10 @@ def test_answers_that_are_json_pass(smoke, from_the_tree, tmp_path, capsys):
     ("print('warning: something')", "did not print JSON"),
     ("sys.exit(3)", "did not print JSON (exit 3)"),
     ("sys.modules['pymupdf'] = sys.modules['fitz'] = None", "read nothing"),
-    # Not UTF-8, which was read with its broken bytes replaced.
-    ("sys.stdout.buffer.write(b'\\xff'); sys.stdout.flush()", "did not print JSON"),
+    # Not UTF-8. With its broken byte replaced, it is all that was asked for.
+    ("sys.stdout.buffer.write(b'{\"pages\": [{\"text\": \"elastic \\xff\"}],'"
+     " b' \"method\": \"extractive\", \"file_count\": 1,'"
+     " b' \"bullets\": [\"elastic\"]}'); sys.exit()", "did not print JSON"),
 ])
 def test_an_answer_with_anything_else_in_it_fails(
     smoke, from_the_tree, tmp_path, capsys, before, said,
@@ -354,6 +356,10 @@ def test_an_extract_without_the_text_is_not_one(smoke, answer):
     {"bullets": ["Review the slides"], "method": "fallback", "file_count": 0},
     {"bullets": ["This section is introductory"], "method": "fallback", "file_count": 2},
     {"bullets": [], "method": "extractive", "file_count": 2},
+    # Of something, and not of what the demo's files say.
+    {"bullets": ["Something else"], "method": "extractive", "file_count": 2},
+    {"bullets": "elastic", "method": "extractive", "file_count": 2},
+    {"bullets": [3], "method": "extractive", "file_count": 2},
 ])
 def test_a_summary_of_no_file_is_not_one(smoke, answer):
     assert not smoke.has_notes_from_a_file(answer)

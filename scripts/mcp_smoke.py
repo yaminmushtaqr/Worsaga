@@ -153,10 +153,11 @@ def has_notes_from_a_file(answer: Any) -> bool:
 
     With none read it still has notes in it: advice for any week.
     """
+    notes = answer.get("bullets") if isinstance(answer, dict) else None
     return (
-        isinstance(answer, dict) and bool(answer.get("bullets"))
-        and answer.get("method") == "extractive"
+        isinstance(notes, list) and answer.get("method") == "extractive"
         and bool(answer.get("file_count"))
+        and "elastic" in " ".join(note for note in notes if isinstance(note, str))
     )
 
 

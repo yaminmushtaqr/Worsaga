@@ -18,9 +18,11 @@ tables, and the MCP server on the current line of the MCP SDK.
   collects everything, as before, and so does every run for categories you
   name with `--categories` or in `WORSAGA_SYNC_CATEGORIES`
   (`deadlines,files,grades` brings the old behaviour back). In the result,
-  `files` is then not `selected` and `waits_until` gives the time;
-  `worsaga auto-sync status` shows when files were last collected if the
-  last sync left them (`files_synced_at`).
+  `files` is then not `selected`, and `waits_until` is the time from which a
+  run collects them: five minutes before the two hours are up, so that a
+  scheduled run that is a little early is not left for the one after it.
+  `worsaga auto-sync status` shows when files were last collected
+  (`files_synced_at`).
 - **A row of a Word or PowerPoint table is one line, `| Sales |  | 100 |`.**
   Each cell was a line of its own and an empty one left no trace, so nothing
   said whether the 100 after "Sales" was the figure for 2023 or for 2024. A
@@ -30,6 +32,9 @@ tables, and the MCP server on the current line of the MCP SDK.
   on 2.x**, and a host gets the same answers from it on either. A new
   installation gets 2.x. The tracing 2.x puts in front of every request is
   taken out: Worsaga reports to nobody.
+- **The MCP server answers while a tool is at work**, and a call that is
+  cancelled while it waits for another, or whose host has gone, is not run.
+  Tools still run one at a time.
 - A summary and a study pack say the week once: "Week 3 - Elasticity", not
   "Week 3 - Week 3 - Elasticity".
 
@@ -38,7 +43,7 @@ tables, and the MCP server on the current line of the MCP SDK.
 - **Section names with a time or a date in them.** "Week 3 - 9am Tutorial"
   gave no week at all, "Weeks 3-5 - 9am workshops" lost weeks 4 and 5,
   "Week 2 - 4, 5, and 6 October" took in weeks 3 to 5, and "Week 3-5, 7:30pm"
-  took in week 7. "Lecture 9.30am" was lecture 9.
+  took in week 7. "Lecture 9.30am" and "Lecture 9.30 - 10.30" were lecture 9.
 - **Numbers in front of a name are read beside the course's other sections.**
   "3 Quizzes" is the third section of a course that numbers them, and not the
   third week of one that has "Week 2" and "Week 4": it displaced the reading
@@ -50,23 +55,36 @@ tables, and the MCP server on the current line of the MCP SDK.
   Worsaga waits, and then the status was "unknown" and nothing could be
   removed. The one task is now asked for by name. On a Windows in another
   language, German for one, reading that list could also fail with an error.
-- **A damaged PDF says so.** One cut short on the way came back with empty
-  pages and nothing to say why. The result now warns that pages or text may
-  be missing, and a summary names each file that gave no text.
+- **A damaged PDF says so.** One cut short on the way, or with a page that
+  cannot be read, came back with empty pages and nothing to say why. The
+  result now warns that text may be missing, for the file or for the page, and
+  a summary names each file that gave no text. In the search index, a copy
+  with nothing left in it no longer takes the place of the one it had.
+- **A summary does not take a sentence out of a table.** Beside it there may
+  be a cell that says "False". A row of two, a term and what it means, may
+  still be a note: "Elasticity: how far demand moves when the price does."
 - **A gradebook reply without its items is not an empty gradebook.** A sync
   took the course as read, after which the grades it had kept for it were due
-  to be forgotten. The MCP tool `get_grades` answers with an error
-  (`moodle_error`) where not one course's gradebook could be read, as the
-  command line does; it answered with an empty list.
+  to be forgotten. Nor is an item whose id is no number, which could take the
+  place of a grade that was kept. The MCP tools `get_grades` and
+  `get_grade_summary` answer with an error and its `error_code` where not one
+  gradebook could be read, of all courses or of the one asked for; `get_grades`
+  answered with an empty list.
+- One broken character, in a course's name or from a font in a PDF, no longer
+  costs an MCP client the whole answer.
+- The text `"null"` sent to an MCP tool as a course is refused. With some
+  versions of the SDK it was read as no course named, which is every course.
 - Nothing PyMuPDF prints as it is loaded, and nothing a credential-store
-  plug-in prints, comes out in front of an answer any more.
+  plug-in prints, comes out in front of an answer any more. What a plug-in
+  asks at a terminal is still shown there.
 - "No section matching week '99'" names the course by its code also when it
   was asked for by its id.
 - `worsaga setup` in demo mode ends before it reads a token piped into it,
-  and a token typed with `--token` is warned about even when `setup` refuses
-  the rest of the line.
+  and a token typed with `--token` is warned about whatever becomes of the
+  rest of the line.
 - `purge`, `config` and `doctor` say so when a file sits where the state or
-  downloads folder goes, instead of reporting an empty folder.
+  downloads folder goes, instead of reporting a folder that is empty or not
+  there yet.
 - `logout` names the right site when a credentials file of yours points to an
   empty credential-store entry, and no longer reports a token behind an entry
   the store says is empty.
@@ -74,7 +92,7 @@ tables, and the MCP server on the current line of the MCP SDK.
 ### Repository and CI (not part of the package)
 
 - The tests of the MCP server run on both lines of the SDK, including the
-  first release of each that Worsaga accepts.
+  first release of each that Worsaga accepts, on the oldest Python it accepts.
 - No test asks the scheduler of the machine it runs on.
 - The check of a built package asks for text that is in the demo's files, not
   only for an answer of the right shape.

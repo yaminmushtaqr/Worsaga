@@ -661,8 +661,9 @@ hours**, however often they run. A course's files take a request of their own
 every time, which makes them the larger part of what an unattended sync asks
 of your Moodle, and they change a few times a week. A file added meanwhile is
 reported by the next run that collects them. A run that leaves them says so:
-in `--json`, `files` is then not `selected` and `waits_until` is the time they
-are due again.
+in `--json`, `files` is then not `selected` and `waits_until` is the time from
+which a run collects them (five minutes before the two hours are up, so that a
+scheduled run may come a little early).
 
 `--categories` overrides both rules in either direction, and
 `WORSAGA_SYNC_CATEGORIES` sets a persistent default. What you name there is
@@ -916,7 +917,7 @@ touch. Install re-checks the scheduler afterwards and reports whether the
 registration was verified; `status` is strictly read-only and also shows
 the cache's most recent sync time — manual or scheduled, since Worsaga
 does not record which trigger ran a sync — so you can see whether data has
-moved recently, and when files were last collected if that sync left them.
+moved recently, and when files were last collected.
 Removal refuses to delete anything while the scheduled job
 is still active, or when the scheduler cannot be queried at all; if you need
 to clear stale local state anyway, `worsaga auto-sync remove --force-local`

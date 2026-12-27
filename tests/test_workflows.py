@@ -1762,6 +1762,15 @@ class TestWhatTheJobsInstall:
             and version.Version(specs[0].version) == version.Version(floor)
             for requirement in selected
         ), held
+        # And the ends of both lines, which nothing else installs either:
+        # the newest release of the first, and the first of the second.
+        (newest,) = [
+            requirement.specifier for requirement in selected
+            if requirement.specifier.contains("1.999")
+        ]
+        assert newest.contains(floor) and not newest.contains("2.0.0")
+        assert declared.specifier.contains("2.0.0")
+        assert "==2.0.0" in {str(requirement.specifier) for requirement in selected}
         assert commands[:3] == [
             "uv sync --locked --all-extras",
             'uv pip install "${{ matrix.mcp-spec }}"',
