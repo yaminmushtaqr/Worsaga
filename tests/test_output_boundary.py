@@ -27,6 +27,8 @@ from worsaga.redact import (
     remember_secret,
 )
 
+from mcp_client import MODERN
+
 ESC = "\x1b"
 BEL = "\x07"
 SCOTLAND = "\U0001F3F4\U000E0067\U000E0062\U000E0073\U000E0063\U000E0074\U000E007F"
@@ -898,10 +900,11 @@ def test_a_failure_before_any_tool_runs_is_cleaned_like_its_result(name):
 
 
 @pytest.mark.parametrize("name", _UNKNOWN_TOOLS, ids=["controls", "and a token"])
-def test_a_host_is_answered_the_same_way(name):
+@pytest.mark.parametrize("protocol", ["legacy", MODERN])
+def test_a_host_is_answered_the_same_way(name, protocol):
     from mcp_client import call_through_a_client
 
-    result = call_through_a_client(mcp_server, name)
+    result = call_through_a_client(mcp_server, name, protocol=protocol)
     assert result.isError
     text = " ".join(getattr(part, "text", "") for part in result.content)
     assert "no_such_tool" in text

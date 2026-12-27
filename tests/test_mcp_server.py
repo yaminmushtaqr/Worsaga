@@ -8,6 +8,7 @@ preserved as structured dicts.
 import inspect
 import json
 import time
+from pathlib import Path
 
 import pytest
 from unittest.mock import patch
@@ -3487,6 +3488,94 @@ class TestWhatTheSdkIsHanded:
 
         anyio.run(_all_at_once)
         assert most == [1] * 5
+
+    def test_a_call_nobody_waits_for_never_starts(self):
+        """One given up on in the queue ran all the same when its turn came,
+        and so did every one behind it after the host had gone: a download,
+        an index build, a sync. The one under way is finished."""
+        import threading
+
+        import anyio
+
+        ran, finished = [], []
+        begun, let_go = threading.Event(), threading.Event()
+
+        def slow(number):
+            ran.append(number)
+            begun.set()
+            let_go.wait(20)
+            finished.append(number)
+            return number
+
+        served = mcp_server._served(slow)
+
+        async def _a_host():
+            async with anyio.create_task_group() as calls:
+                calls.start_soon(served, 1)
+                while not begun.is_set():
+                    await anyio.sleep(0.01)
+                # Nothing else is held up while it runs.
+                with anyio.move_on_after(0.05) as given_up:
+                    await served(2)
+                assert given_up.cancelled_caught
+                calls.start_soon(served, 3)
+                calls.start_soon(served, 4)
+                await anyio.sleep(0.05)
+                assert (ran, finished) == ([1], [])
+                # The host goes, with one under way and two waiting.
+                let_go.set()
+                calls.cancel_scope.cancel()
+
+        anyio.run(_a_host)
+        assert (ran, finished) == ([1], [1])
+
+        async def _the_next_one():
+            return await served(5)
+
+        assert anyio.run(_the_next_one) == 5
+
+    @pytest.mark.parametrize("protocol", ["legacy", MODERN])
+    def test_a_failure_of_the_sdks_own_is_said_and_not_traced(
+        self, probe, protocol, caplog,
+    ):
+        """After the tool is done, making its answer into a reply. The 2.x
+        line logged a traceback, which is made of this machine's paths, and
+        told the client only the tool's name."""
+        class Unsayable:
+            def __str__(self):
+                raise RuntimeError("there are no words for it")
+
+        def unanswerable() -> dict:
+            return {"answer": Unsayable()}
+
+        probe(unanswerable)
+        with caplog.at_level(0):
+            answer = call_through_a_client(
+                mcp_server, "unanswerable", protocol=protocol,
+            )
+        assert answer.isError
+        said = answer.content[0].text
+        assert "unanswerable" in said
+        assert said.split("unanswerable", 1)[1].strip(" :.")
+        assert not [record for record in caplog.records if record.exc_info]
+        assert str(Path(mcp_server.__file__).parent) not in caplog.text + said
+
+    def test_only_a_server_that_takes_no_version_is_made_without(
+        self, monkeypatch,
+    ):
+        """Any ``TypeError`` was read as that, and the server made again."""
+        made = []
+
+        class Broken:
+            def __init__(self, name, version=None):
+                made.append(version)
+                raise TypeError("something else entirely")
+
+        monkeypatch.setattr(mcp_server, "_SdkServer", Broken)
+        monkeypatch.setattr(mcp_server, "RedactingServer", Broken)
+        with pytest.raises(TypeError, match="something else"):
+            mcp_server._new_server("probe")
+        assert made == [mcp_server.__version__]
 
     def test_a_tool_that_failed_does_not_hold_up_the_next(self, probe):
         def failing() -> dict:

@@ -18,7 +18,8 @@ def as_int(value: Any, default: int | None = None) -> int | None:
         return default
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # The last is what JSON's 1e999 gives, which reads as infinity.
         return default
 
 

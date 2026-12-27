@@ -128,6 +128,7 @@ tool is handed to it (:func:`_served`), and nowhere else.
 from __future__ import annotations
 
 import functools
+import inspect
 import json
 import logging
 import math
@@ -138,6 +139,8 @@ import sys
 import threading
 from typing import Any, Callable, get_origin
 
+import anyio
+import anyio.to_thread
 from mcp.types import ToolAnnotations
 
 try:
@@ -182,7 +185,7 @@ from worsaga.config import (
     feedback_key_lock_path,
     feedback_key_path,
 )
-from worsaga.controls import strip_control_sequences
+from worsaga.controls import encodable_text, strip_control_sequences
 from worsaga.courses import (
     CourseAmbiguousError,
     CourseNotMatchedError,
@@ -278,8 +281,13 @@ from worsaga.messages import (
 )
 
 
-#: Every tool argument that names a Moodle object by its id.
-_ID_ARGUMENTS = ("course_id", "assignment_id", "forum_id")
+#: Every tool argument that names a Moodle object by its id, and what a host
+#: is told to send for it.
+_ID_ARGUMENTS = {
+    "course_id": "a numeric id or a short code",
+    "assignment_id": "a numeric id",
+    "forum_id": "a numeric id",
+}
 
 
 class RedactingServer(_SdkServer):
@@ -307,25 +315,32 @@ class RedactingServer(_SdkServer):
     which a search reads as every course, and ``true`` as course ``1``.
     The tools' own refusal of a Boolean never saw one. No id is a
     Boolean, so one sent for an id is refused here, before that reading.
+    So is the text ``"null"``. Some versions of the SDK read it as JSON,
+    where the argument may be left out, and that is every course again.
     """
 
     async def call_tool(
         self, name: str, arguments: dict[str, Any], *context: Any, **more: Any,
     ) -> Any:
-        for key in _ID_ARGUMENTS:
+        for key, what in _ID_ARGUMENTS.items():
             value = (arguments or {}).get(key)
             if isinstance(value, bool):
                 sent = "true" if value else "false"
-                raise ToolError(
-                    f"{key} was {sent}, which names nothing: send a numeric "
-                    "id" + (" or a short code" if key == "course_id" else "")
-                    + "."
-                )
+            elif isinstance(value, str) and value.strip() == "null":
+                sent = 'the text "null"'
+            else:
+                continue
+            raise ToolError(f"{key} was {sent}, which names nothing: send {what}.")
         try:
             return await super().call_tool(name, arguments, *context, **more)
         except Exception as exc:
-            message = str(exc)
-            cleaned = fit_to_leave(message)
+            message = said = str(exc)
+            if isinstance(exc, ToolError) and type(exc) is not ToolError:
+                # What 2.x makes of a failure of its own, after the tool was
+                # done. It tells the client nothing but the tool's name, and
+                # logs a traceback, which is made of this machine's paths.
+                said = f"{message} ({type(exc.__cause__).__name__})"
+            cleaned = encodable_text(fit_to_leave(said))
             if cleaned == message:
                 raise
             raise ToolError(cleaned) from None
@@ -368,9 +383,9 @@ def _new_server(name: str) -> RedactingServer:
     failed, to wherever that goes. Worsaga says it reports to nobody, so
     it is taken out.
     """
-    try:
+    if "version" in inspect.signature(_SdkServer).parameters:
         server = RedactingServer(name, version=__version__)
-    except TypeError:
+    else:
         server = RedactingServer(name)
         _report_own_version(server)
     middleware = getattr(server, "middleware", None)
@@ -567,7 +582,8 @@ ERROR_CODES = (
 # Deterministic upper bound on the serialized ``extract_material`` response.
 # The per-page ``text`` cap alone did not bound the response, because each
 # page also carries a same-size ``markdown`` field — a 150-page PDF could
-# reach ~240k chars. This caps the whole payload.
+# reach ~240k chars. This caps the whole payload, once: the SDK sends every
+# answer twice, as text and as structured content, for a host to use one.
 MAX_EXTRACT_RESPONSE_CHARS = 130_000
 
 # ─────────────────────────────────────────────────────────────────
@@ -906,7 +922,7 @@ def _returns_a_list(fn: Callable[..., Any]) -> bool:
 
 
 #: Held while a tool runs: see :func:`_served`.
-_one_at_a_time = threading.Lock()
+_turn = anyio.Lock()
 
 
 def _served(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -917,23 +933,31 @@ def _served(fn: Callable[..., Any]) -> Callable[..., Any]:
       tool's name. "No Moodle configuration found. Run 'worsaga setup'" is
       what the person at the other end needs, and what the wrapper around
       *fn* lets out has been cleaned (:func:`tool`).
-    - **One at a time.** The 1.x line runs a tool on its event loop, so no
-      two ever overlapped, and the client they share, the stores and this
-      module's own state were written for that. The 2.x line gives each
-      call a thread. The rest of the server stays free to answer meanwhile.
+    - **One at a time.** The client the tools share, the stores and this
+      module's own state were written for that. The 1.x line runs a tool on
+      its event loop, where nothing else is answered until it is done, and
+      the 2.x line gives every call a thread at once. So a call waits here
+      for its turn and then has a thread, and the server goes on answering.
+    - **Not for nobody.** A call that is cancelled while it waits, or whose
+      host has gone, never starts. One that has started is finished.
 
     In-process callers keep *fn* itself, and the exceptions it raises.
     """
 
+    def call(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return fn(*args, **kwargs)
+        except ToolError:
+            raise
+        except Exception as exc:
+            raise ToolError(str(exc)) from None
+
     @functools.wraps(fn)
-    def served(*args: Any, **kwargs: Any) -> Any:
-        with _one_at_a_time:
-            try:
-                return fn(*args, **kwargs)
-            except ToolError:
-                raise
-            except Exception as exc:
-                raise ToolError(str(exc)) from None
+    async def served(*args: Any, **kwargs: Any) -> Any:
+        async with _turn:
+            return await anyio.to_thread.run_sync(
+                functools.partial(call, *args, **kwargs),
+            )
 
     return served
 
@@ -1725,15 +1749,17 @@ def get_grades(
     denied" for some enrollments (common for non-academic containers) —
     per-course access warnings are not part of this list; call
     ``get_grade_summary()`` to see them alongside the status counts. When
-    not one course's gradebook could be read, the answer is ``{"error",
-    "error_code"}`` instead of a list with nothing in it.
+    not one gradebook could be read, of one course or of all, the answer is
+    ``{"error", "error_code"}`` instead of a list with nothing in it.
     """
     client = _get_client()
     resolved, error = _resolve_course_arg(client, course_id)
     if error is not None:
         return error
     try:
-        collected = _collect_grades(client, course_id=resolved)
+        collected = _collect_grades(
+            client, course_id=resolved, raise_failure=False,
+        )
     except CourseNotFoundError as exc:
         return _course_not_found(exc)
     return no_gradebook_read(collected) or collected["grades"]
@@ -1750,15 +1776,20 @@ def get_grade_summary(course_id: int | str | None = None) -> dict[str, Any]:
     unambiguous prefix); omit it for all courses. An unknown name returns
     ``{"error", "error_code": "course_not_found"}``; an ambiguous prefix
     returns ``{"error", "error_code": "course_ambiguous", "candidates"}``.
+    ``warnings`` lists each course whose gradebook could not be read. When
+    not one could, the answer is ``{"error", "error_code"}`` instead.
     """
     client = _get_client()
     resolved, error = _resolve_course_arg(client, course_id)
     if error is not None:
         return error
     try:
-        return _get_grade_summary(client, course_id=resolved)
+        summary = _get_grade_summary(
+            client, course_id=resolved, raise_failure=False,
+        )
     except CourseNotFoundError as exc:
         return _course_not_found(exc)
+    return no_gradebook_read(summary) or summary
 
 
 @tool(
@@ -2893,6 +2924,11 @@ def _bound_extract_response(
     if _size() > MAX_EXTRACT_RESPONSE_CHARS:
         # And past even that, the warnings: all but the one saying so.
         result["warnings"] = [advice]
+    if _size() > MAX_EXTRACT_RESPONSE_CHARS:
+        # Then it is the names, which are as long as the site makes them.
+        for key, value in result.items():
+            if isinstance(value, str):
+                result[key] = cut_to_leave(value, 1_000, marker="...")
     return result
 
 

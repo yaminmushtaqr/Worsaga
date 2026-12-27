@@ -2758,6 +2758,78 @@ class TestACourseArgumentAsAHostSendsIt:
         assert received.isError is True
         assert "course_id" in received.content[0].text
 
+    @pytest.mark.parametrize("sent", ["null", "  null "])
+    @pytest.mark.parametrize(("tool", "argument"), [
+        ("get_grades", "course_id"), ("build_search_index", "course_id"),
+        ("get_week_materials", "course_id"), ("get_forum_discussions", "forum_id"),
+    ])
+    def test_the_text_null_is_not_every_course(
+        self, server_with, tool, argument, sent,
+    ):
+        """Some versions of the SDK read the text as JSON, where an argument
+        may be left out: a name no course has was all of them."""
+        from mcp_client import call_through_a_client
+
+        server = server_with("all")
+        with patch.object(server, "_get_client") as asked:
+            received = call_through_a_client(
+                server, tool, {"course_id": 101, "week": "3", argument: sent},
+            )
+        assert not asked.called
+        assert received.isError is True
+        assert f'{argument} was the text "null"' in received.content[0].text
+
+    def test_a_section_may_be_asked_for_by_that_word(self, server_with):
+        """"The null hypothesis" is somebody's week 6."""
+        from mcp_client import call_through_a_client
+        from worsaga.demo import DemoMoodleClient
+
+        class Client(DemoMoodleClient):
+            def get_course_contents(self, course_id):
+                first, *rest = super().get_course_contents(course_id)
+                return [first, *({**section, "name": "The null hypothesis"}
+                                 for section in rest[-1:])]
+
+        server = server_with(None)
+        with patch.object(server, "_get_client", return_value=Client()):
+            received = call_through_a_client(
+                server, "get_week_materials",
+                {"course_id": "STAT120", "week": "null"},
+            )
+        assert received.isError is False
+        assert "week_not_found" not in str(received.structuredContent)
+
+    def test_a_null_that_is_one_leaves_the_argument_out(self, server_with):
+        from mcp_client import call_through_a_client
+        from worsaga.demo import DemoMoodleClient
+
+        server = server_with(None)
+        with patch.object(server, "_get_client", return_value=DemoMoodleClient()):
+            received = call_through_a_client(
+                server, "get_grades", {"course_id": None},
+            )
+        assert received.isError is False
+        assert len({grade["course_id"] for grade in
+                    received.structuredContent["result"]}) > 1
+
+    def test_half_of_a_character_does_not_cost_the_answer(self, server_with):
+        """JSON gives one and UTF-8 has none. A single one in a course's
+        name, or from a broken font in a PDF, failed the whole answer."""
+        from mcp_client import call_through_a_client
+        from worsaga.demo import DemoMoodleClient
+
+        class Client(DemoMoodleClient):
+            def get_courses(self):
+                first, *rest = super().get_courses()
+                return [{**first, "fullname": "Trade \ud835 and growth"}, *rest]
+
+        server = server_with(None)
+        with patch.object(server, "_get_client", return_value=Client()):
+            received = call_through_a_client(server, "list_courses")
+        assert received.isError is False
+        names = [c["fullname"] for c in received.structuredContent["result"]]
+        assert names[0] == "Trade \\ud835 and growth" and len(names) > 1
+
     def test_every_id_argument_is_checked(self):
         import inspect
 
@@ -2770,6 +2842,41 @@ class TestACourseArgumentAsAHostSendsIt:
             if parameter.endswith("_id")
         }
         assert named == set(mcp_server._ID_ARGUMENTS)
+
+    def test_a_code_of_any_length_is_cut_in_a_message(self, server_with):
+        from mcp_client import call_through_a_client
+        from test_mcp_server import _FakeClient
+
+        server = server_with("materials")
+        client = _FakeClient(
+            courses=[{"id": 7, "shortname": "A" * 140_000, "fullname": "A"}],
+        )
+        client.listed_course_code = lambda course_id: "A" * 140_000
+        with patch.object(server, "_get_client", return_value=client):
+            received = call_through_a_client(
+                server, "extract_material", {"course_id": 7, "week": "99"},
+            )
+        answer = received.structuredContent
+        assert answer["error_code"] == "week_not_found"
+        assert "'99' in course AAA" in answer["error"]
+        assert len(answer["error"]) < 300
+
+    def test_a_result_that_is_all_names_is_bounded_too(self):
+        from worsaga.mcp_server import (
+            MAX_EXTRACT_RESPONSE_CHARS,
+            _bound_extract_response,
+            _size_as_sent,
+        )
+
+        answer = _bound_extract_response({
+            "module_name": "N" * 140_000, "file_name": "notes.pdf",
+            "file_type": "pdf", "warnings": ["w" * 2_000],
+            "pages": [{"page": 1, "text": "t" * 5_000, "warnings": []}],
+        }, include_markdown=False)
+        assert _size_as_sent(answer) <= MAX_EXTRACT_RESPONSE_CHARS
+        assert answer["module_name"].startswith("NNN")
+        assert answer["file_name"] == "notes.pdf"
+        assert "Response truncated" in answer["warnings"][0]
 
     def test_course_ambiguity_is_bounded_like_a_result(self, server_with):
         from mcp_client import call_through_a_client

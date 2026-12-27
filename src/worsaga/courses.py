@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from worsaga.redact import fit_to_leave
+from worsaga.redact import cut_to_leave, fit_to_leave
 
 
 def shown_course_code(shortname: object) -> str:
@@ -68,12 +68,12 @@ def course_label(client: Any, course_id: int | str) -> str:
     The code as a listing shows it, which is what most people typed and
     what every other message uses. It comes from the course list this
     client has already read; a client that keeps none, or a course with
-    no code, leaves the id.
+    no code, leaves the id. A long one is cut, being there to be read.
     """
     listed = getattr(client, "listed_course_code", None)
     code = listed(course_id) if callable(listed) else ""
     shown = shown_course_code(code) if isinstance(code, str) else ""
-    return shown or str(course_id)
+    return cut_to_leave(shown, 100, marker="...") or str(course_id)
 
 
 class CourseResolutionError(ValueError):

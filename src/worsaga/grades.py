@@ -144,7 +144,7 @@ def normalize_grade_items(
                 grade_record(
                     course_id=course_id,
                     course_shortname=course_shortname,
-                    item_id=as_int(item.get("id", item.get("itemid"))),
+                    item_id=_item_id(item),
                     item_name=str(item_name),
                     category=str(
                         item.get("categoryname")
@@ -199,18 +199,30 @@ _REFUSALS = (
 )
 
 
+def _item_id(item: dict[str, Any]) -> int | None:
+    """Return the id Moodle gave a grade item, or None for what is not one.
+
+    Read as an int, ``true`` was item 1 and 1.8 was too, and took the place
+    of the grade that had that id.
+    """
+    given = item.get("id") or item.get("itemid")
+    if isinstance(given, str) and given.isascii() and given.isdigit():
+        given = as_int(given)
+    if isinstance(given, bool) or not isinstance(given, int) or given <= 0:
+        return None
+    return given
+
+
 def _is_a_grade_item(item: Any) -> bool:
     """Whether *item* says which grade item it is, by its id or in words.
 
     Moodle gives each one an id and a type. A grade with neither would be
     listed as "Grade item", and stand in the cache for no grade there is.
     """
-    return isinstance(item, dict) and bool(
-        as_int(item.get("id", item.get("itemid"))) or any(
-            isinstance(item.get(key), str) and item[key].strip()
-            for key in ("itemname", "name", "itemtype", "itemmodule")
-        )
-    )
+    return isinstance(item, dict) and (_item_id(item) is not None or any(
+        isinstance(item.get(key), str) and clean_text(item[key])
+        for key in ("itemname", "name", "itemtype", "itemmodule")
+    ))
 
 
 def _is_a_gradebook(payload: Any) -> bool:
@@ -238,15 +250,19 @@ def no_gradebook_read(result: dict[str, Any]) -> dict[str, Any] | None:
     warnings = result.get("warnings") or []
     if not warnings or len(warnings) != result.get("courses"):
         return None
-    # Of several reasons, one that trying again may cure.
-    first = min(warnings, key=lambda w: bool(w.get("refused")))
+    # Of several reasons, first the one that is the site's own decision, for
+    # every course there is, and then one that trying again may cure.
+    first = min(warnings, key=lambda w: (
+        w.get("failure_class") != "service_disabled", bool(w.get("refused")),
+    ))
     message = str(first.get("message") or "")
     reason = first.get("failure_class")
     if reason != "service_disabled":
         # That one is a message of its own, and nothing is added to it.
         message = (
-            "Moodle does not allow this account to view its gradebook in any "
-            f"course: {message}" if first.get("refused")
+            "Moodle does not allow this account to view its gradebook in "
+            f"{'any' if len(warnings) > 1 else 'this'} course: {message}"
+            if first.get("refused")
             else f"no gradebook could be read: {message}"
         )
     return {
@@ -261,6 +277,7 @@ def collect_grades(
     *,
     on_progress: ProgressCallback | None = None,
     courses: list[dict[str, Any]] | None = None,
+    raise_failure: bool = True,
 ) -> dict[str, Any]:
     """Return normalized grade records plus non-fatal warnings.
 
@@ -269,8 +286,9 @@ def collect_grades(
     course order, then sorted, so output is deterministic. Per-course
     permission failures stay non-fatal warnings attributed to their own
     course when *course_id* is not given; for a single named course the
-    fetch error still propagates. ``on_progress`` (default silent) reports
-    one completed course at a time.
+    fetch error still propagates, unless *raise_failure* is False, and then
+    it is a warning like any other (see :func:`no_gradebook_read`).
+    ``on_progress`` (default silent) reports one completed course at a time.
 
     *courses* reuses an enrolled-course list the caller already fetched
     (a sync run does) instead of listing them again.
@@ -291,7 +309,7 @@ def collect_grades(
         except MoodleWriteAttemptError:
             raise
         except Exception as exc:
-            if course_id is not None:
+            if course_id is not None and raise_failure:
                 raise
             return {"warning": {
                 "course_id": cid,
@@ -338,9 +356,13 @@ def get_grade_summary(
     course_id: int | None = None,
     *,
     on_progress: ProgressCallback | None = None,
+    raise_failure: bool = True,
 ) -> dict[str, Any]:
     """Return aggregate grade status counts and course total entries."""
-    result = collect_grades(client, course_id=course_id, on_progress=on_progress)
+    result = collect_grades(
+        client, course_id=course_id, on_progress=on_progress,
+        raise_failure=raise_failure,
+    )
     records = result["grades"]
     counts = Counter(record.get("status", "unknown") for record in records)
     totals = [

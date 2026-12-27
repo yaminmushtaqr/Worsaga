@@ -18,8 +18,10 @@ from worsaga.cache import CacheStore
 from worsaga.cli import main
 from worsaga.client import (
     SERVICE_DISABLED_MESSAGE,
+    MoodleRateLimitedError,
     MoodleRequestError,
     MoodleResponseError,
+    MoodleServiceDisabledError,
 )
 from worsaga.demo import DEMO_BASE_URL, DEMO_USERID, DemoMoodleClient
 from worsaga.principal import scope_key
@@ -181,6 +183,11 @@ class TestGradesWithNoneToShow:
         # An item that does not say which one it is.
         {"usergrades": [{"gradeitems": [{}]}]},
         {"usergrades": [{"gradeitems": [{"graderaw": 71, "itemname": " "}]}]},
+        *({"usergrades": [{"gradeitems": [item]}]} for item in (
+            {"id": True}, {"id": 1.8}, {"id": -1}, {"id": 0}, {"id": "x"},
+            {"id": "\u00b2"}, {"id": "7" * 5000}, {"itemtype": 3},
+            {"itemname": "<p>&nbsp;</p>"},
+        )),
         {"usergrades": [{"gradeitems": [BLANK, {}]}]},
     ])
     def test_a_gradebook_that_is_not_one_is_not_an_empty_one(
@@ -195,19 +202,100 @@ class TestGradesWithNoneToShow:
         # The same through MCP, which answered with an empty list.
         mcp_server = pytest.importorskip("worsaga.mcp_server")
         monkeypatch.setattr(mcp_server, "_get_client", lambda: client)
-        answer = mcp_server.get_grades()
-        assert answer["error_code"] == "moodle_error"
-        assert "no gradebook could be read" in answer["error"]
+        # Of one course by name as of all, and for the summary.
+        for tool in (mcp_server.get_grades, mcp_server.get_grade_summary):
+            for course in (None, 1):
+                answer = tool(course)
+                assert answer["error_code"] == "moodle_error"
+                assert "no gradebook could be read" in answer["error"]
 
     @pytest.mark.parametrize("item", [
         {"id": 7}, {"id": "7"}, {"itemid": 7}, {"itemtype": "course"},
-        {"itemname": "Essay"},
+        {"itemname": "Essay"}, {"id": None, "itemid": 7},
     ])
     def test_an_item_that_says_which_it_is_is_one(self, capsys, item):
         code, out, _ = _run(
             ["--json", "grades", "--all"], capsys, _gradebook(item),
         )
-        assert code == 0 and len(json.loads(out)) == 1
+        assert code == 0
+        [record] = json.loads(out)
+        assert record["item_id"] == (7 if 7 in item.values() or "7" in item.values()
+                                     else None)
+
+    @pytest.mark.parametrize("wrong", [True, 1.8, -1])
+    def test_what_is_no_id_is_not_read_as_one(self, capsys, wrong):
+        """``true`` is 1 to Python, and stood in for the grade that is."""
+        code, out, _ = _run(
+            ["--json", "grades", "--all"], capsys,
+            _gradebook({"id": wrong, "itemname": "Essay"}),
+        )
+        assert code == 0
+        assert [grade["item_id"] for grade in json.loads(out)] == [None]
+
+    def test_a_reply_with_such_items_leaves_the_grades_there_were(self, tmp_path):
+        from worsaga.cache import CacheStore
+        from worsaga.sync import run_sync
+
+        path = tmp_path / "cache.db"
+        client = _gradebook({"id": 1, "itemname": "Essay", "gradeformatted": "84"})
+        client.verified_userid = 42
+        first = run_sync(client, cache_path=path, categories="grades", now=1000)
+        assert first["categories"]["grades"]["synced"]
+        client.get_user_grade_items.side_effect = lambda course: {
+            "usergrades": [{"gradeitems": [{"id": True}]}],
+        }
+        second = run_sync(client, cache_path=path, categories="grades", now=2000)
+        assert second["outcome"] == "failed" and second["changes"] == []
+        with CacheStore(path) as cache:
+            [(scope,)] = cache._conn.execute(
+                "SELECT DISTINCT site FROM category_syncs",
+            ).fetchall()
+            grades = cache.get_items(scope, "grades")
+        assert "Essay" in str(grades) and "84" in str(grades)
+
+    @pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+    def test_the_sites_own_decision_is_what_is_said(self, capsys, order):
+        """Whichever course answered with it: no other reason, and no
+        trying again, comes before web services being switched off."""
+        failures = [
+            TimeoutError("timed out"),
+            MoodleServiceDisabledError(errorcode="enablewsdescription"),
+        ]
+        client = _gradebook(BLANK)
+        client.get_courses.return_value = [
+            {"id": 1, "shortname": "ECON101"}, {"id": 2, "shortname": "CS210"},
+        ]
+
+        def fail(course_id):
+            raise failures[order[course_id - 1]]
+
+        client.get_user_grade_items.side_effect = fail
+        code, out, _ = _run(["--json", "grades"], capsys, client)
+        assert code == 1
+        assert json.loads(out) == {
+            "error": SERVICE_DISABLED_MESSAGE, "error_code": "service_disabled",
+        }
+
+    @pytest.mark.parametrize(("failure", "error_code", "said"), [
+        (MoodleRequestError("Moodle API error: hidden", errorcode="nopermissions"),
+         "moodle_error", "to view its gradebook in this course"),
+        (MoodleRateLimitedError("asked to wait"), "rate_limited", "asked to wait"),
+        (MoodleServiceDisabledError(errorcode="enablewsdescription"),
+         "service_disabled", SERVICE_DISABLED_MESSAGE),
+    ])
+    def test_an_agent_is_told_why_for_one_course_too(
+        self, monkeypatch, failure, error_code, said,
+    ):
+        """It got an exception's text and no code for the course it named,
+        and an answer it could act on for all of them."""
+        mcp_server = pytest.importorskip("worsaga.mcp_server")
+        client = _gradebook(BLANK)
+        client.get_user_grade_items.side_effect = failure
+        monkeypatch.setattr(mcp_server, "_get_client", lambda: client)
+        for tool in (mcp_server.get_grades, mcp_server.get_grade_summary):
+            answer = tool(1)
+            assert answer["error_code"] == error_code
+            assert said in answer["error"]
 
     def test_a_course_that_can_be_read_is_still_answered_for(self, monkeypatch):
         mcp_server = pytest.importorskip("worsaga.mcp_server")
