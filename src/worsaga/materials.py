@@ -181,8 +181,10 @@ def _build_material(
     if file_info:
         file_name, dedupe_key = _listed_name_and_key(module_id, file_info)
         file_url = file_info.get("fileurl", "")
-        file_size = file_info.get("filesize", 0)
-        mime_type = file_info.get("mimetype", "")
+        file_size = as_int(file_info.get("filesize"), 0)
+        mime_type = file_info.get("mimetype")
+        if not isinstance(mime_type, str):
+            mime_type = ""
         time_modified = file_info.get("timemodified", 0)
     else:
         file_name = ""
@@ -1383,7 +1385,7 @@ def extract_material_content(
     result["section_name"] = material.get("section_name", "")
     result["module_name"] = material.get("module_name", "")
     result["mime_type"] = material.get("mime_type", "")
-    result["file_size"] = as_int(material.get("file_size"), 0)
+    result["file_size"] = material.get("file_size", 0)
     result["page_count"] = len(result["pages"])
     if material.get("view_url"):
         result["view_url"] = material["view_url"]

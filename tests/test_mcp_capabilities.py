@@ -2878,7 +2878,12 @@ class TestACourseArgumentAsAHostSendsIt:
         assert answer["file_name"] == "notes.pdf"
         assert "Response truncated" in answer["warnings"][0]
 
-    def test_a_size_that_is_none_is_not_passed_on(self, server_with):
+    @pytest.mark.parametrize(("field", "name", "expected"), [
+        ("filesize", "file_size", 0), ("mimetype", "mime_type", ""),
+    ])
+    def test_a_size_or_a_type_that_is_none_is_not_passed_on(
+        self, server_with, field, name, expected,
+    ):
         """Everything else in the answer is text, and cut."""
         from mcp_client import call_through_a_client
         from worsaga.demo import DemoMoodleClient
@@ -2889,7 +2894,7 @@ class TestACourseArgumentAsAHostSendsIt:
                 for section in sections:
                     for module in section["modules"]:
                         for content in module.get("contents") or []:
-                            content["filesize"] = ["A" * 140_000]
+                            content[field] = ["A" * 140_000]
                 return sections
 
         server = server_with("materials")
@@ -2898,7 +2903,8 @@ class TestACourseArgumentAsAHostSendsIt:
                 server, "extract_material",
                 {"course_id": "ECON101", "week": "3", "index": 0},
             )
-        assert received.structuredContent["file_size"] == 0
+        assert received.structuredContent[name] == expected
+        assert received.structuredContent["pages"]
         sent = sum(len(block.text) for block in received.content)
         assert sent <= server.MAX_EXTRACT_RESPONSE_CHARS
 

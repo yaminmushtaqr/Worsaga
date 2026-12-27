@@ -3559,20 +3559,24 @@ class TestWhatTheSdkIsHanded:
                     "name": "slow", "arguments": {"number": number},
                 })
 
+            answered = {}
+
+            async def until(number):
+                with anyio.fail_after(20):
+                    while number not in answered:
+                        message = await receive()
+                        answered[message.get("id")] = "error" not in message
+
             await call(1)
             while not begun.is_set():
                 await anyio.sleep(0.01)
             await send(method="notifications/cancelled", params={"requestId": 1})
-            await anyio.sleep(0.05)
-            let_go.set()
-            await anyio.sleep(0.2)
+            # Messages are taken in turn: with this answered, that is known.
             await send(id=2, method="ping")
+            await until(2)
+            let_go.set()
             await call(3)
-            answered = {}
-            with anyio.fail_after(20):
-                while not {2, 3} <= set(answered):
-                    message = await receive()
-                    answered[message.get("id")] = "error" not in message
+            await until(3)
             return answered
 
         answered = send_as_it_is(mcp_server, _talk)
@@ -3605,12 +3609,34 @@ class TestWhatTheSdkIsHanded:
             with pytest.raises(asyncio.CancelledError):
                 await first
             second = asyncio.create_task(served())
-            await asyncio.sleep(0.1)
+            # And one that is given up on meanwhile does not run after all.
+            third = asyncio.create_task(served())
+            await asyncio.sleep(0.15)
+            second.cancel()
+            await asyncio.sleep(0.15)
             let_go.set()
-            await second
+            await third
 
         asyncio.run(_a_host())
         assert most == [1, 1]
+        assert not mcp_server._at_work.locked()
+
+    def test_a_call_cancelled_as_it_is_about_to_begin_lets_go(self):
+        """Between its turn and its thread. Kept, no tool would run again."""
+        import anyio
+
+        ran = []
+        served = mcp_server._served(lambda: ran.append(1))
+
+        async def _a_host():
+            with anyio.CancelScope() as scope:
+                scope.cancel()
+                await served()
+
+        anyio.run(_a_host)
+        assert ran == [] and not mcp_server._at_work.locked()
+        anyio.run(served)
+        assert ran == [1]
 
     def test_a_session_leaves_pythons_warnings_as_they_were(self, monkeypatch):
         """The 1.x line notes the warnings of each request, and two at once
@@ -3653,14 +3679,34 @@ class TestWhatTheSdkIsHanded:
         mcp_server.main()
         assert kept == [True] and secret not in known_secrets()
 
+        # One that is still at it goes on being cleaned: the session ends, and
+        # its secrets and the filter of the log stay.
+        def run_on():
+            remember_secret(secret)
+            mcp_server._at_work.acquire()
+
+        def noted(made):
+            def make(*args, **kwargs):
+                left.append(made(*args, **kwargs))
+                return left[-1]
+            return make
+
+        left = []
+        for name in ("own_secrets", "install_log_redaction"):
+            monkeypatch.setattr(mcp_server, name, noted(getattr(mcp_server, name)))
         monkeypatch.setattr(mcp_server, "_LAST_TOOL_SECONDS", 0.05)
-        monkeypatch.setattr(mcp_server.mcp, "run", mcp_server._at_work.acquire)
+        monkeypatch.setattr(mcp_server.mcp, "run", run_on)
         started = time.perf_counter()
+        mcp_server.main()
         try:
-            mcp_server.main()
+            assert time.perf_counter() - started < 5
+            assert secret in known_secrets()
         finally:
             mcp_server._at_work.release()
-        assert time.perf_counter() - started < 5
+            secrets, filtering = left
+            filtering.remove()
+            secrets.release()
+        assert secret not in known_secrets()
 
     @pytest.mark.parametrize("protocol", ["legacy", MODERN])
     def test_a_failure_of_the_sdks_own_is_said_and_not_traced(

@@ -931,6 +931,8 @@ _at_work = threading.Lock()
 #: How many seconds a session that is over waits for the tool under way. Only
 #: one that was broken off, with Ctrl-C twice, has any.
 _LAST_TOOL_SECONDS = 10
+#: And how many between two looks at whether such a tool is done.
+_GLANCE_SECONDS = 0.05
 
 
 def _served(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -954,24 +956,37 @@ def _served(fn: Callable[..., Any]) -> Callable[..., Any]:
     """
 
     def call(*args: Any, **kwargs: Any) -> Any:
-        # The thread holds its own lock as well: whoever cancels the task
-        # itself, and not a scope it is in, takes only the task away.
-        with _at_work:
-            try:
-                return fn(*args, **kwargs)
-            except ToolError:
-                raise
-            except Exception as exc:
-                raise ToolError(str(exc)) from None
+        try:
+            return fn(*args, **kwargs)
+        except ToolError:
+            raise
+        except Exception as exc:
+            raise ToolError(str(exc)) from None
 
     @functools.wraps(fn)
     async def served(*args: Any, **kwargs: Any) -> Any:
         async with _turn:
+            # Whoever cancels a task itself, and not a scope it is in, takes
+            # only the task away: its thread works on. That one is waited for
+            # as well, here, where this call can still be cancelled.
+            while not _at_work.acquire(blocking=False):
+                await anyio.sleep(_GLANCE_SECONDS)
+            # Taken by the thread as it begins, or here to call it off.
+            begun = threading.Lock()
+
+            def work() -> Any:
+                if not begun.acquire(blocking=False):
+                    return None
+                try:
+                    return call(*args, **kwargs)
+                finally:
+                    _at_work.release()
+
             try:
-                return await anyio.to_thread.run_sync(
-                    functools.partial(call, *args, **kwargs),
-                )
+                return await anyio.to_thread.run_sync(work)
             finally:
+                if begun.acquire(blocking=False):
+                    _at_work.release()
                 # A thread's work is waited for, and comes back as if nobody
                 # had cancelled the call. The 1.x line has answered for it by
                 # then, and a second answer ended the whole session.
@@ -3988,10 +4003,12 @@ def main() -> None:
         except BaseException as exc:
             ending = _safe_ending(exc)
     finally:
+        idle = False
         try:
-            # What it logs, and how it words a failure, needs the secrets
-            # this session is about to give back.
-            if _at_work.acquire(timeout=_LAST_TOOL_SECONDS):
+            # What it logs, and how it words a failure, is cleaned of the
+            # secrets this session is about to give back.
+            idle = _at_work.acquire(timeout=_LAST_TOOL_SECONDS)
+            if idle:
                 _at_work.release()
             if wrapper is not None:
                 try:
@@ -4017,12 +4034,15 @@ def main() -> None:
             finally:
                 try:
                     try:
-                        log_redaction.remove()
+                        if idle:
+                            log_redaction.remove()
                     finally:
                         _served_spellings = held_spellings
                         _secureio.folder_in_warnings = held_folder_said
                 finally:
-                    secrets.release()
+                    # Kept, with the filter, for a tool that is still at it.
+                    if idle:
+                        secrets.release()
     if ending is not None:
         raise ending
 

@@ -392,24 +392,28 @@ def _is_poor_bullet(line: str) -> bool:
     return False
 
 
-#: What a table of statements says of each, and not what it defines.
-_VERDICTS = frozenset({
-    "true", "false", "t", "f", "yes", "no", "y", "n", "correct", "incorrect",
-    "right", "wrong", "agree", "disagree", "valid", "invalid",
-})
+#: What a table of statements says of each, and perhaps why: "False", "False -
+#: see chapter 2". Not "Right. Let us begin", nor "Correct-price policies".
+_VERDICT_RE = re.compile(
+    r"\W*(?:true|false|yes|no|correct|incorrect|wrong|agree|disagree)"
+    r"(?:\W*|\s*[.,:;()!\u2013\u2014].*|\s+-\s.*)"
+    r"|\W*(?:right|valid|invalid|[tfyn])\W*",
+    re.IGNORECASE,
+)
 
+_NUMERAL = r"(?:(?=[xvi])x{0,3}(?:ix|iv|v?i{0,3}))"
 #: What numbers a statement and names nothing: "2", "(ii)", "Q2", "Statement
-#: 3", "Option A".
+#: 1.2", "Option A", "Question 1(b)".
 _ENUMERATION_RE = re.compile(
     r"\W*(?:(?:question|statement|option|answer|choice|claim|item|exercise"
-    r"|problem|part|example|case|step|number|no)\b\W*|q|ex\.?\s*)?"
-    r"(?:\d+\W*[a-z]?|[a-z]|(?=[xvi])x{0,3}(?:ix|iv|v?i{0,3}))\W*",
+    r"|problem|part|example|case|step|number|no|q|ex)\b\W*|(?:q|ex)(?=\d))?"
+    rf"(?:\d+(?:\.\d+)*\W*(?:[a-z]|{_NUMERAL})?|[a-z]\d{{0,2}}|{_NUMERAL})\W*",
     re.IGNORECASE,
 )
 
 
 def _is_a_verdict(entry: str) -> bool:
-    return entry.strip(" .").lower() in _VERDICTS
+    return _VERDICT_RE.fullmatch(entry) is not None
 
 
 def _definition(line: str) -> str:
@@ -886,7 +890,7 @@ def _entries(row: ET.Element) -> list[str] | None:
     says of something whether it is true is one, however long that is: apart,
     a false statement reads as a fact.
     """
-    laid_out = False
+    laid_out = judged = False
     entries = [""] * _columns(row, "trPr", "gridBefore", 0)
     for cell in _parts(row, _CELLS):
         if _parts(cell, _TABLES):
@@ -897,12 +901,13 @@ def _entries(row: ET.Element) -> list[str] | None:
         laid_out = laid_out or len(said) > 1 and (
             len(said) > _ENTRY_MAX_PARAGRAPHS or len(entry) > _ENTRY_MAX_CHARS
         )
+        judged = judged or any(map(_is_a_verdict, [entry, *said[:1]]))
         entries.append(entry)
         entries.extend([""] * (_columns(cell, "tcPr", "gridSpan", 1) - 1))
     laid_out = laid_out or (
         sum(len(entry) >= _PASSAGE_CHARS for entry in entries) > 1
     )
-    return None if laid_out and not any(map(_is_a_verdict, entries)) else entries
+    return None if laid_out and not judged else entries
 
 
 def _columns(element: ET.Element, properties: str, name: str, default: int) -> int:
@@ -1528,10 +1533,10 @@ def _pdf_structured_pages(data: bytes) -> tuple[list[dict], list[str]]:
         except Exception:
             image_count = 0
         said = pymupdf.TOOLS.mupdf_warnings()
-        # A scan has no text either, and has its picture.
-        blank = not text.strip() and not image_count
-        lost = _LEFT_OUT_RE.search(said) or (
-            blank and (repaired or _PERHAPS_LEFT_OUT_RE.search(said))
+        lost = _LEFT_OUT_RE.search(said) or not text.strip() and (
+            _PERHAPS_LEFT_OUT_RE.search(said)
+            # A scan has no text either, and has its picture.
+            or repaired and not image_count
         )
         pages.append({
             "text": text, "image_count": image_count,

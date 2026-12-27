@@ -1425,10 +1425,10 @@ _discarding: contextvars.ContextVar[int] = contextvars.ContextVar(
 )
 
 
-#: Every way to read from a stream, of text or of bytes.
+#: Every way to read from a stream, of text or of bytes, or to take it away.
 _READS = frozenset({
     "read", "read1", "readinto", "readinto1", "readall", "readline",
-    "readlines", "peek",
+    "readlines", "peek", "detach",
 })
 
 
@@ -1466,6 +1466,10 @@ class _Gate:
     def buffer(self) -> Any:
         return _Gate(self.stream.buffer) if _discarding.get() else self.stream.buffer
 
+    @property
+    def raw(self) -> Any:
+        return _Gate(self.stream.raw) if _discarding.get() else self.stream.raw
+
     def __iter__(self) -> _Gate:
         return self
 
@@ -1492,11 +1496,10 @@ def is_a_console(stream: Any) -> bool:
         import ctypes
         import msvcrt
 
-        mode = ctypes.c_uint32()
-        handle = msvcrt.get_osfhandle(stream.fileno())
-        return bool(
-            ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(mode))
-        )
+        # A copy of the library's own, whose argument types nobody has set.
+        asked = ctypes.WinDLL("kernel32").GetConsoleMode
+        handle = ctypes.c_void_p(msvcrt.get_osfhandle(stream.fileno()))
+        return bool(asked(handle, ctypes.byref(ctypes.c_uint32())))
     except (AttributeError, ImportError, OSError, ValueError):
         return False
 

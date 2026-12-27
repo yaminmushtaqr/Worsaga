@@ -1310,6 +1310,23 @@ class TestPdfReadingPrintsNothing:
         # Only its checksum is wrong, and all the text is there.
         assert damaged(end - 2, b"\0\0") == (False, True)
 
+    def test_a_picture_does_not_stand_for_the_text_beside_it(self):
+        """A page of text with a logo on it, and the text is gone."""
+        library = _needs_pymupdf()
+        document = library.open()
+        picture = library.Pixmap(library.csRGB, library.IRect(0, 0, 5, 5))
+        picture.clear_with(200)
+        page = document.new_page()
+        page.insert_text((50, 60), "Rental income 1,250")
+        page.insert_image(library.Rect(0, 0, 20, 20), pixmap=picture)
+        good = document.tobytes()
+        assert good.count(b"TJ") == 1
+        for data, text, damaged in ((good, "Rental income 1,250", False),
+                                    (good.replace(b"TJ", b"XJ"), "", True)):
+            [read] = extract_file_structured(data, "notes.pdf")["pages"]
+            assert (read["text"].strip(), read["image_count"]) == (text, 1)
+            assert bool(read["warnings"]) is damaged
+
     def test_a_blank_page_and_a_scan_are_not_damaged(self):
         library = _needs_pymupdf()
         document = library.open()
@@ -1516,6 +1533,8 @@ class TestTables:
         (CLAIM, "False"), ("False", CLAIM), (CLAIM, ""), ("1", CLAIM, "F"),
         ("1", CLAIM), ("Q2", CLAIM), ("Question 1", CLAIM), ("(ii)", CLAIM),
         ("Statement 2", CLAIM), ("Option A", CLAIM), ("Exercise 3b", CLAIM),
+        ("Question 1.1", CLAIM), ("Question 1(ii)", CLAIM), ("Q. 1a", CLAIM),
+        ("Part A2", CLAIM), (CLAIM, "(False)"), ("False - see chapter 2", CLAIM),
     ])
     def test_a_statement_is_not_taken_from_its_verdict(self, cells):
         """Apart from the cell that says it is false, it reads as a fact."""
@@ -1534,7 +1553,23 @@ class TestTables:
         answer = build_summary([("quiz.docx", row)])
         assert not any("Demand" in bullet for bullet in answer["bullets"])
 
-    @pytest.mark.parametrize("term", ["Option", "MC", "Part-time work", "Civil law"])
+    @pytest.mark.parametrize("verdict", [
+        ("False", "Demand usually falls as the price rises."),
+        ("False. Demand usually falls as the price rises.",),
+        ("False - see chapter 2",),
+    ])
+    def test_nor_when_the_verdict_says_why(self, verdict):
+        body = _table([_cell(self.CLAIM, "Explain in your own words."),
+                       _cell(*verdict)])
+        [row] = _lines(body)
+        assert row.startswith("| Demand always") and "| False" in row
+        answer = build_summary([("quiz.docx", row)])
+        assert not any("always" in bullet for bullet in answer["bullets"])
+
+    @pytest.mark.parametrize("term", [
+        "Option", "MC", "Part-time work", "Civil law", "QA", "QE",
+        "Right-wing parties", "Correct price", "Correct-price policies",
+    ])
     def test_a_term_that_looks_a_little_like_a_number_is_one(self, term):
         meaning = "The right to buy or sell something at a price agreed on today."
         body = _table([_cell(term), _cell(meaning)])

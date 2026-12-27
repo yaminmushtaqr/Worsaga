@@ -271,15 +271,19 @@ def refuse_and_record_real_credential_stores():
 
     def guarded(backend, name, *args):
         # The one it is asked of, and the one that answers: a store of the
-        # tests can be given a method of another.
-        with redact_module.discarding_prints():
-            answers = getattr(getattr(backend, name), "__self__", backend)
-        for store in (backend, answers):
+        # tests can be given a method of another. Looked up once, so the
+        # method that is checked is the one that is called.
+        def check(store):
             if not _a_test_double(store):
                 kind = type(store)
                 REAL_STORE_CALLS.append(f"{kind.__module__}.{kind.__qualname__}")
                 raise AssertionError("a test reached a real credential store")
-        return asked(backend, name, *args)
+
+        check(backend)
+        with redact_module.discarding_prints():
+            method = getattr(backend, name)
+        check(getattr(method, "__self__", backend))
+        return asked(types.SimpleNamespace(**{name: method}), name, *args)
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(credstore_module, "_ask", guarded)

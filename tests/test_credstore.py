@@ -987,13 +987,17 @@ class TestABackendThatPrints:
         self, monkeypatch, capsys,
     ):
         """A failed read has registered no token to strike out."""
+        looked_at = []
+
         class Talkative(OSError):
             @property
             def errno(self):
+                looked_at.append("errno")
                 print(f"errno {TOKEN}", file=sys.stderr)
                 return 5
 
             def __str__(self):
+                looked_at.append("str")
                 print(f"str {TOKEN}")
                 return "locked"
 
@@ -1002,12 +1006,14 @@ class TestABackendThatPrints:
 
         backend = _backend_class(5)()
         _fake_keyring(monkeypatch, backend)
-        for name in ("get_password", "delete_password"):
-            monkeypatch.setattr(type(backend), name, fail)
+        monkeypatch.setattr(type(backend), "get_password", fail)
         with pytest.raises(CredentialStoreError, match="Talkative 5"):
             credstore.read_token(SERVICE, USER)
-        with pytest.raises(CredentialStoreError):
+        monkeypatch.setattr(type(backend), "get_password", lambda *_: TOKEN)
+        monkeypatch.setattr(type(backend), "delete_password", fail)
+        with pytest.raises(CredentialStoreError, match="Talkative: locked"):
             credstore.delete_token(SERVICE, USER)
+        assert set(looked_at) == {"errno", "str"}
         assert capsys.readouterr() == ("", "")
 
     def test_one_that_asks_where_nobody_can_answer_fails(self, monkeypatch):
@@ -1188,6 +1194,8 @@ class TestDiscardingPrints:
         lambda stream: stream.buffer.readinto(bytearray(4)),
         lambda stream: stream.buffer.readinto1(bytearray(4)),
         lambda stream: stream.buffer.readline(), lambda stream: stream.buffer.peek(),
+        lambda stream: stream.buffer.raw.read(5),
+        lambda stream: stream.buffer.raw.readall(), lambda stream: stream.detach(),
     ])
     def test_nothing_is_read_of_what_is_not_for_it(self, monkeypatch, how):
         given = io.TextIOWrapper(io.BufferedReader(io.BytesIO(b"one\ntwo\n")))

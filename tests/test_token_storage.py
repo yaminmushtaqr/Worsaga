@@ -2352,6 +2352,25 @@ class TestTheGuardKnowsTheTestsOwnStores:
         assert REAL_STORE_CALLS[before:] == ["keyring.backends.null.Keyring"]
         del REAL_STORE_CALLS[before:]
 
+    def test_the_method_checked_is_the_one_that_is_called(self, monkeypatch):
+        """One that is another each time it is looked up."""
+        null = pytest.importorskip("keyring.backends.null")
+        from conftest import REAL_STORE_CALLS
+
+        class Changing:
+            looked_up = 0
+
+            @property
+            def get_password(self):
+                self.looked_up += 1
+                return (null.Keyring().get_password if self.looked_up > 1
+                        else lambda *_: "of the tests")
+
+        before = len(REAL_STORE_CALLS)
+        store = Changing()
+        assert credstore._ask(store, "get_password", SERVICE, USER) == "of the tests"
+        assert store.looked_up == 1 and len(REAL_STORE_CALLS) == before
+
     def test_the_windows_backend_only_over_an_api_the_tests_made(
         self, tmp_path, monkeypatch, memory_vault,
     ):
