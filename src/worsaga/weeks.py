@@ -11,13 +11,18 @@ The rule is that the name has to give the number *as* a week. The year of
 an exam paper or the day of a date is not one, and a section that gives no
 week is never offered as somebody's guess at it: its notes would come back
 under the heading of a week they are not for.
+
+Some names give it only beside the others. "3 Quizzes" is the third section
+of a course that numbers them "1 Prices", "2 Trade", and three quizzes in one
+that calls them "Week 1", "Week 2". :func:`section_weeks` reads a name by
+itself, and :func:`course_weeks` the names of a course together.
 """
 
 from __future__ import annotations
 
 import re
 import unicodedata
-from typing import NamedTuple
+from typing import NamedTuple, Sequence
 
 # Keywords for detecting special week types
 READING_WEEK_KW = (
@@ -53,7 +58,7 @@ def classify_section(name: str) -> str:
     return "normal"
 
 
-# ── Months ───────────────────────────────────────────────────────
+# ── Days, months and times ───────────────────────────────────────
 
 _MONTHS = (
     "january|february|march|april|may|june|july|august|september|october|"
@@ -67,6 +72,59 @@ _MONTHS = (
 )
 
 _ORDINAL = r"(?:st|nd|rd|th|er)"
+_DASH = r"[-\u2013\u2014]"
+
+#: The month a day is followed by: "5 October", "5-Oct", "5 de octubre". The
+#: French and Swedish March only in lower case: "4 Mars" is a planet.
+_OF_A_MONTH = (
+    rf"(?:\s+(?:(?:de|of)\s+)?|[\-/])(?:{_MONTHS}|(?-i:mars))\b"
+)
+_DAY = rf"(?:0?[1-9]|[12]\d|3[01]){_ORDINAL}?(?!\w)"
+_DAY_OR_TWO = rf"{_DAY}(?:[-\u2013]{_DAY})?"
+_TO_A_DAY = r"\s+(?:to|until|till|through|au|bis|al?|hasta|tot)\s+"
+
+#: Days listed together: "4 and 5", "4, 5 and 6", "4, 5, et 6". Not "5, 10",
+#: which may be a week and a day.
+_LISTED_DAYS = (
+    rf"{_DAY_OR_TWO}(?:\s*,\s*{_DAY_OR_TWO})*"
+    rf"\s*,?\s*(?:(?:and|et|und|y|e|en|og|och)\b|&)\s*{_DAY_OR_TWO}"
+)
+_NUMERIC_DATE = r"\d{1,2}(?:\.\d{1,2}\.|/\d{1,2}/|-\d{1,2}-)\d{2,4}\b"
+
+#: A time of day: "9am", "9.30 pm", "3 o'clock", "10:00", "10.00".
+_CLOCK = r"\d{1,2}(?:[:.][0-5]\d)?"
+_HALF_OF_THE_DAY = r"\s*(?:[ap]\.?m\b|o['\u2019]?\s?clock\b)"
+_TIME = (
+    rf"(?:{_CLOCK}{_HALF_OF_THE_DAY}|\d{{1,2}}:[0-5]\d(?!\d)|\d{{1,2}}\.00\b)"
+)
+
+
+def _from_one_to_another(until: str) -> str:
+    """Two times with *until* between them: "7 to 9 pm", "9.30-10.30"."""
+    return (
+        rf"(?:{_CLOCK}{until}(?:{_CLOCK}{_HALF_OF_THE_DAY}|\d{{1,2}}:[0-5]\d(?!\d))"
+        rf"|\d{{1,2}}\.(?:15|30|45){until}\d{{1,2}}\.[0-5]\d\b)"
+    )
+
+
+_CLOSE_UNTIL = rf"(?:{_DASH}|\s+(?:to|until|till)\s+)"
+_ANY_UNTIL = rf"\s*(?:{_DASH}|(?:to|until|till)\b)\s*"
+
+#: One date, or days that plainly belong together, or a time.
+_DATE_OR_TIME = (
+    rf"(?:{_NUMERIC_DATE}"
+    rf"|(?:{_DAY}(?:(?:{_DASH}|{_TO_A_DAY}){_DAY})?){_OF_A_MONTH}"
+    rf"|{_TIME}|{_from_one_to_another(_CLOSE_UNTIL)})"
+)
+
+#: The same after a comma or a spaced dash, where a title may begin. There
+#: "4 - 6 October" and "7 - 9 pm" are of one piece, and so are days that are
+#: listed. In "Weeks 3, 4 and 5 - 10 October" the 5 is a week.
+_DATE_OR_TIME_BY_ITSELF = (
+    rf"(?:{_DATE_OR_TIME}"
+    rf"|(?:{_LISTED_DAYS}|{_DAY}\s*{_DASH}\s*{_DAY}){_OF_A_MONTH}"
+    rf"|{_from_one_to_another(_ANY_UNTIL)})"
+)
 
 # ── Numbers, and what joins them ─────────────────────────────────
 
@@ -100,24 +158,17 @@ _NUMBER = (
 #: What may stand between a label and its number.
 _GAP = r"\s*(?:#|no\b\.?|number\b|[:.(\-\u2013\u2014])?\s*"
 
-#: One day or several, and the month: "5-Oct", "4 to 6 October", "4, 5 and 6
-#: October". Not "5, 10 October", which may be a week and a day.
-_DAYS_OF_A_MONTH = (
-    rf"\d{{1,2}}{_ORDINAL}?(?:(?:\s*,\s*\d{{1,2}}{_ORDINAL}?)*\s*(?:and\b|&)"
-    rf"\s*\d{{1,2}}{_ORDINAL}?|\s*(?:[-\u2013\u2014]|to\b)\s*\d{{1,2}}{_ORDINAL}?)?"
-    rf"(?:\s+|[\-/])(?:{_MONTHS})\b"
-)
-
 #: What joins the numbers of a list or the ends of a range. After "Weeks"
 #: anything does. After the singular a spaced dash does not, because it is
 #: how a title is set off ("Week 3 - 4 theories of the firm"), and a comma
 #: only where the list is plainly one ("Week 3, 4 and 5"). Nor does it once
 #: a list or range has begun: "Weeks 1-2 - 14 forces". It does where nothing
-#: but the end of the list follows: "Week 3 - 5: Trade".
+#: but the end of the list follows: "Week 3 - 5: Trade". A title may begin
+#: with a number of its own: "Week 3 - 5 - 3D models".
 _SPACED_RANGE = (
-    rf"\s+[-\u2013\u2014]\s+(?!{_DAYS_OF_A_MONTH})"
+    rf"\s+{_DASH}\s+"
     rf"(?={_DIGITS}\s*(?:$|:(?!\d)|[,;()\[\]|]|(?:and\b|&)\s*{_DIGITS}"
-    r"|[-\u2013\u2014]\s+(?!\d)))"
+    rf"|{_DASH}\s+(?!{_DIGITS}\s*(?:$|[:,;()\[\]|]))))"
 )
 _ANY_JOIN = (
     r"(?:\s*(?:[-\u2013\u2014/&+]|,(?:\s*(?:and\b|&))?)\s*"
@@ -147,6 +198,10 @@ _RANGE_JOIN_RE = re.compile(
 _SET_OFF_RE = re.compile(
     r"\s*[:.(]\s*|\s+[-\u2013\u2014]\s*|[-\u2013\u2014]\s+",
 )
+
+#: A comma, or a dash with space around it: what may set a title off as well
+#: as join two numbers.
+_MAY_SET_OFF_RE = re.compile(rf"\s*,\s*|\s+{_DASH}\s+")
 
 #: Lower-case words running on from a number. Not those that join it to
 #: another one.
@@ -216,14 +271,12 @@ _LEADING_SCORE = 70
 
 #: A name that opens with a date, which is what Moodle calls the sections
 #: of a course laid out by dates: "10 October - 16 October", "10-16 Oct",
-#: "10-Oct", "10.10.2025", "10.10 - 16.10", or with a time, "10:00". After
-#: a full stop the month has to be the end of it: "10. Oktober" is a date
-#: and "3. August Comte" is a topic.
+#: "4 and 5 October", "10.10.2025", "10.10 - 16.10", or with a time, "10:00".
+#: After a full stop the month has to be the end of it: "10. Oktober" is a
+#: date and "3. August Comte" is a topic.
 _DATE_RE = re.compile(
-    r"\d{1,2}:\d{2}\b"
-    r"|\d{1,2}(?P<by>[./\-])\d{1,2}(?P=by)\d{2,4}\b"
-    rf"|\d{{1,2}}{_ORDINAL}?(?:\s+(?:de\s+)?|[\-/])(?:{_MONTHS}|(?-i:mars))\b"
-    rf"|\d{{1,2}}(?:{_ORDINAL}|\.)?\s*(?:[-\u2013\u2014]|to\b|au\b|bis\b|al?\b)\s*"
+    rf"{_DATE_OR_TIME}|{_LISTED_DAYS}{_OF_A_MONTH}"
+    rf"|\d{{1,2}}(?:{_ORDINAL}|\.)?\s*(?:{_DASH}|to\b|au\b|bis\b|al?\b)\s*"
     rf"\d{{1,2}}(?:{_ORDINAL}|\.)?\s*(?:de\s+)?(?:{_MONTHS}|(?-i:mars))\b"
     rf"|\d{{1,2}}\.\s*(?:{_MONTHS})\b(?=\.?\s*(?:$|\d|[-\u2013]|bis\b))",
     re.IGNORECASE,
@@ -235,62 +288,118 @@ _TWO_DAYS_RE = re.compile(
     r"(\d{1,2})\.(\d{1,2})\.?\s*[-\u2013\u2014]\s*(\d{1,2})\.(\d{1,2})\b",
 )
 
-#: What is a time or a date even right after a label: "Lecture 10:00",
-#: "Seminar 14/10/2025", "Week 14-20 October". Not "Week 2 - 10 October",
-#: which gives both.
-_DATE_AFTER_LABEL_RE = re.compile(
-    # "10:00", and not "Week 3:10 October - 16 October".
+#: "10:00", and not "Week 3:10 October - 16 October".
+_HOUR_AND_MINUTES = (
     rf"\d{{1,2}}:(?!(?:0?[1-9]|[12]\d|3[01]){_ORDINAL}?\s+(?:{_MONTHS})\b"
-    rf"(?!\s+\d{{1,2}}{_ORDINAL}?\b))\d{{2}}\b"
-    r"|\d{1,2}(?P<by>[./\-])\d{1,2}(?P=by)\d{2,4}\b"
-    rf"|\d{{1,2}}(?:[-\u2013\u2014]|\s+to\s+)\d{{1,2}}{_ORDINAL}?\s+(?:{_MONTHS})\b"
-    r"|\d{1,2}(?:\s*(?:[-\u2013\u2014]|to\b)\s*\d{1,2})?\s*[ap]\.?m\b",
+    rf"(?!\s+\d{{1,2}}{_ORDINAL}?\b))\d{{2}}(?!\d)"
+)
+_DAYS_AFTER_A_LABEL = (
+    rf"{_NUMERIC_DATE}|{_DAY}(?:{_DASH}|{_TO_A_DAY}){_DAY}{_OF_A_MONTH}"
+)
+
+#: What is a date even right after "week": "Week 14-20 October". Not "Week 2 -
+#: 10 October", which gives both, and no time of day: "Week 3 PM group", "Week
+#: 3 - 9am".
+_DATE_AFTER_WEEK_RE = re.compile(
+    rf"{_HOUR_AND_MINUTES}|{_DAYS_AFTER_A_LABEL}", re.IGNORECASE,
+)
+
+#: And after "lecture" or "seminar", which are given times: "Lecture 10:00",
+#: "Seminar 2-4pm", "Lecture 9.30am". Not "Lecture 2 - 4pm", which numbers
+#: the lecture first.
+_DATE_AFTER_LABEL_RE = re.compile(
+    rf"{_HOUR_AND_MINUTES}|{_DAYS_AFTER_A_LABEL}|{_CLOCK}{_HALF_OF_THE_DAY}"
+    rf"|\d{{1,2}}\.00\b|{_from_one_to_another(_CLOSE_UNTIL)}",
     re.IGNORECASE,
 )
 
-#: A day and its month, which ends a list of weeks: "Weeks 3 - 14 October".
-_DAY_OF_MONTH_RE = re.compile(
-    rf"\d{{1,2}}{_ORDINAL}?\s+(?:{_MONTHS})\b", re.IGNORECASE,
+#: What a list of weeks stops at: "Weeks 3 - 14 October".
+_DATE_OR_TIME_RE = re.compile(_DATE_OR_TIME, re.IGNORECASE)
+_DATE_OR_TIME_BY_ITSELF_RE = re.compile(_DATE_OR_TIME_BY_ITSELF, re.IGNORECASE)
+
+# ── Counts ───────────────────────────────────────────────────────
+
+#: When something is for, or due: "for next week", "before the class", "each
+#: Monday", "by 5 May". What follows it has to be the end of saying so.
+_OCCASION = (
+    r"(?:(?:the|your|our|this|next|last|each|every|final|first|mid-?term)\s+)*"
+    r"(?:weeks?|weekend|class(?:es)?|exams?|examinations?|lectures?|seminars?"
+    r"|sessions?|tutorials?|workshops?|term|semester|year|month|day|test|quiz"
+    r"|deadline|homework|submission|discussion|practice|revision|credit|home"
+    r"|start|beginning|end|mid-?term|today|tomorrow"
+    rf"|(?:mon|tues|wednes|thurs|fri|satur|sun)day|(?:{_MONTHS})|\d{{1,2}})\b"
+    r"(?=\W*$|\s*[,.:;()\u2013\u2014-]|['\u2019]s\b"
+    rf"|\s+(?:on|in|at|by|and|or|to|of|for|from|with|{_MONTHS}|\d)\b)"
 )
 
-#: What a number at the head of a name counts, rather than numbers: with
-#: what follows it saying so ("projects due"), a measure, or a thing a
-#: course is made of. Those can be its subject too ("3 classes and
-#: objects", "3 Reading for Meaning"), so the words after them count.
-_COUNT_SAID_RE = re.compile(
-    r"[^\W\d_]+\s+(?:(?:is|are)\s+)?(?:(?:over)?due|remaining|available|left|per)\b",
+#: What a number at the head of a name counts, rather than numbers, with
+#: what follows saying so: "3 projects due", "2 problem sets left this week".
+#: Not "3 Moving Left and Right" or "3 Resources Available to Firms".
+_WAITING_RE = re.compile(
+    r"(?:[^\W\d_]+\s+){0,3}?(?P<things>[^\W\d_]+)\s+(?:(?:is|are)\s+)?"
+    r"(?:(?:over)?due|remaining|available|left)\b"
+    r"(?=\W*$|\s*[,.:;()\u2013\u2014-]"
+    rf"|\s+(?:(?:on|by|in|at|before|until)\s+)?{_OCCASION})",
     re.IGNORECASE,
 )
+#: "1 point per question", and not "3 GDP per capita".
+_PER_RE = re.compile(
+    r"(?P<things>(?:point|mark|question|credit|hour|minute|page|word|essay|quiz"
+    r"|test|class|lecture|seminar|session|reading|article|exercise|problem"
+    r"|assignment|slide)(?:z?es|s)?)\s+per\s+"
+    r"(?:question|answer|week|day|hour|term|semester|class|lecture|seminar"
+    r"|session|topic|module|section|part|chapter|page|slide|essay|exam"
+    r"|assignment|person|student|group)\b",
+    re.IGNORECASE,
+)
+#: A measure: "3 hour exam", "2 x 1500 words", "10 Minute Quiz".
 _MEASURE_RE = re.compile(
     r"(?:x|of|or|to|more|per|percent|points|pages|words"
-    r"|(?:minute|hour|day|week|month|mark|credit)s?)\b",
+    r"|(?:minute|hour|day|week|month|mark|credit)s?)\b"
+    r"|(?:Minute|Hour)\s+[^\W\d_]",
 )
+#: Or a thing a course is made of. Those can be its subject too ("3 classes
+#: and objects", "3 Reading for Meaning"), so the words after them count.
 _COUNTED_RE = re.compile(
-    r"(?P<one>thing|way|tip|step|reason|question|essay|paper|article|reading"
-    r"|chapter|video|exercise|problem|quiz|test|task|part|assignment|resource"
-    r"|file|link|slide|note|session|seminar|lecture|class)"
-    r"(?P<many>z?es|s)?\b\s*(?P<next>[^\W\d_]*)",
+    r"(?P<things>(?:thing|way|tip|step|reason|question|essay|paper|article"
+    r"|reading|chapter|video|exercise|problem|quiz|test|task|part|assignment"
+    r"|resource|file|link|slide|note|session|seminar|lecture|class|worksheet"
+    r"|handout|document|project|podcast|deadline)(?:z?es|s)?)\b",
     re.IGNORECASE,
 )
-_AFTER_A_COUNT = frozenset({"to", "you", "we", "that"})
-_AFTER_A_COUNT_IN_LOWER_CASE = _AFTER_A_COUNT | {
-    "for", "before", "after", "this", "every", "each", "at", "only",
-}
+_COUNT_GOES_ON_RE = re.compile(
+    r"\s+(?:(?:to|you|we|that|why|only)\b"
+    rf"|(?:(?:for|before|after|by|until|in|during|at)\s+)?{_OCCASION})",
+    re.IGNORECASE,
+)
+_COUNT_GOES_ON_IN_LOWER_CASE_RE = re.compile(
+    r"\s+(?:for|before|after|this|every|each|at)\b|\W*$",
+)
 
 
 def _is_a_count(number: int, rest: str) -> bool:
-    """Whether *number* counts what *rest* of the name says after it."""
-    if _COUNT_SAID_RE.match(rest) or _MEASURE_RE.match(rest):
+    """Whether *number* counts what *rest* of the name says after it.
+
+    Only where the words say so plainly: a topic taken for a count is a
+    week nobody can find.
+    """
+    if _MEASURE_RE.match(rest):
         return True
-    counted = _COUNTED_RE.match(rest)
-    if counted is None or not (counted["many"] or number == 1):
-        return False
-    following = counted["next"].lower()
-    if rest[0].isupper():
-        return following in _AFTER_A_COUNT
-    if not following:
-        return bool(counted["many"]) and counted.end() == len(rest)
-    return following in _AFTER_A_COUNT_IN_LOWER_CASE
+    for pattern in (_WAITING_RE, _PER_RE, _COUNTED_RE):
+        found = pattern.match(rest)
+        if found is None or not (
+            number == 1 or re.search(r"[^su]s$", found["things"], re.IGNORECASE)
+        ):
+            # One of something, or several of it.
+            continue
+        if pattern is not _COUNTED_RE:
+            return True
+        after = rest[found.end():]
+        return _COUNT_GOES_ON_RE.match(after) is not None or (
+            rest[0].islower()
+            and _COUNT_GOES_ON_IN_LOWER_CASE_RE.match(after) is not None
+        )
+    return False
 
 
 #: A section numbered at the head of its name: "7. Topic", "7 - Topic", "7
@@ -314,6 +423,9 @@ class SectionWeeks(NamedTuple):
     #: Whether the name says "week", rather than "lecture" or "topic".
     weekly: bool
 
+
+#: A day and its month right after "week", which the week may be named for.
+_DAY_AND_MONTH_RE = re.compile(rf"{_DAY}{_OF_A_MONTH}", re.IGNORECASE)
 
 #: Three or more after the singular, set out as a list.
 _LIST_GOES_ON_RE = re.compile(
@@ -343,7 +455,10 @@ def _numbers_after(name: str, label: _Label, found: re.Match[str]) -> list[int]:
     ):
         onward = label.onward_plural
     more = onward.match(name, found.end())
-    if onward is label.onward_plural:
+    # "Weeks" is of more than one, so what comes first after it belongs to
+    # it however it is joined. From there on a comma may begin the title.
+    expected = onward is label.onward_plural
+    if expected:
         onward = label.onward_list
     ranged = False
     while more is not None:
@@ -351,14 +466,13 @@ def _numbers_after(name: str, label: _Label, found: re.Match[str]) -> list[int]:
         between = _RANGE_JOIN_RE.fullmatch(
             (more["join"] or more["join2"]).strip(),
         ) is not None
-        at = more.start(which)
-        if (
-            (ranged and between)
-            or _DATE_AFTER_LABEL_RE.match(name, at)
-            or _DAY_OF_MONTH_RE.match(name, at)
-        ):
+        not_a_week = _DATE_OR_TIME_RE if (
+            expected or _MAY_SET_OFF_RE.fullmatch(more["join"] or "") is None
+        ) else _DATE_OR_TIME_BY_ITSELF_RE
+        if (ranged and between) or not_a_week.match(name, more.start(which)):
             # The end of a range opens no other, and a date is no part of it.
             break
+        expected = False
         number = _value(more[which])
         if between:
             numbers.extend(range(numbers[-1] + 1, number))
@@ -376,7 +490,10 @@ def _counts_or_dates(name: str, label: _Label, found: re.Match[str]) -> bool:
     "This week: 3 articles" and "Topics: two views" count something, while
     "Week: 2 overview" opens a name with its week.
     """
-    if _DATE_AFTER_LABEL_RE.match(name, found.start("number")):
+    given_for_dates = (
+        _DATE_AFTER_WEEK_RE if label in _WEEK_LABELS else _DATE_AFTER_LABEL_RE
+    )
+    if given_for_dates.match(name, found.start("number")):
         return True
     return (
         _SET_OFF_RE.fullmatch(found["gap"]) is not None
@@ -427,15 +544,23 @@ def _is_a_span_of_days(name: str) -> bool:
     )
 
 
-def section_weeks(name: str) -> SectionWeeks | None:
-    """Return the weeks *name* gives, or None if it gives none.
+class _Reading(NamedTuple):
+    """What a name gives by itself, and what the others may change of it."""
 
-    A name that says "week" is held to it: "Week 3: Topic 2" is for week 3
-    and not for week 2. Otherwise the first label with a number counts
-    ("Lecture 5 (Topic 2)" is 5), and without one a number at the head of
-    the name, unless it is a date or a count.
-    """
-    name = " ".join(name[:_MAX_NAME_CHARS].translate(_LOOKALIKES).split())
+    weeks: SectionWeeks | None
+    #: The number the name opens with, where no label gives one.
+    head: int | None = None
+    #: Whether only a space parts that number from the words after it, so
+    #: that it may be how many of them there are.
+    bare: bool = False
+    #: The day, in "Week 10 October": see :func:`course_weeks`.
+    day: int | None = None
+
+
+def _read(name: str) -> _Reading:
+    name = " ".join(
+        name[:_MAX_NAME_CHARS].translate(_LOOKALIKES).replace("_", " ").split()
+    )
     if not name.isascii():
         # The digits of other scripts, and full-width ones.
         name = "".join(
@@ -449,20 +574,114 @@ def section_weeks(name: str) -> SectionWeeks | None:
             numbers = _numbers_after(name, label, found)
             # One of several is a little less than the only one.
             score = label.score - (2 if len(numbers) > 1 else 0)
-            return SectionWeeks(
-                frozenset(numbers), score, labels is _WEEK_LABELS,
+            dated = labels is _WEEK_LABELS and _DAY_AND_MONTH_RE.match(
+                name, found.start("number"),
+            )
+            return _Reading(
+                SectionWeeks(frozenset(numbers), score, labels is _WEEK_LABELS),
+                day=numbers[0] if dated else None,
             )
     leading = _LEADING_NUMBER_RE.match(name)
     if leading is None or _DATE_RE.match(name) or _is_a_span_of_days(name):
-        return None
+        return _Reading(None)
     number = int(leading.group(1))
-    if leading["rest"] and _is_a_count(number, leading["rest"]):
-        return None
-    return SectionWeeks(frozenset({number}), _LEADING_SCORE, False)
+    rest = leading["rest"]
+    weeks = SectionWeeks(frozenset({number}), _LEADING_SCORE, False)
+    if rest and _is_a_count(number, rest):
+        weeks = None
+    return _Reading(weeks, head=number, bare=bool(rest))
+
+
+def section_weeks(name: str) -> SectionWeeks | None:
+    """Return the weeks *name* gives by itself, or None if it gives none.
+
+    A name that says "week" is held to it: "Week 3: Topic 2" is for week 3
+    and not for week 2. Otherwise the first label with a number counts
+    ("Lecture 5 (Topic 2)" is 5), and without one a number at the head of
+    the name, unless it is a date or a count.
+    """
+    return _read(name).weeks
+
+
+#: More weeks than this in one name are a term, not somebody's place in it.
+_A_FEW_WEEKS = 4
+
+
+def course_weeks(names: Sequence[str]) -> list[SectionWeeks | None]:
+    """Return the weeks each section of a course gives, read together.
+
+    *names* are the course's, in its order. Each is read by itself
+    (:func:`section_weeks`), and the others settle what that leaves open:
+
+    - A number with only a space after it may number the section or count
+      something. In a course that numbers its sections so, one that comes
+      after "2 Trade" or before "4 Growth" is the third, whatever it goes
+      on to say. In one that says "week" instead, it is a week only where
+      one is missing in its place: "3 Quizzes" after "Week 2", and not
+      after "Week 4".
+    - "Week 10 October" may be the tenth or the one that begins on the 10th.
+      Next to "Week 17 October" it is the latter, and neither gives a week.
+    """
+    read = [_read(name) for name in names]
+    given = [one.weeks for one in read]
+
+    days = [(at, one.day) for at, one in enumerate(read) if one.day is not None]
+    steps = [later - day for (_, day), (_, later) in zip(days, days[1:])]
+    if any(step == 7 or -24 <= step <= -21 for step in steps) and 1 not in steps:
+        for at, _ in days:
+            given[at] = None
+
+    says_week = [
+        weeks.numbers for weeks in given
+        if weeks and weeks.weekly and len(weeks.numbers) <= _A_FEW_WEEKS
+    ]
+    if len(says_week) > 1 and min(says_week[0]) > max(says_week[-1]):
+        # The newest first: what follows is about the usual order.
+        return given
+    heads = {
+        one.head for one, weeks in zip(read, given)
+        if weeks is not None and one.head is not None
+    }
+    # One that says "week" as well has to have a first and a second.
+    numbered = {1, 2} <= heads if says_week else len(heads) > 1
+
+    def _place(at: int) -> frozenset[int]:
+        """The numbers that say where in the course the section at *at* is."""
+        weeks = given[at]
+        if weeks is None or len(weeks.numbers) > _A_FEW_WEEKS:
+            return frozenset()
+        if read[at].head is None and (numbered or not weeks.weekly):
+            return frozenset()
+        return weeks.numbers
+
+    for at, one in enumerate(read):
+        number, counts = one.head, given[at] is None
+        if number is None or not one.bare or counts != numbered or not (
+            numbered or says_week
+        ):
+            # Its words, or its own punctuation, have settled it.
+            continue
+        given[at] = None
+        before = next(
+            (max(_place(i)) for i in range(at - 1, -1, -1) if _place(i)), None,
+        )
+        after = next(
+            (min(_place(i)) for i in range(at + 1, len(read)) if _place(i)), None,
+        )
+        taken = any(number in _place(i) for i in range(len(read)))
+        in_order = (before is None or before < number) and (
+            after is None or number < after
+        )
+        fits = before == number - 1 or after == number + 1 or (
+            not numbered and before is not None and after is not None
+        )
+        if in_order and fits and not taken:
+            given[at] = SectionWeeks(frozenset({number}), _LEADING_SCORE, False)
+    return given
 
 
 def names_week(section_name: str, week: int) -> bool:
-    """Return True when *section_name* says it is for *week*."""
+    """Return True when *section_name* by itself says it is for *week*."""
     weeks = section_weeks(section_name)
     return weeks is not None and week in weeks.numbers
 
@@ -503,7 +722,7 @@ def closeness(name: str, week: int) -> int:
     return 1 if normal else 0
 
 
-def week_between(names: list[str], week: int) -> int | None:
+def week_between(names: Sequence[str], week: int) -> int | None:
     """Return the place in *names* of the special week standing for *week*.
 
     A reading week is often called just that. Between the sections for
@@ -512,7 +731,7 @@ def week_between(names: list[str], week: int) -> int | None:
     sections side by side, which week it is would be a guess. Only a
     reading or revision week: information about the exam is not a week.
     """
-    given = [section_weeks(name) for name in names]
+    given = course_weeks(names)
     found: list[int] = []
     before: int | None = None
     for place, name in enumerate(names):

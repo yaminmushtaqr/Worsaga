@@ -47,7 +47,7 @@ from worsaga.secureio import (
     open_new_private_file,
     open_private_temp,
 )
-from worsaga.weeks import names_week, section_weeks, week_between
+from worsaga.weeks import course_weeks, names_week, week_between
 
 if TYPE_CHECKING:
     from worsaga.client import MoodleClient
@@ -135,7 +135,9 @@ def match_section(section: dict, query: int | str) -> bool:
         A Moodle section dict (from ``core_course_get_contents``).
     query : int | str
         * ``int`` or numeric ``str`` — matches a week the section's name
-          gives (:func:`worsaga.weeks.section_weeks`).
+          gives by itself (:func:`worsaga.weeks.section_weeks`). Beside
+          the rest of its course it may give another, or none: see
+          :func:`sections_matching_week`.
         * non-numeric ``str`` — case-insensitive substring match on the
           section name.
 
@@ -661,19 +663,22 @@ def sections_matching_week(sections: list[dict], week: int | str) -> list[dict]:
     treat as an explicit week-not-found failure — distinct from a matched
     section that merely has no downloadable files (a valid empty state).
 
-    Where no name gives the week, or only names that take it in among
-    other weeks do ("Revision for the exam: weeks 1-10"), a reading or revision
+    A course's names are read together (:func:`worsaga.weeks.course_weeks`).
+    Where none gives the week, or only names that take it in among other
+    weeks do ("Revision for the exam: weeks 1-10"), a reading or revision
     week standing in its place in the course is one of them
     (:func:`worsaga.weeks.week_between`).
     """
     number = week_number(week)
-    places = [at for at, s in enumerate(sections) if match_section(s, week)]
-    if number is not None:
-        names = [shown_name(s) for s in sections]
-        if all(len(section_weeks(names[at]).numbers) > 1 for at in places):
-            between = week_between(names, number)
-            if between is not None:
-                places = sorted({*places, between})
+    if number is None:
+        return [s for s in sections if match_section(s, week)]
+    names = [shown_name(s) for s in sections]
+    given = [weeks.numbers if weeks else () for weeks in course_weeks(names)]
+    places = [at for at, numbers in enumerate(given) if number in numbers]
+    if all(len(given[at]) > 1 for at in places):
+        between = week_between(names, number)
+        if between is not None:
+            places = sorted({*places, between})
     return [sections[at] for at in places]
 
 
