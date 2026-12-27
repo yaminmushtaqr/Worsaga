@@ -331,8 +331,9 @@ def test_answers_that_are_json_pass(smoke, from_the_tree, tmp_path, capsys):
     ("sys.modules['pymupdf'] = sys.modules['fitz'] = None", "read nothing"),
     # Not UTF-8. With its broken byte replaced, it is all that was asked for.
     ("sys.stdout.buffer.write(b'{\"pages\": [{\"text\": \"elastic \\xff\"}],'"
-     " b' \"method\": \"extractive\", \"file_count\": 1,'"
-     " b' \"bullets\": [\"elastic\"]}'); sys.exit()", "did not print JSON"),
+     " b' \"method\": \"extractive\", \"file_count\": 1, \"bullets\":'"
+     " b' [\"percentage change in quantity\"]}'); sys.exit()",
+     "did not print JSON"),
 ])
 def test_an_answer_with_anything_else_in_it_fails(
     smoke, from_the_tree, tmp_path, capsys, before, said,
@@ -358,7 +359,11 @@ def test_an_extract_without_the_text_is_not_one(smoke, answer):
     {"bullets": [], "method": "extractive", "file_count": 2},
     # Of something, and not of what the demo's files say.
     {"bullets": ["Something else"], "method": "extractive", "file_count": 2},
-    {"bullets": "elastic", "method": "extractive", "file_count": 2},
+    # The course page says this of the week, without a file.
+    {"bullets": ["Define and compute the price elasticity of demand."],
+     "method": "extractive", "file_count": 2},
+    {"bullets": "percentage change in quantity", "method": "extractive",
+     "file_count": 2},
     {"bullets": [3], "method": "extractive", "file_count": 2},
 ])
 def test_a_summary_of_no_file_is_not_one(smoke, answer):

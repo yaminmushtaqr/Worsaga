@@ -1764,13 +1764,24 @@ class TestWhatTheJobsInstall:
         ), held
         # And the ends of both lines, which nothing else installs either:
         # the newest release of the first, and the first of the second.
-        (newest,) = [
-            requirement.specifier for requirement in selected
-            if requirement.specifier.contains("1.999")
-        ]
-        assert newest.contains(floor) and not newest.contains("2.0.0")
         assert declared.specifier.contains("2.0.0")
-        assert "==2.0.0" in {str(requirement.specifier) for requirement in selected}
+        assert {
+            frozenset(map(str, requirement.specifier)) for requirement in selected
+        } == {
+            frozenset({f"=={floor}"}), frozenset({f">={floor}", "<2"}),
+            frozenset({"==2.0.0"}),
+        }
+        # On the oldest Python there is, in both places it is said.
+        (oldest,) = re.findall(
+            r'^requires-python = ">=([\d.]+)"$',
+            (WORKFLOWS.parents[1] / "pyproject.toml").read_text(encoding="utf-8"), re.M,
+        )
+        assert around[("env", "UV_PYTHON")].strip('"') == oldest
+        assert [
+            step[("with", "python-version")].strip('"')
+            for step in _jobs("ci.yml")["mcp-compat"]
+            if ("with", "python-version") in step
+        ] == [oldest]
         assert commands[:3] == [
             "uv sync --locked --all-extras",
             'uv pip install "${{ matrix.mcp-spec }}"',

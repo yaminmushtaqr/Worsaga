@@ -50,6 +50,8 @@ tables, and the MCP server on the current line of the MCP SDK.
   week between them. "3 GDP per capita" and "3 Moving Left and Right" are
   found as week 3 again. Sections named for the day a week begins on ("Week
   10 October", "Week 17 October") are no longer offered as weeks 10 and 17.
+  A course may change the way it numbers them half-way ("1 Supply", "2 Trade",
+  "Week 3"), and may have its newest section first.
 - **`worsaga auto-sync status`, `install` and `remove` on a Windows PC with
   many scheduled tasks.** Windows could take longer to list them all than
   Worsaga waits, and then the status was "unknown" and nothing could be
@@ -70,6 +72,8 @@ tables, and the MCP server on the current line of the MCP SDK.
   `get_grade_summary` answer with an error and its `error_code` where not one
   gradebook could be read, of all courses or of the one asked for; `get_grades`
   answered with an empty list.
+- A date that is none, milliseconds for one, no longer ends the command that
+  shows it, or costs the grades of every course.
 - One broken character, in a course's name or from a font in a PDF, no longer
   costs an MCP client the whole answer.
 - The text `"null"` sent to an MCP tool as a course is refused. With some

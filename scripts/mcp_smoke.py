@@ -157,7 +157,10 @@ def has_notes_from_a_file(answer: Any) -> bool:
     return (
         isinstance(notes, list) and answer.get("method") == "extractive"
         and bool(answer.get("file_count"))
-        and "elastic" in " ".join(note for note in notes if isinstance(note, str))
+        # From the slides: what the course page says of the week is no file.
+        and "percentage change in quantity" in " ".join(
+            note for note in notes if isinstance(note, str)
+        )
     )
 
 
