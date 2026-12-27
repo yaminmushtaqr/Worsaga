@@ -1500,6 +1500,8 @@ def _run_sync_locked(
         "applied": False,
     }
     enrolment: dict[str, Any] = {"checked": False}
+    #: What this run leaves for a later one, and from when that one takes it.
+    waits_until: dict[str, int] = {}
 
     def _finish(result: dict[str, Any]) -> dict[str, Any]:
         """Attach the outcome, record it for later runs, and return it."""
@@ -1534,10 +1536,13 @@ def _run_sync_locked(
         the point: a run that wrote nothing used to be indistinguishable
         from a completely successful one that happened to find nothing.
         """
+        categories = _empty_categories(selected)
+        for name, until in waits_until.items():
+            categories[name]["waits_until"] = until
         return _finish({
             "site": site,
             "synced_at": started_at,
-            "categories": _empty_categories(selected),
+            "categories": categories,
             "selected_categories": list(selected),
             "changes": [],
             "warnings": warnings,
@@ -1574,8 +1579,6 @@ def _run_sync_locked(
     if refusal is not None:
         return _refused(refusal, _resolved_cache_path(cache_path))
 
-    waits_until: dict[str, int] = {}
-
     def _not_due_yet() -> Iterable[str]:
         """Work out what this run leaves for a later one, and until when."""
         for name, period in (periods or {}).items():
@@ -1584,10 +1587,11 @@ def _run_sync_locked(
             )
             # A time ahead of this run's is a clock put back since, and
             # says nothing about how long ago that was.
-            if last is not None and last <= started_at and (
-                started_at < last + period - _PERIOD_SLACK_SECONDS
-            ):
-                waits_until[name] = last + period
+            if last is None or last > started_at:
+                continue
+            due = last + period - _PERIOD_SLACK_SECONDS
+            if started_at < due:
+                waits_until[name] = due
         if not set(selected) - set(waits_until):
             # A run that would collect nothing has nothing to wait for.
             waits_until.clear()

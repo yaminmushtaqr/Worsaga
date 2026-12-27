@@ -890,6 +890,26 @@ class TestDownloads:
         assert "is not a directory" in out
         assert target.read_text() == "a file\n"
 
+    def test_a_place_that_cannot_be_looked_at_is_refused_and_not_a_crash(
+        self, tmp_path, monkeypatch, capsys,
+    ):
+        folder = tmp_path / "state"
+        folder.mkdir()
+        monkeypatch.setenv("WORSAGA_STATE_DIR", str(folder))
+        real = Path.is_dir
+
+        def is_dir(self, **how):
+            if self.name == "state":
+                raise PermissionError(5, "Access is denied")
+            return real(self, **how)
+
+        monkeypatch.setattr(Path, "is_dir", is_dir)
+        code, out, err = _run(["purge", "--state", "--index"], capsys)
+        # Said of the one place, and the other is still answered for.
+        assert code == 0 and err == ""
+        assert "would NOT be removed" in out and "Access is denied" in out
+        assert "Search index: " in out
+
     def test_a_link_out_of_the_directory_is_removed_not_followed(
         self, tmp_path, capsys,
     ):

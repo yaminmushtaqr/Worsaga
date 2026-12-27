@@ -3504,7 +3504,7 @@ def cmd_sync(args: argparse.Namespace) -> None:
             if stats.get("waits_until"):
                 print(
                     f"  {name:<10}  (left for later: an unattended sync "
-                    f"collects these every {_every(name)}, next after "
+                    f"collects these {_how_often(name)}, next from "
                     f"{_display_timestamp(stats['waits_until'])})"
                 )
                 continue
@@ -3548,9 +3548,9 @@ def cmd_sync(args: argparse.Namespace) -> None:
         print(f"Warning: {warning}", file=sys.stderr)
 
 
-def _every(category: str) -> str:
+def _how_often(category: str) -> str:
     """How often an unattended sync collects *category*, in words."""
-    return f"{UNATTENDED_PERIODS[category] // 3600} hours"
+    return f"at most every {UNATTENDED_PERIODS[category] // 3600} hours"
 
 
 def _print_sync_housekeeping(result: dict) -> None:
@@ -3732,7 +3732,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
 
     if not structured and not args.quiet:
         slower = "".join(
-            f", {name} every {_every(name)}"
+            f", {name} {_how_often(name)}"
             for name, period in unattended_periods(
                 getattr(args, "categories", None),
             ).items() if period > interval
@@ -4025,10 +4025,12 @@ def cmd_autosync(args: argparse.Namespace) -> None:
                 "  last sync (manual or scheduled): "
                 f"{_display_timestamp(result['last_sync_at'])}"
             )
-            files_at = result.get("files_synced_at") or 0
-            if 0 < files_at < result["last_sync_at"] - 600:
+            if result.get("files_synced_at"):
                 # Not collected by every run, so that line is not about them.
-                print(f"  files last collected: {_display_timestamp(files_at)}")
+                print(
+                    "  files last collected: "
+                    f"{_display_timestamp(result['files_synced_at'])}"
+                )
         sync_state = result.get("sync_state") or {}
         if sync_state.get("last_outcome"):
             print(f"  last outcome: {sync_state['last_outcome']}")

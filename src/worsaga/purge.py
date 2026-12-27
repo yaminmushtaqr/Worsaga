@@ -940,8 +940,10 @@ def storage_locations(
             if any(answers):
                 entry["others_can_read"] = True
             problems = [item["error"] for item in files if item.get("error")]
-            if folder:
-                problems.extend(filter(None, [_not_a_folder(path, folder)]))
+            other = _not_a_folder(path, folder) if folder else None
+            if other is not None:
+                entry["exists"], entry["measured"] = True, False
+                problems.append(other)
         except (OSError, ValueError) as exc:
             problems = [f"could not be worked out or looked at: {exc}"]
         if problem:
@@ -1178,6 +1180,7 @@ def _downloads_location(creds_path: str | Path | None) -> dict[str, Any]:
             return entry
         other = _not_a_folder(downloads, "downloads directory")
         if other is not None:
+            entry["exists"] = True
             entry["error"] = other
             return entry
         tree = _scan_tree(downloads) if there else None
@@ -2305,12 +2308,12 @@ def _state_target() -> dict[str, Any]:
             "Nothing was touched. Point WORSAGA_STATE_DIR at the directory "
             "itself."
         ))
-    other = _not_a_folder(directory, "state directory")
-    if other is not None:
-        target["exists"] = True
-        target["measured"] = False
-        return _refused(target, f"{other}. Nothing was touched.")
     try:
+        other = _not_a_folder(directory, "state directory")
+        if other is not None:
+            target["exists"] = True
+            target["measured"] = False
+            return _refused(target, f"{other}. Nothing was touched.")
         files = [item for item in _state_files() if item["exists"]]
     except OSError as exc:
         return _refused(target, (
@@ -2894,7 +2897,7 @@ def _holds_nothing(look: dict[str, Any] | None) -> bool:
 def _revocation_site(
     *, url: str | None, external: Path | None, owned: Path | None,
     shadowed: Path, found: tuple[str, str] | None = None,
-    in_use_empty: bool = False,
+    in_use_empty: bool = False, shadowed_empty: bool = False,
 ) -> str:
     """The site on whose Security keys page the token at issue can be revoked.
 
@@ -2922,7 +2925,8 @@ def _revocation_site(
     one - the environment's, or one Worsaga's own file holds behind
     another file in use. With neither, the site the empty entry was made
     for is still the one to name. A store that could not say is no such
-    answer.
+    answer. *shadowed_empty* says the same of Worsaga's own file where
+    another is in use.
     """
     named = url or os.environ.get("WORSAGA_URL", "")
     in_use = owned if owned is not None else external
@@ -2937,7 +2941,7 @@ def _revocation_site(
     if owned is not None or os.environ.get("WORSAGA_TOKEN", ""):
         return named or _site_text(stored)
     behind = _read_stored(shadowed) or {}
-    if _keeps_a_token(behind):
+    if _keeps_a_token(behind) and (behind.get("token") or not shadowed_empty):
         return _stored_for(behind, url)
     if found is not None:
         return _entry_site(found, behind, url)
@@ -3048,6 +3052,7 @@ def _logout_decision(
         url=url, external=external, owned=owned if owned_in_use else None,
         shadowed=owned, found=look["entry"] if store_token is not None else None,
         in_use_empty=_holds_nothing(look if owned_in_use else theirs_look),
+        shadowed_empty=not owned_in_use and _holds_nothing(look),
     )
     if _withheld(site, reach):
         site = ""

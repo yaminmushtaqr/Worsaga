@@ -179,8 +179,11 @@ class TestConfigListsEveryLocation:
 
         entry = _locations(capsys)[name]
 
-        assert entry["exists"] is False
+        # There, and nothing Worsaga could measure.
+        assert (entry["exists"], entry["measured"]) == (True, False)
         assert "exists and is not a directory" in entry["error"]
+        _, out, _ = _run(["config"], capsys)
+        assert out.count("not measured; override: " + variable) == 1
 
         monkeypatch.setenv(variable, str(tmp_path / "nothing-yet"))
         assert "error" not in _locations(capsys)[name]

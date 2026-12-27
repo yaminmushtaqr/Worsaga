@@ -50,6 +50,7 @@ runs with the API token stripped from its environment (see
 
 from __future__ import annotations
 
+import codecs
 import json
 import math
 import ntpath
@@ -563,22 +564,35 @@ def _delete_record() -> None:
     _stale_record_path().unlink(missing_ok=True)
 
 
-#: How what a scheduler program prints is decoded. ``schtasks`` writes in
-#: the console's code page and Python reads a pipe in the other one Windows
-#: has, where some bytes stand for nothing at all: on a German Windows the
-#: status of a task that is running holds one, and reading the list raised.
-#: ``os.name`` and not ``sys.platform``: the codec exists only on Windows.
-_SCHEDULER_ENCODING = "oem" if os.name == "nt" else None
+def _scheduler_encoding() -> str | None:
+    """Return how what a scheduler program prints is decoded.
+
+    ``schtasks`` writes in the output code page of the console it runs in,
+    which is UTF-8 in a terminal set to that. Where this program has no
+    console, Windows gives it one in the system's own ("oem"). Python reads
+    a pipe in the other code page Windows has, where some bytes stand for
+    nothing at all: on a German Windows the status of a task that is running
+    holds one, and reading the list raised.
+    """
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+
+        page = ctypes.windll.kernel32.GetConsoleOutputCP()  # type: ignore[attr-defined]
+        return codecs.lookup(f"cp{page}").name if page else "oem"
+    except Exception:  # noqa: BLE001 - a code page Python has no codec for
+        return "oem"
 
 
 def _run(args: list[str]) -> subprocess.CompletedProcess:
     # env=: schedulers need the ordinary environment, but none of them
     # needs WORSAGA_TOKEN, so the child never gets a copy of it.
-    # errors=: everything looked for in the output is plain ASCII, so a
-    # byte that will not decode is somebody else's and stops nothing.
+    # errors=: a listing names every task there is, and a byte that will
+    # not decode is in somebody else's, so it stops nothing.
     return subprocess.run(
         args, capture_output=True, text=True, timeout=_SUBPROCESS_TIMEOUT,
-        encoding=_SCHEDULER_ENCODING, errors="replace", env=child_env(),
+        encoding=_scheduler_encoding(), errors="replace", env=child_env(),
     )
 
 
@@ -1305,14 +1319,16 @@ def _says_no_such_task(proc: subprocess.CompletedProcess) -> bool:
     Its exit code is 1 for that and for every real failure, and its
     messages are translated. The sentence is Windows' own for the error,
     though, so it is compared with what Windows says for that error here.
-    A message that does not match proves nothing and is not read as an
-    answer either way.
+    It has to be all there is, after a word like "ERROR:": a message that
+    does not match, or that comes with another or with a task, proves
+    nothing and is not read as an answer either way.
     """
     sentence = _windows_error_text(_ERROR_FILE_NOT_FOUND)
     if proc.returncode == 0 or sentence is None:
         return False
-    said = " ".join(f"{proc.stderr or ''} {proc.stdout or ''}".split())
-    return sentence.casefold() in said.casefold()
+    said = " ".join(f"{proc.stdout or ''} {proc.stderr or ''}".split()).casefold()
+    before, found, after = said.partition(sentence.casefold())
+    return bool(found) and not after and len(before.split()) <= 2
 
 
 def _windows_state() -> tuple[str, str | None, dict[str, Any]]:

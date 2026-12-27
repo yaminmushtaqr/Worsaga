@@ -1514,11 +1514,19 @@ def _read_time(
             f"{query} site IN ({', '.join('?' for _ in keys)})",
             [*values, *keys],
         ).fetchone()
-        return int(row[0]) if row and row[0] is not None else None
+        return _stored_time(row[0]) if row else None
     except (sqlite3.Error, TypeError, ValueError):
         return None
     finally:
         conn.close()
+
+
+def _stored_time(value: Any) -> int | None:
+    """Return a time as it was stored, or None for what is not one."""
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _last_sync_keys(
@@ -3294,7 +3302,7 @@ class CacheStore:
             return None
         last_synced_at, coverage_text = row
         return {
-            "last_synced_at": int(last_synced_at),
+            "last_synced_at": _stored_time(last_synced_at),
             "coverage": _stored_coverage(coverage_text),
         }
 

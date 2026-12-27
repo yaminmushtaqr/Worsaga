@@ -1254,6 +1254,38 @@ class TestWhatTheChecksFindIsNotPrinted:
         assert self._logout_answer(out, argv)["revoke_url"] == TOKEN_PAGE
         assert "other.test.invalid/user/managetoken.php" not in out
 
+    @pytest.mark.parametrize(
+        "argv",
+        [["--json", "logout"], ["--json", "purge", "--config", "--yes"]],
+        ids=["logout", "purge-config"],
+    )
+    def test_nor_is_worsagas_own_site_when_its_entry_is_empty_as_well(
+        self, memory_store, monkeypatch, capsys, tmp_path, argv,
+    ):
+        """Two files, two sites, and nothing in either's entry: the file in
+        use is the one that says where a token would be revoked."""
+        self._owned(monkeypatch, {
+            "url": "https://other.test.invalid", "userid": 9,
+            "token_store": "keyring",
+        })
+        monkeypatch.delenv("WORSAGA_URL", raising=False)
+        used = tmp_path / "used.json"
+        used.write_text(json.dumps({
+            "url": SITE, "userid": 42, "token_store": "keyring",
+        }))
+
+        _, out, _ = _run(["--creds-path", str(used), *argv], capsys)
+
+        assert self._logout_answer(out, argv)["revoke_url"] == TOKEN_PAGE
+
+        # Guards the guard: with a token in the entry of Worsaga's own, it
+        # is the one there is to revoke.
+        memory_store.entries[
+            credstore.entry_name("https://other.test.invalid", 9)
+        ] = self.TOKEN
+        _, out, _ = _run(["--creds-path", str(used), *argv], capsys)
+        assert "other.test.invalid" in self._logout_answer(out, argv)["revoke_url"]
+
     def test_a_config_pointing_to_an_empty_entry_holds_no_token(
         self, memory_store, monkeypatch, capsys, tmp_path,
     ):

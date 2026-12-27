@@ -12,14 +12,17 @@ Four invariants live here:
   existing grade look changed on the first run after the upgrade.
 """
 
+import contextlib
 import json
+import sqlite3
 import sys
 import time
+from collections import Counter
 
 import pytest
 
 from worsaga import notices
-from worsaga.cache import CacheStore
+from worsaga.cache import CacheStore, read_category_synced_at
 from worsaga.config import load_feedback_key
 from worsaga.grademeta import GRADE_FINGERPRINT_VERSION, fingerprint_version
 from worsaga.principal import scope_key
@@ -279,7 +282,7 @@ class TestFilesAreNotCollectedEveryTime:
         assert not self._files_read(client)
         files = later["categories"]["files"]
         assert (files["selected"], files["synced"]) == (False, False)
-        assert files["waits_until"] == NOW + self.PERIOD
+        assert files["waits_until"] == NOW + self.PERIOD - 300
         assert later["selected_categories"] == ["deadlines", "grades"]
         assert later["outcome"] == "success"
         assert later["changes"] == [] and later["warnings"] == []
@@ -302,8 +305,15 @@ class TestFilesAreNotCollectedEveryTime:
         self._files_read(client)
         result = _sync(client, cache_path, unattended=True, now=NOW + after)
         assert self._files_read(client) is collected
-        assert result["categories"]["files"]["synced"] is collected
-        assert ("waits_until" in result["categories"]["files"]) is not collected
+        files = result["categories"]["files"]
+        assert files["synced"] is collected
+        assert ("waits_until" in files) is not collected
+        if not collected:
+            # From the time it says on, and no earlier.
+            for now, due in ((files["waits_until"] - 1, False),
+                             (files["waits_until"], True)):
+                _sync(client, cache_path, unattended=True, now=now)
+                assert self._files_read(client) is due
 
     def test_what_was_added_meanwhile_is_reported_when_they_are(self, cache_path):
         client = _FakeClient()
@@ -328,7 +338,7 @@ class TestFilesAreNotCollectedEveryTime:
         )
         assert not self._files_read(client)
         assert result["categories"]["files"]["waits_until"] == (
-            NOW + 3600 + self.PERIOD
+            NOW + 3600 + self.PERIOD - 300
         )
 
     def test_named_they_are_collected_every_time(self, cache_path, monkeypatch):
@@ -383,27 +393,84 @@ class TestFilesAreNotCollectedEveryTime:
         assert failed["selected_categories"] == list(UNATTENDED_SYNC_CATEGORIES)
         assert "waits_until" not in failed["categories"]["files"]
 
-    def test_a_watch_collects_them_once_and_says_so(self, monkeypatch, capsys):
+    def test_a_run_that_could_not_write_says_what_it_left(
+        self, cache_path, monkeypatch,
+    ):
+        """And until when: without that, files it had left for later read
+        as files somebody had asked it not to collect."""
+        client = _FakeClient()
+        _sync(client, cache_path, unattended=True, now=NOW)
+
+        def full(self):
+            raise sqlite3.OperationalError("database or disk is full")
+
+        monkeypatch.setattr(CacheStore, "begin_immediate", full)
+        failed = _sync(client, cache_path, unattended=True, now=NOW + 900)
+        assert failed["outcome"] == "failed"
+        files = failed["categories"]["files"]
+        assert files["selected"] is False
+        assert files["waits_until"] == NOW + self.PERIOD - 300
+        assert "waits_until" not in failed["categories"]["grades"]
+
+    @pytest.mark.parametrize("stored", ["bad", "", float("inf"), b"\x00\xff"])
+    def test_a_time_that_cannot_be_read_is_no_time(self, cache_path, stored):
+        """In a cache something damaged. They are collected, against the
+        baseline there is, and the run ends as any other does."""
+        client = _FakeClient()
+        _sync(client, cache_path, unattended=True, now=NOW)
+        self._files_read(client)
+        with contextlib.closing(sqlite3.connect(cache_path)) as conn, conn:
+            conn.execute(
+                "UPDATE category_syncs SET last_synced_at = ?"
+                " WHERE category = 'files'", (stored,),
+            )
+        assert read_category_synced_at(
+            SITE, "files", cache_path, principal=USERID,
+        ) is None
+        self._with_another_file(client)
+        result = _sync(client, cache_path, unattended=True, now=NOW + 900)
+        assert self._files_read(client)
+        assert result["outcome"] == "success"
+        assert [change["kind"] for change in result["changes"]] == ["new_file"]
+
+    @pytest.mark.parametrize(("options", "cycles", "collected", "says"), [
+        # At the start, and with the run two hours on.
+        ([], 9, 2, "every 900s, files at most every 2 hours (Ctrl+C"),
+        ([], 8, 1, "every 900s, files at most every 2 hours (Ctrl+C"),
+        # Every other time, which is then every three hours.
+        (["--interval", "90m"], 5, 3, "every 5400s, files at most every 2 hours"),
+        (["--interval", "3h"], 3, 3, "every 10800s (Ctrl+C"),
+        (["--categories", "files"], 3, 3, "every 900s (Ctrl+C"),
+        (["--categories", "grades"], 3, 0, "every 900s (Ctrl+C"),
+    ])
+    def test_a_watch_collects_them_when_they_are_due_and_says_so(
+        self, monkeypatch, capsys, options, cycles, collected, says,
+    ):
         from worsaga import cli
         from worsaga.demo import DemoMoodleClient
 
-        asked = []
+        asked = Counter()
         contents = DemoMoodleClient.get_course_contents
-        monkeypatch.setattr(
-            DemoMoodleClient, "get_course_contents",
-            lambda self, cid: asked.append(cid) or contents(self, cid),
-        )
-        monkeypatch.setattr("worsaga.watch.time.sleep", lambda seconds: None)
-        watch = ["--demo", "watch", "--cycles", "3", "--no-notify"]
-        cli.main(watch)
-        assert len(asked) == len(set(asked))
-        assert "every 900s, files every 2 hours (Ctrl+C" in capsys.readouterr().err
-        cli.main([*watch, "--interval", "3h"])
-        assert "every 10800s (Ctrl+C" in capsys.readouterr().err
-        asked.clear()
-        cli.main([*watch, "--categories", "files"])
-        assert len(asked) == 3 * len(set(asked))
-        assert "every 900s (Ctrl+C" in capsys.readouterr().err
+
+        def counted(self, course_id):
+            asked[course_id] += 1
+            return contents(self, course_id)
+
+        monkeypatch.setattr(DemoMoodleClient, "get_course_contents", counted)
+        clock = [float(NOW)]
+        monkeypatch.setattr("time.time", lambda: clock[0])
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        monkeypatch.setattr("worsaga.watch.time.sleep", sleep)
+        cli.main([
+            "--demo", "watch", "--cycles", str(cycles), "--no-notify", *options,
+        ])
+        courses = {course["id"] for course in DemoMoodleClient().get_courses()}
+        assert asked == (Counter(dict.fromkeys(courses, collected)) if collected
+                         else Counter())
+        assert says in capsys.readouterr().err
 
     def test_the_command_line_says_when_they_are_due(self, capsys):
         from worsaga import cli
@@ -411,7 +478,10 @@ class TestFilesAreNotCollectedEveryTime:
         for _ in range(2):
             cli.main(["--demo", "sync", "--unattended"])
         out = capsys.readouterr().out
-        assert "left for later: an unattended sync collects these every 2 hours" in out
+        assert (
+            "left for later: an unattended sync collects these at most every "
+            "2 hours, next from "
+        ) in out
         cli.main(["--demo", "sync"])
         assert "left for later" not in capsys.readouterr().out
 

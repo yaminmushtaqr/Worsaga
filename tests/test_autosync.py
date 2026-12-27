@@ -40,9 +40,9 @@ def _ok(stdout=""):
                                        stdout=stdout, stderr="")
 
 
-def _fail(stderr="denied"):
+def _fail(stderr="denied", stdout=""):
     return subprocess.CompletedProcess(args=[], returncode=1,
-                                       stdout="", stderr=stderr)
+                                       stdout=stdout, stderr=stderr)
 
 
 @pytest.fixture(autouse=True)
@@ -336,13 +336,49 @@ class TestSchedulerOutput:
         assert said.stdout.startswith('"Ausgef')
         assert said.stdout.endswith("end\n")
 
-    @pytest.mark.skipif(os.name != "nt", reason="the console code page")
-    def test_windows_output_is_read_in_the_console_code_page(self):
-        try:
-            raw = "\u00fc".encode("oem")
-        except UnicodeEncodeError:
-            pytest.skip("this console's code page has no such letter")
-        assert self._said(raw).stdout == "\u00fc"
+    @pytest.mark.skipif(os.name != "nt", reason="Windows' code pages")
+    @pytest.mark.parametrize(("page", "raw"), [
+        # A terminal set to UTF-8, the usual two of a German and a French
+        # Windows, and a program with no console: the system's own.
+        (65001, b"sp\xc3\xa9cifi\xc3\xa9"), (850, b"sp\x82cifi\x82"),
+        (1252, b"sp\xe9cifi\xe9"), (0, None), (708, None),
+    ])
+    def test_windows_output_is_read_as_the_console_writes_it(
+        self, monkeypatch, page, raw,
+    ):
+        import ctypes
+
+        monkeypatch.setattr(
+            ctypes.windll.kernel32, "GetConsoleOutputCP", lambda: page,
+        )
+        if raw is None:
+            try:
+                raw = "sp\u00e9cifi\u00e9".encode("oem")
+            except UnicodeEncodeError:
+                pytest.skip("the system's code page has no such letter")
+        assert self._said(raw).stdout == "sp\u00e9cifi\u00e9"
+
+    @pytest.mark.skipif(os.name != "nt", reason="schtasks")
+    def test_schtasks_does_write_so(self):
+        """Asked for something it has no such option for, it quotes it: no
+        task is looked at. In a console of its own, set to each page."""
+        program = (
+            "import ctypes, sys\n"
+            "from worsaga import autosync\n"
+            "asked = '/\u00e9\u00df'\n"
+            "for page in (65001, 850, 1252):\n"
+            "    ctypes.windll.kernel32.SetConsoleOutputCP(page)\n"
+            "    said = autosync._run(['schtasks', '/Query', asked])\n"
+            "    if asked not in said.stderr + said.stdout:\n"
+            "        sys.exit(ascii((page, said)))\n"
+        )
+        done = subprocess.run(
+            [sys.executable, "-c", program], capture_output=True, text=True,
+            creationflags=subprocess.CREATE_NO_WINDOW, timeout=120,
+            env={**os.environ,
+                 "PYTHONPATH": str(Path(autosync.__file__).parents[1])},
+        )
+        assert done.returncode == 0, done.stderr
 
 
 class TestInstallWindows:
@@ -1485,6 +1521,27 @@ class TestStatus:
         assert run.call_count == 2
         assert ("denied" in result.get("error", "")) is (state == "unknown")
 
+    @pytest.mark.parametrize("answer", [
+        # The task, whatever else is said.
+        _fail(f"ERROR: {_NO_SUCH_FILE[0]}\r\n", stdout=_TASK_ROW + "\n"),
+        _fail(f"ERROR: {_NO_SUCH_FILE[0]}\r\nERROR: Access is denied.\r\n"),
+        _fail(f"WARNING: a trigger is damaged.\r\nERROR: {_NO_SUCH_FILE[0]}\r\n"),
+    ], ids=["with the task", "with another after it", "with another before it"])
+    def test_those_words_beside_others_prove_nothing(
+        self, windows, monkeypatch, answer,
+    ):
+        """Taken for an absence, a removal would leave the task to run."""
+        monkeypatch.setattr(
+            autosync, "_windows_error_text", lambda code: self._NO_SUCH_FILE[0],
+        )
+
+        def schtasks(argv):
+            return answer if "/TN" in argv else _ok(_TASK_ROW)
+
+        with patch.object(autosync, "_run", side_effect=schtasks) as run:
+            assert autosync_status()["state"] == "installed"
+        assert run.call_count == 2
+
     def test_a_failure_with_nothing_to_compare_is_not_an_absence(
         self, windows, monkeypatch,
     ):
@@ -2334,17 +2391,19 @@ class TestLastSyncReporting:
 
         monkeypatch.setenv("WORSAGA_DEMO", "1")
         now = 1_790_000_000
-        run_sync(DemoMoodleClient(), unattended=True, now=now)
-        assert autosync_status()["files_synced_at"] == now
-        main(["auto-sync", "status"])
-        assert "files last collected" not in capsys.readouterr().out
-
-        run_sync(DemoMoodleClient(), unattended=True, now=now + 3600)
-        status = autosync_status()
-        assert status["last_sync_at"] == now + 3600
-        assert status["files_synced_at"] == now
-        main(["auto-sync", "status"])
-        assert "files last collected" in capsys.readouterr().out
+        for later in (0, 180, 3600):
+            run_sync(DemoMoodleClient(), unattended=True, now=now + later)
+            status = autosync_status()
+            assert status["last_sync_at"] == now + later
+            assert status["files_synced_at"] == now
+            main(["auto-sync", "status"])
+            out = capsys.readouterr().out
+            assert out.count("files last collected: ") == 1
+            # Three minutes on as well, when it was said nowhere.
+            assert (
+                out.split("scheduled): ")[1].split("\n")[0]
+                == out.split("collected: ")[1].split("\n")[0]
+            ) is (later == 0)
 
     def test_status_without_site_omits_last_sync(self, windows, monkeypatch):
         monkeypatch.delenv("WORSAGA_DEMO", raising=False)
