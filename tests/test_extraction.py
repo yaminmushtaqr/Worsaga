@@ -1534,7 +1534,9 @@ class TestTables:
         ("1", CLAIM), ("Q2", CLAIM), ("Question 1", CLAIM), ("(ii)", CLAIM),
         ("Statement 2", CLAIM), ("Option A", CLAIM), ("Exercise 3b", CLAIM),
         ("Question 1.1", CLAIM), ("Question 1(ii)", CLAIM), ("Q. 1a", CLAIM),
-        ("Part A2", CLAIM), (CLAIM, "(False)"), ("False - see chapter 2", CLAIM),
+        ("Part A2", CLAIM), (CLAIM, "(False)"), ("(False)", CLAIM),
+        ("False - see chapter 2", CLAIM), ("F: see chapter 2", CLAIM),
+        ("QII", CLAIM), ("QIV", CLAIM), ("ExIV", CLAIM),
     ])
     def test_a_statement_is_not_taken_from_its_verdict(self, cells):
         """Apart from the cell that says it is false, it reads as a fact."""
@@ -1556,19 +1558,30 @@ class TestTables:
     @pytest.mark.parametrize("verdict", [
         ("False", "Demand usually falls as the price rises."),
         ("False. Demand usually falls as the price rises.",),
-        ("False - see chapter 2",),
+        ("False - see chapter 2",), ("F - see chapter 2",), ("F: see chapter 2",),
+        ("False because prices matter.",), ("F because prices matter",),
     ])
     def test_nor_when_the_verdict_says_why(self, verdict):
         body = _table([_cell(self.CLAIM, "Explain in your own words."),
                        _cell(*verdict)])
         [row] = _lines(body)
-        assert row.startswith("| Demand always") and "| False" in row
+        assert row.startswith("| Demand always") and "| F" in row
         answer = build_summary([("quiz.docx", row)])
         assert not any("always" in bullet for bullet in answer["bullets"])
+
+    def test_nor_when_the_verdict_comes_first_and_says_why(self):
+        """In two paragraphs, which is what makes one line of them."""
+        body = _table([_cell("False", "See chapter 2."), _cell(self.CLAIM)])
+        [row] = _lines(body)
+        assert row == f"| False See chapter 2. | {self.CLAIM} |"
+        answer = build_summary([("quiz.docx", row)])
+        assert not any("Demand" in bullet for bullet in answer["bullets"])
 
     @pytest.mark.parametrize("term", [
         "Option", "MC", "Part-time work", "Civil law", "QA", "QE",
         "Right-wing parties", "Correct price", "Correct-price policies",
+        "False positive", "True Value", "No Free Lunch theorem", "F. Fitzgerald",
+        "T-bill", "Exit option", "QI",
     ])
     def test_a_term_that_looks_a_little_like_a_number_is_one(self, term):
         meaning = "The right to buy or sell something at a price agreed on today."

@@ -100,6 +100,13 @@ class TestExtractMaterialContent:
         assert result["file_size"] == 1024
         assert "view.php" in result["view_url"]
 
+    @pytest.mark.parametrize(("said", "size"), [
+        ("42", 42), (None, 0), (["example"], 0),
+    ])
+    def test_the_size_it_answers_with_is_a_number(self, said, size):
+        material = {**_materials()[0], "file_size": said}
+        assert extract_material_content(_mock_client(), material)["file_size"] == size
+
     def test_pdf_produces_per_page_entries(self):
         from worsaga.demo import _render_pdf
 

@@ -308,6 +308,19 @@ class TestExtractMaterials:
         assert rec["dedupe_key"].startswith("1010:week1_slides.pdf:")
         assert "/pluginfile.php/0/week1_slides.pdf" in rec["dedupe_key"]
 
+    @pytest.mark.parametrize("size", ["42", None])
+    def test_a_size_is_recorded_as_the_site_words_it(self, size):
+        """What a sync and the index hold was recorded so. Worded another
+        way, every such file would be news, and fetched again."""
+        content = {**_make_file("notes.pdf"), "filesize": size}
+        [record] = extract_materials([{
+            "id": 1, "name": "Week 1", "section": 1, "modules": [
+                {"id": 2, "name": "Notes", "modname": "resource",
+                 "contents": [content]},
+            ],
+        }], COURSE_ID)
+        assert record["file_size"] == size
+
     def test_no_view_url_without_base_url(self):
         materials = extract_materials(SAMPLE_SECTIONS, COURSE_ID)
         assert "view_url" not in materials[0]

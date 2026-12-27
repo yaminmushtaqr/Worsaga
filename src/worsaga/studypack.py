@@ -64,7 +64,7 @@ from worsaga.client import DownloadError
 from worsaga.controls import encodable_text, strip_control_sequences
 from worsaga.extraction import MAX_TEXT_PER_FILE, extract_file_structured
 from worsaga.materials import _reserve_path, _sanitize_filename
-from worsaga.models import clean_text, plain_text
+from worsaga.models import as_int, clean_text, plain_text
 from worsaga.redact import REDACTED, fit_to_leave, redact_text
 from worsaga.secureio import ensure_private_dir, write_private_file
 from worsaga.sections import (
@@ -397,7 +397,7 @@ def build_study_pack(
         result = extract_file_structured(
             data, name, max_chars=MAX_TEXT_PER_FILE, clean=True,
         )
-        result["file_size"] = finfo.get("filesize", 0)
+        result["file_size"] = as_int(finfo.get("filesize"), 0)
         result["module_name"] = finfo.get("module_name", "")
         extracted.append(result)
         for warning in result.get("warnings", []):

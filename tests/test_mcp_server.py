@@ -3624,17 +3624,27 @@ class TestWhatTheSdkIsHanded:
     def test_a_call_cancelled_as_it_is_about_to_begin_lets_go(self):
         """Between its turn and its thread. Kept, no tool would run again."""
         import anyio
+        from anyio.to_thread import current_default_thread_limiter
 
-        ran = []
+        ran, had_its_turn = [], []
         served = mcp_server._served(lambda: ran.append(1))
 
         async def _a_host():
-            with anyio.CancelScope() as scope:
-                scope.cancel()
-                await served()
+            # Every thread there may be is taken, so it waits for one.
+            threads = current_default_thread_limiter()
+            threads.total_tokens = 1
+            await threads.acquire_on_behalf_of("somebody else")
+            async with anyio.create_task_group() as calls:
+                calls.start_soon(served)
+                with anyio.move_on_after(20):
+                    while not mcp_server._at_work.locked():
+                        await anyio.sleep(0.01)
+                    had_its_turn.append(1)
+                calls.cancel_scope.cancel()
 
         anyio.run(_a_host)
-        assert ran == [] and not mcp_server._at_work.locked()
+        assert had_its_turn and not ran
+        assert not mcp_server._at_work.locked()
         anyio.run(served)
         assert ran == [1]
 
@@ -3657,7 +3667,7 @@ class TestWhatTheSdkIsHanded:
         self, monkeypatch,
     ):
         """What a tool logs is cleaned of the session's secrets, so they are
-        kept until it is done; but not for ever."""
+        kept until it is done."""
         import threading
 
         from worsaga.redact import known_secrets, remember_secret
@@ -3679,34 +3689,51 @@ class TestWhatTheSdkIsHanded:
         mcp_server.main()
         assert kept == [True] and secret not in known_secrets()
 
-        # One that is still at it goes on being cleaned: the session ends, and
-        # its secrets and the filter of the log stay.
-        def run_on():
-            remember_secret(secret)
-            mcp_server._at_work.acquire()
+    def test_a_tool_that_outlives_its_session_is_cleaned_up_after(
+        self, monkeypatch, caplog,
+    ):
+        """What it logs stays cleaned for as long as it is at work, and no
+        longer. A session begun in the meantime keeps its own secrets."""
+        import logging
 
-        def noted(made):
-            def make(*args, **kwargs):
-                left.append(made(*args, **kwargs))
-                return left[-1]
-            return make
+        from worsaga import redact
+        from worsaga.redact import known_secrets, remember_secret
 
-        left = []
-        for name in ("own_secrets", "install_log_redaction"):
-            monkeypatch.setattr(mcp_server, name, noted(getattr(mcp_server, name)))
-        monkeypatch.setattr(mcp_server, "_LAST_TOOL_SECONDS", 0.05)
-        monkeypatch.setattr(mcp_server.mcp, "run", run_on)
-        started = time.perf_counter()
-        mcp_server.main()
-        try:
+        first, second = "0f1e2d3c" * 4, "4b5a6978" * 4
+        held = redact._current_owner.get(), logging.getLogRecordFactory()
+
+        def in_a_session(*steps):
+            monkeypatch.setattr(
+                mcp_server.mcp, "run", lambda: [step() for step in steps],
+            )
+            started = time.perf_counter()
+            mcp_server.main()
             assert time.perf_counter() - started < 5
-            assert secret in known_secrets()
+            assert redact._current_owner.get() is held[0]
+
+        monkeypatch.setenv("WORSAGA_DEMO", "1")
+        monkeypatch.setattr(mcp_server, "_LAST_TOOL_SECONDS", 0.05)
+        try:
+            in_a_session(
+                lambda: remember_secret(first), mcp_server._at_work.acquire,
+            )
+            assert first in known_secrets()
+            with caplog.at_level(logging.INFO):
+                logging.getLogger("a.library").info("signed in with %s", first)
+            assert "signed in with" in caplog.text and first not in caplog.text
+            in_a_session(lambda: remember_secret(second))
         finally:
             mcp_server._at_work.release()
-            secrets, filtering = left
-            filtering.remove()
-            secrets.release()
-        assert secret not in known_secrets()
+
+        until = time.monotonic() + 20
+        while time.monotonic() < until and (
+            {first, second} & set(known_secrets())
+            or logging.getLogRecordFactory() is not held[1]
+        ):
+            time.sleep(0.01)
+        assert not {first, second} & set(known_secrets())
+        assert logging.getLogRecordFactory() is held[1]
+        assert not mcp_server._at_work.locked()
 
     @pytest.mark.parametrize("protocol", ["legacy", MODERN])
     def test_a_failure_of_the_sdks_own_is_said_and_not_traced(

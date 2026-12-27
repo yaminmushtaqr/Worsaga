@@ -1850,8 +1850,11 @@ class TestCommandOutput:
         assert len(output) == 1
         assert output[0]["file_name"] == "slides.pdf"
 
+    @pytest.mark.parametrize(("size", "shown"), [
+        (2097152, "2.0 MB"), ("2097152", "2.0 MB"), (None, "slides.pdf"),
+    ])
     @patch("worsaga.cli._client")
-    def test_materials_table(self, mock_client_fn, capsys):
+    def test_materials_table(self, mock_client_fn, capsys, size, shown):
         sections = [
             {
                 "id": 1, "name": "Week 1", "section": 1,
@@ -1860,7 +1863,7 @@ class TestCommandOutput:
                     "contents": [{
                         "type": "file", "filename": "slides.pdf",
                         "fileurl": "https://example.com/slides.pdf",
-                        "filesize": 2097152, "mimetype": "application/pdf",
+                        "filesize": size, "mimetype": "application/pdf",
                         "timemodified": 1700000000,
                     }],
                 }],
@@ -1872,7 +1875,7 @@ class TestCommandOutput:
         main(["materials", "1"])
         out = capsys.readouterr().out
         assert "slides.pdf" in out
-        assert "2.0 MB" in out
+        assert shown in out
 
     @patch("worsaga.cli._client")
     def test_materials_with_week_filter(self, mock_client_fn, capsys):

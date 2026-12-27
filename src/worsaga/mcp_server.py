@@ -127,6 +127,7 @@ tool is handed to it (:func:`_served`), and nowhere else.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import inspect
 import json
@@ -245,7 +246,9 @@ from worsaga.notices import announce_third_party_collection
 from worsaga.principal import PrincipalMismatchError, known_principal
 from worsaga.purge import SAME_FILE_CONSEQUENCE
 from worsaga.redact import (
+    LogRedaction,
     RedactingStream,
+    SecretOwner,
     cut_to_leave,
     fit_to_leave,
     install_log_redaction,
@@ -3954,7 +3957,9 @@ def main() -> None:
     back, the client the module held before is put back, the logging
     hooks come off, and the secrets this session registered are given
     back, so a host running the server inside its own process is left
-    with what it had and does not keep every token a session saw.
+    with what it had and does not keep every token a session saw. A tool
+    still at work then is waited for a little; if it is at it even after
+    that, the hooks and the secrets go when it is done.
 
     A failure that ends the session is worded first, while those secrets
     are still registered, the way everything else that leaves is
@@ -4040,11 +4045,28 @@ def main() -> None:
                         _served_spellings = held_spellings
                         _secureio.folder_in_warnings = held_folder_said
                 finally:
-                    # Kept, with the filter, for a tool that is still at it.
                     if idle:
                         secrets.release()
+                    else:
+                        # Kept for a tool that is still at it, and no longer.
+                        secrets.step_down()
+                        with contextlib.suppress(RuntimeError):
+                            threading.Thread(
+                                target=_forget_when_idle,
+                                args=(log_redaction, secrets), daemon=True,
+                            ).start()
     if ending is not None:
         raise ending
+
+
+def _forget_when_idle(log_redaction: LogRedaction, secrets: SecretOwner) -> None:
+    """Give back what cleans the log of a tool, once the tool is done."""
+    with _at_work:
+        pass
+    try:
+        log_redaction.remove()
+    finally:
+        secrets.release()
 
 
 def _safe_ending(exc: BaseException) -> BaseException:

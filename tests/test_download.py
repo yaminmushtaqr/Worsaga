@@ -1283,6 +1283,7 @@ class TestCandidateSummary:
         assert summary["mime_type"] == "application/pdf"
         assert summary["file_size"] == 1024
         assert summary["view_url"] == "https://example.com/view"
+        assert candidate_summary({**material, "file_size": "42"}, 2)["file_size"] == 42
 
     def test_excludes_file_url(self):
         material = {

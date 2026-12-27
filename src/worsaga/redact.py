@@ -391,7 +391,9 @@ class SecretOwner:
     leaves the registry only when nothing else holds it: not another
     owner that armed it too, not an owner open around this one, and not
     a registration made outside every owner. Releasing twice is
-    harmless. Usable as a context manager.
+    harmless. Usable as a context manager. :meth:`step_down` ends it in
+    this context and leaves it holding what it holds, for something it
+    began that has not finished.
     """
 
     def __init__(self) -> None:
@@ -416,6 +418,10 @@ class SecretOwner:
                     if secret not in _pinned:
                         _secrets.pop(secret, None)
             self._armed.clear()
+        self.step_down()
+
+    def step_down(self) -> None:
+        """End it in this context: what is registered next is not its own."""
         # Only while this context names this owner: one released before an
         # owner opened inside it must leave that one in charge here, or
         # what is registered next would be credited to no owner at all.

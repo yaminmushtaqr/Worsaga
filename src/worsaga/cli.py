@@ -2775,7 +2775,7 @@ def cmd_materials(args: argparse.Namespace) -> None:
         f"{'-' * 30}  {'-' * 10}"
     )
     for m in materials:
-        size = m["file_size"]
+        size = as_int(m["file_size"], 0)
         size_str = (
             f"{size / 1_048_576:.1f} MB" if size >= 1_048_576
             else f"{size / 1024:.0f} KB" if size > 0

@@ -392,12 +392,19 @@ def _is_poor_bullet(line: str) -> bool:
     return False
 
 
-#: What a table of statements says of each, and perhaps why: "False", "False -
-#: see chapter 2". Not "Right. Let us begin", nor "Correct-price policies".
+#: How a verdict goes on to say why: "- see chapter 2", "because prices matter",
+#: or in a sentence of its own, "See chapter 2."
+_WHY = (
+    r"(?:\s*[:\u2013\u2014].*|\s+-.*|\s+(?:because|since|if|unless)\b.*"
+    r"|\s+(?-i:[A-Z]).*\s.*[.!?]\W*)"
+)
+#: What a table of statements says of each, and perhaps why. Not "Right. Let us
+#: begin", "False positive", or "F. Scott Fitzgerald".
 _VERDICT_RE = re.compile(
     r"\W*(?:true|false|yes|no|correct|incorrect|wrong|agree|disagree)"
-    r"(?:\W*|\s*[.,:;()!\u2013\u2014].*|\s+-\s.*)"
-    r"|\W*(?:right|valid|invalid|[tfyn])\W*",
+    rf"(?:\W*|\s*[.,;()!].*|{_WHY})"
+    r"|\W*(?:right|valid|invalid|[tfyn])\W*"
+    rf"|\W*[tf]{_WHY}",
     re.IGNORECASE,
 )
 
@@ -406,7 +413,8 @@ _NUMERAL = r"(?:(?=[xvi])x{0,3}(?:ix|iv|v?i{0,3}))"
 #: 1.2", "Option A", "Question 1(b)".
 _ENUMERATION_RE = re.compile(
     r"\W*(?:(?:question|statement|option|answer|choice|claim|item|exercise"
-    r"|problem|part|example|case|step|number|no|q|ex)\b\W*|(?:q|ex)(?=\d))?"
+    r"|problem|part|example|case|step|number|no|q|ex)\b\W*"
+    r"|(?:q|ex)(?=\d|[ivx]{2}))?"
     rf"(?:\d+(?:\.\d+)*\W*(?:[a-z]|{_NUMERAL})?|[a-z]\d{{0,2}}|{_NUMERAL})\W*",
     re.IGNORECASE,
 )

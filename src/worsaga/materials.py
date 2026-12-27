@@ -181,7 +181,10 @@ def _build_material(
     if file_info:
         file_name, dedupe_key = _listed_name_and_key(module_id, file_info)
         file_url = file_info.get("fileurl", "")
-        file_size = as_int(file_info.get("filesize"), 0)
+        # As it came, for a sync and the index to compare with the one they
+        # hold. Whoever reckons with it, or answers with it alone, reads it
+        # as a number.
+        file_size = file_info.get("filesize", 0)
         mime_type = file_info.get("mimetype")
         if not isinstance(mime_type, str):
             mime_type = ""
@@ -1127,7 +1130,7 @@ def candidate_summary(material: dict, index: int) -> dict:
         "module_name": material.get("module_name", ""),
         "section_name": material.get("section_name", ""),
         "mime_type": material.get("mime_type", ""),
-        "file_size": material.get("file_size", 0),
+        "file_size": as_int(material.get("file_size"), 0),
         "view_url": material.get("view_url", ""),
     }
 
@@ -1237,7 +1240,7 @@ def download_material(
         "module_name": material.get("module_name", ""),
         "section_name": material.get("section_name", ""),
         "mime_type": material.get("mime_type", ""),
-        "file_size": material.get("file_size", 0),
+        "file_size": as_int(material.get("file_size"), 0),
         "bytes_written": len(data),
     }
     if material.get("view_url"):
@@ -1385,7 +1388,7 @@ def extract_material_content(
     result["section_name"] = material.get("section_name", "")
     result["module_name"] = material.get("module_name", "")
     result["mime_type"] = material.get("mime_type", "")
-    result["file_size"] = material.get("file_size", 0)
+    result["file_size"] = as_int(material.get("file_size"), 0)
     result["page_count"] = len(result["pages"])
     if material.get("view_url"):
         result["view_url"] = material["view_url"]
