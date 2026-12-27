@@ -2455,7 +2455,7 @@ class TestReadersSurviveRowsTheyCannotUse:
         # members, and these either cannot go in one or are not ids.
         "[{}]", "[[]]", "[1, {}]", "[null]", "[true]", "[1.5]",
         # Not SQL NULL and not JSON null, so not "everything was covered".
-        "", " ", b"\x80[1]",
+        "", " ",
     ])
     def test_a_coverage_that_is_not_a_list_covers_nothing(
         self, tmp_path, coverage,
@@ -2466,6 +2466,19 @@ class TestReadersSurviveRowsTheyCannotUse:
             "INSERT INTO category_syncs (site, category, last_synced_at,"
             " scope) VALUES (?, 'grades', 100, ?)",
             self.SCOPE, coverage,
+        )
+        with CacheStore(path) as store:
+            state = store.get_category_state(self.SCOPE, "grades")
+        assert state == {"last_synced_at": 100, "coverage": []}
+
+    def test_nor_does_one_that_is_not_text(self, tmp_path):
+        """SQLite fails the whole row over a column of text that is not UTF-8."""
+        path = tmp_path / "cache.db"
+        self._raw(
+            path,
+            "INSERT INTO category_syncs (site, category, last_synced_at,"
+            " scope) VALUES (?, 'grades', 100, CAST(? AS TEXT))",
+            self.SCOPE, b"\x80[1]",
         )
         with CacheStore(path) as store:
             state = store.get_category_state(self.SCOPE, "grades")

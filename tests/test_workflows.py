@@ -1765,11 +1765,16 @@ class TestWhatTheJobsInstall:
         # And the ends of both lines, which nothing else installs either:
         # the newest release of the first, and the first of the second.
         assert declared.specifier.contains("2.0.0")
+        # As versions: "1.28" and "1.28.0" are one.
         assert {
-            frozenset(map(str, requirement.specifier)) for requirement in selected
+            frozenset((spec.operator, version.Version(spec.version))
+                      for spec in requirement.specifier)
+            for requirement in selected
         } == {
-            frozenset({f"=={floor}"}), frozenset({f">={floor}", "<2"}),
-            frozenset({"==2.0.0"}),
+            frozenset((operator, version.Version(number)) for operator, number in wanted)
+            for wanted in (
+                [("==", floor)], [(">=", floor), ("<", "2")], [("==", "2.0.0")],
+            )
         }
         # On the oldest Python there is, in both places it is said.
         (oldest,) = re.findall(

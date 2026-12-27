@@ -47,11 +47,11 @@ tables, and the MCP server on the current line of the MCP SDK.
 - **Numbers in front of a name are read beside the course's other sections.**
   "3 Quizzes" is the third section of a course that numbers them, and not the
   third week of one that has "Week 2" and "Week 4": it displaced the reading
-  week between them. "3 GDP per capita" and "3 Moving Left and Right" are
+  week between them. A section keeps the week its number gives unless another
+  one has the better claim to it, whichever way the course numbers them or
+  puts them in order. "3 GDP per capita" and "3 Moving Left and Right" are
   found as week 3 again. Sections named for the day a week begins on ("Week
   10 October", "Week 17 October") are no longer offered as weeks 10 and 17.
-  A course may change the way it numbers them half-way ("1 Supply", "2 Trade",
-  "Week 3"), and may have its newest section first.
 - **`worsaga auto-sync status`, `install` and `remove` on a Windows PC with
   many scheduled tasks.** Windows could take longer to list them all than
   Worsaga waits, and then the status was "unknown" and nothing could be
