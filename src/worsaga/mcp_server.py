@@ -420,6 +420,9 @@ class _Session:
     client: MoodleClient | None = None
     #: Held by the call whose tool runs, see :func:`_served`.
     turn: anyio.Lock = dataclasses.field(default_factory=anyio.Lock)
+    #: Then no tool signs in any more. The credentials found by now may be
+    #: those of the next.
+    is_over: bool = False
 
 
 #: Of whoever calls the tools without a session (:func:`main`).
@@ -442,6 +445,8 @@ _CREDENTIALS_UNREADABLE = (
 def _get_client() -> MoodleClient:
     session = _session.get()
     if session.client is None:
+        if session.is_over:
+            raise ValueError("This session of the Worsaga server is over.")
         if demo_mode_enabled():
             # WORSAGA_DEMO=1: serve built-in fake data with no
             # credentials and no network access.
@@ -3996,7 +4001,8 @@ def main() -> None:
     """
     global _served_spellings
     secrets = own_secrets()
-    session = _session.set(_Session())
+    session = _Session()
+    session_before = _session.set(session)
     # Where the stores are is worked out once, quietly, before anything
     # is logged: what Worsaga's modules log names no place on this
     # machine, as what the tools return does not (_no_local_path_in).
@@ -4059,7 +4065,8 @@ def main() -> None:
             try:
                 if wrapper is not None and sys.stderr is wrapper:
                     sys.stderr = original_stderr
-                _session.reset(session)
+                session.is_over = True
+                _session.reset(session_before)
             finally:
                 try:
                     try:

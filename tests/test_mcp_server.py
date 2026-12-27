@@ -3747,7 +3747,8 @@ class TestWhatTheSdkIsHanded:
         self, monkeypatch, late,
     ):
         """Its own is made with the credentials of its session, and the next
-        session's with others."""
+        session's with others. Once a session is over none is made for it: what
+        is found by then may be those others."""
         import contextvars
         import threading
 
@@ -3767,7 +3768,11 @@ class TestWhatTheSdkIsHanded:
             if late == "to sign in":
                 begun.set()
                 let_go.wait(20)
-            got.extend([mcp_server._get_client(), mcp_server._get_client()])
+            for _ in range(2):
+                try:
+                    got.append(mcp_server._get_client())
+                except ValueError as exc:
+                    got.append(str(exc))
 
         tools = []
 
@@ -3783,8 +3788,9 @@ class TestWhatTheSdkIsHanded:
             let_go.set()
             tools[0].join(20)
             own.append(mcp_server._get_client())
-            assert own[0] is own[1] and got[0] is got[1]
+            assert own[0] is own[1] and got[0] == got[1]
             assert own[0] is not got[0]
+            assert ("is over" in str(got[0])) == (late == "to sign in")
 
         monkeypatch.setenv("WORSAGA_DEMO", "1")
         monkeypatch.setattr(mcp_server, "DemoMoodleClient", sign_in)
@@ -3793,28 +3799,49 @@ class TestWhatTheSdkIsHanded:
             monkeypatch.setattr(mcp_server.mcp, "run", run)
             mcp_server.main()
             assert mcp_server._no_session.client is before
-        assert len(made) == 2
+        assert len(made) == (1 if late == "to sign in" else 2)
 
     def test_a_session_has_its_own_turn(self, monkeypatch):
-        """One that was broken off may have taken its turn with it, with a
-        tool still at work: nothing gives that back."""
-        import anyio
+        """One that is broken off for good leaves its tool in the middle, and
+        nobody gives its turn back."""
+        import asyncio
+        import threading
 
         ran = []
-        served = mcp_server._served(lambda: ran.append(1))
+        begun, let_go = threading.Event(), threading.Event()
 
-        async def _broken_off():
-            await mcp_server._session.get().turn.acquire()
+        def tool():
+            ran.append(1)
+            begun.set()
+            let_go.wait(20)
 
-        async def _the_next():
-            with anyio.fail_after(20):
-                await served()
+        served = mcp_server._served(tool)
+        loop = asyncio.new_event_loop()
+        left = []
+
+        def broken_off():
+            async def _until_it_is_at_work():
+                left.append(asyncio.ensure_future(served()))
+                while not begun.is_set():
+                    await asyncio.sleep(0.01)
+
+            loop.run_until_complete(_until_it_is_at_work())
+            let_go.set()
+            while mcp_server._at_work.locked():
+                time.sleep(0.01)
+
+        def the_next():
+            asyncio.run(asyncio.wait_for(served(), 20))
 
         monkeypatch.setenv("WORSAGA_DEMO", "1")
-        for talk in (_broken_off, _the_next):
-            monkeypatch.setattr(mcp_server.mcp, "run", lambda: anyio.run(talk))
-            mcp_server.main()
-        assert ran == [1]
+        try:
+            for run in (broken_off, the_next):
+                monkeypatch.setattr(mcp_server.mcp, "run", run)
+                mcp_server.main()
+            assert ran == [1, 1]
+        finally:
+            loop.run_until_complete(asyncio.wait(left))
+            loop.close()
 
     def test_the_tools_of_a_session_share_one_client(self, monkeypatch):
         """Through the SDK, which runs each in a thread of its own."""
