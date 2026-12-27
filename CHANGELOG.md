@@ -2,7 +2,7 @@
 
 All notable changes to Worsaga are documented in this file.
 
-## 0.10.0 (unreleased)
+## 0.9.2 (2026-12-27)
 
 Fewer requests to your Moodle, a closer reading of section names and of
 tables, and the MCP server on the current line of the MCP SDK.

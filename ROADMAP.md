@@ -5,7 +5,7 @@ local scratch files must stay out of the repository.
 
 ## Current baseline
 
-Version `0.9.1` — see `CHANGELOG.md` for the security and data-handling
+Version `0.9.2` — see `CHANGELOG.md` for the security and data-handling
 work of 0.9.0, and for the politeness, privacy-default and documentation
 hardening of 0.8.2, on top of the feature set below.
 
@@ -69,7 +69,7 @@ Version `0.8.0` established:
 - Text extraction that keeps a document's figures, rows and equations,
   and one reading of a section's name as a teaching week for every command.
 
-## Next: 0.10.0 (on main, not yet released)
+## New in 0.9.2: fewer requests, a closer reading of names and tables
 
 - Unattended syncs that ask a Moodle for a course's files at most every two
   hours.
