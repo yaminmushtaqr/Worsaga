@@ -398,6 +398,19 @@ _VERDICTS = frozenset({
     "right", "wrong", "agree", "disagree", "valid", "invalid",
 })
 
+#: What numbers a statement and names nothing: "2", "(ii)", "Q2", "Statement
+#: 3", "Option A".
+_ENUMERATION_RE = re.compile(
+    r"\W*(?:(?:question|statement|option|answer|choice|claim|item|exercise"
+    r"|problem|part|example|case|step|number|no)\b\W*|q|ex\.?\s*)?"
+    r"(?:\d+\W*[a-z]?|[a-z]|(?=[xvi])x{0,3}(?:ix|iv|v?i{0,3}))\W*",
+    re.IGNORECASE,
+)
+
+
+def _is_a_verdict(entry: str) -> bool:
+    return entry.strip(" .").lower() in _VERDICTS
+
 
 def _definition(line: str) -> str:
     """Return the row of a glossary as "Term: what it means", else *line*.
@@ -413,9 +426,8 @@ def _definition(line: str) -> str:
         return line
     term, meaning = entries
     if (
-        # "1", "Q2" and "(b)" are no terms, and nor is "True".
-        sum(char.isalpha() for char in term) < 2
-        or term.strip(" .").lower() in _VERDICTS
+        sum(char.isalpha() for char in term) < 2 or _is_a_verdict(term)
+        or _ENUMERATION_RE.fullmatch(term)
         or len(term) > 40 or len(meaning) <= max(len(term), 20)
     ):
         return line
@@ -870,8 +882,11 @@ def _parts(element: ET.Element, wanted: frozenset[str]) -> list[ET.Element]:
 def _entries(row: ET.Element) -> list[str] | None:
     """Return what each column of a table's row says, or None for layout.
 
-    A cell that spans columns has its words in the first of them.
+    A cell that spans columns has its words in the first of them. A row that
+    says of something whether it is true is one, however long that is: apart,
+    a false statement reads as a fact.
     """
+    laid_out = False
     entries = [""] * _columns(row, "trPr", "gridBefore", 0)
     for cell in _parts(row, _CELLS):
         if _parts(cell, _TABLES):
@@ -879,15 +894,15 @@ def _entries(row: ET.Element) -> list[str] | None:
         said = _office_paragraphs(cell)
         # Nothing but the row itself sets " | " between two words.
         entry = re.sub(r"\s*\|\s*", "|", " ".join(" ".join(said).split()))
-        if len(said) > 1 and (
+        laid_out = laid_out or len(said) > 1 and (
             len(said) > _ENTRY_MAX_PARAGRAPHS or len(entry) > _ENTRY_MAX_CHARS
-        ):
-            return None
+        )
         entries.append(entry)
         entries.extend([""] * (_columns(cell, "tcPr", "gridSpan", 1) - 1))
-    if sum(len(entry) >= _PASSAGE_CHARS for entry in entries) > 1:
-        return None
-    return entries
+    laid_out = laid_out or (
+        sum(len(entry) >= _PASSAGE_CHARS for entry in entries) > 1
+    )
+    return None if laid_out and not any(map(_is_a_verdict, entries)) else entries
 
 
 def _columns(element: ET.Element, properties: str, name: str, default: int) -> int:
@@ -1457,11 +1472,14 @@ def _page_markdown(text: str) -> str:
 
 #: What MuPDF says of a page when it leaves something out.
 _LEFT_OUT_RE = re.compile(
-    r"ignoring rest of page|content stream|non-page object", re.IGNORECASE,
+    r"ignoring rest of page|content stream|non-page object"
+    r"|treating as end of file|premature end of data",
+    re.IGNORECASE,
 )
-#: And of one with anything wrong in it. Many are, with all their text there,
-#: so this says something only where there is none.
-_PERHAPS_LEFT_OUT = "page may not be correct"
+#: And of one with anything wrong in it: a bad checksum, an operator nobody
+#: knows. Many are, with all their text there, so this says something only
+#: where there is none.
+_PERHAPS_LEFT_OUT_RE = re.compile(r"\berror\b|may not be correct", re.IGNORECASE)
 _PAGE_DAMAGED = "The page is damaged, so some of its text may be missing."
 
 
@@ -1513,7 +1531,7 @@ def _pdf_structured_pages(data: bytes) -> tuple[list[dict], list[str]]:
         # A scan has no text either, and has its picture.
         blank = not text.strip() and not image_count
         lost = _LEFT_OUT_RE.search(said) or (
-            blank and (repaired or _PERHAPS_LEFT_OUT in said)
+            blank and (repaired or _PERHAPS_LEFT_OUT_RE.search(said))
         )
         pages.append({
             "text": text, "image_count": image_count,

@@ -1896,11 +1896,12 @@ def _unreadable(result: dict[str, Any]) -> list[str]:
 
     - no pages and a reason — the file could not be opened as what its
       name says it is;
-    - pages, every one of them empty *and* carrying its own reason — it
-      opened, and then each slide or page failed in turn. A deck with
-      one unparseable slide comes back like this, with nothing said at
-      the top level, and used to be stored as an indexed file with no
-      text;
+    - pages, every one of them empty, and a reason with one of them at
+      least — it opened, and then a slide or page failed. A deck with one
+      unparseable slide comes back like this, with nothing said at the top
+      level, and used to be stored as an indexed file with no text. A page
+      that is meant to be blank beside it does not make the text less
+      gone;
     - anything else, including no pages and no reason, or empty pages
       nobody complained about (a scanned deck: its warning is about the
       file as a whole, not a page) — read, and this is what was in it.
@@ -1910,10 +1911,9 @@ def _unreadable(result: dict[str, Any]) -> list[str]:
         return [str(reason) for reason in result.get("warnings") or []]
     reasons: list[str] = []
     for page in pages:
-        said = page.get("warnings") or []
-        if str(page.get("text", "")).strip() or not said:
+        if str(page.get("text", "")).strip():
             return []
-        reasons.extend(str(reason) for reason in said)
+        reasons.extend(str(reason) for reason in page.get("warnings") or [])
     return list(dict.fromkeys(reasons))
 
 

@@ -1679,14 +1679,22 @@ class TestAFileThatFailedPageByPage:
         # the file, not a page.
         ({"pages": [{"page": 1, "text": "", "warnings": []}],
           "warnings": ["No extractable text (image-only)."]}, True),
-        # One page that failed among pages that did not.
+        # One page that failed, and the others blank: what text there was
+        # is as gone as if they all had.
         ({"pages": [
             {"page": 1, "text": "", "warnings": ["Text extraction failed."]},
             {"page": 2, "text": "", "warnings": []},
+        ], "warnings": []}, False),
+        ({"pages": [
+            {"page": 1, "text": "", "warnings": ["Text extraction failed."]},
+            {"page": 2, "text": "gradient", "warnings": []},
         ], "warnings": []}, True),
+        ({"pages": [{"page": 1, "text": "", "warnings": []}] * 2,
+          "warnings": []}, True),
         # Nothing at all, and nothing said: an empty file.
         ({"pages": [], "warnings": []}, True),
-    ], ids=["every page failed", "image only", "one page failed", "empty"])
+    ], ids=["every page failed", "image only", "one failed and one blank",
+            "one failed and one with text", "all blank", "empty"])
     def test_what_counts_as_read(
         self, index_path, monkeypatch, extracted, indexed,
     ):

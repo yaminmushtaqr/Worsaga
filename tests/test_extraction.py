@@ -1272,11 +1272,43 @@ class TestPdfReadingPrintsNothing:
         from worsaga.demo import _render_pdf
 
         good = _render_pdf([["Rental income 1,250"], ["Page two"]])
-        for slip, text, damaged in ((b" Tj zz", "Rental income", False),
+        for slip, text, damaged in ((b" Tj zz", "Rental income 1,250", False),
                                     (b" Xj", "", True)):
-            read = extract_file_structured(good.replace(b" Tj", slip), "n.pdf")
-            assert read["pages"][0]["text"].startswith(text)
-            assert bool(read["pages"][0]["warnings"]) is damaged, slip
+            [first, _] = extract_file_structured(
+                good.replace(b" Tj", slip), "n.pdf",
+            )["pages"]
+            assert first["text"].strip() == text
+            assert bool(first["warnings"]) is damaged, slip
+
+    def test_damage_inside_what_is_compressed(self):
+        """As most files are. The library reads a page up to where it broke
+        and calls that the end of it, which was reported as all there is."""
+        library = _needs_pymupdf()
+        document = library.open()
+        for _ in range(2):
+            document.new_page().insert_text(
+                (50, 60), [f"Line {n}: income {n * 37}" for n in range(40)],
+            )
+        good = document.tobytes(deflate=True)
+        start, end = max(
+            (found.span(1) for found in
+             re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", good, re.S)),
+            key=lambda span: span[1] - span[0],
+        )
+        middle = (start + end) // 2
+
+        def damaged(at, by):
+            [first, second] = extract_file_structured(
+                good[:at] + by + good[at + len(by):], "notes.pdf",
+            )["pages"]
+            assert second["warnings"] == []
+            return first["warnings"] != [], "Line 39" in first["text"]
+
+        assert damaged(start, b"") == (False, True)
+        assert damaged(start, b"zz")[0]
+        assert damaged(middle, bytes(end - middle)) == (True, False)
+        # Only its checksum is wrong, and all the text is there.
+        assert damaged(end - 2, b"\0\0") == (False, True)
 
     def test_a_blank_page_and_a_scan_are_not_damaged(self):
         library = _needs_pymupdf()
@@ -1450,7 +1482,7 @@ class TestTables:
     def test_tables_in_tables_are_each_read_once(self, office):
         """Whichever program's they are. Looking in every cell for the other
         program's read all that was under it, again for each one around it:
-        20 seconds for these, or none, as the hash of two names had it."""
+        19 seconds for these, or none, as the hash of two names had it."""
         name = "{" + {"w": _WORD, "a": _DRAWING}[office] + "}"
         deep = ET.Element(f"{name}p")
         for _ in range(10_000):
@@ -1474,23 +1506,39 @@ class TestTables:
         assert _lines(body) == [f"| Elasticity | {meaning} |", "| 5 | 7 |"]
         assert _lines(body, aggressive=True)[0] == f"Elasticity: {meaning}"
 
+    #: What a summary picks when it stands by itself.
+    CLAIM = (
+        "Demand always rises with the price of a product because consumers "
+        "prefer to pay more for identical goods."
+    )
+
     @pytest.mark.parametrize("cells", [
-        ("Demand rises with the price of a product in every market", "False"),
-        ("False", "Demand rises with the price of a product in every market"),
-        ("Demand rises with the price of a product in every market", ""),
-        ("1", "Demand rises with the price of a product in every market", "F"),
-        ("1", "Demand rises with the price of a product in every market"),
-        ("Q2", "Demand rises with the price of a product in every market"),
+        (CLAIM, "False"), ("False", CLAIM), (CLAIM, ""), ("1", CLAIM, "F"),
+        ("1", CLAIM), ("Q2", CLAIM), ("Question 1", CLAIM), ("(ii)", CLAIM),
+        ("Statement 2", CLAIM), ("Option A", CLAIM), ("Exercise 3b", CLAIM),
     ])
     def test_a_statement_is_not_taken_from_its_verdict(self, cells):
         """Apart from the cell that says it is false, it reads as a fact."""
+        assert build_summary([("quiz.docx", self.CLAIM)])["bullets"] == [self.CLAIM]
         body = _table([_cell(cell) for cell in cells], [_cell("5"), _cell("7")])
         assert _lines(body)[0] == f"| {' | '.join(cells)} |"
-        picked = _lines(body, aggressive=True)
-        assert not any("Demand rises" in line for line in picked)
-        assert build_summary([("quiz.docx", _lines(body)[0])])["method"] != (
-            "extractive"
-        )
+        answer = build_summary([("quiz.docx", "\n".join(_lines(body)))])
+        assert not any("Demand" in bullet for bullet in answer["bullets"])
+
+    def test_nor_when_there_is_more_to_the_statement(self):
+        """Long as it is, a row with a verdict in it is no page layout."""
+        body = _table([_cell(self.CLAIM, "Explain in your own words."),
+                       _cell("False.")])
+        [row] = _lines(body)
+        assert row.startswith("| Demand") and row.endswith("words. | False. |")
+        answer = build_summary([("quiz.docx", row)])
+        assert not any("Demand" in bullet for bullet in answer["bullets"])
+
+    @pytest.mark.parametrize("term", ["Option", "MC", "Part-time work", "Civil law"])
+    def test_a_term_that_looks_a_little_like_a_number_is_one(self, term):
+        meaning = "The right to buy or sell something at a price agreed on today."
+        body = _table([_cell(term), _cell(meaning)])
+        assert _lines(body, aggressive=True) == [f"{term}: {meaning}"]
 
     def test_bars_around_one_thing_are_no_row(self):
         assert clean_text("| x + y |", aggressive=True) == "| x + y |"
