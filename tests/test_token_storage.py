@@ -2338,6 +2338,20 @@ class TestTheGuardKnowsTheTestsOwnStores:
             del REAL_STORE_CALLS[before:]
             sys.modules.pop(module_name, None)
 
+    def test_a_store_of_the_tests_that_asks_another_is_refused(
+        self, memory_store, monkeypatch,
+    ):
+        """The one that answers is what counts, and not the one asked."""
+        null = pytest.importorskip("keyring.backends.null")
+        from conftest import REAL_STORE_CALLS
+
+        monkeypatch.setattr(memory_store, "get_password", null.Keyring().get_password)
+        before = len(REAL_STORE_CALLS)
+        with pytest.raises(AssertionError, match="real credential store"):
+            credstore._ask(memory_store, "get_password", SERVICE, USER)
+        assert REAL_STORE_CALLS[before:] == ["keyring.backends.null.Keyring"]
+        del REAL_STORE_CALLS[before:]
+
     def test_the_windows_backend_only_over_an_api_the_tests_made(
         self, tmp_path, monkeypatch, memory_vault,
     ):
@@ -2613,9 +2627,14 @@ class TestAUserIdNoAccountHas:
         assert err.startswith("Warning: --token")
         assert FILE_TOKEN not in err
 
-    def test_a_token_that_was_not_typed_is_not_warned_about(self, capsys):
-        code, _, err = _run(["--token-stdin", "no-such-command"], capsys)
-        assert code == 2 and "can expose it" not in err
+    @pytest.mark.parametrize("argv", [
+        ["--token-stdin", "no-such-command"],
+        # A word to search for, after the end of the options.
+        ["--demo", "search", "ECON101", "--", "--token"],
+    ])
+    def test_a_token_that_was_not_typed_is_not_warned_about(self, capsys, argv):
+        _, _, err = _run(argv, capsys)
+        assert "can expose it" not in err
 
     @pytest.mark.parametrize("before_setup", [False, True], ids=["setup-flag", "top-level-flag"])
     @pytest.mark.parametrize("given", ["7", "0"])

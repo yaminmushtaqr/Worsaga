@@ -262,6 +262,7 @@ def same_entry(left: tuple[str, str], right: tuple[str, str]) -> bool:
     )
 
 
+@discarding_prints()
 def _describe(exc: BaseException) -> str:
     """Name a backend's exception, with its message scrubbed and bounded."""
     name = type(exc).__name__
@@ -273,6 +274,7 @@ def _describe(exc: BaseException) -> str:
     return f"{name}: {text}"
 
 
+@discarding_prints()
 def _kind(exc: BaseException) -> str:
     """Name a backend's exception without a word of its message.
 
@@ -577,6 +579,7 @@ def _persist_setting(backend: Any) -> int | None:
 _UNREAD = -1
 
 
+@discarding_prints()
 def _entry_persistence(
     backend: Any, service: str, username: str, *, held: bool = False,
 ) -> int | None:
@@ -650,10 +653,10 @@ def _drop_displaced(
     """
     if value is None:
         return None
-    compound = getattr(type(backend), "_compound_name", None)
-    if not callable(compound):
-        return None
-    target = compound(username, service)
+    with discarding_prints():
+        if not callable(getattr(type(backend), "_compound_name", None)):
+            return None
+    target = _ask(backend, "_compound_name", username, service)
     try:
         held = _ask(backend, "get_password", target, username)
         if held is None:

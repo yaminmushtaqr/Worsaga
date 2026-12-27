@@ -161,6 +161,7 @@ from worsaga.redact import (
     fit_to_leave,
     hold_apart,
     install_log_redaction,
+    is_a_console,
     own_secrets,
     redact_payload,
     redact_text,
@@ -1123,24 +1124,8 @@ def _demo_mode(args: argparse.Namespace) -> bool:
 
 
 def _reads_a_console() -> bool:
-    """Whether stdin is a Windows console, which is what a person types into.
-
-    Only a console has a console mode. The NUL device answers ``isatty``
-    with yes as well, and :func:`getpass.getpass` reads the console and
-    not stdin, so taken at its word it would wait at the keyboard for a
-    token that was meant to come from NUL.
-    """
-    try:
-        import ctypes
-        import msvcrt
-
-        mode = ctypes.c_uint32()
-        handle = msvcrt.get_osfhandle(sys.stdin.fileno())
-        return bool(
-            ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(mode))
-        )
-    except (AttributeError, ImportError, OSError, ValueError):
-        return False
+    """Whether stdin is a Windows console, and no other device or a pipe."""
+    return is_a_console(sys.stdin)
 
 
 def _token_typed_at_a_terminal() -> bool:
@@ -1215,9 +1200,10 @@ def _warn_of_a_typed_token(argv: list[str]) -> None:
     It still works, but an argument is visible in shell history and in any
     process listing on the machine, which a secret should never be. Said
     before the line is parsed, because the token has been typed by then,
-    whatever becomes of the command.
+    whatever becomes of the command. What comes after "--" is no option.
     """
-    if any(_abbreviates_a_token_flag(given.partition("=")[0]) for given in argv):
+    options = argv[:argv.index("--")] if "--" in argv else argv
+    if any(_abbreviates_a_token_flag(given.partition("=")[0]) for given in options):
         print(
             "Warning: --token puts your Moodle token in the command line, "
             "where shell history and process listings can expose it. Use "
@@ -4025,12 +4011,12 @@ def cmd_autosync(args: argparse.Namespace) -> None:
                 "  last sync (manual or scheduled): "
                 f"{_display_timestamp(result['last_sync_at'])}"
             )
-            if result.get("files_synced_at"):
-                # Not collected by every run, so that line is not about them.
-                print(
-                    "  files last collected: "
-                    f"{_display_timestamp(result['files_synced_at'])}"
-                )
+        if result.get("files_synced_at"):
+            # Not collected by every run, so that line is not about them.
+            print(
+                "  files last collected: "
+                f"{_display_timestamp(result['files_synced_at'])}"
+            )
         sync_state = result.get("sync_state") or {}
         if sync_state.get("last_outcome"):
             print(f"  last outcome: {sync_state['last_outcome']}")

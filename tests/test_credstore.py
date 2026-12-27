@@ -941,6 +941,11 @@ class TestABackendThatPrints:
                     said(f"look up {name}")
                 return object.__getattribute__(self, name)
 
+            @staticmethod
+            def _compound_name(username, service):
+                said("compound name")
+                return f"{username}@{service}"
+
             def get_password(self, service, username):
                 said("get")
                 return entries.get((service, username))
@@ -966,6 +971,7 @@ class TestABackendThatPrints:
     def test_none_of_it_is_in_front_of_an_answer(self, monkeypatch, capsys):
         asked = self._noisy(monkeypatch)
         assert credstore.status().ready
+        credstore.save_token(SERVICE, USER, OLD_TOKEN)
         credstore.save_token(SERVICE, USER, TOKEN)
         assert credstore.read_token(SERVICE, USER) == TOKEN
         credstore.delete_token(SERVICE, USER)
@@ -974,8 +980,35 @@ class TestABackendThatPrints:
         assert capsys.readouterr() == ("the answer\n", "")
         assert {
             "choose", "name", "persist", "get", "set", "delete",
-            "look up get_password", "look up set_password",
+            "look up get_password", "look up set_password", "compound name",
         } <= set(asked)
+
+    def test_nor_what_its_failure_says_as_it_is_looked_at(
+        self, monkeypatch, capsys,
+    ):
+        """A failed read has registered no token to strike out."""
+        class Talkative(OSError):
+            @property
+            def errno(self):
+                print(f"errno {TOKEN}", file=sys.stderr)
+                return 5
+
+            def __str__(self):
+                print(f"str {TOKEN}")
+                return "locked"
+
+        def fail(self, *entry):
+            raise Talkative
+
+        backend = _backend_class(5)()
+        _fake_keyring(monkeypatch, backend)
+        for name in ("get_password", "delete_password"):
+            monkeypatch.setattr(type(backend), name, fail)
+        with pytest.raises(CredentialStoreError, match="Talkative 5"):
+            credstore.read_token(SERVICE, USER)
+        with pytest.raises(CredentialStoreError):
+            credstore.delete_token(SERVICE, USER)
+        assert capsys.readouterr() == ("", "")
 
     def test_one_that_asks_where_nobody_can_answer_fails(self, monkeypatch):
         """Rather than waiting, or reading a line of what the program was
@@ -994,6 +1027,29 @@ class TestABackendThatPrints:
 
         assert sys.stdin is given
         assert given.readline() == "a line that was not for it\n"
+
+    @pytest.mark.skipif(os.name != "nt", reason="Windows' getpass")
+    def test_one_that_asks_a_console_with_nobody_at_it_fails_too(self):
+        """Started by another program with a pipe for its input, and with a
+        console all the same, which is where getpass looks."""
+        program = (
+            "import getpass, sys\n"
+            "from worsaga.redact import discarding_prints\n"
+            "assert sys.stdin is sys.__stdin__\n"
+            "with discarding_prints():\n"
+            "    try:\n"
+            "        getpass.getpass('Unlock? ')\n"
+            "    except EOFError:\n"
+            "        said = 'told there is nobody'\n"
+            "print(said, '-', sys.stdin.readline().strip())\n"
+        )
+        done = subprocess.run(
+            [sys.executable, "-W", "ignore", "-c", program], input="not for it\n",
+            capture_output=True, text=True, timeout=60,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            env={**os.environ, "PYTHONPATH": str(Path(credstore.__file__).parents[1])},
+        )
+        assert done.stdout == "told there is nobody - not for it\n", done.stderr
 
 
 #: Asks two ways inside a block, types the answers into its own console,
@@ -1124,6 +1180,36 @@ class TestDiscardingPrints:
                 print("dropped")
             print("kept")
         assert real.getvalue() == "kept\nkept\n"
+
+    @pytest.mark.parametrize("how", [
+        lambda stream: stream.read(5), lambda stream: stream.readline(),
+        lambda stream: stream.readlines(),
+        lambda stream: stream.buffer.read(5), lambda stream: stream.buffer.read1(5),
+        lambda stream: stream.buffer.readinto(bytearray(4)),
+        lambda stream: stream.buffer.readinto1(bytearray(4)),
+        lambda stream: stream.buffer.readline(), lambda stream: stream.buffer.peek(),
+    ])
+    def test_nothing_is_read_of_what_is_not_for_it(self, monkeypatch, how):
+        given = io.TextIOWrapper(io.BufferedReader(io.BytesIO(b"one\ntwo\n")))
+        monkeypatch.setattr(sys, "stdin", given)
+        with discarding_prints(), pytest.raises(EOFError):
+            how(sys.stdin)
+        assert sys.stdin.read() == "one\ntwo\n"
+
+    def test_a_stream_is_gone_through_only_by_the_others(self, monkeypatch):
+        monkeypatch.setattr(sys, "stdin", io.StringIO("one\ntwo\nthree\n"))
+        lines = []
+
+        def another():
+            lines.append(next(sys.stdin))
+            lines.extend(sys.stdin)
+
+        with discarding_prints():
+            assert list(sys.stdin) == [] and next(sys.stdin, None) is None
+            thread = threading.Thread(target=another)
+            thread.start()
+            thread.join()
+        assert lines == ["one\n", "two\n", "three\n"]
 
     def test_a_library_that_looks_at_the_stream_finds_one(self):
         with discarding_prints():

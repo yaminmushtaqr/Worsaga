@@ -1425,6 +1425,17 @@ _discarding: contextvars.ContextVar[int] = contextvars.ContextVar(
 )
 
 
+#: Every way to read from a stream, of text or of bytes.
+_READS = frozenset({
+    "read", "read1", "readinto", "readinto1", "readall", "readline",
+    "readlines", "peek",
+})
+
+
+def _nothing_to_read(*_: Any, **__: Any) -> Any:
+    raise EOFError("nothing can be asked for here")
+
+
 class _Gate:
     """A standard stream, shut to a caller whose prints are discarded.
 
@@ -1455,25 +1466,39 @@ class _Gate:
     def buffer(self) -> Any:
         return _Gate(self.stream.buffer) if _discarding.get() else self.stream.buffer
 
-    def _to_read(self, how: str, *size: int) -> Any:
+    def __iter__(self) -> _Gate:
+        return self
+
+    def __next__(self) -> Any:
         if _discarding.get():
-            raise EOFError("nothing can be asked for here")
-        return getattr(self.stream, how)(*size)
-
-    def read(self, *size: int) -> Any:
-        return self._to_read("read", *size)
-
-    def readline(self, *size: int) -> Any:
-        return self._to_read("readline", *size)
-
-    def readlines(self, *size: int) -> Any:
-        return self._to_read("readlines", *size)
-
-    def __iter__(self) -> Any:
-        return iter(() if _discarding.get() else self.stream)
+            raise StopIteration
+        return next(self.stream)
 
     def __getattr__(self, name: str) -> Any:
+        if name in _READS and _discarding.get():
+            return _nothing_to_read
         return getattr(self.__dict__["stream"], name)
+
+
+def is_a_console(stream: Any) -> bool:
+    """Whether *stream* is a Windows console, which is what a person types into.
+
+    Only a console has a console mode. The NUL device answers ``isatty``
+    with yes as well, and :func:`getpass.getpass` reads the console and not
+    stdin, so taken at its word it would wait at the keyboard for something
+    that was meant to come from NUL.
+    """
+    try:
+        import ctypes
+        import msvcrt
+
+        mode = ctypes.c_uint32()
+        handle = msvcrt.get_osfhandle(stream.fileno())
+        return bool(
+            ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(mode))
+        )
+    except (AttributeError, ImportError, OSError, ValueError):
+        return False
 
 
 _gates_lock = threading.Lock()
@@ -1503,8 +1528,10 @@ def discarding_prints() -> Iterator[None]:
                 continue
             gate = stream if isinstance(stream, _Gate) else _Gate(stream)
             setattr(sys, name, gate)
-            if name == "stdin" and sys.__stdin__ is stream:
-                # getpass asks at the terminal only while these are the same.
+            if name == "stdin" and sys.__stdin__ is stream and is_a_console(stream):
+                # On Windows getpass asks at the console while these are the
+                # same, whether anybody is there or not: started by another
+                # program, it would wait for ever.
                 sys.__stdin__ = gate  # type: ignore[assignment,misc]
             gate.users += 1
             passed.append((name, gate))
