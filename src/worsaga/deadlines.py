@@ -11,6 +11,7 @@ import time
 from datetime import datetime, timezone
 
 from worsaga.client import MoodleClient, MoodleWriteAttemptError
+from worsaga.controls import unescape
 from worsaga.time_utils import timestamp_to_display
 
 logger = logging.getLogger(__name__)
@@ -126,11 +127,9 @@ def get_upcoming_deadlines(
 
 def normalize_deadlines(deadlines: list[dict]) -> list[dict]:
     """Convert raw deadline dicts into a simplified form for storage/display."""
-    import html as _html
-
     return [
         {
-            "title": _html.unescape(str(d.get("name", "Untitled"))),
+            "title": unescape(str(d.get("name", "Untitled"))),
             "module": str(d.get("course", "Unknown")),
             "due_date": str(d.get("due_iso", "")),
             "type": str(d.get("type", "deadline")),

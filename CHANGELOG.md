@@ -67,6 +67,9 @@ tables, and the MCP server on the current line of the MCP SDK.
 - **A summary does not take a sentence out of a table.** Beside it there may
   be a cell that says "False". A row of two, a term and what it means, may
   still be a note: "Elasticity: how far demand moves when the price does."
+- **Text that is no prose does not stop a summary.** A line of nothing but
+  points or colons ended it with an error. A gene in one line, as a biology
+  course hands out, kept it busy for minutes.
 - **A gradebook reply without its items is not an empty gradebook.** A sync
   took the course as read, after which the grades it had kept for it were due
   to be forgotten. Nor is an item whose id is no number, which could take the

@@ -1,6 +1,7 @@
 """The control-sequence stripper as a module of its own, and its helpers."""
 
 import ast
+import html
 import time
 from pathlib import Path
 
@@ -48,7 +49,27 @@ class TestHome:
                 imported |= {alias.name.partition(".")[0] for alias in node.names}
             elif isinstance(node, ast.ImportFrom):
                 imported.add((node.module or "").partition(".")[0])
-        assert imported == {"__future__", "re"}
+        assert imported == {"__future__", "html", "re"}
+
+    @pytest.mark.parametrize("text", [
+        "Q&amp;A", "&#65;", "&#0000065;", "&#x41;", "&#9999999;", "&#99999999999;",
+        "&#0;", "&#000", "&#1114111;", "&#1114112;", "&#128;", "&lt;b&gt;", "& b",
+        "&#;", "&#a", "&#650000000000", "AT&T", "&notit;", "a &#8211; b",
+    ])
+    def test_a_character_is_what_it_stands_for(self, text):
+        assert controls.unescape(text) == html.unescape(text)
+
+    @pytest.mark.parametrize(("text", "said"), [
+        ("&#" + "9" * 5_000 + ";", "\ufffd"), ("&#" + "0" * 5_000 + "65;", "A"),
+        ("&#" + "0" * 5_000 + ";", "\ufffd"),
+    ], ids=["nines", "zeros in front", "zeros"])
+    def test_a_number_of_any_length_is_read(self, text, said):
+        """Python refuses to read one of more than 4,300 digits."""
+        from worsaga.extraction import strip_html
+        from worsaga.models import clean_text
+
+        assert controls.unescape(text) == strip_html(text) == said
+        assert clean_text(f"a{text}b") == f"a{said}b"
 
     def test_the_old_import_path_still_works(self):
         from worsaga.extraction import strip_control_sequences as from_extraction

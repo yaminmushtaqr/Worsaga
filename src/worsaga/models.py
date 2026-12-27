@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import html
 import re
 from typing import Any
 
-from worsaga.controls import strip_control_sequences
+from worsaga.controls import strip_control_sequences, unescape
 from worsaga.courses import shown_course_code
 from worsaga.redact import cut_to_leave, redact_text, redact_url
 from worsaga.time_utils import timestamp_to_display, timestamp_to_iso
@@ -113,7 +112,7 @@ def clean_text(value: Any, *, limit: int | None = None) -> str:
     later pass can recognise.
     """
     text = _TAG_RE.sub(" ", _QUOTED_TAG_RE.sub(" ", str(value or "")))
-    text = _without_controls(html.unescape(text))
+    text = _without_controls(unescape(text))
     text = re.sub(r"\s+", " ", text).strip()
     if limit is not None and len(text) > limit:
         return cut_to_leave(text, limit, marker="...")

@@ -13,7 +13,6 @@ All functions are read-only. Nothing is written to Moodle or disk.
 
 from __future__ import annotations
 
-import html as _html_mod
 import io
 import re
 import unicodedata
@@ -24,7 +23,7 @@ from xml.etree import ElementTree as ET
 
 # Re-exported: this is where the stripper lived first, and callers import
 # it from here.
-from worsaga.controls import strip_control_sequences
+from worsaga.controls import strip_control_sequences, unescape
 from worsaga.redact import (
     DISCARDED_STREAM,
     cut_to_leave,
@@ -107,7 +106,7 @@ def strip_html(text: str) -> str:
     # every "<" there would take the square of their number.
     tagged, close, rest = text.rpartition(">")
     text = re.sub(r"<[^>]+>", " ", tagged + close) + rest
-    text = _html_mod.unescape(text)
+    text = unescape(text)
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -310,7 +309,7 @@ def _is_poor_bullet(line: str) -> bool:
     # Standalone month names (schedule/timeline fragments)
     if re.match(
         r"^(january|february|march|april|may|june|july|august|"
-        r"september|october|november|december)\s*:?\s*$",
+        r"september|october|november|december)\s*(?::\s*)?$",
         lower,
     ):
         return True
@@ -366,7 +365,7 @@ def _is_poor_bullet(line: str) -> bool:
     if re.match(
         r'^(required|recommended|further|additional|suggested|key|essential)\s+'
         r'(readings?|references?|texts?|materials?|bibliography|sources?)'
-        r'\s*:?\s*$',
+        r'\s*(?::\s*)?$',
         lower,
     ):
         return True

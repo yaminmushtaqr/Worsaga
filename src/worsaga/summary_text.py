@@ -126,12 +126,15 @@ def _is_continuation(line: str) -> bool:
     return first_word in _CONTINUATION_STARTS
 
 
+def _last_word(line: str) -> str:
+    """Return the last word of *line* in lower case, or "" if it is all marks."""
+    words = line.rstrip(".,;: ").rsplit(None, 1)
+    return words[-1].lower() if words else ""
+
+
 def _ends_mid_thought(line: str) -> bool:
     """True if *line* ends with a connector, suggesting the next line continues it."""
-    if not line:
-        return False
-    last_word = line.rstrip(".,;: ").rsplit(None, 1)[-1].lower()
-    return last_word in _TRAILING_CONNECTORS
+    return _last_word(line) in _TRAILING_CONNECTORS
 
 
 #: How much of a sentence is looked at. A bullet is ten times shorter.
@@ -449,13 +452,10 @@ def _score_line(line: str) -> float:
         score -= 30
 
     # Truncated lines ending with a trailing connector/preposition.
-    _trail = line.rstrip(".,;: ")
-    if _trail:
-        _last_word = _trail.rsplit(None, 1)[-1].lower()
-        if _last_word in _TRAILING_CONNECTORS or _last_word in {
-            "the", "a", "an", "when", "where", "whether", "than",
-        }:
-            score -= 20
+    if _last_word(line) in _TRAILING_CONNECTORS | {
+        "the", "a", "an", "when", "where", "whether", "than",
+    }:
+        score -= 20
 
     # Inline bullet markers produce awkward output.
     if re.search(r'[\u2022\u2023\u25e6\u2043]', line):
@@ -694,13 +694,9 @@ def _reject_final_bullet(line: str) -> bool:
     if re.search(r'["“”‘’]', line) and re.search(r'\b(?:i|we|our|us|my)\b', lower):
         return True
 
-    trail = line.rstrip('.,;: ')
-    if trail:
-        last_word = trail.rsplit(None, 1)[-1].lower()
-        if last_word in _TRAILING_CONNECTORS | {'the', 'a', 'an', 'when', 'where', 'whether', 'than'}:
-            return True
-
-    return False
+    return _last_word(line) in _TRAILING_CONNECTORS | {
+        'the', 'a', 'an', 'when', 'where', 'whether', 'than',
+    }
 
 
 # ── Diverse bullet selection ───────────────────────────────────

@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from worsaga.extraction import strip_html
+from worsaga.extraction import is_boilerplate, strip_html
 from worsaga.sections import (
     WeekNotFoundError,
     classify_section,
@@ -25,6 +25,7 @@ from worsaga.summary_text import (
     _condense_line,
     _content_words,
     _deduplicate_lines,
+    _looks_like_reference,
     _merge_fragments,
     _polish_bullet,
     _reject_final_bullet,
@@ -1600,6 +1601,23 @@ class TestVeryLongLines:
         bullets = build_summary([("notes.txt", f"{line}\n\n{note}")])["bullets"]
         assert time.perf_counter() - started < 10
         assert note in bullets
+
+    @pytest.mark.parametrize("line", [
+        "ACGT" * 30_000, "March" + " " * 60_000 + "2026",
+        "Further reading" + " " * 60_000 + "x",
+    ], ids=["a gene", "a month", "a heading"])
+    def test_each_of_its_questions_is_soon_answered(self, line):
+        """Asked one by one, past the cut that is made before most of them."""
+        started = time.perf_counter()
+        _looks_like_reference(line)
+        is_boilerplate(line, aggressive=True)
+        assert time.perf_counter() - started < 5
+
+    @pytest.mark.parametrize("line", [":::::", ". . . .", ";", ".,;: .", "..."])
+    def test_a_line_may_be_nothing_but_marks(self, line):
+        note = "Demand falls as the price of a product rises, other things equal."
+        assert _merge_fragments(f"{line}\n{note}")[-1].endswith(note)
+        assert build_summary([("a.txt", f"{line}\n{note}\n{line}")])["bullets"] == [note]
 
     def test_nor_do_the_beginnings_of_tags(self):
         started = time.perf_counter()

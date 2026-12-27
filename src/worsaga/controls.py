@@ -15,6 +15,7 @@ and none of them should have to import another to get it.
 
 from __future__ import annotations
 
+import html
 import re
 
 __all__ = [
@@ -24,6 +25,7 @@ __all__ = [
     "encodable_text",
     "split_unfinished",
     "strip_control_sequences",
+    "unescape",
 ]
 
 #: The longest payload a string sequence (OSC, DCS, SOS, PM, APC) may
@@ -31,6 +33,19 @@ __all__ = [
 #: :func:`strip_control_sequences` for what happens past it, and why there
 #: is a bound at all.
 MAX_STRING_PAYLOAD = 2048
+
+#: A character given by its number, up to where that is larger than any.
+_NUMBERED_RE = re.compile(r"&#0*([0-9]{1,8})[0-9]*")
+
+
+def unescape(text: str) -> str:
+    """Return *text* with ``&amp;`` and the like as what they stand for.
+
+    :func:`html.unescape`, which fails over a number of several thousand
+    digits, zeros in front of it included.
+    """
+    return html.unescape(_NUMBERED_RE.sub(r"&#\1", text))
+
 
 # One search decides whether a text needs any work at all. Almost none
 # does, and this runs over whole documents, so the common case is a single
