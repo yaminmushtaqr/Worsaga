@@ -1,0 +1,358 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- Nothing may be loaded and nothing sent: only this script and this style, named by their
+     checksums (tests/test_locked.py checks them, and prints new ones). -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-gTwRyASXi5cRdDurnC7YX797pyoEMYLRkLBsQv0x+3Y='; style-src 'sha256-5ZKjROwcUHcMTAelPn5KWCzw6a1dMiWDXQJGh+OvswA='; img-src data:; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<meta name="color-scheme" content="light dark">
+<title>Connect your Moodle - Worsaga</title>
+<link rel="icon" href="data:,">
+<style>
+:root {
+  --paper: #f5f6f4; --card: #ffffff; --ink: #1a211f; --soft: #55615d; --line: #d9dfdc;
+  --act: #0a6b5c; --on-act: #ffffff; --tint: #e6f1ee; --bad: #9b2c1f; --bad-tint: #fbeae7;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #111615; --card: #1a2120; --ink: #e9efed; --soft: #a3b0ac; --line: #313c39;
+    --act: #63d2bd; --on-act: #06231d; --tint: #1d302c; --bad: #ff9d8f; --bad-tint: #37201c;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  margin: 0; background: var(--paper); color: var(--ink);
+  font: 1.0625rem/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+main { max-width: 35rem; margin: 0 auto; padding: 1.5rem 1rem 3rem; }
+h1 { font-size: 1.625rem; line-height: 1.2; margin: 0 0 .375rem; text-wrap: balance; }
+h2 { font-size: 1.1875rem; line-height: 1.3; margin: 0; }
+p { margin: .75rem 0 0; }
+a { color: var(--act); }
+.soft { color: var(--soft); }
+.small { font-size: .9375rem; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: .875rem; padding: 1.125rem; margin-top: 1rem; }
+.head { display: flex; gap: .75rem; align-items: center; }
+.number {
+  flex: none; width: 1.875rem; height: 1.875rem; border-radius: 50%; background: var(--tint); color: var(--act);
+  display: grid; place-items: center; font-weight: 700;
+}
+.top { margin-top: 0; }
+.place { margin-top: 0; font-size: 1.1875rem; font-weight: 700; overflow-wrap: anywhere; }
+.button {
+  display: block; width: 100%; min-height: 3.125rem; margin-top: 1rem; padding: .75rem 1rem; border: 0; border-radius: .625rem;
+  background: var(--act); color: var(--on-act); font: inherit; font-weight: 650; text-align: center; text-decoration: none;
+  cursor: pointer; overflow-wrap: anywhere;
+}
+.button:active { opacity: .85; }
+.plain {
+  margin-top: .75rem; padding: .5rem 0; border: 0; background: none; color: var(--act); font: inherit;
+  font-size: .9375rem; text-decoration: underline; cursor: pointer;
+}
+:focus-visible { outline: 3px solid var(--act); outline-offset: 3px; }
+.like {
+  margin-top: .75rem; padding: .75rem; border: 1px dashed var(--soft); border-radius: .5rem; text-align: center;
+  color: var(--soft); font-size: .9375rem; user-select: none; -webkit-user-select: none;
+}
+.like span { text-decoration: underline; }
+label { display: block; margin-top: 1rem; font-size: .9375rem; color: var(--soft); }
+input, textarea {
+  display: block; width: 100%; margin-top: .375rem; padding: .75rem; border: 1px solid var(--soft); border-radius: .5rem;
+  background: var(--paper); color: var(--ink); font: 1rem/1.4 ui-monospace, Consolas, monospace;
+}
+textarea { height: 8.5rem; resize: vertical; overflow-wrap: anywhere; }
+.said { margin-top: 1rem; padding: .75rem .875rem; border-radius: .5rem; background: var(--tint); }
+.said.bad { background: var(--bad-tint); color: var(--bad); }
+details { margin-top: 1rem; }
+summary { cursor: pointer; padding: .375rem 0; font-weight: 600; }
+</style>
+</head>
+<body>
+<main>
+<h1>Connect your Moodle</h1>
+<p class="soft">This is the one step your AI agent cannot do for you. It takes about two minutes. If you have not asked an agent of your own to connect your Moodle, close this page.</p>
+<noscript><p class="said bad">This page needs JavaScript: it locks your key here, in your own browser.</p></noscript>
+
+<section id="lost" class="card" hidden>
+<h2 id="lost-title">The link is not complete</h2>
+<p id="lost-says">Ask your agent to send you the link again, and open it from the chat.</p>
+<label>Or copy the whole link and paste it here
+<input id="again" autocomplete="off" autocapitalize="none" spellcheck="false" inputmode="url"></label>
+</section>
+
+<div id="steps" hidden>
+<section class="card">
+<p class="small soft top">Your Moodle</p>
+<p class="place" id="place"></p>
+<p class="small soft">Is this the address of your own Moodle? If not, stop here and tell your agent.</p>
+</section>
+
+<section class="card">
+<div class="head"><span class="number">1</span><h2 id="one">Sign in and copy the link</h2></div>
+<p class="touch">Read this first. Your Moodle opens in place of this page.</p>
+<div id="by-link">
+<p>Sign in the way you always do. Moodle then shows you a link like this, perhaps in another language:</p>
+<p class="like" role="img" aria-label="Click here if the app does not open automatically."><span>Click here if the app does not open automatically.</span></p>
+<p class="touch">Press and hold it there, and choose <b>Copy link</b>. Some browsers call it <b>Copy link address</b>, or just <b>Copy</b>.</p>
+<p class="touch small soft">Your phone may say that it cannot open the page, or ask to open an app. Close that, or choose <b>Cancel</b>. If the Moodle app opens by itself, come back to the browser.</p>
+<p class="mouse" hidden>Click it there with the right mouse button, and choose <b>Copy link</b>. Some browsers call it <b>Copy link address</b>.</p>
+<p class="mouse small soft" hidden>If your browser asks whether to open an app, choose <b>Cancel</b>.</p>
+</div>
+<div id="by-key" hidden>
+<p>Sign in the way you always do, and look for the line <b>Moodle mobile web service</b>. Copy its key, a row of 32 letters and digits.</p>
+<p>Is there only a name and no key? Then press <b>Reset</b> in that line, and copy the new key the page shows you. Whatever used the old one, such as the Moodle app on your phone, has to sign in again. The new key has no last day, so you need not do this again.</p>
+</div>
+<p class="touch" id="back">Then open the link in your chat once more. It brings you back here, to step 2.</p>
+<a class="button" id="sign-in" rel="noopener noreferrer">Open my Moodle</a>
+<a class="button" id="keys" rel="noopener noreferrer" hidden>Open the page "Security keys"</a>
+<button type="button" class="plain" id="other">There is no such link</button>
+</section>
+
+<section class="card" id="two">
+<div class="head"><span class="number">2</span><h2>Lock it</h2></div>
+<p class="touch">You are back, and have copied it? Then press this button.</p>
+<p class="mouse" hidden>Come back to this page. If it is gone, open the link in your chat once more.</p>
+<button type="button" class="button" id="paste">Lock what I copied</button>
+<p class="small soft">Your browser may ask first. Then choose <b>Paste</b> or <b>Allow</b>.</p>
+<label>Or paste it here
+<input id="copied" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+<p class="said bad" id="problem" role="alert" hidden></p>
+</section>
+
+<section class="card" id="done" hidden>
+<div class="head"><span class="number">3</span><h2>Send it to your agent</h2></div>
+<p id="done-says" role="status"></p>
+<p class="said bad" id="not-yet" role="alert" hidden></p>
+<button type="button" class="button" id="copy">Copy the locked key</button>
+<label>This is what your agent gets
+<textarea id="message" readonly></textarea></label>
+</section>
+</div>
+
+<details>
+<summary>What happens here?</summary>
+<p>What you copied is a key to your Moodle, the one the Moodle app uses. This page locks it before it goes into your chat, so that nobody who reads the chat can use it. Only the Worsaga that made your link can open it, once, on your agent's computer. There it is kept, and your agent can read what you can read in your Moodle. Worsaga only reads: it cannot hand in, post or change anything.</p>
+<p>This page sends nothing to anybody. It is one file, without anything from elsewhere, and its own rules forbid it to load or send. All it leaves in your browser is a note of which link you came with. You can <a href="https://github.com/yaminmushtaqr/Worsaga/blob/main/docs/connect/index.html" target="_blank" rel="noopener noreferrer">read it</a>.</p>
+<p>You can end this at any time: tell your agent, or press "Reset" on the page "Security keys" of your Moodle, which makes the key useless everywhere.</p>
+</details>
+</main>
+<script>
+"use strict";
+// What the page and Worsaga agree on is written down in src/worsaga/locked.py.
+const LETTERS = "abcdefghijklmnopqrstuvwxyz234567";
+const MARK = "worsaga-locked-1-";
+
+function write(bytes) {
+  let text = "", held = 0, bits = 0;
+  for (const one of bytes) {
+    held = (held << 8) | one;
+    for (bits += 8; bits >= 5; held &= (1 << bits) - 1) {
+      bits -= 5;
+      text += LETTERS[held >> bits];
+    }
+  }
+  return bits ? text + LETTERS[held << (5 - bits)] : text;
+}
+
+function read(text) {
+  const bytes = [];
+  let held = 0, bits = 0;
+  for (const letter of text) {
+    held = (held << 5) | LETTERS.indexOf(letter);
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes.push(held >> bits);
+      held &= (1 << bits) - 1;
+    }
+  }
+  return new Uint8Array(bytes);
+}
+
+function joined(...parts) {
+  const bytes = parts.map((one) => typeof one === "string" ? new TextEncoder().encode(one) : one);
+  return new Uint8Array(bytes.flatMap((one) => [...one]));
+}
+
+async function checksum(text, length) {
+  return write(new Uint8Array(await crypto.subtle.digest("SHA-256", joined(text))).slice(0, length));
+}
+
+// What the link asks for, or null where it is not whole.
+async function asked(hash) {
+  const told = new URLSearchParams(hash.replace(/^[^#]*#/, ""));
+  const [m, k, w, l, c] = ["m", "k", "w", "l", "c"].map((name) => (told.get(name) || "").trim());
+  if (!/^[a-z2-7]{104}$/.test(k) || c.slice(0, 8) !== await checksum([m, k, w, l].join("\n"), 5)) return null;
+  // Anybody can make a link to this page. So the address the person is shown and the one
+  // that opens are one and the same, taken from what the browser has made of it.
+  if (!/^(http:\/\/)?([^\s\/?#@\\:]+|\[[0-9a-f:]+\])(:\d+)?(\/[^\s?#\\]*)?$/.test(m)) return null;
+  const path = l || "/admin/tool/mobile/launch.php";
+  let url;
+  try { url = new URL(m.startsWith("http://") ? m : "https://" + m); } catch { return null; }
+  const here = url.protocol === "http:" && ["localhost", "127.0.0.1"].includes(url.hostname);
+  if (!here && url.protocol !== "https:") return null;
+  const site = url.origin + url.pathname.replace(/\/$/, "");
+  if (!/^(\/[A-Za-z0-9_~-][A-Za-z0-9._~-]*)+\/tool\/mobile\/launch\.php$/.test(path)) return null;
+  const question = new URLSearchParams({
+    service: "moodle_mobile_app", passport: await checksum("worsaga passport 1\n" + k, 20),
+    urlscheme: "worsaga", confirmed: "1",
+  });
+  return {
+    m, key: read(k), byKey: w === "keys",
+    link: c.slice(0, 8), place: site.replace(/^https?:\/\//, ""),
+    signIn: site + path + "?" + question, keys: site + "/user/managetoken.php",
+  };
+}
+
+// The key in what was copied: {plain}, or {problem} for the person.
+function found(text) {
+  const all = text.trim();
+  const link = /(?:^|[^A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]{0,40}):\/\/token=([A-Za-z0-9+/=%_-]{16,4096})/.exec(all);
+  if (link) {
+    try {
+      const inside = atob(decodeURIComponent(link[2]).replace(/-/g, "+").replace(/_/g, "/").replace(/=+$/, "")).split(":::");
+      // Moodle can add a second secret, which opens browser sessions. It stays here.
+      if (/^[0-9a-f]{32}$/i.test(inside[0]) && /^[A-Za-z0-9]{16,128}$/.test(inside[1] || "")) {
+        return { plain: inside[0] + ":::" + inside[1] };
+      }
+    } catch { /* said below */ }
+    return { problem: "The link is not complete. Copy it once more." };
+  }
+  if (/^[0-9a-f]{32}$/i.test(all)) return { plain: all };
+  if (!all) return { problem: "Nothing has been copied yet." };
+  if (all.toLowerCase().includes(MARK)) return { problem: "This is locked already. Paste it into your chat." };
+  if (/launch\.php|managetoken\.php/.test(all)) return { problem: "That is the address of the page. Copy what is shown on the page." };
+  return { problem: "That is something else. Copy the link that Moodle shows after you have signed in, and nothing around it." };
+}
+
+async function locked(plain, { m, key }) {
+  const curve = { name: "ECDH", namedCurve: "P-256" };
+  const theirs = await crypto.subtle.importKey("raw", key, curve, false, []);
+  const mine = await crypto.subtle.generateKey(curve, false, ["deriveBits"]);
+  const shared = await crypto.subtle.deriveBits({ name: "ECDH", public: theirs }, mine.privateKey, 256);
+  const point = new Uint8Array(await crypto.subtle.exportKey("raw", mine.publicKey));
+  const short = joined(new Uint8Array([2 + (point[64] & 1)]), point.slice(1, 33));
+  const info = joined("worsaga-locked-1\n", short, "\n", key, "\n" + m);
+  const base = await crypto.subtle.importKey("raw", shared, "HKDF", false, ["deriveBits"]);
+  const made = new Uint8Array(await crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0), info }, base, 352));
+  const lock = await crypto.subtle.importKey("raw", made.slice(0, 32), "AES-GCM", false, ["encrypt"]);
+  const closed = await crypto.subtle.encrypt({ name: "AES-GCM", iv: made.slice(32) }, lock, joined(plain));
+  return MARK + write(joined(short, new Uint8Array(closed)));
+}
+
+function start() {
+  const at = (id) => document.getElementById(id);
+  const show = (id, on) => { at(id).hidden = !on; };
+  let now = null;
+
+  async function open(hash) {
+    const able = window.crypto && crypto.subtle;
+    if (!able) {
+      at("lost-title").textContent = "This browser cannot do it";
+      at("lost-says").textContent = "It has no way to lock your key. Open the link in another browser, or on another device.";
+    }
+    now = able ? await asked(hash).catch(() => null) : null;
+    show("steps", now);
+    show("lost", !now);
+    if (!now) return;
+    at("place").textContent = now.place;
+    at("sign-in").href = now.signIn;
+    at("keys").href = now.keys;
+    way(now.byKey);
+    show("other", !now.byKey);
+    if (left() === now.link) at("two").scrollIntoView({ block: "start" });
+  }
+
+  // On a phone the Moodle takes the place of this page, and the person comes back by the
+  // link in their chat. They go on where they were: this browser remembers which link it was.
+  function left(link) {
+    try {
+      if (link) localStorage.setItem("worsaga-left", link);
+      return localStorage.getItem("worsaga-left");
+    } catch { return null; }
+  }
+
+  function way(byKey) {
+    for (const id of ["by-link", "sign-in"]) show(id, !byKey);
+    for (const id of ["by-key", "keys"]) show(id, byKey);
+    at("one").textContent = byKey ? "Sign in and copy the key" : "Sign in and copy the link";
+    at("other").textContent = byKey ? "Back to the link" : "There is no such link";
+  }
+
+  async function take(text) {
+    const { plain, problem } = found(text);
+    at("problem").textContent = problem || "";
+    show("problem", problem);
+    if (problem) return show("done", false);
+    const answer = await locked(plain, now);
+    at("copied").value = "";
+    at("copied").blur();
+    at("message").value = "My key to Moodle, locked: only the Worsaga on your computer can open it. " +
+      "Finish its setup there with --finish --locked " + answer;
+    show("done", true);
+    await copy();
+    at("done").scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  // Until this went through, what the person would paste into the chat is the open key.
+  async function copy(byHand) {
+    const all = at("message");
+    let through = false;
+    try {
+      await navigator.clipboard.writeText(all.value);
+      through = true;
+    } catch {
+      if (byHand) {
+        all.focus();
+        all.setSelectionRange(0, all.value.length);
+        through = document.execCommand("copy");
+      }
+    }
+    at("done-says").textContent = through
+      ? "It is locked and copied. Go back to the chat with your agent, and paste it there."
+      : "It is locked.";
+    at("not-yet").textContent = through ? "" : byHand
+      ? "Your browser does not let this page copy. Select the whole text below yourself, copy it, and paste that into the chat with your agent."
+      : "But it is not copied yet. Press the button before you go back to your chat: what you would paste there now is still the open key.";
+    show("not-yet", !through);
+  }
+
+  for (const id of ["sign-in", "keys"]) at(id).addEventListener("click", () => { left(now.link); });
+  at("other").addEventListener("click", () => way(at("by-key").hidden));
+  at("copy").addEventListener("click", () => copy(true));
+  at("copied").addEventListener("input", () => { if (at("copied").value.trim()) take(at("copied").value); });
+  at("again").addEventListener("input", () => {
+    const [, asks] = at("again").value.trim().split("#");
+    if (!asks) return;
+    // The link in the chat is not whole, so the way back is the one the browser has.
+    at("back").textContent = "Then come back to this page with the back button of your browser, and go on with step 2.";
+    location.hash = asks;
+  });
+  at("paste").addEventListener("click", async () => {
+    let text;
+    try {
+      text = await navigator.clipboard.readText();
+    } catch {
+      at("problem").textContent = "Your browser does not let this page look. Paste it into the field above instead.";
+      show("problem", true);
+      return at("copied").focus();
+    }
+    take(text);
+  });
+  // Not on a phone: the browser inside a chat app may have no second window.
+  if (matchMedia("(pointer: fine)").matches) {
+    at("sign-in").target = at("keys").target = "_blank";
+    for (const one of document.querySelectorAll(".touch, .mouse")) one.hidden = one.classList.contains("touch");
+  }
+  addEventListener("hashchange", () => open(location.hash));
+  open(location.hash);
+}
+
+if (typeof document !== "undefined") start();
+</script>
+</body>
+</html>
