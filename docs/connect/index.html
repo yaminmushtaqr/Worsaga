@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <!-- Nothing may be loaded and nothing sent: only this script and this style, named by their
      checksums (tests/test_locked.py checks them, and prints new ones). -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-gTwRyASXi5cRdDurnC7YX797pyoEMYLRkLBsQv0x+3Y='; style-src 'sha256-5ZKjROwcUHcMTAelPn5KWCzw6a1dMiWDXQJGh+OvswA='; img-src data:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-zgpIT/uXuJlwaDF/1L+CjCAiui0BbNPeck3hvV41578='; style-src 'sha256-s0WWEzMy255RvnfuSKaqGSWQF5bG8hDXOmxVRgX7YOE='; img-src data:; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <meta name="robots" content="noindex">
@@ -59,12 +59,18 @@ a { color: var(--act); }
   color: var(--soft); font-size: .9375rem; user-select: none; -webkit-user-select: none;
 }
 .like span { text-decoration: underline; }
-label { display: block; margin-top: 1rem; font-size: .9375rem; color: var(--soft); }
-input, textarea {
+.like mark { background: #b7d3fb; color: #14212e; }
+.like b { display: inline-block; margin: .375rem 0; padding: 0 .5rem; border: 1px solid var(--line); border-radius: .25rem; font-weight: 400; }
+.end { display: inline-block; width: .625rem; height: .625rem; border-radius: 50%; background: #1b6fe0; }
+ol { margin: .75rem 0 0; padding-left: 1.5rem; }
+li { margin-top: .375rem; padding-left: .25rem; }
+label, .label { display: block; margin-top: 1rem; font-size: .9375rem; color: var(--soft); }
+input, textarea, .field {
   display: block; width: 100%; margin-top: .375rem; padding: .75rem; border: 1px solid var(--soft); border-radius: .5rem;
   background: var(--paper); color: var(--ink); font: 1rem/1.4 ui-monospace, Consolas, monospace;
 }
 textarea { height: 8.5rem; resize: vertical; overflow-wrap: anywhere; }
+.field { height: 3rem; overflow: auto hidden; white-space: nowrap; }
 .said { margin-top: 1rem; padding: .75rem .875rem; border-radius: .5rem; background: var(--tint); }
 .said.bad { background: var(--bad-tint); color: var(--bad); }
 details { margin-top: 1rem; }
@@ -93,20 +99,33 @@ summary { cursor: pointer; padding: .375rem 0; font-weight: 600; }
 
 <section class="card">
 <div class="head"><span class="number">1</span><h2 id="one">Sign in and copy the link</h2></div>
-<p class="touch">Read this first. Your Moodle opens in place of this page.</p>
+<p data-for="iphone phone">Read this first. Your Moodle opens in place of this page.</p>
 <div id="by-link">
+<div data-for="phone mouse">
 <p>Sign in the way you always do. Moodle then shows you a link like this, perhaps in another language:</p>
 <p class="like" role="img" aria-label="Click here if the app does not open automatically."><span>Click here if the app does not open automatically.</span></p>
-<p class="touch">Press and hold it there, and choose <b>Copy link</b>. Some browsers call it <b>Copy link address</b>, or just <b>Copy</b>.</p>
-<p class="touch small soft">Your phone may say that it cannot open the page, or ask to open an app. Close that, or choose <b>Cancel</b>. If the Moodle app opens by itself, come back to the browser.</p>
-<p class="mouse" hidden>Click it there with the right mouse button, and choose <b>Copy link</b>. Some browsers call it <b>Copy link address</b>.</p>
-<p class="mouse small soft" hidden>If your browser asks whether to open an app, choose <b>Cancel</b>.</p>
+</div>
+<p data-for="phone">Press and hold it there, and choose <b>Copy link</b>. Some browsers call it <b>Copy link address</b>, or just <b>Copy</b>.</p>
+<p data-for="phone" class="small soft">Your phone may say that it cannot open the page, or ask to open an app. Close that, or choose <b>Cancel</b>. If the Moodle app opens by itself, come back to the browser.</p>
+<p data-for="mouse">Click it there with the right mouse button, and choose <b>Copy link</b>. Some browsers call it <b>Copy link address</b>.</p>
+<p data-for="mouse" class="small soft">If your browser asks whether to open an app, choose <b>Cancel</b>.</p>
+<div data-for="iphone">
+<p>Sign in the way you always do. If it then says that the page cannot be opened, choose <b>OK</b>. If it asks to open an app, choose <b>Cancel</b>. You see a page like this, perhaps in another language:</p>
+<p class="like" role="img" aria-label="Your registration has been confirmed. Courses. Click here if the app does not open automatically. All of it is marked."><i class="end"></i><mark>Your registration has been confirmed</mark><br><b>Courses</b><br><mark><span>Click here if the app does not open automatically.</span></mark><i class="end"></i></p>
+<p>The last line is a link, and Safari does not copy it alone. So copy it together with the first line:</p>
+<ol>
+<li>Press and hold a word of the first line until it is marked.</li>
+<li>Pull the lower blue dot down, until the link is marked too.</li>
+<li>Choose <b>Copy</b>.</li>
+</ol>
+<p class="small soft">Some browsers, such as Chrome, may show <b>Copy link</b> when you hold the link itself. That is enough then. If the Moodle app opens by itself, come back to the browser. And if you cannot do it on this device, open your chat on a computer, and this link from it.</p>
+</div>
 </div>
 <div id="by-key" hidden>
 <p>Sign in the way you always do, and look for the line <b>Moodle mobile web service</b>. Copy its key, a row of 32 letters and digits.</p>
 <p>Is there only a name and no key? Then press <b>Reset</b> in that line, and copy the new key the page shows you. Whatever used the old one, such as the Moodle app on your phone, has to sign in again. The new key has no last day, so you need not do this again.</p>
 </div>
-<p class="touch" id="back">Then open the link in your chat once more. It brings you back here, to step 2.</p>
+<p data-for="iphone phone" id="back">Then open the link in your chat once more. It brings you back here, to step 2.</p>
 <a class="button" id="sign-in" rel="noopener noreferrer">Open my Moodle</a>
 <a class="button" id="keys" rel="noopener noreferrer" hidden>Open the page "Security keys"</a>
 <button type="button" class="plain" id="other">There is no such link</button>
@@ -114,12 +133,12 @@ summary { cursor: pointer; padding: .375rem 0; font-weight: 600; }
 
 <section class="card" id="two">
 <div class="head"><span class="number">2</span><h2>Lock it</h2></div>
-<p class="touch">You are back, and have copied it? Then press this button.</p>
-<p class="mouse" hidden>Come back to this page. If it is gone, open the link in your chat once more.</p>
+<p data-for="iphone phone">You are back, and have copied it? Then press this button.</p>
+<p data-for="mouse">Come back to this page. If it is gone, open the link in your chat once more.</p>
 <button type="button" class="button" id="paste">Lock what I copied</button>
 <p class="small soft">Your browser may ask first. Then choose <b>Paste</b> or <b>Allow</b>.</p>
-<label>Or paste it here
-<input id="copied" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+<p class="label" id="or-here">Or paste it here</p>
+<div class="field" id="copied" role="textbox" aria-labelledby="or-here" contenteditable="true" autocapitalize="none" autocorrect="off" spellcheck="false"></div>
 <p class="said bad" id="problem" role="alert" hidden></p>
 </section>
 
@@ -145,6 +164,8 @@ summary { cursor: pointer; padding: .375rem 0; font-weight: 600; }
 // What the page and Worsaga agree on is written down in src/worsaga/locked.py.
 const LETTERS = "abcdefghijklmnopqrstuvwxyz234567";
 const MARK = "worsaga-locked-1-";
+// In which forms something can be on the clipboard: words first, then where links have addresses.
+const KINDS = ["text/plain", "text/html", "text/uri-list"];
 
 function write(bytes) {
   let text = "", held = 0, bits = 0;
@@ -208,10 +229,21 @@ async function asked(hash) {
   };
 }
 
-// The key in what was copied: {plain}, or {problem} for the person.
-function found(text) {
+// Which of the three ways to copy is described. On an iPhone and an iPad WebKit has no menu for
+// a link that opens an app (continueContextMenuInteraction in WKContentViewInteraction.mm), and
+// few browsers there have one of their own. Text marked across the link takes its address along.
+function device() {
+  const told = navigator.userAgent || "";
+  if (/iPhone|iPad|iPod/.test(told) || (/Macintosh/.test(told) && navigator.maxTouchPoints > 1)) return "iphone";
+  return matchMedia("(pointer: fine)").matches ? "mouse" : "phone";
+}
+
+// The key in what was copied: {plain}, or {problem} for the person, and {other} where it is
+// nothing of Moodle's. The address of a link among marked words is not in the words (marked).
+function found(text, marked = "") {
   const all = text.trim();
-  const link = /(?:^|[^A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]{0,40}):\/\/token=([A-Za-z0-9+/=%_-]{16,4096})/.exec(all);
+  const form = /(?:^|[^A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]{0,40}):\/\/token=([A-Za-z0-9+/=%_-]{16,4096})/;
+  const link = form.exec(marked) || form.exec(all);
   if (link) {
     try {
       const inside = atob(decodeURIComponent(link[2]).replace(/-/g, "+").replace(/_/g, "/").replace(/=+$/, "")).split(":::");
@@ -223,10 +255,10 @@ function found(text) {
     return { problem: "The link is not complete. Copy it once more." };
   }
   if (/^[0-9a-f]{32}$/i.test(all)) return { plain: all };
-  if (!all) return { problem: "Nothing has been copied yet." };
+  if (!all && !marked) return { problem: "Nothing has been copied yet." };
   if (all.toLowerCase().includes(MARK)) return { problem: "This is locked already. Paste it into your chat." };
   if (/launch\.php|managetoken\.php/.test(all)) return { problem: "That is the address of the page. Copy what is shown on the page." };
-  return { problem: "That is something else. Copy the link that Moodle shows after you have signed in, and nothing around it." };
+  return { other: true, problem: "What you copied is something else. Do once more what step 1 says." };
 }
 
 async function locked(plain, { m, key }) {
@@ -283,14 +315,19 @@ function start() {
     at("other").textContent = byKey ? "Back to the link" : "There is no such link";
   }
 
-  async function take(text) {
-    const { plain, problem } = found(text);
+  function say(problem) {
     at("problem").textContent = problem || "";
     show("problem", problem);
+  }
+
+  async function take(text, marked) {
+    const { plain, problem } = found(text, marked);
+    say(problem);
+    // What a keyboard puts in counts as typed. A key does not stay to be seen, whole or not.
+    if (plain || text.includes("://token=")) at("copied").textContent = "";
     if (problem) return show("done", false);
-    const answer = await locked(plain, now);
-    at("copied").value = "";
     at("copied").blur();
+    const answer = await locked(plain, now);
     at("message").value = "My key to Moodle, locked: only the Worsaga on your computer can open it. " +
       "Finish its setup there with --finish --locked " + answer;
     show("done", true);
@@ -324,7 +361,21 @@ function start() {
   for (const id of ["sign-in", "keys"]) at(id).addEventListener("click", () => { left(now.link); });
   at("other").addEventListener("click", () => way(at("by-key").hidden));
   at("copy").addEventListener("click", () => copy(true));
-  at("copied").addEventListener("input", () => { if (at("copied").value.trim()) take(at("copied").value); });
+  at("copied").addEventListener("paste", (event) => {
+    const [text, ...marked] = KINDS.map((type) => event.clipboardData.getData(type));
+    // Not every browser tells a page here where a link leads. In the field itself it shows.
+    if (!found(text, marked.join("\n").trim()).plain) return;
+    event.preventDefault();
+    take(text, marked.join("\n"));
+  });
+  at("copied").addEventListener("input", (event) => {
+    const field = at("copied"), text = field.textContent;
+    const links = [...field.querySelectorAll("a[href]")].map((one) => one.getAttribute("href")).join("\n");
+    // What somebody types stays, so that they can go on.
+    const pasted = /^insertFrom/.test(event.inputType);
+    if (pasted) field.textContent = "";
+    if (pasted || text.trim()) take(text, links);
+  });
   at("again").addEventListener("input", () => {
     const [, asks] = at("again").value.trim().split("#");
     if (!asks) return;
@@ -332,22 +383,30 @@ function start() {
     at("back").textContent = "Then come back to this page with the back button of your browser, and go on with step 2.";
     location.hash = asks;
   });
-  at("paste").addEventListener("click", async () => {
-    let text;
-    try {
-      text = await navigator.clipboard.readText();
-    } catch {
-      at("problem").textContent = "Your browser does not let this page look. Paste it into the field above instead.";
-      show("problem", true);
-      return at("copied").focus();
-    }
-    take(text);
-  });
-  // Not on a phone: the browser inside a chat app may have no second window.
-  if (matchMedia("(pointer: fine)").matches) {
-    at("sign-in").target = at("keys").target = "_blank";
-    for (const one of document.querySelectorAll(".touch, .mouse")) one.hidden = one.classList.contains("touch");
+  // What was copied: the words, and what else there is of them, in which a link has its address.
+  async function board() {
+    if (!navigator.clipboard.read) return [await navigator.clipboard.readText(), ""];
+    const items = await navigator.clipboard.read();
+    const [text, ...marked] = await Promise.all(KINDS.map(async (type) => {
+      const item = items.find((one) => one.types.includes(type));
+      return item ? item.getType(type).then((one) => one.text()).catch(() => "") : "";
+    }));
+    return [text, marked.join("\n").trim()];
   }
+  at("paste").addEventListener("click", async () => {
+    const copied = await board().catch(() => null);
+    // The field shows more only where there is more than words.
+    if (copied && !(copied[1] && found(...copied).other)) return take(...copied);
+    show("done", false);
+    say(copied
+      ? "This page does not find it in what you copied. Paste it into the field above, where it can see more."
+      : "Your browser does not let this page look. Paste it into the field above instead.");
+    at("copied").focus();
+  });
+  const kind = device();
+  for (const one of document.querySelectorAll("[data-for]")) one.hidden = !one.dataset.for.split(" ").includes(kind);
+  // Not on a phone: the browser inside a chat app may have no second window.
+  if (kind === "mouse") at("sign-in").target = at("keys").target = "_blank";
   addEventListener("hashchange", () => open(location.hash));
   open(location.hash);
 }
